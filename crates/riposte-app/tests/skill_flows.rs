@@ -3316,6 +3316,7 @@ mod tests {
             watching: false,
             terminal_prompt: None,
             stopped: false,
+            launch_state: riposte_app::store::SessionLaunchState::Active,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,

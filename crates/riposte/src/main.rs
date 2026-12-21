@@ -1192,13 +1192,23 @@ async fn run_stop_command(
     .await
     {
         Ok(outcome) => {
-            let _ = writeln!(
-                stdout,
-                "Stopped {} on {} [id: {}].",
-                outcome.session.provider.display_name(),
-                outcome.session.pr_key.slug(),
-                clean_single_line(&outcome.session.session_id),
-            );
+            if outcome.session.stopped {
+                let _ = writeln!(
+                    stdout,
+                    "Stopped {} on {} [id: {}].",
+                    outcome.session.provider.display_name(),
+                    outcome.session.pr_key.slug(),
+                    clean_single_line(&outcome.session.session_id),
+                );
+            } else {
+                let _ = writeln!(
+                    stdout,
+                    "Cancellation requested for {} on {} [id: {}] (launch still finishing).",
+                    outcome.session.provider.display_name(),
+                    outcome.session.pr_key.slug(),
+                    clean_single_line(&outcome.session.session_id),
+                );
+            }
             if let Some(note) = outcome.provider_note {
                 let _ = writeln!(stderr, "Note: {}", clean_single_line(&note));
             }

@@ -17,7 +17,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use riposte_core::agent::{
     AgentActivity, AgentProvider, AgentSessionState, FinishMode, SessionSignal, TerminalPrompt,
-    WorkflowKind, resolve_session_signal,
+    WorkflowKind, is_heartbeat_fresh, resolve_session_signal,
 };
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{PrKey, PullRequest, Viewer, eligible_workflows, is_update_bot};
@@ -31,6 +31,7 @@ use crate::skills::{
     ProviderSkillSummary, SkillEnv, inspect_provider_skills, load_embedded_skills,
 };
 use crate::store::{
+    FinalizeSessionOutcome, RequestCancelPendingLaunchOutcome, SessionLaunchState,
     SessionReservation, StopSessionStoreOutcome, StoreError, StoreHandle, StoredSession,
 };
 
@@ -1741,9 +1742,17 @@ pub async fn start_workflow_session(
     env: &dyn AgentEnvProbe,
     clock: &dyn Clock,
 ) -> Result<StartSessionOutcome, AgentError> {
-    // 1. One active session per PR: focus/attach to existing non-stopped session.
+    // 1. One active session per PR: focus/attach to existing non-stopped session (or reject if a
+    //    prior launch is still cancelling so no duplicate spawns during cleanup).
     let existing_sessions = store.load_sessions().await?;
     if let Some(active) = find_active_session_for_pr(&existing_sessions, &req.pr_key) {
+        if active.launch_state == SessionLaunchState::Cancelling {
+            return Err(AgentError::LaunchFailed(format!(
+                "A previous {} session on {} is still cancelling; retry once cleanup completes.",
+                active.provider.display_name(),
+                active.pr_key.slug(),
+            )));
+        }
         let target = SessionTarget {
             session_id: active.session_id.clone(),
             pr_key: active.pr_key.clone(),
@@ -1851,18 +1860,37 @@ pub async fn start_workflow_session(
     let generated_uuid = caps.supports_session_id_flag.then(|| generate_uuid_v4(now));
     let prompt = build_workflow_prompt(req.workflow, &req.pr_key, resolution.effective_finish);
 
+    let rex_bin = env.in_rex().then(|| env.resolve_rex_binary()).flatten();
+    let bg_spec = if rex_bin.is_none() {
+        generated_uuid.as_deref().and_then(|ext_id| {
+            adapter.build_background_launch_spec(env, &repo_dir, &local_session_id, ext_id, &prompt)
+        })
+    } else {
+        None
+    };
+    let launch_state = if rex_bin.is_some() || bg_spec.is_some() {
+        SessionLaunchState::Pending
+    } else {
+        SessionLaunchState::Active
+    };
+
     let reservation_candidate = StoredSession {
         session_id: local_session_id.clone(),
         pr_key: req.pr_key.clone(),
         provider: resolution.provider,
         role: req.workflow.role(),
         finish_mode: resolution.effective_finish,
-        external_session_id: generated_uuid.clone(),
+        external_session_id: if launch_state == SessionLaunchState::Pending {
+            None
+        } else {
+            generated_uuid.clone()
+        },
         rex_block_id: None,
         activity: Some(initial_activity_for_workflow(req.workflow)),
         watching: false,
         terminal_prompt: None,
         stopped: false,
+        launch_state,
         heartbeat_at: Some(now),
         state_changed_at: now,
         created_at: now,
@@ -1872,6 +1900,13 @@ pub async fn start_workflow_session(
     let reserved = match store.reserve_active_session(reservation_candidate).await? {
         SessionReservation::Reserved(session) => session,
         SessionReservation::AlreadyActive(active) => {
+            if active.launch_state == SessionLaunchState::Cancelling {
+                return Err(AgentError::LaunchFailed(format!(
+                    "A previous {} session on {} is still cancelling; retry once cleanup completes.",
+                    active.provider.display_name(),
+                    active.pr_key.slug(),
+                )));
+            }
             let target = SessionTarget {
                 session_id: active.session_id.clone(),
                 pr_key: active.pr_key.clone(),
@@ -1886,10 +1921,10 @@ pub async fn start_workflow_session(
     };
 
     // 7. Launch through Rex, native background, or interactive handoff. On any spawn/launch
-    //    failure, ALWAYS release the SQLite reservation so retries are never blocked.
-    if env.in_rex()
-        && let Some(rex_bin) = env.resolve_rex_binary()
-    {
+    //    failure, ALWAYS release the SQLite reservation so retries are never blocked. On
+    //    concurrent cancellation during finalization, ALWAYS terminate the newly spawned handle
+    //    before releasing the PR slot so no agent is ever orphaned.
+    if let Some(rex_bin) = rex_bin {
         let rex_launch: Result<Option<String>, AgentError> = async {
             ensure_rex_session_exists(runner, &rex_bin, &rex_session, &repo_dir).await?;
             let agent_spec = adapter.build_interactive_launch_spec(
@@ -1948,7 +1983,7 @@ pub async fn start_workflow_session(
             }
         };
 
-        let finalized = store
+        let finalize_res = store
             .finalize_session_launch(
                 reserved.session_id.clone(),
                 reserved.pr_key.clone(),
@@ -1956,20 +1991,43 @@ pub async fn start_workflow_session(
                 block_id.clone(),
                 clock.now(),
             )
-            .await?
-            .unwrap_or(reserved);
-        return Ok(StartSessionOutcome::StartedInRex {
-            session: Box::new(finalized),
-            rex_session,
-            block_id,
-        });
+            .await;
+        match finalize_res {
+            Ok(FinalizeSessionOutcome::Finalized(finalized)) => {
+                return Ok(StartSessionOutcome::StartedInRex {
+                    session: finalized,
+                    rex_session,
+                    block_id,
+                });
+            }
+            Ok(FinalizeSessionOutcome::CancelledWhileLaunching(maybe_row)) => {
+                return Err(cleanup_cancelled_rex_launch(
+                    &rex_bin,
+                    block_id.as_deref(),
+                    &reserved,
+                    maybe_row.is_some(),
+                    store,
+                    runner,
+                    clock,
+                )
+                .await);
+            }
+            Err(store_err) => {
+                if let Some(ref blk) = block_id {
+                    let close_spec = ProgramSpec::new(&rex_bin)
+                        .args(["block", "close", blk.as_str()])
+                        .timeout(Some(PROBE_COMMAND_TIMEOUT));
+                    let _ = runner.run(&close_spec).await;
+                }
+                return Err(store_err.into());
+            }
+        }
     }
 
     // Outside Rex: prefer verified native background launch (Claude `--bg`), otherwise return
     // interactive handoff ProgramSpec cleanly.
-    if let Some(ext_id) = generated_uuid.as_deref()
-        && let Some(bg_spec) =
-            adapter.build_background_launch_spec(env, &repo_dir, &local_session_id, ext_id, &prompt)
+    if let Some(bg_spec) = bg_spec
+        && let Some(ext_id) = generated_uuid.as_deref()
     {
         let bg_launch: Result<String, AgentError> = async {
             let out = runner.run(&bg_spec).await?;
@@ -2004,19 +2062,39 @@ pub async fn start_workflow_session(
             }
         };
 
-        let finalized = store
+        let finalize_res = store
             .finalize_session_launch(
                 reserved.session_id.clone(),
                 reserved.pr_key.clone(),
-                Some(returned_id),
+                Some(returned_id.clone()),
                 None,
                 clock.now(),
             )
-            .await?
-            .unwrap_or(reserved);
-        return Ok(StartSessionOutcome::StartedBackground {
-            session: Box::new(finalized),
-        });
+            .await;
+        match finalize_res {
+            Ok(FinalizeSessionOutcome::Finalized(finalized)) => {
+                return Ok(StartSessionOutcome::StartedBackground { session: finalized });
+            }
+            Ok(FinalizeSessionOutcome::CancelledWhileLaunching(maybe_row)) => {
+                return Err(cleanup_cancelled_bg_launch(
+                    adapter.as_ref(),
+                    &returned_id,
+                    &reserved,
+                    maybe_row.is_some(),
+                    store,
+                    runner,
+                    env,
+                    clock,
+                )
+                .await);
+            }
+            Err(store_err) => {
+                if let Some(stop_spec) = adapter.build_stop_spec(env, &returned_id) {
+                    let _ = runner.run(&stop_spec).await;
+                }
+                return Err(store_err.into());
+            }
+        }
     }
 
     let interactive_spec = adapter.build_interactive_launch_spec(
@@ -2029,6 +2107,109 @@ pub async fn start_workflow_session(
         session: Box::new(reserved),
         spec: interactive_spec,
     })
+}
+
+async fn cleanup_cancelled_rex_launch(
+    rex_bin: &str,
+    block_id: Option<&str>,
+    reserved: &StoredSession,
+    has_active_cancelling_row: bool,
+    store: &StoreHandle,
+    runner: &dyn ProgramRunner,
+    clock: &dyn Clock,
+) -> AgentError {
+    let cleanup_err = if let Some(blk) = block_id {
+        let close_spec = ProgramSpec::new(rex_bin)
+            .args(["block", "close", blk])
+            .timeout(Some(PROBE_COMMAND_TIMEOUT));
+        let mut ignored_note = None;
+        run_external_stop(
+            runner,
+            &close_spec,
+            &format!("Rex block {}", clean_single_line(blk)),
+            &mut ignored_note,
+        )
+        .await
+        .err()
+    } else {
+        None
+    };
+
+    if let Some(stop_err) = cleanup_err {
+        return AgentError::LaunchFailed(format!(
+            "Launch of {} on {} was cancelled while starting, and cleanup failed: {stop_err}",
+            reserved.provider.display_name(),
+            reserved.pr_key.slug(),
+        ));
+    }
+
+    if has_active_cancelling_row {
+        let _ = store
+            .stop_session_matching(
+                reserved.session_id.clone(),
+                reserved.pr_key.clone(),
+                clock.now(),
+            )
+            .await;
+    }
+    AgentError::LaunchFailed(format!(
+        "Launch of {} on {} was cancelled while starting; spawned session was stopped.",
+        reserved.provider.display_name(),
+        reserved.pr_key.slug(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cleanup_cancelled_bg_launch(
+    adapter: &dyn AgentAdapter,
+    returned_id: &str,
+    reserved: &StoredSession,
+    has_active_cancelling_row: bool,
+    store: &StoreHandle,
+    runner: &dyn ProgramRunner,
+    env: &dyn AgentEnvProbe,
+    clock: &dyn Clock,
+) -> AgentError {
+    let cleanup_err = if let Some(stop_spec) = adapter.build_stop_spec(env, returned_id) {
+        let mut ignored_note = None;
+        run_external_stop(
+            runner,
+            &stop_spec,
+            &format!(
+                "{} session {}",
+                reserved.provider.display_name(),
+                clean_single_line(returned_id)
+            ),
+            &mut ignored_note,
+        )
+        .await
+        .err()
+    } else {
+        None
+    };
+
+    if let Some(stop_err) = cleanup_err {
+        return AgentError::LaunchFailed(format!(
+            "Launch of {} on {} was cancelled while starting, and cleanup failed: {stop_err}",
+            reserved.provider.display_name(),
+            reserved.pr_key.slug(),
+        ));
+    }
+
+    if has_active_cancelling_row {
+        let _ = store
+            .stop_session_matching(
+                reserved.session_id.clone(),
+                reserved.pr_key.clone(),
+                clock.now(),
+            )
+            .await;
+    }
+    AgentError::LaunchFailed(format!(
+        "Launch of {} on {} was cancelled while starting; spawned background session was stopped.",
+        reserved.provider.display_name(),
+        reserved.pr_key.slug(),
+    ))
 }
 
 async fn ensure_rex_session_exists(
@@ -2076,6 +2257,7 @@ async fn ensure_rex_session_exists(
 ///
 /// # Errors
 /// Returns [`AgentError::SessionStaleOrEnded`] if the session no longer matches or already ended.
+#[allow(clippy::too_many_lines)]
 pub async fn focus_or_attach_session_by_id(
     store: &StoreHandle,
     config: Option<&Config>,
@@ -2093,6 +2275,11 @@ pub async fn focus_or_attach_session_by_id(
             "Session ended. Nothing opened.".to_owned(),
         ));
     }
+    if session.launch_state == SessionLaunchState::Cancelling {
+        return Err(AgentError::SessionStaleOrEnded(
+            "Session is stopping. Nothing opened.".to_owned(),
+        ));
+    }
 
     let repo_cfg = config.and_then(|c| c.repo_for(&session.pr_key));
     let repo_dir = repo_cfg.map(|r| expand_tilde(&r.folder, env.home_dir().as_deref()));
@@ -2100,6 +2287,20 @@ pub async fn focus_or_attach_session_by_id(
         || session.pr_key.repo().to_owned(),
         |r| r.rex_session.clone(),
     );
+
+    if session.launch_state == SessionLaunchState::Pending {
+        let hint = format!(
+            "{} session {} is still starting on {} (Rex session \"{}\").",
+            session.provider.display_name(),
+            clean_single_line(&session.session_id),
+            session.pr_key.slug(),
+            clean_single_line(&rex_session_name),
+        );
+        return Ok(AttachOutcome::FallbackHint {
+            session: Box::new(session),
+            hint,
+        });
+    }
 
     // 1. Rex pane focus + optional client session.select (falling back cleanly to session hint).
     if let Some(block_id) = session.rex_block_id.as_deref()
@@ -2215,6 +2416,7 @@ pub async fn focus_pr_session(
 /// # Errors
 /// Returns [`AgentError::SessionStaleOrEnded`] if the session already ended or belongs to a
 /// different pull request.
+#[allow(clippy::too_many_lines)]
 pub async fn stop_session_by_id(
     store: &StoreHandle,
     target: &SessionTarget,
@@ -2222,16 +2424,70 @@ pub async fn stop_session_by_id(
     env: &dyn AgentEnvProbe,
     clock: &dyn Clock,
 ) -> Result<StopSessionOutcome, AgentError> {
-    let Some(session) = store.load_session(target.session_id.clone()).await? else {
-        return Err(AgentError::SessionStaleOrEnded(
-            "Session ended. Nothing stopped.".to_owned(),
-        ));
+    let session = match store
+        .request_cancel_pending_launch(
+            target.session_id.clone(),
+            target.pr_key.clone(),
+            clock.now(),
+        )
+        .await?
+    {
+        RequestCancelPendingLaunchOutcome::StaleOrEnded => {
+            return Err(AgentError::SessionStaleOrEnded(
+                "Session ended. Nothing stopped.".to_owned(),
+            ));
+        }
+        RequestCancelPendingLaunchOutcome::CancelRequested(pending) => {
+            // If the in-flight launcher crashed (heartbeat >= 90 s stale), reap the reservation
+            // immediately. Otherwise keep `stopped = 0` in `Cancelling` state so no duplicate
+            // launch can race while the launcher catches cancellation and stops its spawned handle.
+            if !is_heartbeat_fresh(pending.heartbeat_at, clock.now()) {
+                let outcome = store
+                    .stop_session_matching(
+                        target.session_id.clone(),
+                        target.pr_key.clone(),
+                        clock.now(),
+                    )
+                    .await?;
+                return match outcome {
+                    StopSessionStoreOutcome::Stopped {
+                        closed_holds,
+                        settled_questions,
+                    } => {
+                        let mut stopped_session = *pending;
+                        stopped_session.stopped = true;
+                        stopped_session.watching = false;
+                        stopped_session.activity = None;
+                        stopped_session.launch_state = SessionLaunchState::Active;
+                        stopped_session.updated_at = clock.now();
+                        Ok(StopSessionOutcome {
+                            session: stopped_session,
+                            closed_holds,
+                            settled_questions,
+                            provider_note: Some("Reaped stale pending launch.".to_owned()),
+                        })
+                    }
+                    StopSessionStoreOutcome::AlreadyStopped
+                    | StopSessionStoreOutcome::NotFound
+                    | StopSessionStoreOutcome::PrMismatch { .. } => {
+                        Err(AgentError::SessionStaleOrEnded(
+                            "Session ended. Nothing stopped.".to_owned(),
+                        ))
+                    }
+                };
+            }
+            return Ok(StopSessionOutcome {
+                session: *pending,
+                closed_holds: 0,
+                settled_questions: 0,
+                provider_note: Some(
+                    "Launch is still starting; cancellation recorded and the spawned agent will be stopped when launch finishes."
+                        .to_owned(),
+                ),
+            });
+        }
+        RequestCancelPendingLaunchOutcome::ReadyToStop(session) => *session,
     };
-    if session.pr_key != target.pr_key || session.stopped {
-        return Err(AgentError::SessionStaleOrEnded(
-            "Session ended. Nothing stopped.".to_owned(),
-        ));
-    }
 
     let mut provider_note: Option<String> = None;
     let adapter = adapter_for(session.provider);
@@ -3275,6 +3531,7 @@ folder = "~/code/web-app"
             watching: false,
             terminal_prompt: None,
             stopped: false,
+            launch_state: SessionLaunchState::Active,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -3749,6 +4006,7 @@ folder = "~/code/missing-web-app"
             watching: false,
             terminal_prompt: None,
             stopped: false,
+            launch_state: SessionLaunchState::Active,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -3803,6 +4061,7 @@ folder = "~/code/missing-web-app"
             watching: false,
             terminal_prompt: None,
             stopped: false,
+            launch_state: SessionLaunchState::Active,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -3865,6 +4124,7 @@ folder = "~/code/missing-web-app"
             watching: false,
             terminal_prompt: None,
             stopped: false,
+            launch_state: SessionLaunchState::Active,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -4085,5 +4345,381 @@ folder = "~/code/missing-web-app"
             );
             assert!(probe.remedy.contains("riposte skills status"));
         }
+    }
+
+    #[derive(Debug)]
+    struct GatedLaunchRunner {
+        inner: FakeRunner,
+        gate_program: String,
+        gate_subcmd: String,
+        entered: std::sync::Arc<tokio::sync::Notify>,
+        release: std::sync::Arc<tokio::sync::Notify>,
+        gated_once: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProgramRunner for GatedLaunchRunner {
+        fn run<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            let should_gate = spec.program == self.gate_program
+                && spec.args.first().map(String::as_str) == Some(self.gate_subcmd.as_str())
+                && !self.gated_once.swap(true, Ordering::SeqCst);
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                if should_gate {
+                    entered.notify_waiters();
+                    release.notified().await;
+                }
+                self.inner.run(spec).await
+            })
+        }
+
+        fn run_cancellable<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+            cancel: &'a tokio_util::sync::CancellationToken,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.inner.run_cancellable(spec, cancel)
+        }
+
+        fn spawn_stream(
+            &self,
+            spec: &ProgramSpec,
+        ) -> Result<crate::program::ProgramStream, ProgramError> {
+            self.inner.spawn_stream(spec)
+        }
+
+        fn run_interactive_handoff<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<i32, ProgramError>> {
+            self.inner.run_interactive_handoff(spec)
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stopping_during_in_flight_rex_launch_cancels_cleanly_without_orphaning_or_duplicates()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let api_dir = home.join("code/api");
+        fs::create_dir_all(&api_dir).expect("mkdir");
+        let store = SqliteStore::open(dir.path().join("cancel-inflight.db"))
+            .await
+            .expect("store");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let clock = FakeClock::new(now);
+
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        let assets = load_embedded_skills();
+        crate::skills::install_skills(
+            &skill_env,
+            &[AgentProvider::Codex],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install codex skills");
+
+        let cfg = sample_config();
+        let env = std::sync::Arc::new(StubEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([api_dir]),
+            binaries: BTreeSet::from(["codex".to_owned(), "rex".to_owned()]),
+            vars: BTreeMap::from([("REX_BLOCK".to_owned(), "blk-parent".to_owned())]),
+            ..StubEnv::default()
+        });
+
+        let inner = FakeRunner::default();
+        inner.set_response("codex", &["login", "status"], 0, "Logged in", "");
+        inner.set_response(
+            "rex",
+            &["ls", "--json"],
+            0,
+            "[{\"id\":\"r-1\",\"name\":\"backend\"}]",
+            "",
+        );
+        inner.set_prefix_response(
+            "rex",
+            &["run"],
+            0,
+            "{\"block_id\":\"blk-codex-cancelled\"}",
+            "",
+        );
+        inner.set_response("rex", &["block", "close", "blk-codex-cancelled"], 0, "", "");
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let runner = std::sync::Arc::new(GatedLaunchRunner {
+            inner,
+            gate_program: "rex".to_owned(),
+            gate_subcmd: "run".to_owned(),
+            entered: entered.clone(),
+            release: release.clone(),
+            gated_once: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let pr = sample_pr("acme/api#118", "Jonas", false, PrLifecycleState::Open);
+        let viewer = Viewer {
+            login: "Mina".to_owned(),
+            teams: Vec::new(),
+        };
+        let make_req = || StartSessionRequest {
+            pr_key: pr.key.clone(),
+            workflow: WorkflowKind::Attack,
+            picker_override: None,
+            finish_override: None,
+            team_key: Some("API".to_owned()),
+            pull_request: Some(pr.clone()),
+            viewer: Some(viewer.clone()),
+            skills_override: None,
+        };
+
+        // 1. Start Codex in Rex and wait until `rex run` is suspended mid-flight.
+        let entered_wait = entered.notified();
+        let start_store = store.clone();
+        let start_cfg = cfg.clone();
+        let start_runner = runner.clone();
+        let start_env = env.clone();
+        let start_req = make_req();
+        let start_task = tokio::spawn(async move {
+            let clk = FakeClock::new(now);
+            start_workflow_session(
+                start_req,
+                &start_cfg,
+                &start_store,
+                start_runner.as_ref(),
+                start_env.as_ref(),
+                &clk,
+            )
+            .await
+        });
+        entered_wait.await;
+
+        // Reservation must be explicitly Pending before `rex run` completes.
+        let pending_sessions = store.load_sessions().await.expect("load sessions");
+        assert_eq!(pending_sessions.len(), 1);
+        let pending = &pending_sessions[0];
+        assert_eq!(pending.launch_state, SessionLaunchState::Pending);
+        assert!(!pending.stopped);
+        assert!(pending.rex_block_id.is_none());
+
+        // 2. Concurrent `stop_session_by_id` marks the pending launch Cancelling without releasing
+        //    the active PR slot prematurely.
+        let stop_out = stop_session_by_id(
+            &store,
+            &SessionTarget {
+                session_id: pending.session_id.clone(),
+                pr_key: pr.key.clone(),
+            },
+            runner.as_ref(),
+            env.as_ref(),
+            &clock,
+        )
+        .await
+        .expect("stop requests cancellation");
+        assert!(!stop_out.session.stopped);
+        assert_eq!(
+            stop_out.session.launch_state,
+            SessionLaunchState::Cancelling
+        );
+        assert!(stop_out.provider_note.is_some());
+
+        // 3. While launch cancellation is still in flight, a second `start` MUST NOT spawn a
+        //    duplicate agent.
+        let dup_err = start_workflow_session(
+            make_req(),
+            &cfg,
+            &store,
+            runner.as_ref(),
+            env.as_ref(),
+            &clock,
+        )
+        .await
+        .expect_err("duplicate start while cancelling must fail");
+        assert!(matches!(dup_err, AgentError::LaunchFailed(_)));
+
+        // 4. Release `rex run` -> finalization observes Cancelling, closes `blk-codex-cancelled`,
+        //    marks the row stopped, and returns Err (NEVER Ok).
+        release.notify_waiters();
+        let start_err = start_task
+            .await
+            .expect("join start")
+            .expect_err("cancelled launch must fail rather than returning Ok");
+        assert!(matches!(start_err, AgentError::LaunchFailed(_)));
+
+        let closed_block = runner.inner.recorded().into_iter().any(|spec| {
+            spec.program == "rex" && spec.args == vec!["block", "close", "blk-codex-cancelled"]
+        });
+        assert!(
+            closed_block,
+            "finalization MUST close the newly spawned Rex block when cancelled mid-launch"
+        );
+        let after = store
+            .load_session(pending.session_id.clone())
+            .await
+            .expect("load after")
+            .expect("row exists");
+        assert!(
+            after.stopped,
+            "cancelled launch row must be marked stopped after cleanup"
+        );
+        assert_eq!(after.rex_block_id.as_deref(), Some("blk-codex-cancelled"));
+
+        // 5. After cleanup completes, starting a fresh session succeeds cleanly.
+        let fresh = start_workflow_session(
+            make_req(),
+            &cfg,
+            &store,
+            runner.as_ref(),
+            env.as_ref(),
+            &clock,
+        )
+        .await
+        .expect("fresh start after cancellation cleanup");
+        assert!(matches!(fresh, StartSessionOutcome::StartedInRex { .. }));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn failed_cleanup_on_cancelled_launch_persists_block_id_for_retry_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let api_dir = home.join("code/api");
+        fs::create_dir_all(&api_dir).expect("mkdir");
+        let store = SqliteStore::open(dir.path().join("cancel-retry.db"))
+            .await
+            .expect("store");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let clock = FakeClock::new(now);
+
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        let assets = load_embedded_skills();
+        crate::skills::install_skills(
+            &skill_env,
+            &[AgentProvider::Codex],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install codex skills");
+
+        let cfg = sample_config();
+        let env = std::sync::Arc::new(StubEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([api_dir]),
+            binaries: BTreeSet::from(["codex".to_owned(), "rex".to_owned()]),
+            vars: BTreeMap::from([("REX_BLOCK".to_owned(), "blk-parent".to_owned())]),
+            ..StubEnv::default()
+        });
+
+        let inner = FakeRunner::default();
+        inner.set_response("codex", &["login", "status"], 0, "Logged in", "");
+        inner.set_response(
+            "rex",
+            &["ls", "--json"],
+            0,
+            "[{\"id\":\"r-1\",\"name\":\"backend\"}]",
+            "",
+        );
+        inner.set_prefix_response("rex", &["run"], 0, "{\"block_id\":\"blk-retry-close\"}", "");
+        // Simulate transient Rex IPC failure during cancellation cleanup.
+        inner.set_response(
+            "rex",
+            &["block", "close", "blk-retry-close"],
+            1,
+            "",
+            "rex IPC busy",
+        );
+
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let runner = std::sync::Arc::new(GatedLaunchRunner {
+            inner,
+            gate_program: "rex".to_owned(),
+            gate_subcmd: "run".to_owned(),
+            entered: entered.clone(),
+            release: release.clone(),
+            gated_once: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let pr = sample_pr("acme/api#118", "Jonas", false, PrLifecycleState::Open);
+        let viewer = Viewer {
+            login: "Mina".to_owned(),
+            teams: Vec::new(),
+        };
+        let req = StartSessionRequest {
+            pr_key: pr.key.clone(),
+            workflow: WorkflowKind::Attack,
+            picker_override: None,
+            finish_override: None,
+            team_key: Some("API".to_owned()),
+            pull_request: Some(pr.clone()),
+            viewer: Some(viewer),
+            skills_override: None,
+        };
+
+        let entered_wait = entered.notified();
+        let s_store = store.clone();
+        let s_cfg = cfg.clone();
+        let s_runner = runner.clone();
+        let s_env = env.clone();
+        let start_task = tokio::spawn(async move {
+            let clk = FakeClock::new(now);
+            start_workflow_session(
+                req,
+                &s_cfg,
+                &s_store,
+                s_runner.as_ref(),
+                s_env.as_ref(),
+                &clk,
+            )
+            .await
+        });
+        entered_wait.await;
+
+        let pending = &store.load_sessions().await.expect("sessions")[0];
+        let target = SessionTarget {
+            session_id: pending.session_id.clone(),
+            pr_key: pr.key.clone(),
+        };
+        stop_session_by_id(&store, &target, runner.as_ref(), env.as_ref(), &clock)
+            .await
+            .expect("cancel requested");
+
+        release.notify_waiters();
+        let err = start_task
+            .await
+            .expect("join")
+            .expect_err("cleanup failure returns LaunchFailed");
+        assert!(matches!(err, AgentError::LaunchFailed(_)));
+
+        // Block ID MUST stay persisted on the still-active Cancelling row for retry stop.
+        let kept = store
+            .load_session(target.session_id.clone())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert!(!kept.stopped);
+        assert_eq!(kept.launch_state, SessionLaunchState::Cancelling);
+        assert_eq!(kept.rex_block_id.as_deref(), Some("blk-retry-close"));
+
+        // Retry `stop_session_by_id` once Rex recovers -> closes block and marks stopped.
+        runner
+            .inner
+            .set_response("rex", &["block", "close", "blk-retry-close"], 0, "", "");
+        let retried = stop_session_by_id(&store, &target, runner.as_ref(), env.as_ref(), &clock)
+            .await
+            .expect("retry stop closes persisted block");
+        assert!(retried.session.stopped);
     }
 }

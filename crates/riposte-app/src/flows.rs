@@ -336,6 +336,9 @@ pub async fn link_or_update_session(
         watching,
         terminal_prompt,
         stopped: false,
+        launch_state: matched.map_or(crate::store::SessionLaunchState::Active, |prev| {
+            prev.launch_state
+        }),
         heartbeat_at: Some(now),
         state_changed_at,
         created_at,

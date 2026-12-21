@@ -918,6 +918,16 @@ fn format_toml_string_array(values: &[String]) -> String {
 /// Returns [`FlowError`] if validation fails, if concurrent edits occurred since previewing, or if
 /// disk I/O fails.
 pub fn apply_setup_plan(plan: &SetupPlan) -> Result<(), FlowError> {
+    apply_setup_plan_with_hook(plan, |_| {})
+}
+
+fn apply_setup_plan_with_hook<H>(
+    plan: &SetupPlan,
+    mut before_commit_hook: H,
+) -> Result<(), FlowError>
+where
+    H: FnMut(&Path),
+{
     if !plan.has_changes {
         return Ok(());
     }
@@ -928,26 +938,8 @@ pub fn apply_setup_plan(plan: &SetupPlan) -> Result<(), FlowError> {
 
     let target = &plan.resolved_target_path;
 
-    // Verify no concurrent edits occurred between building the plan and confirmation.
-    if plan.is_existing {
-        let current_bytes = match fs::read(target) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(FlowError::Runtime(format!(
-                    "configuration file {} was removed while waiting for confirmation; aborting without overwriting",
-                    clean_single_line(&target.to_string_lossy())
-                )));
-            }
-            Err(err) => return Err(err.into()),
-        };
-        let current_sha = sha256_hex(&current_bytes);
-        if plan.original_sha256.as_deref() != Some(current_sha.as_str()) {
-            return Err(FlowError::Runtime(format!(
-                "configuration file {} was modified while waiting for confirmation; aborting without discarding concurrent edits",
-                clean_single_line(&target.to_string_lossy())
-            )));
-        }
-    } else {
+    // Fast-fail before creating directories if a fresh target already appeared.
+    if !plan.is_existing {
         match fs::symlink_metadata(target) {
             Ok(_) => {
                 return Err(FlowError::Runtime(format!(
@@ -966,11 +958,119 @@ pub fn apply_setup_plan(plan: &SetupPlan) -> Result<(), FlowError> {
         create_config_dirs_0700(parent)?;
     }
 
-    // Atomically write via a `0600` temp file in the resolved target's parent directory and rename
-    // onto `resolved_target_path`, keeping any symlink pointing to `target` completely intact.
-    atomic_write_config_file_0600(target, plan.final_content.as_bytes())?;
+    // Serialize concurrent Riposte writers via an exclusive `0600` sibling lock, stage and fsync
+    // the temp file first, then atomically publish (hard_link for fresh creation, re-verified
+    // hash + rename for existing updates) keeping any symlink pointing to `target` intact.
+    let lock_path = sibling_config_lock_path(target);
+    let _lock = acquire_config_lock_0600(&lock_path)?;
 
+    verify_setup_target_unchanged(plan, target, "while waiting for confirmation")?;
+    let tmp_path = stage_temp_config_file_0600(target, plan.final_content.as_bytes())?;
+
+    before_commit_hook(target);
+
+    if plan.is_existing {
+        if let Err(err) = verify_setup_target_unchanged(plan, target, "during write") {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+        Ok(())
+    } else {
+        publish_new_config_file(&tmp_path, target, plan.final_content.as_bytes())
+    }
+}
+
+fn verify_setup_target_unchanged(
+    plan: &SetupPlan,
+    target: &Path,
+    phase: &str,
+) -> Result<(), FlowError> {
+    if plan.is_existing {
+        let current_bytes = match fs::read(target) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(FlowError::Runtime(format!(
+                    "configuration file {} was removed {phase}; aborting without overwriting",
+                    clean_single_line(&target.to_string_lossy())
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let current_sha = sha256_hex(&current_bytes);
+        if plan.original_sha256.as_deref() != Some(current_sha.as_str()) {
+            return Err(FlowError::Runtime(format!(
+                "configuration file {} was modified {phase}; aborting without discarding concurrent edits",
+                clean_single_line(&target.to_string_lossy())
+            )));
+        }
+    } else {
+        match fs::symlink_metadata(target) {
+            Ok(_) => {
+                return Err(FlowError::Runtime(format!(
+                    "configuration file {} was created {phase}; aborting without overwriting it",
+                    clean_single_line(&target.to_string_lossy())
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
     Ok(())
+}
+
+fn sibling_config_lock_path(target: &Path) -> PathBuf {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    parent.join(format!(".{base_name}.riposte.lock"))
+}
+
+fn acquire_config_lock_0600(lock_path: &Path) -> Result<fs::File, FlowError> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(FlowError::Runtime(format!(
+            "refusing symlinked configuration lock file {}",
+            clean_single_line(&lock_path.to_string_lossy())
+        )));
+    }
+    let file = open_config_lock_file_0600(lock_path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_config_lock_file_0600(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_config_lock_file_0600(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
 #[cfg(unix)]
@@ -990,7 +1090,7 @@ fn create_config_dirs_0700(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)
 }
 
-fn atomic_write_config_file_0600(target: &Path, bytes: &[u8]) -> io::Result<()> {
+fn stage_temp_config_file_0600(target: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     use std::io::Write as _;
 
     let parent = target
@@ -1029,16 +1129,60 @@ fn atomic_write_config_file_0600(target: &Path, bytes: &[u8]) -> io::Result<()> 
     let write_res = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, target)?;
         Ok(())
     })();
 
     if let Err(err) = write_res {
+        drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    Ok(())
+    Ok(tmp_path)
+}
+
+fn publish_new_config_file(tmp_path: &Path, target: &Path, bytes: &[u8]) -> Result<(), FlowError> {
+    use std::io::Write as _;
+
+    match fs::hard_link(tmp_path, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(tmp_path);
+            Err(FlowError::Runtime(format!(
+                "configuration file {} was created during write; aborting without overwriting it",
+                clean_single_line(&target.to_string_lossy())
+            )))
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            let _ = fs::remove_file(tmp_path);
+            match open_new_file_0600(target) {
+                Ok(mut file) => {
+                    let write_res = (|| -> io::Result<()> {
+                        file.write_all(bytes)?;
+                        file.sync_all()
+                    })();
+                    if let Err(write_err) = write_res {
+                        let _ = fs::remove_file(target);
+                        return Err(write_err.into());
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(FlowError::Runtime(format!(
+                        "configuration file {} was created during write; aborting without overwriting it",
+                        clean_single_line(&target.to_string_lossy())
+                    )))
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_file(tmp_path);
+            Err(err.into())
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2611,5 +2755,85 @@ folder = "~/code/plain-folder"
         let skills_text = format_doctor_report(&report_skills);
         assert!(skills_text.contains("skills check failed"));
         assert!(skills_text.contains("riposte skills status --agent claude"));
+    }
+
+    #[test]
+    fn apply_setup_plan_protects_against_write_phase_edits_and_concurrent_fresh_creation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("riposte/config.toml");
+
+        let discovery = SetupDiscovery {
+            owners: vec!["acme".to_owned()],
+            teams: vec![DiscoveredTeam {
+                key: "WEB".to_owned(),
+                repos: vec!["acme/web-app".to_owned()],
+            }],
+            active_repos: vec!["acme/web-app".to_owned()],
+            local_clones: vec![DiscoveredClone {
+                repo_slug: "acme/web-app".to_owned(),
+                absolute_path: dir.path().join("code/web-app"),
+                config_folder: "~/code/web-app".to_owned(),
+                is_primary_clone: true,
+            }],
+            installed_agents: vec![AgentProvider::Claude],
+            proposed_default_agent: AgentProvider::Claude,
+            rex_sessions: Vec::new(),
+            warnings: Vec::new(),
+        };
+
+        // 1. Fresh config creation race: concurrent file appears AFTER temp staging, RIGHT BEFORE
+        //    commit -> atomic `hard_link` MUST reject without overwriting.
+        let fresh_plan = build_setup_plan(&cfg_path, discovery.clone()).expect("fresh plan");
+        assert!(!fresh_plan.is_existing);
+        let concurrent_created = "owners = [\"acme\"]\n# created during write phase\n";
+        let err_fresh = apply_setup_plan_with_hook(&fresh_plan, |target| {
+            fs::write(target, concurrent_created).expect("inject fresh file");
+        })
+        .expect_err("fresh write must fail without overwriting concurrent file");
+        assert!(err_fresh.to_string().contains("created during write"));
+        assert_eq!(
+            fs::read_to_string(&cfg_path).expect("read fresh racer"),
+            concurrent_created
+        );
+
+        // 2. Existing config update race: concurrent edit arrives AFTER temp staging and BEFORE
+        //    rename -> re-verification MUST abort and preserve the concurrent edit.
+        let update_plan = build_setup_plan(&cfg_path, discovery.clone()).expect("update plan");
+        assert!(update_plan.is_existing);
+        assert!(update_plan.has_changes);
+        let write_phase_edit = "owners = [\"acme\"]\n# edited during write phase\n";
+        let err_update = apply_setup_plan_with_hook(&update_plan, |target| {
+            fs::write(target, write_phase_edit).expect("inject write-phase edit");
+        })
+        .expect_err("update must abort when config changes during write phase");
+        assert!(err_update.to_string().contains("modified during write"));
+        assert_eq!(
+            fs::read_to_string(&cfg_path).expect("read write-phase edit"),
+            write_phase_edit
+        );
+
+        // 3. Two threads racing `apply_setup_plan` on a brand-new path: strictly one wins and the
+        //    second rejects cleanly under the exclusive lock + hard_link.
+        let race_path = dir.path().join("race/config.toml");
+        let plan_a = build_setup_plan(&race_path, discovery.clone()).expect("plan a");
+        let plan_b = build_setup_plan(&race_path, discovery).expect("plan b");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            apply_setup_plan(&plan_a)
+        });
+        let b2 = barrier;
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            apply_setup_plan(&plan_b)
+        });
+        let r1 = t1.join().expect("join 1");
+        let r2 = t2.join().expect("join 2");
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(
+            ok_count, 1,
+            "strictly one concurrent fresh setup apply may succeed: r1={r1:?}, r2={r2:?}"
+        );
     }
 }

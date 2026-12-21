@@ -484,13 +484,28 @@ impl ManagedSkillManifest {
         Ok(parsed)
     }
 
+    #[cfg(test)]
     fn save(&self, path: &Path) -> Result<(), SkillsError> {
+        Self::merge_and_save(path, &self.files)
+    }
+
+    fn merge_and_save(
+        path: &Path,
+        updates: &BTreeMap<String, ManagedSkillRecord>,
+    ) -> Result<(), SkillsError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             create_dirs_0700(parent)?;
         }
-        let bytes = serde_json::to_vec_pretty(self)?;
+        let lock_path = sibling_lock_path(path);
+        let _lock = acquire_exclusive_lock_0600(&lock_path)?;
+        let mut latest = Self::load(path)?;
+        latest.schema_version = 1;
+        for (key, rec) in updates {
+            latest.files.insert(key.clone(), rec.clone());
+        }
+        let bytes = serde_json::to_vec_pretty(&latest)?;
         atomic_write_file_0600(path, &bytes)
     }
 }
@@ -684,54 +699,42 @@ fn collect_deduplicated_targets(
     env: &SkillEnv,
     providers: &[AgentProvider],
 ) -> Result<Vec<(PathBuf, Vec<AgentProvider>)>, SkillsError> {
-    let mut ordered: Vec<(PathBuf, Vec<AgentProvider>)> = Vec::new();
+    let mut ordered: Vec<(PathBuf, Option<PathBuf>, Vec<AgentProvider>)> = Vec::new();
     for &provider in providers {
         for dir in env.provider_skill_dirs(provider)? {
-            if let Some((_, owners)) = ordered.iter_mut().find(|(existing, _)| *existing == dir) {
+            let canon = fs::canonicalize(&dir).ok();
+            if let Some((_, _, owners)) =
+                ordered.iter_mut().find(|(existing, existing_canon, _)| {
+                    *existing == dir
+                        || (canon.is_some() && existing_canon.as_ref() == canon.as_ref())
+                })
+            {
                 if !owners.contains(&provider) {
                     owners.push(provider);
                 }
             } else {
-                ordered.push((dir, vec![provider]));
+                ordered.push((dir, canon, vec![provider]));
             }
         }
     }
-    Ok(ordered)
+    Ok(ordered
+        .into_iter()
+        .map(|(dir, _, owners)| (dir, owners))
+        .collect())
 }
 
-fn validate_skill_destination(skill_root: &Path, target_path: &Path) -> Result<(), SkillsError> {
+fn validate_skill_destination(_skill_root: &Path, target_path: &Path) -> Result<(), SkillsError> {
     if let Some(skill_dir) = target_path.parent() {
         match fs::symlink_metadata(skill_dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    let canon_root =
-                        fs::canonicalize(skill_root).map_err(|_| SkillsError::UnsafeDestination {
-                            path: skill_dir.to_path_buf(),
-                            reason: "symlinked skill directory cannot be verified against provider skill root"
-                                .to_owned(),
-                        })?;
-                    let canon_dir = fs::canonicalize(skill_dir).map_err(|_| {
-                        SkillsError::UnsafeDestination {
-                            path: skill_dir.to_path_buf(),
-                            reason: "dangling or unreadable symlinked skill directory".to_owned(),
-                        }
-                    })?;
-                    if !canon_dir.starts_with(&canon_root) || canon_dir == canon_root {
-                        return Err(SkillsError::UnsafeDestination {
-                            path: skill_dir.to_path_buf(),
-                            reason:
-                                "refusing symlinked skill directory pointing outside provider skill root"
-                                    .to_owned(),
-                        });
-                    }
-                    if !canon_dir.is_dir() {
-                        return Err(SkillsError::UnsafeDestination {
-                            path: skill_dir.to_path_buf(),
-                            reason: "symlinked skill directory does not resolve to a directory"
-                                .to_owned(),
-                        });
-                    }
-                } else if !meta.is_dir() {
+                    return Err(SkillsError::UnsafeDestination {
+                        path: skill_dir.to_path_buf(),
+                        reason: "refusing symlinked skill directory; skill directories must be real directories"
+                            .to_owned(),
+                    });
+                }
+                if !meta.is_dir() {
                     return Err(SkillsError::UnsafeDestination {
                         path: skill_dir.to_path_buf(),
                         reason: "skill directory path is not a directory".to_owned(),
@@ -894,21 +897,68 @@ pub fn install_skills<F>(
     assets: &[SkillAsset],
     clock: &dyn Clock,
     yes: bool,
-    mut confirm_hand_edit: F,
+    confirm_hand_edit: F,
 ) -> Result<SkillInstallReport, SkillsError>
 where
     F: FnMut(&SkillFileStatus, &str) -> io::Result<bool>,
 {
+    install_skills_with_write_hook(
+        env,
+        providers,
+        assets,
+        clock,
+        yes,
+        confirm_hand_edit,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn install_skills_with_write_hook<F, H>(
+    env: &SkillEnv,
+    providers: &[AgentProvider],
+    assets: &[SkillAsset],
+    clock: &dyn Clock,
+    yes: bool,
+    mut confirm_hand_edit: F,
+    mut before_commit_hook: H,
+) -> Result<SkillInstallReport, SkillsError>
+where
+    F: FnMut(&SkillFileStatus, &str) -> io::Result<bool>,
+    H: FnMut(&Path),
+{
     let manifest_path = env.manifest_path()?;
-    let mut manifest = ManagedSkillManifest::load(&manifest_path)?;
-    manifest.schema_version = 1;
+    let manifest = ManagedSkillManifest::load(&manifest_path)?;
 
     let targets = collect_deduplicated_targets(env, providers)?;
     let asset_map: BTreeMap<SkillName, &SkillAsset> =
         assets.iter().map(|asset| (asset.name, asset)).collect();
 
+    // Pre-validate every planned destination before mutating disk so aliased or symlinked skill
+    // directories (such as `~/.claude/skills/attack -> defend`) fail atomically without touching
+    // any sibling skill files.
+    let mut seen_canon_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for (dir, _) in &targets {
+        for skill in SkillName::ALL {
+            if !asset_map.contains_key(&skill) {
+                continue;
+            }
+            let skill_dir = dir.join(skill.as_str());
+            let target_path = skill_dir.join("SKILL.md");
+            validate_skill_destination(dir, &target_path)?;
+            if let Ok(canon_dir) = fs::canonicalize(&skill_dir)
+                && !seen_canon_dirs.insert(canon_dir)
+            {
+                return Err(SkillsError::UnsafeDestination {
+                    path: skill_dir,
+                    reason: "multiple skills resolve to the same destination directory".to_owned(),
+                });
+            }
+        }
+    }
+
     let mut outcomes = Vec::with_capacity(targets.len() * SkillName::ALL.len());
-    let mut manifest_dirty = false;
+    let mut manifest_updates: BTreeMap<String, ManagedSkillRecord> = BTreeMap::new();
 
     for (dir, owning_providers) in targets {
         for skill in SkillName::ALL {
@@ -926,13 +976,13 @@ where
 
             let action = match state {
                 SkillInstallState::NotInstalled => {
-                    validate_skill_destination(&dir, &target_path)?;
-                    if fs::symlink_metadata(&target_path).is_ok() {
-                        return Err(SkillsError::ConcurrentModification { path: target_path });
-                    }
-                    write_skill_file(&dir, &target_path, &asset.content)?;
-                    record_manifest_entry(&mut manifest, &target_path, asset);
-                    manifest_dirty = true;
+                    write_new_skill_file_locked(
+                        &dir,
+                        &target_path,
+                        &asset.content,
+                        &mut before_commit_hook,
+                    )?;
+                    record_manifest_update(&mut manifest_updates, &target_path, asset);
                     SkillInstallAction::Installed
                 }
                 SkillInstallState::UpToDate { .. } => {
@@ -942,26 +992,26 @@ where
                         .get(&key)
                         .is_none_or(|rec| rec.sha256_hex != asset.sha256_hex);
                     if needs_sync {
-                        record_manifest_entry(&mut manifest, &target_path, asset);
-                        manifest_dirty = true;
+                        record_manifest_update(&mut manifest_updates, &target_path, asset);
                     }
                     SkillInstallAction::Unchanged
                 }
                 SkillInstallState::OutdatedManaged {
                     installed_version, ..
                 } => {
-                    validate_skill_destination(&dir, &target_path)?;
-                    let current_bytes =
-                        fs::read(&target_path).map_err(|source| SkillsError::Io {
+                    let expected_sha =
+                        observed_sha.ok_or_else(|| SkillsError::ConcurrentModification {
                             path: target_path.clone(),
-                            source,
                         })?;
-                    if observed_sha.as_deref() != Some(sha256_hex(&current_bytes).as_str()) {
-                        return Err(SkillsError::ConcurrentModification { path: target_path });
-                    }
-                    write_skill_file(&dir, &target_path, &asset.content)?;
-                    record_manifest_entry(&mut manifest, &target_path, asset);
-                    manifest_dirty = true;
+                    let _ = replace_existing_skill_file_locked(
+                        &dir,
+                        &target_path,
+                        &expected_sha,
+                        &asset.content,
+                        None,
+                        &mut before_commit_hook,
+                    )?;
+                    record_manifest_update(&mut manifest_updates, &target_path, asset);
                     SkillInstallAction::Upgraded {
                         from_version: installed_version,
                     }
@@ -989,30 +1039,20 @@ where
                     };
 
                     if confirmed {
-                        validate_skill_destination(&dir, &target_path)?;
-                        let current_bytes = match fs::read(&target_path) {
-                            Ok(bytes) => bytes,
-                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                                return Err(SkillsError::ConcurrentModification {
-                                    path: target_path,
-                                });
+                        let backup_path = replace_existing_skill_file_locked(
+                            &dir,
+                            &target_path,
+                            &preview_sha,
+                            &asset.content,
+                            Some(clock),
+                            &mut before_commit_hook,
+                        )?
+                        .ok_or_else(|| {
+                            SkillsError::ConcurrentModification {
+                                path: target_path.clone(),
                             }
-                            Err(source) => {
-                                return Err(SkillsError::Io {
-                                    path: target_path.clone(),
-                                    source,
-                                });
-                            }
-                        };
-                        if sha256_hex(&current_bytes) != preview_sha {
-                            return Err(SkillsError::ConcurrentModification { path: target_path });
-                        }
-
-                        let backup_path =
-                            write_timestamped_backup(&target_path, &current_bytes, clock)?;
-                        write_skill_file(&dir, &target_path, &asset.content)?;
-                        record_manifest_entry(&mut manifest, &target_path, asset);
-                        manifest_dirty = true;
+                        })?;
+                        record_manifest_update(&mut manifest_updates, &target_path, asset);
                         SkillInstallAction::OverwroteHandEdited { backup_path }
                     } else {
                         SkillInstallAction::SkippedHandEdited
@@ -1029,8 +1069,8 @@ where
         }
     }
 
-    if manifest_dirty {
-        manifest.save(&manifest_path)?;
+    if !manifest_updates.is_empty() {
+        ManagedSkillManifest::merge_and_save(&manifest_path, &manifest_updates)?;
     }
 
     Ok(SkillInstallReport {
@@ -1039,12 +1079,12 @@ where
     })
 }
 
-fn record_manifest_entry(
-    manifest: &mut ManagedSkillManifest,
+fn record_manifest_update(
+    updates: &mut BTreeMap<String, ManagedSkillRecord>,
     target_path: &Path,
     asset: &SkillAsset,
 ) {
-    manifest.files.insert(
+    updates.insert(
         manifest_key_for_path(target_path),
         ManagedSkillRecord {
             skill: asset.name.as_str().to_owned(),
@@ -1054,18 +1094,293 @@ fn record_manifest_entry(
     );
 }
 
-fn write_skill_file(
+fn sibling_lock_path(target_path: &Path) -> PathBuf {
+    let parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("SKILL.md");
+    parent.join(format!(".{file_name}.riposte.lock"))
+}
+
+fn acquire_exclusive_lock_0600(lock_path: &Path) -> Result<fs::File, SkillsError> {
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(SkillsError::UnsafeDestination {
+            path: lock_path.to_path_buf(),
+            reason: "refusing symlinked lock file".to_owned(),
+        });
+    }
+    let file = open_lock_file_0600(lock_path).map_err(|source| SkillsError::Io {
+        path: lock_path.to_path_buf(),
+        source,
+    })?;
+    file.lock().map_err(|source| SkillsError::Io {
+        path: lock_path.to_path_buf(),
+        source,
+    })?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn open_lock_file_0600(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_lock_file_0600(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn stage_temp_file_0600(path: &Path, bytes: &[u8]) -> Result<PathBuf, SkillsError> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("SKILL.md");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = {
+        let mut created = None;
+        for _ in 0..MAX_EXCLUSIVE_FILE_ATTEMPTS {
+            let seq = SKILL_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+            match open_exclusive_0600(&candidate) {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(source) => {
+                    return Err(SkillsError::Io {
+                        path: candidate,
+                        source,
+                    });
+                }
+            }
+        }
+        created.ok_or_else(|| SkillsError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate unique temporary skill file",
+            ),
+        })?
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(source) = write_res {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SkillsError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(tmp_path)
+}
+
+fn write_new_skill_file_locked<H>(
     skill_root: &Path,
     target_path: &Path,
     content: &str,
-) -> Result<(), SkillsError> {
+    before_commit_hook: &mut H,
+) -> Result<(), SkillsError>
+where
+    H: FnMut(&Path),
+{
+    use std::io::Write as _;
+
+    validate_skill_destination(skill_root, target_path)?;
+    if fs::symlink_metadata(target_path).is_ok() {
+        return Err(SkillsError::ConcurrentModification {
+            path: target_path.to_path_buf(),
+        });
+    }
     if let Some(parent) = target_path.parent()
         && !parent.as_os_str().is_empty()
     {
         create_dirs_0700(parent)?;
     }
+    let lock_path = sibling_lock_path(target_path);
+    let _lock = acquire_exclusive_lock_0600(&lock_path)?;
+
     validate_skill_destination(skill_root, target_path)?;
-    atomic_write_file_0600(target_path, content.as_bytes())
+    if fs::symlink_metadata(target_path).is_ok() {
+        return Err(SkillsError::ConcurrentModification {
+            path: target_path.to_path_buf(),
+        });
+    }
+
+    let tmp_path = stage_temp_file_0600(target_path, content.as_bytes())?;
+    before_commit_hook(target_path);
+
+    if let Err(err) = validate_skill_destination(skill_root, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    // Atomically publish via `hard_link` so an existing file created during staging is NEVER
+    // overwritten (kernel returns `AlreadyExists` atomically).
+    match fs::hard_link(&tmp_path, target_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(SkillsError::ConcurrentModification {
+                path: target_path.to_path_buf(),
+            })
+        }
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            let _ = fs::remove_file(&tmp_path);
+            match open_exclusive_0600(target_path) {
+                Ok(mut file) => {
+                    let write_res = (|| -> io::Result<()> {
+                        file.write_all(content.as_bytes())?;
+                        file.sync_all()
+                    })();
+                    if let Err(source) = write_res {
+                        let _ = fs::remove_file(target_path);
+                        return Err(SkillsError::Io {
+                            path: target_path.to_path_buf(),
+                            source,
+                        });
+                    }
+                    Ok(())
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(SkillsError::ConcurrentModification {
+                        path: target_path.to_path_buf(),
+                    })
+                }
+                Err(source) => Err(SkillsError::Io {
+                    path: target_path.to_path_buf(),
+                    source,
+                }),
+            }
+        }
+        Err(source) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(SkillsError::Io {
+                path: target_path.to_path_buf(),
+                source,
+            })
+        }
+    }
+}
+
+fn read_and_verify_skill_hash(
+    skill_root: &Path,
+    target_path: &Path,
+    expected_sha: &str,
+) -> Result<Vec<u8>, SkillsError> {
+    validate_skill_destination(skill_root, target_path)?;
+    let current_bytes = match fs::read(target_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(SkillsError::ConcurrentModification {
+                path: target_path.to_path_buf(),
+            });
+        }
+        Err(source) => {
+            return Err(SkillsError::Io {
+                path: target_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if sha256_hex(&current_bytes) != expected_sha {
+        return Err(SkillsError::ConcurrentModification {
+            path: target_path.to_path_buf(),
+        });
+    }
+    Ok(current_bytes)
+}
+
+fn replace_existing_skill_file_locked<H>(
+    skill_root: &Path,
+    target_path: &Path,
+    expected_sha: &str,
+    content: &str,
+    backup_clock: Option<&dyn Clock>,
+    before_commit_hook: &mut H,
+) -> Result<Option<PathBuf>, SkillsError>
+where
+    H: FnMut(&Path),
+{
+    let lock_path = sibling_lock_path(target_path);
+    let _lock = acquire_exclusive_lock_0600(&lock_path)?;
+
+    let _ = read_and_verify_skill_hash(skill_root, target_path, expected_sha)?;
+    let tmp_path = stage_temp_file_0600(target_path, content.as_bytes())?;
+
+    before_commit_hook(target_path);
+
+    let verified_bytes = match read_and_verify_skill_hash(skill_root, target_path, expected_sha) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+
+    let backup_path = if let Some(clock) = backup_clock {
+        match write_timestamped_backup(target_path, &verified_bytes, clock) {
+            Ok(path) => {
+                if let Err(err) = read_and_verify_skill_hash(skill_root, target_path, expected_sha)
+                {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                Some(path)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Err(source) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SkillsError::Io {
+            path: target_path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(backup_path)
 }
 
 fn write_timestamped_backup(
@@ -2451,5 +2766,243 @@ mod tests {
         assert!(big_diff.contains("+new-line-0"));
         assert!(big_diff.contains("-old-line-1999"));
         assert!(big_diff.contains("+new-line-1999"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_skill_directory_alias_is_rejected_before_writing() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = SkillEnv::new(
+            Some(dir.path().join("home")),
+            None,
+            Some(dir.path().join("data")),
+        );
+        let clock = FakeClock::new(Timestamp::from_second(1_766_300_000).expect("ts"));
+        let assets = load_embedded_skills();
+
+        // Reproduce `~/.claude/skills/attack -> defend`: MUST fail before modifying anything.
+        let skills_root = dir.path().join("home/.claude/skills");
+        let defend_dir = skills_root.join("defend");
+        fs::create_dir_all(&defend_dir).expect("mkdir defend");
+        let sentinel = "existing defend content";
+        fs::write(defend_dir.join("SKILL.md"), sentinel).expect("write defend");
+        symlink("defend", skills_root.join("attack")).expect("alias attack -> defend");
+
+        let err = install_skills(
+            &env,
+            &[AgentProvider::Claude],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect_err("aliased attack -> defend must be rejected");
+        assert!(matches!(err, SkillsError::UnsafeDestination { .. }));
+        assert_eq!(
+            fs::read_to_string(defend_dir.join("SKILL.md")).expect("defend intact"),
+            sentinel
+        );
+
+        // Even when the alias is on the LAST skill (`riposte -> defend`), pre-validation MUST
+        // reject before creating `attack/SKILL.md`.
+        fs::remove_file(skills_root.join("attack")).expect("rm attack alias");
+        symlink("defend", skills_root.join("riposte")).expect("alias riposte -> defend");
+        let err_last = install_skills(
+            &env,
+            &[AgentProvider::Claude],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect_err("aliased riposte -> defend must fail before writing earlier skills");
+        assert!(matches!(err_last, SkillsError::UnsafeDestination { .. }));
+        assert!(
+            !skills_root.join("attack/SKILL.md").exists(),
+            "pre-validation must prevent partial writes before failing on a later aliased skill"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn write_phase_concurrent_edit_and_fresh_install_are_never_overwritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = SkillEnv::new(
+            Some(dir.path().join("home")),
+            None,
+            Some(dir.path().join("data")),
+        );
+        let clock = FakeClock::new(Timestamp::from_second(1_766_300_000).expect("ts"));
+        let assets = load_embedded_skills();
+        let attack_path = dir.path().join("home/.claude/skills/attack/SKILL.md");
+
+        // 1. Fresh install race: file appears AFTER temp staging and RIGHT BEFORE commit.
+        let fresh_racer = "created during write phase";
+        let err_fresh = install_skills_with_write_hook(
+            &env,
+            &[AgentProvider::Claude],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+            |target| {
+                if target == attack_path {
+                    fs::write(target, fresh_racer).expect("inject concurrent fresh file");
+                }
+            },
+        )
+        .expect_err("fresh install must abort via atomic hard_link without overwriting");
+        assert!(matches!(
+            err_fresh,
+            SkillsError::ConcurrentModification { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(&attack_path).expect("read racer"),
+            fresh_racer
+        );
+
+        // 2. Hand-edited replacement race: file changes AFTER temp staging and BEFORE backup/rename.
+        let later_edit = "hand edit saved during write phase";
+        let err_edit = install_skills_with_write_hook(
+            &env,
+            &[AgentProvider::Claude],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+            |target| {
+                if target == attack_path {
+                    fs::write(target, later_edit).expect("inject write-phase edit");
+                }
+            },
+        )
+        .expect_err("update must abort when destination changes during write phase");
+        assert!(matches!(
+            err_edit,
+            SkillsError::ConcurrentModification { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(&attack_path).expect("read later edit"),
+            later_edit
+        );
+
+        // 3. Managed upgrade race: install cleanly first, downgrade managed file, then inject an
+        //    edit during the write phase of the upgrade.
+        fs::remove_file(&attack_path).expect("clean attack");
+        install_skills(
+            &env,
+            &[AgentProvider::Claude],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("clean install");
+        let old_managed = "---\nname: attack\nriposte_version: 0.0.1\n---\nold managed\n";
+        fs::write(&attack_path, old_managed).expect("write old managed");
+        let manifest_path = env.manifest_path().expect("manifest");
+        let mut manifest = ManagedSkillManifest::load(&manifest_path).expect("load manifest");
+        manifest.files.insert(
+            manifest_key_for_path(&attack_path),
+            ManagedSkillRecord {
+                skill: "attack".to_owned(),
+                version: "0.0.1".to_owned(),
+                sha256_hex: sha256_hex(old_managed.as_bytes()),
+            },
+        );
+        ManagedSkillManifest::merge_and_save(&manifest_path, &manifest.files)
+            .expect("save old manifest");
+
+        let upgrade_racer = "user edited during managed upgrade write phase";
+        let err_upgrade = install_skills_with_write_hook(
+            &env,
+            &[AgentProvider::Claude],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+            |target| {
+                if target == attack_path {
+                    fs::write(target, upgrade_racer).expect("inject upgrade edit");
+                }
+            },
+        )
+        .expect_err("managed upgrade must abort on write-phase edit");
+        assert!(matches!(
+            err_upgrade,
+            SkillsError::ConcurrentModification { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(&attack_path).expect("read upgrade racer"),
+            upgrade_racer
+        );
+    }
+
+    #[test]
+    fn concurrent_fresh_skill_installs_reject_duplicate_without_overwriting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env1 = SkillEnv::new(
+            Some(dir.path().join("home")),
+            None,
+            Some(dir.path().join("data")),
+        );
+        let env2 = env1.clone();
+        let assets1 = load_embedded_skills();
+        let assets2 = assets1.clone();
+        let now = Timestamp::from_second(1_766_300_000).expect("ts");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            let clk = FakeClock::new(now);
+            b1.wait();
+            install_skills(
+                &env1,
+                &[AgentProvider::Claude],
+                &assets1,
+                &clk,
+                true,
+                |_, _| Ok(true),
+            )
+        });
+        let b2 = barrier;
+        let t2 = std::thread::spawn(move || {
+            let clk = FakeClock::new(now);
+            b2.wait();
+            install_skills(
+                &env2,
+                &[AgentProvider::Claude],
+                &assets2,
+                &clk,
+                true,
+                |_, _| Ok(true),
+            )
+        });
+
+        let r1 = t1.join().expect("join 1");
+        let r2 = t2.join().expect("join 2");
+        assert!(
+            r1.is_ok() || r2.is_ok(),
+            "at least one concurrent fresh installer must succeed: r1={r1:?}, r2={r2:?}"
+        );
+        for res in [&r1, &r2] {
+            if let Err(err) = res {
+                assert!(
+                    matches!(err, SkillsError::ConcurrentModification { .. }),
+                    "losing concurrent installer must fail cleanly with ConcurrentModification, got {err:?}"
+                );
+            }
+        }
+        // Final state on disk must be completely valid and up to date.
+        let env = SkillEnv::new(
+            Some(dir.path().join("home")),
+            None,
+            Some(dir.path().join("data")),
+        );
+        let summary = inspect_provider_skills(&env, AgentProvider::Claude, &load_embedded_skills())
+            .expect("inspect after race");
+        assert!(summary.is_fully_up_to_date());
     }
 }
