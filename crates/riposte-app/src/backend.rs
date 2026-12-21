@@ -1037,8 +1037,9 @@ impl GitHubReader for DynReader {
         &'a self,
         owners: &'a [String],
         update_bots: &'a [String],
+        configured_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
-        self.0.fetch_overview(owners, update_bots)
+        self.0.fetch_overview(owners, update_bots, configured_repos)
     }
 
     fn fetch_details_batch<'a>(
@@ -1920,8 +1921,15 @@ impl LiveActor {
                     }
                 }
 
+                let configured_repos = config.configured_repos();
                 let result = engine
-                    .refresh(&config.owners, &config.update_bots, trigger, focused)
+                    .refresh(
+                        &config.owners,
+                        &config.update_bots,
+                        &configured_repos,
+                        trigger,
+                        focused,
+                    )
                     .await;
 
                 let next_delay_override = match &result {
@@ -3120,10 +3128,12 @@ impl LiveActor {
 
         let prs: Vec<PullRequest> = stored_snapshots.iter().map(|s| s.pr.clone()).collect();
         let team_rules = config.team_rules();
+        let configured_repos = config.configured_repos();
         let calendar = WorkingCalendar::new(config.me.working_schedule(), self.time_zone.clone());
         let board_ctx = BoardContext {
             viewer: &self.viewer,
             teams: &team_rules,
+            configured_repos: &configured_repos,
             update_bots: &config.update_bots,
             calendar: &calendar,
             respond_within_secs: config.me.respond_within_secs,
@@ -3698,6 +3708,7 @@ mod tests {
             title: title.to_owned(),
             author: author.to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: Timestamp::from_second(now.as_second() - 7_200).expect("ts"),
             updated_at: Timestamp::from_second(now.as_second() - 1_800).expect("ts"),
@@ -4098,6 +4109,7 @@ quiet = "18:00-08:30"
                 title: teammate_pr.title.clone(),
                 author: teammate_pr.author.clone(),
                 author_is_bot: false,
+                viewer_involved: true,
                 state: PrLifecycleState::Open,
                 created_at: teammate_pr.created_at,
                 updated_at: teammate_pr.updated_at,
@@ -4559,6 +4571,7 @@ finish = "hold"
             &'a self,
             _owners: &'a [String],
             _update_bots: &'a [String],
+            _configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             let entered = self.overview_entered.clone();
             let release = self.release.clone();
@@ -4800,6 +4813,7 @@ finish = "hold"
                 title: mina_pr.title.clone(),
                 author: mina_pr.author.clone(),
                 author_is_bot: false,
+                viewer_involved: true,
                 state: PrLifecycleState::Open,
                 created_at: mina_pr.created_at,
                 updated_at: now,
@@ -5048,8 +5062,10 @@ finish = "hold"
             &'a self,
             owners: &'a [String],
             update_bots: &'a [String],
+            configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
-            self.inner.fetch_overview(owners, update_bots)
+            self.inner
+                .fetch_overview(owners, update_bots, configured_repos)
         }
 
         fn fetch_details_batch<'a>(
@@ -5114,6 +5130,7 @@ finish = "hold"
                 title: old_pr.title.clone(),
                 author: "mina".to_owned(),
                 author_is_bot: false,
+                viewer_involved: true,
                 state: PrLifecycleState::Open,
                 created_at: old_pr.created_at,
                 updated_at: now,
@@ -5227,6 +5244,7 @@ finish = "hold"
             title: "WEB-311 Shipped this week".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Merged,
             created_at: ts("2026-12-18T09:00:00Z"),
             updated_at: ts("2026-12-18T12:00:00Z"),
@@ -5363,6 +5381,7 @@ finish = "hold"
             &'a self,
             _owners: &'a [String],
             _update_bots: &'a [String],
+            _configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             Box::pin(async {
                 Ok(OverviewResponse {

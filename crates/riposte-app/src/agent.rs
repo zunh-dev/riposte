@@ -116,6 +116,17 @@ pub trait AgentEnvProbe: fmt::Debug + Send + Sync {
         self.env_var("REX_BLOCK")
             .is_some_and(|val| !clean_single_line(&val).is_empty())
     }
+
+    /// Detects the active local system time zone (respecting `TZ` and host OS settings).
+    ///
+    /// Deterministic test probes inherit the default `Ok(TimeZone::UTC)` unless overridden.
+    ///
+    /// # Errors
+    /// Returns `Err(reason)` when the system time zone cannot be detected and Riposte falls back
+    /// to UTC.
+    fn system_time_zone(&self) -> Result<jiff::tz::TimeZone, String> {
+        Ok(jiff::tz::TimeZone::UTC)
+    }
 }
 
 /// Production [`AgentEnvProbe`] backed by the real OS environment and filesystem.
@@ -159,6 +170,10 @@ impl AgentEnvProbe for SystemAgentEnvProbe {
 
     fn env_var(&self, key: &str) -> Option<String> {
         std::env::var(key).ok()
+    }
+
+    fn system_time_zone(&self) -> Result<jiff::tz::TimeZone, String> {
+        jiff::tz::TimeZone::try_system().map_err(|err| err.to_string())
     }
 }
 
@@ -3121,6 +3136,7 @@ folder = "~/code/web-app"
             title: "API-402 Retry webhook".to_owned(),
             author: author.to_owned(),
             author_is_bot: is_bot,
+            overview_viewer_involved: false,
             state,
             created_at: now,
             updated_at: now,

@@ -485,6 +485,10 @@ pub struct OverviewItem {
     pub author: String,
     /// Whether GitHub flagged the author as a bot account.
     pub author_is_bot: bool,
+    /// Whether this PR appeared in a viewer-involved overview bucket (`authored`,
+    /// `reviewRequested`, or `reviewed`) rather than only `botPrs`.
+    #[serde(default)]
+    pub viewer_involved: bool,
     /// Pull request lifecycle state.
     pub state: PrLifecycleState,
     /// Creation timestamp.
@@ -515,7 +519,7 @@ impl OverviewItem {
     /// Computes a deterministic canonical fingerprint detecting any overview-visible change.
     pub fn fingerprint(&self) -> String {
         format!(
-            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|dec={}|rev={}|thr={}|cmt={}",
+            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|dec={}|rev={}|thr={}|cmt={}|inv={}",
             self.state,
             self.updated_at,
             self.merged_at.map_or_else(String::new, |t| t.to_string()),
@@ -528,6 +532,7 @@ impl OverviewItem {
             self.review_count,
             self.thread_count,
             self.comment_count,
+            u8::from(self.viewer_involved),
         )
     }
 
@@ -539,6 +544,7 @@ impl OverviewItem {
             title: self.title.clone(),
             author: self.author.clone(),
             author_is_bot: self.author_is_bot,
+            overview_viewer_involved: self.viewer_involved,
             state: self.state,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -773,11 +779,13 @@ pub trait GitHubReader: fmt::Debug + Send + Sync {
     /// Resolves the authenticated GitHub viewer identity (login and optional team slugs).
     fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>>;
 
-    /// Step 1: 4-bucket overview query (authored, review-requested, reviewed, bot PRs).
+    /// Step 1: Overview query (authored, review-requested, reviewed, and — when configured
+    /// repositories exist under `owners` — update-bot PRs scoped to `configured_repos`).
     fn fetch_overview<'a>(
         &'a self,
         owners: &'a [String],
         update_bots: &'a [String],
+        configured_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>>;
 
     /// Step 2: Batched incremental detail query (caller passes `1..=4` PR keys per batch).
@@ -1067,31 +1075,31 @@ impl GitHubReader for GhCliReader {
         &'a self,
         owners: &'a [String],
         update_bots: &'a [String],
+        configured_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
         Box::pin(async move {
-            validate_refresh_inputs(owners, update_bots)?;
-            let doc = build_overview_query()?;
+            validate_refresh_inputs(owners, update_bots, configured_repos)?;
             let owner_qualifier = build_owner_search_qualifier(owners)?;
             let authored_q = format!("is:pr author:@me {owner_qualifier} sort:updated-desc");
             let review_req_q =
                 format!("is:pr is:open review-requested:@me {owner_qualifier} sort:updated-desc");
             let reviewed_q =
                 format!("is:pr is:open reviewed-by:@me {owner_qualifier} sort:updated-desc");
-            let bot_q = build_bot_search_query(&owner_qualifier, update_bots)?;
+            let bot_q = build_bot_search_query(owners, configured_repos, update_bots)?;
+            let doc = build_overview_query_with_bots(bot_q.is_some())?;
 
-            let payload = self
-                .execute_read_only_graphql(
-                    &doc,
-                    &[
-                        ("authoredQuery", &authored_q),
-                        ("reviewRequestedQuery", &review_req_q),
-                        ("reviewedQuery", &reviewed_q),
-                        ("botQuery", &bot_q),
-                    ],
-                )
-                .await?;
+            let mut vars: Vec<(&str, &str)> = vec![
+                ("authoredQuery", &authored_q),
+                ("reviewRequestedQuery", &review_req_q),
+                ("reviewedQuery", &reviewed_q),
+            ];
+            if let Some(q) = bot_q.as_deref() {
+                vars.push(("botQuery", q));
+            }
 
-            parse_overview_payload(&payload, owners, update_bots)
+            let payload = self.execute_read_only_graphql(&doc, &vars).await?;
+
+            parse_overview_payload(&payload, owners, update_bots, configured_repos)
         })
     }
 
@@ -1247,7 +1255,52 @@ impl GitHubReader for GhCliReader {
     }
 }
 
-fn validate_refresh_inputs(owners: &[String], update_bots: &[String]) -> Result<(), GitHubError> {
+/// Conservative maximum length for a single GitHub issue/PR search query string.
+const MAX_GITHUB_SEARCH_QUERY_LEN: usize = 256;
+
+fn parse_valid_repo_slug(slug: &str) -> Result<(&str, &str), GitHubError> {
+    let Some((owner, repo)) = slug.split_once('/') else {
+        return Err(GitHubError::InvalidInput(format!(
+            "invalid GitHub repository {:?}",
+            clean_single_line(slug)
+        )));
+    };
+    if repo.contains('/') || PrKey::new(owner, repo, 1).is_err() {
+        return Err(GitHubError::InvalidInput(format!(
+            "invalid GitHub repository {:?}",
+            clean_single_line(slug)
+        )));
+    }
+    Ok((owner, repo))
+}
+
+fn eligible_bot_repos(
+    owners: &[String],
+    configured_repos: &[String],
+) -> Result<Vec<String>, GitHubError> {
+    let mut seen = BTreeSet::new();
+    let mut eligible = Vec::new();
+    for slug in configured_repos {
+        let (owner, repo) = parse_valid_repo_slug(slug)?;
+        if !owners
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(owner))
+        {
+            continue;
+        }
+        let canonical = format!("{owner}/{repo}");
+        if seen.insert(canonical.to_ascii_lowercase()) {
+            eligible.push(canonical);
+        }
+    }
+    Ok(eligible)
+}
+
+fn validate_refresh_inputs(
+    owners: &[String],
+    update_bots: &[String],
+    configured_repos: &[String],
+) -> Result<(), GitHubError> {
     if owners.is_empty() {
         return Err(GitHubError::InvalidInput(
             "at least one GitHub owner is required".to_owned(),
@@ -1268,6 +1321,9 @@ fn validate_refresh_inputs(owners: &[String], update_bots: &[String]) -> Result<
                 clean_single_line(bot)
             )));
         }
+    }
+    for slug in configured_repos {
+        let _ = parse_valid_repo_slug(slug)?;
     }
     Ok(())
 }
@@ -1292,9 +1348,11 @@ fn build_owner_search_qualifier(owners: &[String]) -> Result<String, GitHubError
 }
 
 fn build_bot_search_query(
-    owner_qualifier: &str,
+    owners: &[String],
+    configured_repos: &[String],
     update_bots: &[String],
-) -> Result<String, GitHubError> {
+) -> Result<Option<String>, GitHubError> {
+    let eligible_repos = eligible_bot_repos(owners, configured_repos)?;
     let mut authors = vec![
         "author:app/renovate".to_owned(),
         "author:app/dependabot".to_owned(),
@@ -1312,10 +1370,38 @@ fn build_bot_search_query(
             authors.push(format!("author:{bot}"));
         }
     }
-    Ok(format!(
-        "is:pr is:open {owner_qualifier} {} sort:updated-desc",
-        authors.join(" ")
-    ))
+
+    if eligible_repos.is_empty() {
+        return Ok(None);
+    }
+
+    let author_clause = authors.join(" ");
+    let repo_qualifier = eligible_repos
+        .iter()
+        .map(|repo| format!("repo:{repo}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let repo_scoped = format!("is:pr is:open {repo_qualifier} {author_clause} sort:updated-desc");
+    if repo_scoped.len() <= MAX_GITHUB_SEARCH_QUERY_LEN {
+        return Ok(Some(repo_scoped));
+    }
+
+    // Large configured repository lists can exceed GitHub's 256-character search query limit.
+    // Fall back to owner-scoped qualifiers for only the owners that have configured repositories,
+    // and rely on strict post-filtering of `botPrs` nodes in `parse_overview_payload`.
+    let mut seen_owners = BTreeSet::new();
+    let mut fallback_owners = Vec::new();
+    for slug in &eligible_repos {
+        if let Some((owner, _)) = slug.split_once('/')
+            && seen_owners.insert(owner.to_ascii_lowercase())
+        {
+            fallback_owners.push(owner.to_owned());
+        }
+    }
+    let owner_qualifier = build_owner_search_qualifier(&fallback_owners)?;
+    Ok(Some(format!(
+        "is:pr is:open {owner_qualifier} {author_clause} sort:updated-desc"
+    )))
 }
 
 /// Builds the strictly read-only GraphQL query resolving the authenticated viewer's login.
@@ -2620,37 +2706,54 @@ pub async fn run_historical_backfill(
 /// # Errors
 /// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
 pub fn build_overview_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
-    ReadOnlyQuery::parse(
+    build_overview_query_with_bots(true)
+}
+
+/// Builds the strictly read-only aliased GraphQL overview query, optionally omitting the `botPrs`
+/// search bucket when no repositories are configured under `owners`.
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
+pub fn build_overview_query_with_bots(
+    include_bots: bool,
+) -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    let bot_var = if include_bots {
+        "\n  $botQuery: String!"
+    } else {
+        ""
+    };
+    let bot_bucket = if include_bots {
+        "\n  botPrs: search(query: $botQuery, type: ISSUE, first: 50) {\n    nodes { ...OverviewPrFields }\n  }"
+    } else {
+        ""
+    };
+    let doc = format!(
         r"
 query RiposteOverview(
   $authoredQuery: String!
   $reviewRequestedQuery: String!
-  $reviewedQuery: String!
-  $botQuery: String!
-) {
-  viewer {
+  $reviewedQuery: String!{bot_var}
+) {{
+  viewer {{
     login
-  }
-  rateLimit {
+  }}
+  rateLimit {{
     cost
     remaining
     resetAt
-  }
-  authored: search(query: $authoredQuery, type: ISSUE, first: 50) {
-    nodes { ...OverviewPrFields }
-  }
-  reviewRequested: search(query: $reviewRequestedQuery, type: ISSUE, first: 50) {
-    nodes { ...OverviewPrFields }
-  }
-  reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50) {
-    nodes { ...OverviewPrFields }
-  }
-  botPrs: search(query: $botQuery, type: ISSUE, first: 50) {
-    nodes { ...OverviewPrFields }
-  }
-}
+  }}
+  authored: search(query: $authoredQuery, type: ISSUE, first: 50) {{
+    nodes {{ ...OverviewPrFields }}
+  }}
+  reviewRequested: search(query: $reviewRequestedQuery, type: ISSUE, first: 50) {{
+    nodes {{ ...OverviewPrFields }}
+  }}
+  reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50) {{
+    nodes {{ ...OverviewPrFields }}
+  }}{bot_bucket}
+}}
 
-fragment OverviewPrFields on PullRequest {
+fragment OverviewPrFields on PullRequest {{
   number
   title
   state
@@ -2661,28 +2764,29 @@ fragment OverviewPrFields on PullRequest {
   baseRefName
   headRefOid
   reviewDecision
-  author {
+  author {{
     __typename
     login
-  }
-  repository {
+  }}
+  repository {{
     name
-    owner { login }
-    defaultBranchRef { name }
-  }
-  commits(last: 1) {
-    nodes {
-      commit {
-        statusCheckRollup { state }
-      }
-    }
-  }
-  reviews { totalCount }
-  reviewThreads { totalCount }
-  comments { totalCount }
-}
-",
-    )
+    owner {{ login }}
+    defaultBranchRef {{ name }}
+  }}
+  commits(last: 1) {{
+    nodes {{
+      commit {{
+        statusCheckRollup {{ state }}
+      }}
+    }}
+  }}
+  reviews {{ totalCount }}
+  reviewThreads {{ totalCount }}
+  comments {{ totalCount }}
+}}
+"
+    );
+    ReadOnlyQuery::parse(doc)
 }
 
 const DETAIL_PR_FIELDS_FRAGMENT: &str = r"}
@@ -3026,11 +3130,19 @@ fn parse_author_fields(node: &Value) -> (String, bool) {
     (login, is_bot)
 }
 
+fn repo_in_eligible_list(key: &PrKey, eligible_repos: &[String]) -> bool {
+    let repo_slug = key.repo_slug();
+    eligible_repos
+        .iter()
+        .any(|configured| configured.eq_ignore_ascii_case(&repo_slug))
+}
+
 fn parse_overview_node(
     node: &Value,
     bucket: &str,
     owners: &[String],
     update_bots: &[String],
+    eligible_repos: &[String],
 ) -> Result<Option<OverviewItem>, GitHubError> {
     if node.is_null() {
         return Ok(None);
@@ -3063,7 +3175,7 @@ fn parse_overview_node(
 
     let (author, author_is_bot_flag) = parse_author_fields(node);
     let author_is_bot = author_is_bot_flag || is_update_bot(&author, update_bots);
-    if bucket == "botPrs" && !author_is_bot {
+    if bucket == "botPrs" && (!author_is_bot || !repo_in_eligible_list(&key, eligible_repos)) {
         return Ok(None);
     }
 
@@ -3118,6 +3230,7 @@ fn parse_overview_node(
         title,
         author,
         author_is_bot,
+        viewer_involved: matches!(bucket, "authored" | "reviewRequested" | "reviewed"),
         state,
         created_at,
         updated_at,
@@ -3134,15 +3247,19 @@ fn parse_overview_node(
 }
 
 /// Parses a GitHub GraphQL overview JSON payload into a deduplicated, sanitized
-/// [`OverviewResponse`] filtered to configured `owners` and `update_bots`.
+/// [`OverviewResponse`] filtered to configured `owners`, `update_bots`, and `configured_repos`
+/// (for the `botPrs` bucket).
 ///
 /// # Errors
-/// Returns [`GitHubError::Decode`] if required fields are absent or invalid.
+/// Returns [`GitHubError::Decode`] if required fields are absent or invalid, or
+/// [`GitHubError::InvalidInput`] if any configured repository slug is malformed.
 pub fn parse_overview_payload(
     payload: &Value,
     owners: &[String],
     update_bots: &[String],
+    configured_repos: &[String],
 ) -> Result<OverviewResponse, GitHubError> {
+    let eligible_repos = eligible_bot_repos(owners, configured_repos)?;
     let data = payload
         .get("data")
         .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
@@ -3166,8 +3283,15 @@ pub fn parse_overview_payload(
             continue;
         };
         for node in nodes {
-            if let Some(item) = parse_overview_node(node, bucket, owners, update_bots)? {
-                by_key.entry(item.key.clone()).or_insert(item);
+            if let Some(item) =
+                parse_overview_node(node, bucket, owners, update_bots, &eligible_repos)?
+            {
+                by_key
+                    .entry(item.key.clone())
+                    .and_modify(|existing| {
+                        existing.viewer_involved |= item.viewer_involved;
+                    })
+                    .or_insert(item);
             }
         }
     }
@@ -3426,6 +3550,7 @@ fn parse_detail_pr_node(
         title,
         author,
         author_is_bot,
+        overview_viewer_involved: false,
         state,
         created_at,
         updated_at,
@@ -4073,9 +4198,10 @@ impl GitHubReader for FixtureReader {
         &'a self,
         owners: &'a [String],
         update_bots: &'a [String],
+        configured_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
         Box::pin(async move {
-            validate_refresh_inputs(owners, update_bots)?;
+            validate_refresh_inputs(owners, update_bots, configured_repos)?;
             let mut guard = self
                 .state
                 .lock()
@@ -4540,6 +4666,7 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         &mut self,
         owners: &[String],
         update_bots: &[String],
+        configured_repos: &[String],
         trigger: RefreshTrigger,
         focused: bool,
     ) -> Result<RefreshOutcome, GitHubError> {
@@ -4571,10 +4698,10 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             RefreshTrigger::Scheduled => {}
         }
 
-        // Validate owners and update_bots before reserving budget or invoking GitHub.
-        validate_refresh_inputs(owners, update_bots)?;
+        // Validate owners, update_bots, and configured_repos before reserving budget or invoking GitHub.
+        validate_refresh_inputs(owners, update_bots, configured_repos)?;
 
-        // Step 1: Reserve worst-case cost for 4-bucket overview query before calling GitHub.
+        // Step 1: Reserve worst-case cost for overview query before calling GitHub.
         let overview_res = match self
             .store
             .reserve_graphql_points(now_wall, ESTIMATED_OVERVIEW_COST, false, false)
@@ -4592,7 +4719,11 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             }
         };
 
-        let overview = match self.reader.fetch_overview(owners, update_bots).await {
+        let overview = match self
+            .reader
+            .fetch_overview(owners, update_bots, configured_repos)
+            .await
+        {
             Ok(resp) => {
                 let _ = self
                     .store
@@ -4759,23 +4890,25 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
 
         // Persist detailed snapshots and update overview metadata while invalidating outdated
         // readiness evidence for any new or changed PR whose detail fetch was deferred.
-        let active_keys: Vec<PrKey> = overview_by_key.keys().cloned().collect();
+        let mut active_key_set: BTreeSet<PrKey> = overview_by_key.keys().cloned().collect();
         let mut archive_prs: Vec<(PullRequest, Timestamp)> = Vec::new();
         let mut archive_stories: Vec<StoredStoryEvent> = Vec::new();
         for (key, (overview_item, fp)) in &overview_by_key {
             if let Some(detailed_pr) = detailed_keys.get(key) {
+                let mut pr = detailed_pr.clone();
+                pr.overview_viewer_involved = overview_item.viewer_involved;
                 self.store
                     .upsert_snapshot(StoredSnapshot {
-                        pr: detailed_pr.clone(),
+                        pr: pr.clone(),
                         overview_fingerprint: fp.clone(),
                         updated_at: now_wall,
                         detail_refreshed_at: Some(now_wall),
                     })
                     .await?;
-                archive_prs.push((detailed_pr.clone(), now_wall));
-                for ev in &detailed_pr.timeline {
+                archive_prs.push((pr.clone(), now_wall));
+                for ev in &pr.timeline {
                     archive_stories.push(StoredStoryEvent {
-                        pr_key: detailed_pr.key.clone(),
+                        pr_key: pr.key.clone(),
                         event: ev.clone(),
                     });
                 }
@@ -4800,6 +4933,14 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                 .await?;
         }
 
+        // Preserve cached snapshots for pull requests that still have an active (non-stopped)
+        // linked agent session even if their repository was removed from configuration.
+        for session in self.store.load_sessions().await? {
+            if !session.stopped {
+                active_key_set.insert(session.pr_key);
+            }
+        }
+        let active_keys: Vec<PrKey> = active_key_set.into_iter().collect();
         let _ = self.store.delete_snapshots_except(active_keys).await?;
 
         let deferred_changed_count = changed_set
@@ -4959,16 +5100,18 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         self.last_rate_limit = Some(latest_rl);
 
         let existing_list = self.store.load_snapshots().await?;
-        let existing_fp = existing_list
-            .iter()
-            .find(|s| s.pr.key == pr_key)
-            .map_or_default(|s| s.overview_fingerprint.clone());
+        let existing_snap = existing_list.iter().find(|s| s.pr.key == pr_key);
+        let existing_fp = existing_snap.map_or_default(|s| s.overview_fingerprint.clone());
+        let existing_overview_involved =
+            existing_snap.is_some_and(|s| s.pr.overview_viewer_involved);
 
         let detailed_count = detail_resp.pull_requests.len();
         for pr in detail_resp.pull_requests {
+            let mut clean_pr = sanitize_pull_request(pr);
+            clean_pr.overview_viewer_involved = existing_overview_involved;
             self.store
                 .upsert_snapshot(StoredSnapshot {
-                    pr: sanitize_pull_request(pr),
+                    pr: clean_pr,
                     overview_fingerprint: existing_fp.clone(),
                     updated_at: now_wall,
                     detail_refreshed_at: Some(now_wall),
@@ -5031,6 +5174,7 @@ mod tests {
             title: title.to_owned(),
             author: author.to_owned(),
             author_is_bot: author.contains("renovate"),
+            viewer_involved: !author.contains("renovate"),
             state: PrLifecycleState::Open,
             created_at: ts(updated_at.as_second() - 3_600),
             updated_at,
@@ -5052,6 +5196,7 @@ mod tests {
             title: item.title.clone(),
             author: item.author.clone(),
             author_is_bot: item.author_is_bot,
+            overview_viewer_involved: item.viewer_involved,
             state: item.state,
             created_at: item.created_at,
             updated_at: item.updated_at,
@@ -5085,6 +5230,7 @@ mod tests {
     fn read_only_query_guard_blocks_mutations_and_subscriptions_and_allows_comments_and_strings() {
         // Built-in production queries MUST pass ReadOnlyQuery.
         assert!(build_overview_query().is_ok());
+        assert!(build_overview_query_with_bots(false).is_ok());
         assert!(
             build_batched_detail_query(&[
                 PrKey::parse("acme/web-app#95").expect("key"),
@@ -5236,6 +5382,7 @@ mod tests {
             &overview_json,
             &["acme".to_owned()],
             &["acme-renovate".to_owned()],
+            &["acme/design-kit".to_owned()],
         )
         .expect("decode overview");
         assert_eq!(overview.viewer.login, "jonas");
@@ -5472,7 +5619,7 @@ mod tests {
         let bots = vec!["acme-renovate".to_owned()];
 
         let out1 = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect("first refresh");
         let RefreshOutcome::Completed {
@@ -5512,7 +5659,7 @@ mod tests {
         reader.reset_call_log();
         assert!(matches!(
             engine
-                .refresh(&owners, &bots, RefreshTrigger::Immediate, true)
+                .refresh(&owners, &bots, &[], RefreshTrigger::Immediate, true)
                 .await
                 .expect("coalesced"),
             RefreshOutcome::Coalesced { .. }
@@ -5523,6 +5670,7 @@ mod tests {
                 .refresh(
                     &owners,
                     &bots,
+                    &[],
                     hold_trigger("hold-1", 1, "acme/web-app#95"),
                     true
                 )
@@ -5538,7 +5686,7 @@ mod tests {
         engine.clock().advance(Duration::from_secs(120));
         reader.reset_call_log();
         assert!(matches!(
-            engine.refresh(&owners, &bots, RefreshTrigger::Scheduled, false).await.expect("fresh"),
+            engine.refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, false).await.expect("fresh"),
             RefreshOutcome::Completed { detailed_count: 0, detail_batches: 0, next_delay, .. }
                 if next_delay == UNFOCUSED_CADENCE
         ));
@@ -5548,7 +5696,7 @@ mod tests {
         reader.reset_call_log();
         assert!(matches!(
             engine
-                .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+                .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
                 .await
                 .expect("stale"),
             RefreshOutcome::Completed {
@@ -5598,7 +5746,7 @@ mod tests {
         let bots: Vec<String> = Vec::new();
 
         assert!(matches!(
-            engine.refresh(&owners, &bots, RefreshTrigger::Scheduled, true).await.expect("low quota"),
+            engine.refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true).await.expect("low quota"),
             RefreshOutcome::Completed { backfill_deferred: true, next_delay, .. }
                 if next_delay > FOCUSED_CADENCE
         ));
@@ -5611,7 +5759,7 @@ mod tests {
         reader.reset_call_log();
         assert!(matches!(
             engine
-                .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+                .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
                 .await
                 .expect("deferred refresh"),
             RefreshOutcome::DeferredByBudget { .. }
@@ -5623,6 +5771,7 @@ mod tests {
                 .refresh(
                     &owners,
                     &bots,
+                    &[],
                     hold_trigger("hold-99", 1, "acme/api#121"),
                     true
                 )
@@ -5638,6 +5787,7 @@ mod tests {
                 .refresh(
                     &owners,
                     &bots,
+                    &[],
                     hold_trigger("hold-99", 1, "acme/api#121"),
                     true
                 )
@@ -5650,6 +5800,7 @@ mod tests {
                 .refresh(
                     &owners,
                     &bots,
+                    &[],
                     hold_trigger("hold-99", 2, "acme/api#121"),
                     true
                 )
@@ -5675,7 +5826,7 @@ mod tests {
         let bots = vec!["acme-renovate".to_owned()];
 
         let _ = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect("initial populate");
 
@@ -5689,7 +5840,7 @@ mod tests {
         reader.reset_call_log();
 
         let paused_out = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect("stale paused at 400");
         assert!(matches!(
@@ -5705,7 +5856,7 @@ mod tests {
         // Offline error records offline_since while preserving cached snapshots.
         reader.set_offline_error(true);
         let err = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect_err("offline error");
         assert!(matches!(err, GitHubError::Offline(_)));
@@ -6056,8 +6207,8 @@ mod tests {
                 "botPrs": { "nodes": [] }
             }
         });
-        let overview =
-            parse_overview_payload(&overview_json, &["acme".to_owned()], &[]).expect("overview");
+        let overview = parse_overview_payload(&overview_json, &["acme".to_owned()], &[], &[])
+            .expect("overview");
         let overview_pr = overview.items[0].to_overview_pull_request();
         assert!(riposte_core::pull::is_stacked_base(&overview_pr));
         assert!(!riposte_core::pull::is_merge_ready(&overview_pr));
@@ -6101,7 +6252,7 @@ mod tests {
         let bots = vec!["acme-renovate".to_owned()];
 
         let _ = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect("initial populate");
 
@@ -6150,7 +6301,7 @@ mod tests {
         reader.reset_call_log();
 
         let out = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect("refresh with mixed batch");
         assert!(matches!(
@@ -6182,15 +6333,26 @@ mod tests {
             .expect("open store");
         let t0 = ts(1_766_300_000);
 
-        // Valid logins succeed cleanly.
-        let owner_q = build_owner_search_qualifier(&["acme".to_owned()]).expect("valid owner");
+        // Valid logins and configured repos succeed cleanly.
+        let owners = vec!["acme".to_owned()];
+        let repos = vec!["acme/web-app".to_owned(), "acme/api".to_owned()];
         let bot_q = build_bot_search_query(
-            &owner_q,
+            &owners,
+            &repos,
             &["acme-renovate".to_owned(), "custom[bot]".to_owned()],
         )
-        .expect("valid bots");
+        .expect("valid bots")
+        .expect("non-empty bot query");
+        assert!(bot_q.contains("repo:acme/web-app repo:acme/api"));
+        assert!(!bot_q.contains("user:acme"));
         assert!(bot_q.contains("author:acme-renovate"));
         assert!(bot_q.contains("author:app/custom"));
+
+        // Minimal `owners`-only configuration omits the bot search query.
+        assert_eq!(
+            build_bot_search_query(&owners, &[], &[]).expect("minimal query"),
+            None
+        );
 
         // Malicious search qualifier payloads are rejected BEFORE invoking gh or consuming budget.
         let runner = Arc::new(MockRunner {
@@ -6199,13 +6361,26 @@ mod tests {
         let cli_reader = GhCliReader::new(runner);
         for bad_bot in ["bot is:private org:other", "bot\nauthor:evil"] {
             assert!(matches!(
-                build_bot_search_query(&owner_q, &[bad_bot.to_owned()]),
+                build_bot_search_query(&owners, &repos, &[bad_bot.to_owned()]),
                 Err(GitHubError::InvalidInput(_))
             ));
             let err = cli_reader
-                .fetch_overview(&["acme".to_owned()], &[bad_bot.to_owned()])
+                .fetch_overview(&owners, &[bad_bot.to_owned()], &repos)
                 .await
                 .expect_err("malicious bot must fail before spawning gh");
+            assert!(matches!(err, GitHubError::InvalidInput(_)));
+        }
+
+        // Malicious repository slugs are also rejected BEFORE invoking gh or consuming budget.
+        for bad_repo in ["acme/web is:private", "no-slash", "acme/a/b", "acme/.."] {
+            assert!(matches!(
+                build_bot_search_query(&owners, &[bad_repo.to_owned()], &[]),
+                Err(GitHubError::InvalidInput(_))
+            ));
+            let err = cli_reader
+                .fetch_overview(&owners, &[], &[bad_repo.to_owned()])
+                .await
+                .expect_err("malicious repo must fail before spawning gh");
             assert!(matches!(err, GitHubError::InvalidInput(_)));
         }
 
@@ -6214,6 +6389,7 @@ mod tests {
             .refresh(
                 &["acme".to_owned()],
                 &["bot is:private org:other".to_owned()],
+                &repos,
                 RefreshTrigger::Scheduled,
                 true,
             )
@@ -6291,7 +6467,7 @@ mod tests {
 
         let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
         let first = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect("initial complete refresh");
         assert!(matches!(
@@ -6330,7 +6506,7 @@ mod tests {
         reader.reset_call_log();
 
         let partial = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect("partial refresh at 499/500");
         assert!(matches!(
@@ -6360,7 +6536,7 @@ mod tests {
         engine.clock().advance(Duration::from_mins(61));
         let t2 = engine.clock().now();
         let recovered = engine
-            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
             .await
             .expect("recovered complete refresh");
         assert!(matches!(
@@ -6804,6 +6980,7 @@ mod tests {
             title: "WEB-311 Backfill sample".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: now,
             updated_at: now,
@@ -7269,6 +7446,7 @@ mod tests {
             &'a self,
             _owners: &'a [String],
             _update_bots: &'a [String],
+            _configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             Box::pin(async { Err(GitHubError::Offline("unused".to_owned())) })
         }
@@ -8166,5 +8344,328 @@ mod tests {
                 .is_none(),
             "watermark MUST NOT advance when a duplicate PR node fails parsing"
         );
+    }
+
+    fn sample_overview_bot_node(repo: &str, number: u64, title: &str) -> Value {
+        serde_json::json!({
+            "number": number,
+            "title": title,
+            "state": "OPEN",
+            "isDraft": false,
+            "createdAt": "2026-12-20T09:00:00Z",
+            "updatedAt": "2026-12-21T10:00:00Z",
+            "mergedAt": null,
+            "baseRefName": "main",
+            "headRefOid": sha('a'),
+            "author": { "__typename": "Bot", "login": "dependabot[bot]" },
+            "repository": {
+                "name": repo,
+                "owner": { "login": "acme" },
+                "defaultBranchRef": { "name": "main" }
+            },
+            "reviews": { "totalCount": 0 },
+            "reviewThreads": { "totalCount": 0 },
+            "comments": { "totalCount": 0 }
+        })
+    }
+
+    #[tokio::test]
+    async fn overview_bot_bucket_scopes_to_configured_repos_and_omits_when_empty() {
+        let ok_json = |v: &Value| {
+            Ok(ProgramOutput {
+                status_code: 0,
+                stdout: serde_json::to_vec(v).expect("json"),
+                stderr: Vec::new(),
+            })
+        };
+
+        let payload_configured = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": {
+                    "nodes": [sample_overview_bot_node("other-tool", 7, "ci: requested bump")]
+                },
+                "reviewed": { "nodes": [] },
+                "botPrs": {
+                    "nodes": [
+                        sample_overview_bot_node("web-app", 10, "ci: configured bump"),
+                        sample_overview_bot_node("other-tool", 2, "ci: unconfigured unrequested bump")
+                    ]
+                }
+            }
+        });
+        let runner1 = Arc::new(RecordingScriptedRunner::new(vec![ok_json(
+            &payload_configured,
+        )]));
+        let reader1 = GhCliReader::new(runner1.clone());
+        let resp1 = reader1
+            .fetch_overview(
+                &["acme".to_owned()],
+                &[],
+                &["acme/web-app".to_owned(), "acme/api".to_owned()],
+            )
+            .await
+            .expect("configured overview");
+        let slugs1: Vec<String> = resp1.items.iter().map(|i| i.key.slug()).collect();
+        assert_eq!(slugs1, vec!["acme/other-tool#7", "acme/web-app#10"]);
+        let args1 = runner1.specs()[0].args.join(" ");
+        assert!(args1.contains("botPrs:"));
+        assert!(args1.contains("botQuery=is:pr is:open repo:acme/web-app repo:acme/api "));
+
+        let payload_minimal = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4949, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": {
+                    "nodes": [sample_overview_bot_node("other-tool", 7, "ci: requested bump")]
+                },
+                "reviewed": { "nodes": [] }
+            }
+        });
+        let runner2 = Arc::new(RecordingScriptedRunner::new(vec![ok_json(
+            &payload_minimal,
+        )]));
+        let reader2 = GhCliReader::new(runner2.clone());
+        let resp2 = reader2
+            .fetch_overview(&["acme".to_owned()], &[], &[])
+            .await
+            .expect("minimal overview");
+        let slugs2: Vec<String> = resp2.items.iter().map(|i| i.key.slug()).collect();
+        assert_eq!(slugs2, vec!["acme/other-tool#7"]);
+        let args2 = runner2.specs()[0].args.join(" ");
+        assert!(
+            !args2.contains("botPrs:"),
+            "minimal config must omit botPrs: {args2}"
+        );
+        assert!(
+            !args2.contains("botQuery="),
+            "minimal config must omit botQuery: {args2}"
+        );
+    }
+
+    #[test]
+    fn overview_bot_query_falls_back_past_256_chars_and_post_filters() {
+        let many_repos: Vec<String> = (1..=15)
+            .map(|i| format!("acme/configured-service-repository-{i:02}"))
+            .collect();
+        let fallback_q = build_bot_search_query(&["acme".to_owned()], &many_repos, &[])
+            .expect("fallback query")
+            .expect("non-empty fallback");
+        assert!(
+            fallback_q.contains("user:acme") && !fallback_q.contains("repo:acme/"),
+            "expected owner fallback past 256 chars, got: {fallback_q}"
+        );
+        let payload_fallback = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4948, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "botPrs": {
+                    "nodes": [
+                        sample_overview_bot_node("configured-service-repository-01", 3, "ci: allowed"),
+                        sample_overview_bot_node("other-tool", 99, "ci: must be post-filtered out")
+                    ]
+                }
+            }
+        });
+        let resp3 =
+            parse_overview_payload(&payload_fallback, &["acme".to_owned()], &[], &many_repos)
+                .expect("fallback parse");
+        let slugs3: Vec<String> = resp3.items.iter().map(|i| i.key.slug()).collect();
+        assert_eq!(slugs3, vec!["acme/configured-service-repository-01#3"]);
+    }
+
+    #[tokio::test]
+    async fn refresh_preserves_active_session_bot_pr_when_repo_removed_and_prunes_after_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+
+        let mut bot_item =
+            make_overview_item("acme/other-tool#16", "ci: bump dep", "dependabot[bot]", t0);
+        bot_item.author_is_bot = true;
+        bot_item.viewer_involved = false;
+        let mut bot_detail = make_detail_pr(&bot_item);
+        bot_detail.reviews.clear();
+        bot_detail.review_requests.clear();
+        reader.set_detail(bot_detail);
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![bot_item],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+        });
+
+        let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
+        let owners = vec!["acme".to_owned()];
+        let _ = engine
+            .refresh(
+                &owners,
+                &[],
+                &["acme/other-tool".to_owned()],
+                RefreshTrigger::Scheduled,
+                true,
+            )
+            .await
+            .expect("initial refresh");
+
+        // Link an active session to acme/other-tool#16.
+        let pr_key = PrKey::parse("acme/other-tool#16").expect("key");
+        let mut session = crate::store::StoredSession {
+            session_id: "sess-16".to_owned(),
+            pr_key: pr_key.clone(),
+            provider: riposte_core::agent::AgentProvider::Claude,
+            role: riposte_core::agent::Role::Lander,
+            finish_mode: riposte_core::agent::FinishMode::Hold,
+            external_session_id: None,
+            rex_block_id: None,
+            activity: None,
+            watching: false,
+            terminal_prompt: None,
+            stopped: false,
+            launch_state: crate::store::SessionLaunchState::Active,
+            heartbeat_at: Some(t0),
+            state_changed_at: t0,
+            created_at: t0,
+            updated_at: t0,
+        };
+        store.upsert_session(session.clone()).await.expect("upsert");
+
+        // Remove acme/other-tool from config; overview no longer returns #16.
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: Vec::new(),
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_899,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+        });
+        let _ = engine
+            .refresh(&owners, &[], &[], RefreshTrigger::Scheduled, true)
+            .await
+            .expect("refresh after removing repo");
+
+        // Active session keeps snapshot alive in SQLite and visible on board.
+        let snaps = store.load_snapshots().await.expect("load snaps");
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].pr.key, pr_key);
+        let viewer = Viewer::new("jonas");
+        let cal = riposte_core::week::WorkingCalendar::default_in(TimeZone::UTC);
+        let ctx = riposte_core::board::BoardContext {
+            viewer: &viewer,
+            teams: &[],
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
+            now: t0,
+        };
+        let prs: Vec<PullRequest> = snaps.into_iter().map(|s| s.pr).collect();
+        let board = riposte_core::board::classify_board(
+            &prs,
+            &[session.clone().into_agent_state(None, None)],
+            &ctx,
+        );
+        assert_eq!(board.items.len(), 1);
+        assert_eq!(board.items[0].key, pr_key);
+
+        // Once the session is stopped, the next refresh prunes the unconfigured bot snapshot.
+        session.stopped = true;
+        store.upsert_session(session).await.expect("stop session");
+        let _ = engine
+            .refresh(&owners, &[], &[], RefreshTrigger::Scheduled, true)
+            .await
+            .expect("refresh after stopping session");
+        assert_eq!(store.load_snapshots().await.expect("pruned").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn budget_deferred_overview_preserves_viewer_involvement_for_unconfigured_bot_prs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+
+        let payload = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": {
+                    "nodes": [sample_overview_bot_node("other-tool", 7, "ci: requested bump")]
+                },
+                "reviewed": {
+                    "nodes": [sample_overview_bot_node("other-tool", 8, "ci: reviewed bump")]
+                }
+            }
+        });
+        let runner = Arc::new(RecordingScriptedRunner::new(vec![Ok(ProgramOutput {
+            status_code: 0,
+            stdout: serde_json::to_vec(&payload).expect("json"),
+            stderr: Vec::new(),
+        })]));
+        let reader = GhCliReader::new(runner);
+
+        // Push rolling budget to 498 so overview (+1 -> 499) succeeds while the 2-PR detail batch
+        // (+2 -> 501 > 500) defers by budget, leaving overview-only snapshots in SQLite.
+        let _ = store
+            .reserve_graphql_points(t0, 498, false, false)
+            .await
+            .expect("reserve 498");
+
+        let mut engine = RefreshEngine::new(reader, store.clone(), FakeClock::new(t0));
+        let out = engine
+            .refresh(
+                &["acme".to_owned()],
+                &[],
+                &[],
+                RefreshTrigger::Scheduled,
+                true,
+            )
+            .await
+            .expect("partial refresh");
+        assert!(matches!(
+            out,
+            RefreshOutcome::Partial {
+                detailed_count: 0,
+                deferred_changed_count: 2,
+                budget_deferred: true,
+                ..
+            }
+        ));
+
+        let snaps = store.load_snapshots().await.expect("snaps");
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps.iter().all(|s| s.detail_refreshed_at.is_none()));
+        assert!(snaps.iter().all(|s| s.pr.overview_viewer_involved));
+
+        let viewer = Viewer::new("jonas");
+        let cal = riposte_core::week::WorkingCalendar::default_in(TimeZone::UTC);
+        let ctx = riposte_core::board::BoardContext {
+            viewer: &viewer,
+            teams: &[],
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
+            now: t0,
+        };
+        let prs: Vec<PullRequest> = snaps.into_iter().map(|s| s.pr).collect();
+        let board = riposte_core::board::classify_board(&prs, &[], &ctx);
+        let slugs: Vec<String> = board.items.into_iter().map(|i| i.key.slug()).collect();
+        assert_eq!(slugs, vec!["acme/other-tool#7", "acme/other-tool#8"]);
     }
 }

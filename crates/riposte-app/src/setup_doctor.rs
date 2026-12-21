@@ -1396,7 +1396,36 @@ pub async fn run_doctor(
         });
     }
 
-    // 3. Rex binary (PATH + bundled macOS path) & REX_BLOCK
+    // 3. System time zone detection
+    match env.system_time_zone() {
+        Ok(tz) => {
+            let label = format_detected_time_zone(&tz);
+            checks.push(DoctorCheck {
+                category: "timezone".to_owned(),
+                name: "Time zone".to_owned(),
+                severity: DoctorSeverity::Ok,
+                detail: format!("detected system time zone: {label}"),
+                remedy: None,
+            });
+        }
+        Err(reason) => {
+            checks.push(DoctorCheck {
+                category: "timezone".to_owned(),
+                name: "Time zone".to_owned(),
+                severity: DoctorSeverity::Warning,
+                detail: format!(
+                    "could not detect system time zone (falling back to UTC): {}",
+                    clean_single_line(&reason)
+                ),
+                remedy: Some(
+                    "Set TZ (for example `TZ=Europe/Helsinki`) or verify your system time zone settings"
+                        .to_owned(),
+                ),
+            });
+        }
+    }
+
+    // 4. Rex binary (PATH + bundled macOS path) & REX_BLOCK
     let rex_bin = env.resolve_rex_binary();
     let in_rex = env.in_rex();
     match &rex_bin {
@@ -1811,6 +1840,16 @@ pub async fn run_doctor(
     }
 }
 
+fn format_detected_time_zone(tz: &TimeZone) -> String {
+    if let Some(name) = tz.iana_name() {
+        return clean_single_line(name);
+    }
+    if let Ok(offset) = tz.to_fixed_offset() {
+        return format!("UTC{offset}");
+    }
+    clean_single_line(&format!("{tz:?}"))
+}
+
 async fn is_git_repository(folder: &Path, runner: &dyn ProgramRunner) -> bool {
     let spec = git_spec_isolated()
         .args([
@@ -1935,6 +1974,7 @@ mod tests {
         executables: BTreeSet<PathBuf>,
         binaries: BTreeSet<String>,
         vars: BTreeMap<String, String>,
+        time_zone: Option<Result<TimeZone, String>>,
     }
 
     impl AgentEnvProbe for TestEnv {
@@ -1964,6 +2004,10 @@ mod tests {
 
         fn env_var(&self, key: &str) -> Option<String> {
             self.vars.get(key).cloned()
+        }
+
+        fn system_time_zone(&self) -> Result<TimeZone, String> {
+            self.time_zone.clone().unwrap_or_else(|| Ok(TimeZone::UTC))
         }
     }
 
@@ -2252,6 +2296,7 @@ folder = "~/code/api"
             executables: BTreeSet::from([PathBuf::from(REX_BUNDLED_MACOS_PATH)]),
             binaries: BTreeSet::from(["gh".to_owned(), "git".to_owned(), "claude".to_owned()]),
             vars: BTreeMap::from([("REX_BLOCK".to_owned(), "blk-1".to_owned())]),
+            ..TestEnv::default()
         };
         let runner = TestRunner::default();
         runner.set("gh", &["auth", "status"], 0, "Logged in", "");
@@ -2834,6 +2879,83 @@ folder = "~/code/plain-folder"
         assert_eq!(
             ok_count, 1,
             "strictly one concurrent fresh setup apply may succeed: r1={r1:?}, r2={r2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_detected_time_zone_and_warns_on_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\ndefault = \"claude\"\n",
+        )
+        .expect("write cfg");
+
+        let runner = TestRunner::default();
+        runner.set("gh", &["auth", "status"], 0, "Logged in", "");
+        runner.set("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+
+        // 1. IANA time zone -> Ok check displaying exact IANA zone name.
+        let helsinki = TimeZone::get("Europe/Helsinki").expect("iana tz");
+        let env_iana = TestEnv {
+            home: Some(home.clone()),
+            xdg_data_home: Some(data.clone()),
+            binaries: BTreeSet::from(["gh".to_owned(), "git".to_owned(), "claude".to_owned()]),
+            time_zone: Some(Ok(helsinki)),
+            ..TestEnv::default()
+        };
+        let report_iana = run_doctor(&cfg_path, &runner, &env_iana).await;
+        let tz_check = report_iana
+            .checks
+            .iter()
+            .find(|c| c.category == "timezone")
+            .expect("timezone check");
+        assert_eq!(tz_check.severity, DoctorSeverity::Ok);
+        assert!(tz_check.detail.contains("Europe/Helsinki"));
+        assert!(format_doctor_report(&report_iana).contains("Europe/Helsinki"));
+
+        // 2. Fixed-offset time zone -> Ok check displaying UTC+02:00.
+        let fixed_plus_two = TimeZone::fixed(jiff::tz::offset(2));
+        let env_fixed = TestEnv {
+            home: Some(home.clone()),
+            xdg_data_home: Some(data.clone()),
+            binaries: BTreeSet::from(["gh".to_owned(), "git".to_owned(), "claude".to_owned()]),
+            time_zone: Some(Ok(fixed_plus_two)),
+            ..TestEnv::default()
+        };
+        let report_fixed = run_doctor(&cfg_path, &runner, &env_fixed).await;
+        let fixed_check = report_fixed
+            .checks
+            .iter()
+            .find(|c| c.category == "timezone")
+            .expect("fixed timezone check");
+        assert_eq!(fixed_check.severity, DoctorSeverity::Ok);
+        assert!(fixed_check.detail.contains("UTC+02"));
+
+        // 3. Undetectable system time zone -> Warning (not Blocking) mentioning UTC fallback + TZ remedy.
+        let env_err = TestEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            binaries: BTreeSet::from(["gh".to_owned(), "git".to_owned(), "claude".to_owned()]),
+            time_zone: Some(Err("failed to read /etc/localtime".to_owned())),
+            ..TestEnv::default()
+        };
+        let report_err = run_doctor(&cfg_path, &runner, &env_err).await;
+        let err_check = report_err
+            .checks
+            .iter()
+            .find(|c| c.category == "timezone")
+            .expect("error timezone check");
+        assert_eq!(err_check.severity, DoctorSeverity::Warning);
+        assert!(err_check.detail.contains("falling back to UTC"));
+        assert!(
+            err_check
+                .remedy
+                .as_deref()
+                .is_some_and(|r| r.contains("TZ="))
         );
     }
 }

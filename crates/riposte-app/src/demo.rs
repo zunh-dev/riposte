@@ -742,11 +742,13 @@ impl DemoState {
 
         let prs: Vec<PullRequest> = self.prs.values().cloned().collect();
         let team_rules = self.config.team_rules();
+        let configured_repos = self.config.configured_repos();
         let calendar =
             WorkingCalendar::new(self.config.me.working_schedule(), self.time_zone.clone());
         let ctx = BoardContext {
             viewer: &self.viewer,
             teams: &team_rules,
+            configured_repos: &configured_repos,
             update_bots: &self.config.update_bots,
             calendar: &calendar,
             respond_within_secs: self.config.me.respond_within_secs,
@@ -972,6 +974,7 @@ fn build_initial_demo_state() -> DemoState {
             title: "WEB-311 Mark months held".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-28 * 3_600),
             updated_at: demo_ts(-10 * 60),
@@ -1102,6 +1105,7 @@ fn build_initial_demo_state() -> DemoState {
             title: "API-408 Export history".to_owned(),
             author: "mina".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-3 * 3_600),
             updated_at: demo_ts(-45 * 60),
@@ -1224,6 +1228,7 @@ fn build_initial_demo_state() -> DemoState {
             title: "Update tokens to 4.2.1".to_owned(),
             author: "renovate[bot]".to_owned(),
             author_is_bot: true,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-2 * 3_600),
             updated_at: demo_ts(-18 * 60),
@@ -1266,6 +1271,7 @@ fn build_initial_demo_state() -> DemoState {
             title: "API-402 Retry webhook".to_owned(),
             author: "aiko".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-4 * 3_600),
             updated_at: demo_ts(-15 * 60),
@@ -1343,6 +1349,7 @@ fn build_initial_demo_state() -> DemoState {
             title: "WEB-319 Date picker".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-2 * 3_600),
             updated_at: demo_ts(-10 * 60),
@@ -1409,6 +1416,7 @@ fn build_initial_demo_state() -> DemoState {
             title: "WEB-324 Sidebar width".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-30 * 60),
             updated_at: demo_ts(-5 * 60),
@@ -1440,6 +1448,7 @@ fn build_initial_demo_state() -> DemoState {
             title: "KIT-90 Form labels".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-25 * 60),
             updated_at: demo_ts(-4 * 60),
@@ -1554,6 +1563,7 @@ fn build_initial_demo_state() -> DemoState {
                 title: title.to_owned(),
                 author: author.to_owned(),
                 author_is_bot: false,
+                overview_viewer_involved: false,
                 state: PrLifecycleState::Merged,
                 created_at: ready_at,
                 updated_at: merged_at,
@@ -2087,6 +2097,7 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
 ///
 /// Passes invented demo pull requests and computed demo [`WeeklyMetrics`] through the real
 /// [`build_weekly_report_facts`] pipeline with zero network calls or private names.
+#[allow(clippy::too_many_lines)]
 pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
     let current_demo = demo_current_iso_week();
     let metrics = build_demo_weekly_metrics(selected, current_demo);
@@ -2110,6 +2121,7 @@ pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
         title: title.to_owned(),
         author: author.to_owned(),
         author_is_bot: false,
+        overview_viewer_involved: false,
         state,
         created_at: week_mid,
         updated_at: week_mid,

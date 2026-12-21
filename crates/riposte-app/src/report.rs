@@ -5212,6 +5212,7 @@ mod tests {
             title: "WEB-311 Shipped".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Merged,
             created_at: now,
             updated_at: now,

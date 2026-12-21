@@ -229,6 +229,27 @@ impl Default for HostCapabilities {
     }
 }
 
+/// Residual `OSC` escape-sequence parser state left at the end of startup TTY probing.
+///
+/// Passed to the TUI input filter so any partial `OSC` sequence split across the probe boundary
+/// (whether terminated by timeout or an interleaved `DA1` reply) is swallowed before reaching key
+/// bindings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PendingOscState {
+    /// No unterminated escape or `OSC` introducer remained in the probe buffer.
+    #[default]
+    None,
+    /// Probe ended immediately after reading a bare `ESC` (`0x1B`); a leading `]` in the next
+    /// input burst starts a split `OSC` sequence.
+    PendingEsc,
+    /// Probe ended inside an unterminated `OSC` sequence (`ESC ] ...`), optionally after a
+    /// trailing `ESC` that may be followed by `\` (`ST`).
+    InOsc {
+        /// `true` when the last consumed probe byte was `ESC` (`0x1B`) inside the `OSC` body.
+        pending_esc: bool,
+    },
+}
+
 /// Complete output of startup terminal capability probing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeResult {
@@ -238,6 +259,9 @@ pub struct ProbeResult {
     pub probe_duration_ms: u64,
     /// `true` when `/dev/tty` probing reached the hard `<= 100 ms` deadline before `CSI c`.
     pub timed_out: bool,
+    /// Residual `OSC` parser state preserved across every probe exit so partial replies cannot
+    /// leak into TUI keybindings.
+    pub pending_osc: PendingOscState,
     /// Explanation when `/dev/tty` probing was skipped immediately (non-TTY, `tmux`/`screen`, etc.).
     pub skipped_reason: Option<String>,
 }
@@ -445,29 +469,88 @@ pub const fn build_terminal_probe_query() -> &'static [u8] {
     b"\x1b]11;?\x07\x1b]7501;?\x1b\\\x1b[c"
 }
 
-/// Parses an `OSC 11` background color reply (`rgb:R/G/B`) supporting both `BEL` (`\x07`) and
-/// `ST` (`\x1b\\`) terminators as well as 1..=4 hex-digit (4–16-bit) channels scaled accurately
-/// to 8-bit sRGB.
+/// Parses an `OSC 11` terminal background color reply into 8-bit sRGB.
+///
+/// Supports `rgb:R/G/B`, `rgba:R/G/B/A`, and `#RGB`/`#RRGGBB`/`#RRRGGGBBB`/`#RRRRGGGGBBBB` across
+/// `BEL` (`\x07`) and `ST` (`\x1b\\`) terminators with 1..=4 hex-digit channels, skipping any
+/// echoed `?` query before a valid color reply.
 pub fn parse_osc11_rgb(buf: &[u8]) -> Option<RgbColor> {
-    let payload = extract_osc_payload(buf, b"11;")?;
-    let text = std::str::from_utf8(payload).ok()?.trim();
-    let rgb_part = text
-        .strip_prefix("rgb:")
-        .or_else(|| text.strip_prefix("RGB:"))?;
-    let mut channels = rgb_part.split('/');
-    let (Some(r_hex), Some(g_hex), Some(b_hex), None) = (
-        channels.next(),
-        channels.next(),
-        channels.next(),
-        channels.next(),
-    ) else {
-        return None;
-    };
-    Some(RgbColor::new(
-        parse_scaled_hex_channel(r_hex)?,
-        parse_scaled_hex_channel(g_hex)?,
-        parse_scaled_hex_channel(b_hex)?,
-    ))
+    let mut offset = 0usize;
+    while let Some((payload, next_offset)) = find_osc_payload_from(buf, b"11;", offset) {
+        if let Ok(text) = std::str::from_utf8(payload)
+            && let Some(rgb) = parse_osc11_color_spec(text.trim())
+        {
+            return Some(rgb);
+        }
+        offset = next_offset;
+    }
+    None
+}
+
+fn parse_osc11_color_spec(text: &str) -> Option<RgbColor> {
+    if let Some(prefix) = text.get(..4)
+        && prefix.eq_ignore_ascii_case("rgb:")
+    {
+        let mut channels = text.get(4..)?.split('/');
+        let (Some(r_hex), Some(g_hex), Some(b_hex), None) = (
+            channels.next(),
+            channels.next(),
+            channels.next(),
+            channels.next(),
+        ) else {
+            return None;
+        };
+        return Some(RgbColor::new(
+            parse_scaled_hex_channel(r_hex)?,
+            parse_scaled_hex_channel(g_hex)?,
+            parse_scaled_hex_channel(b_hex)?,
+        ));
+    }
+
+    if let Some(prefix) = text.get(..5)
+        && prefix.eq_ignore_ascii_case("rgba:")
+    {
+        let mut channels = text.get(5..)?.split('/');
+        let (Some(r_hex), Some(g_hex), Some(b_hex), Some(a_hex), None) = (
+            channels.next(),
+            channels.next(),
+            channels.next(),
+            channels.next(),
+            channels.next(),
+        ) else {
+            return None;
+        };
+        // Validate alpha syntax too so malformed payloads fail closed instead of partially parsing.
+        let _alpha = parse_scaled_hex_channel(a_hex)?;
+        return Some(RgbColor::new(
+            parse_scaled_hex_channel(r_hex)?,
+            parse_scaled_hex_channel(g_hex)?,
+            parse_scaled_hex_channel(b_hex)?,
+        ));
+    }
+
+    if let Some(hex) = text.strip_prefix('#') {
+        if !hex.is_ascii() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let width = match hex.len() {
+            3 => 1,
+            6 => 2,
+            9 => 3,
+            12 => 4,
+            _ => return None,
+        };
+        let r_hex = hex.get(0..width)?;
+        let g_hex = hex.get(width..width * 2)?;
+        let b_hex = hex.get(width * 2..width * 3)?;
+        return Some(RgbColor::new(
+            parse_scaled_hex_channel(r_hex)?,
+            parse_scaled_hex_channel(g_hex)?,
+            parse_scaled_hex_channel(b_hex)?,
+        ));
+    }
+
+    None
 }
 
 fn parse_scaled_hex_channel(hex: &str) -> Option<u8> {
@@ -501,6 +584,44 @@ pub fn parse_osc7501_response(buf: &[u8]) -> bool {
     false
 }
 
+/// Computes the residual [`PendingOscState`] left at the end of a raw terminal probe byte buffer.
+///
+/// Tracks bare trailing `ESC` (`0x1B`), unterminated `OSC` sequences (`\x1b]...`), and trailing
+/// `ESC` inside an unterminated `OSC` (split `ST`), regardless of whether `CSI c` also arrived.
+pub const fn probe_pending_osc_state(buf: &[u8]) -> PendingOscState {
+    let mut state = PendingOscState::None;
+    let mut i = 0usize;
+    while i < buf.len() {
+        let b = buf[i];
+        state = match state {
+            PendingOscState::None => {
+                if b == 0x1B {
+                    PendingOscState::PendingEsc
+                } else {
+                    PendingOscState::None
+                }
+            }
+            PendingOscState::PendingEsc => match b {
+                b']' => PendingOscState::InOsc { pending_esc: false },
+                0x1B => PendingOscState::PendingEsc,
+                _ => PendingOscState::None,
+            },
+            PendingOscState::InOsc { pending_esc: false } => match b {
+                0x07 => PendingOscState::None,
+                0x1B => PendingOscState::InOsc { pending_esc: true },
+                _ => PendingOscState::InOsc { pending_esc: false },
+            },
+            PendingOscState::InOsc { pending_esc: true } => match b {
+                b'\\' => PendingOscState::None,
+                0x1B => PendingOscState::InOsc { pending_esc: true },
+                _ => PendingOscState::InOsc { pending_esc: false },
+            },
+        };
+        i += 1;
+    }
+    state
+}
+
 /// Returns `true` when raw terminal probe bytes contain a Primary Device Attributes (`CSI ? ... c`)
 /// reply to our `CSI c` sentinel, allowing immediate termination before the 100 ms deadline.
 pub const fn has_csi_da1_response(buf: &[u8]) -> bool {
@@ -518,10 +639,6 @@ pub const fn has_csi_da1_response(buf: &[u8]) -> bool {
         i += 1;
     }
     false
-}
-
-fn extract_osc_payload<'a>(buf: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
-    find_osc_payload_from(buf, prefix, 0).map(|(payload, _)| payload)
 }
 
 fn find_osc_payload_from<'a>(
@@ -550,8 +667,38 @@ fn find_osc_payload_from<'a>(
     None
 }
 
+fn is_known_truecolor_terminal(term: &str, term_program: &str) -> bool {
+    matches!(
+        term,
+        "xterm-rex"
+            | "xterm-ghostty"
+            | "xterm-kitty"
+            | "wezterm"
+            | "alacritty"
+            | "foot"
+            | "foot-extra"
+            | "rio"
+    ) || term.ends_with("-direct")
+        || matches!(
+            term_program,
+            "ghostty"
+                | "iterm.app"
+                | "wezterm"
+                | "vscode"
+                | "warpterminal"
+                | "hyper"
+                | "tabby"
+                | "zed"
+                | "rio"
+                | "alacritty"
+                | "rex"
+                | "cmux"
+        )
+}
+
 /// Derives baseline [`HostCapabilities`] purely from environment variables (`NO_COLOR`,
-/// `COLORTERM`, `TERM`, `REX_BLOCK`, `REX_CLIENT`, `OSC7577_TOKEN`, `SSH_*`, `TMUX`, `STY`).
+/// `COLORTERM`, `TERM`, `TERM_PROGRAM`, `REX_BLOCK`, `REX_CLIENT`, `OSC7577_TOKEN`, `SSH_*`,
+/// `TMUX`, `STY`).
 pub fn detect_env_capabilities(env: &dyn HostEnv) -> HostCapabilities {
     let non_empty = |key: &str| env.env_var(key).is_some_and(|val| !val.is_empty());
     let clean_non_empty = |key: &str| {
@@ -566,12 +713,18 @@ pub fn detect_env_capabilities(env: &dyn HostEnv) -> HostCapabilities {
     let colorterm = env
         .env_var("COLORTERM")
         .map_or_default(|c| clean_single_line(&c).to_ascii_lowercase());
+    let term_program = env
+        .env_var("TERM_PROGRAM")
+        .map_or_default(|p| clean_single_line(&p).to_ascii_lowercase());
 
     let color_depth = if no_color || term == "dumb" {
         ColorDepth::NoColor
-    } else if colorterm.contains("truecolor") || colorterm.contains("24bit") {
+    } else if colorterm.contains("truecolor")
+        || colorterm.contains("24bit")
+        || is_known_truecolor_terminal(&term, &term_program)
+    {
         ColorDepth::TrueColor
-    } else if term.contains("256color") {
+    } else if term.contains("256color") || term_program == "apple_terminal" {
         ColorDepth::Ansi256
     } else {
         ColorDepth::Ansi16
@@ -638,6 +791,7 @@ impl StubProbe {
                 capabilities,
                 probe_duration_ms: 0,
                 timed_out: false,
+                pending_osc: PendingOscState::None,
                 skipped_reason: None,
             },
         }
@@ -685,6 +839,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
+                pending_osc: PendingOscState::None,
                 skipped_reason: Some("stdin/stdout is not a TTY".to_owned()),
             };
         }
@@ -694,6 +849,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
+                pending_osc: PendingOscState::None,
                 skipped_reason: Some("skipped raw probe inside tmux/screen".to_owned()),
             };
         }
@@ -708,6 +864,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
+                pending_osc: PendingOscState::None,
                 skipped_reason: Some("TTY probing unsupported on non-Unix host".to_owned()),
             }
         }
@@ -747,6 +904,14 @@ fn is_retryable_nonblocking_err(err: rustix::io::Errno) -> bool {
 }
 
 #[cfg(unix)]
+fn sleep_until_slice(deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        std::thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
+}
+
+#[cfg(unix)]
 fn probe_nonblocking_rw(
     write_fd: rustix::fd::BorrowedFd<'_>,
     read_fd: rustix::fd::BorrowedFd<'_>,
@@ -773,12 +938,29 @@ fn probe_nonblocking_rw(
                 timed_out = true;
                 break;
             }
-            Ok(_) => match write(write_fd, &query[written..]) {
-                Ok(0) => break,
-                Ok(n) => written += n,
-                Err(err) if is_retryable_nonblocking_err(err) => {}
-                Err(_) => break,
-            },
+            Ok(_) => {
+                let revents = fds[0].revents();
+                let nval_fallback = revents.contains(PollFlags::NVAL);
+                if !nval_fallback && !revents.contains(PollFlags::OUT) {
+                    break;
+                }
+                match write(write_fd, &query[written..]) {
+                    Ok(0) => {
+                        if nval_fallback {
+                            sleep_until_slice(deadline);
+                        } else {
+                            break;
+                        }
+                    }
+                    Ok(n) => written += n,
+                    Err(err) if is_retryable_nonblocking_err(err) => {
+                        if nval_fallback {
+                            sleep_until_slice(deadline);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
             Err(Errno::INTR) => {}
             Err(_) => break,
         }
@@ -800,9 +982,20 @@ fn probe_nonblocking_rw(
                 break;
             }
             Ok(_) => {
+                let revents = fds[0].revents();
+                let nval_fallback = revents.contains(PollFlags::NVAL);
+                if !nval_fallback && !revents.intersects(PollFlags::IN | PollFlags::HUP) {
+                    break;
+                }
                 let mut chunk = [0u8; 256];
                 match read(read_fd, &mut chunk) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        if nval_fallback {
+                            sleep_until_slice(deadline);
+                        } else {
+                            break;
+                        }
+                    }
                     Ok(n) => {
                         let space = MAX_TTY_PROBE_BYTES.saturating_sub(response.len());
                         response.extend_from_slice(&chunk[..n.min(space)]);
@@ -810,7 +1003,11 @@ fn probe_nonblocking_rw(
                             break;
                         }
                     }
-                    Err(err) if is_retryable_nonblocking_err(err) => {}
+                    Err(err) if is_retryable_nonblocking_err(err) => {
+                        if nval_fallback {
+                            sleep_until_slice(deadline);
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -823,24 +1020,47 @@ fn probe_nonblocking_rw(
 }
 
 #[cfg(unix)]
+fn open_probe_tty_fd() -> Option<rustix::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::termios::{isatty, ttyname};
+
+    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+
+    // On macOS, poll(2) returns POLLNVAL on `/dev/tty` directly, whereas opening the concrete
+    // slave PTY path from ttyname(3) (e.g. `/dev/ttys004` on macOS or `/dev/pts/4` on Linux)
+    // yields an independent O_NONBLOCK file description where poll(2) waits natively.
+    for candidate in [
+        ttyname(std::io::stdin(), Vec::new()).ok(),
+        ttyname(std::io::stdout(), Vec::new()).ok(),
+    ] {
+        if let Some(path) = candidate
+            && let Ok(fd) = open(path.as_c_str(), flags, Mode::empty())
+            && isatty(&fd)
+        {
+            return Some(fd);
+        }
+    }
+
+    open("/dev/tty", flags, Mode::empty())
+        .ok()
+        .filter(|fd| isatty(fd))
+}
+
+#[cfg(unix)]
 fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeResult {
     use rustix::fd::AsFd;
-    use rustix::fs::{Mode, OFlags, open};
     use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
 
     let started = Instant::now();
     let deadline = started + max_deadline.min(TTY_PROBE_DEADLINE);
 
-    let Ok(fd) = open(
-        "/dev/tty",
-        OFlags::RDWR | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
+    let Some(fd) = open_probe_tty_fd() else {
         return ProbeResult {
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
-            skipped_reason: Some("could not open /dev/tty".to_owned()),
+            pending_osc: PendingOscState::None,
+            skipped_reason: Some("could not open controlling TTY".to_owned()),
         };
     };
 
@@ -849,20 +1069,24 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
-            skipped_reason: Some("could not read /dev/tty termios".to_owned()),
+            pending_osc: PendingOscState::None,
+            skipped_reason: Some("could not read TTY termios".to_owned()),
         };
     };
 
     let mut raw = original.clone();
     raw.local_modes
         .remove(LocalModes::ICANON | LocalModes::ECHO);
-    raw.special_codes[SpecialCodeIndex::VMIN] = 0;
+    // Keep VMIN = 1 with O_NONBLOCK so empty nonblocking reads return EAGAIN instead of Ok(0)
+    // (on BSD/macOS termios, VMIN = 0 returns Ok(0) immediately when no bytes are queued yet).
+    raw.special_codes[SpecialCodeIndex::VMIN] = 1;
     raw.special_codes[SpecialCodeIndex::VTIME] = 0;
     if tcsetattr(&fd, OptionalActions::Now, &raw).is_err() {
         return ProbeResult {
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
+            pending_osc: PendingOscState::None,
             skipped_reason: Some("could not enter raw termios mode".to_owned()),
         };
     }
@@ -881,18 +1105,23 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
     }
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // Always preserve residual OSC parser state across every probe exit — even when `timed_out`
+    // is false because `CSI c` arrived alongside an incomplete `OSC` sequence.
+    let pending_osc = probe_pending_osc_state(&response);
     debug!(
         elapsed_ms,
         timed_out,
+        pending_osc = ?pending_osc,
         appearance = ?caps.appearance,
         osc7501 = caps.osc7501_supported,
-        "completed /dev/tty capability probe"
+        "completed TTY capability probe"
     );
 
     ProbeResult {
         capabilities: caps.clone(),
         probe_duration_ms: elapsed_ms,
         timed_out,
+        pending_osc,
         skipped_reason: None,
     }
 }
@@ -1896,6 +2125,149 @@ mod tests {
     }
 
     #[test]
+    fn parses_osc11_rgba_hex_and_ignores_echoed_query() {
+        // Echoed query followed by real 16-bit dark reply.
+        assert_eq!(
+            parse_osc11_rgb(b"\x1b]11;?\x07\x1b]11;rgb:1e1e/1e1e/2e2e\x07"),
+            Some(RgbColor::new(0x1E, 0x1E, 0x2E))
+        );
+        // Transparent terminal 4-channel rgba replies (16-bit and 8-bit, BEL and ST).
+        assert_eq!(
+            parse_osc11_rgb(b"\x1b]11;rgba:1e1e/1e1e/2e2e/e6e6\x07"),
+            Some(RgbColor::new(0x1E, 0x1E, 0x2E))
+        );
+        assert_eq!(
+            parse_osc11_rgb(b"\x1b]11;RGBA:ef/f1/f5/ff\x1b\\"),
+            Some(RgbColor::new(0xEF, 0xF1, 0xF5))
+        );
+        // Hash-prefixed hex replies (#RGB, #RRGGBB, #RRRGGGBBB, #RRRRGGGGBBBB).
+        assert_eq!(
+            parse_osc11_rgb(b"\x1b]11;#f0f\x07"),
+            Some(RgbColor::new(0xFF, 0x00, 0xFF))
+        );
+        assert_eq!(
+            parse_osc11_rgb(b"\x1b]11;#1e1e2e\x1b\\"),
+            Some(RgbColor::new(0x1E, 0x1E, 0x2E))
+        );
+        assert_eq!(
+            parse_osc11_rgb(b"\x1b]11;#fff000800\x07"),
+            Some(RgbColor::new(255, 0, 128))
+        );
+        assert_eq!(
+            parse_osc11_rgb(b"\x1b]11;#fdfdf6f6e3e3\x1b\\"),
+            Some(RgbColor::new(0xFD, 0xF6, 0xE3))
+        );
+
+        // Malformed alpha or hex lengths fail closed.
+        assert_eq!(parse_osc11_rgb(b"\x1b]11;rgba:ff/00/00/zzzz\x07"), None);
+        assert_eq!(parse_osc11_rgb(b"\x1b]11;rgba:ff/00/00\x07"), None);
+        assert_eq!(parse_osc11_rgb(b"\x1b]11;#12345\x07"), None);
+        assert_eq!(parse_osc11_rgb(b"\x1b]11;#12345g\x07"), None);
+        assert_eq!(parse_osc11_rgb(b"\x1b]11;?\x07"), None);
+    }
+
+    #[test]
+    fn tracks_pending_osc_state_across_bare_esc_split_st_and_interleaved_da1() {
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b[?62;22c"),
+            PendingOscState::None
+        );
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]7501;ok\x1b\\\x1b[?62c"),
+            PendingOscState::None
+        );
+        // Probe exited immediately after bare ESC before `]`.
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b"),
+            PendingOscState::PendingEsc
+        );
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b"),
+            PendingOscState::PendingEsc
+        );
+        // Probe read incomplete OSC alongside interleaved DA1 (`timed_out == false`).
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]11;rgb:1a1a\x1b[?62;22c"),
+            PendingOscState::InOsc { pending_esc: false }
+        );
+        // Probe stopped right after ESC inside OSC before ST backslash.
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]7501;version=1\x1b"),
+            PendingOscState::InOsc { pending_esc: true }
+        );
+    }
+
+    #[test]
+    fn detects_truecolor_from_modern_term_and_term_program_while_honoring_no_color() {
+        for term in [
+            "xterm-rex",
+            "xterm-ghostty",
+            "xterm-kitty",
+            "wezterm",
+            "alacritty",
+            "foot",
+            "foot-extra",
+            "rio",
+            "xterm-direct",
+        ] {
+            let env = StubHostEnv::default().with_var("TERM", term);
+            assert_eq!(
+                detect_env_capabilities(&env).color_depth,
+                ColorDepth::TrueColor,
+                "expected TrueColor for TERM={term}"
+            );
+        }
+
+        for program in [
+            "Ghostty",
+            "iTerm.app",
+            "WezTerm",
+            "vscode",
+            "WarpTerminal",
+            "cmux",
+            "zed",
+            "rex",
+        ] {
+            let env = StubHostEnv::default()
+                .with_var("TERM", "xterm")
+                .with_var("TERM_PROGRAM", program);
+            assert_eq!(
+                detect_env_capabilities(&env).color_depth,
+                ColorDepth::TrueColor,
+                "expected TrueColor for TERM_PROGRAM={program}"
+            );
+        }
+
+        let apple_term = StubHostEnv::default()
+            .with_var("TERM", "xterm")
+            .with_var("TERM_PROGRAM", "Apple_Terminal");
+        assert_eq!(
+            detect_env_capabilities(&apple_term).color_depth,
+            ColorDepth::Ansi256
+        );
+
+        // NO_COLOR and TERM=dumb still override all terminal hints.
+        let no_color = StubHostEnv::default()
+            .with_var("TERM", "xterm-ghostty")
+            .with_var("TERM_PROGRAM", "ghostty")
+            .with_var("COLORTERM", "truecolor")
+            .with_var("NO_COLOR", "1");
+        assert_eq!(
+            detect_env_capabilities(&no_color).color_depth,
+            ColorDepth::NoColor
+        );
+
+        let dumb = StubHostEnv::default()
+            .with_var("TERM", "dumb")
+            .with_var("TERM_PROGRAM", "ghostty")
+            .with_var("COLORTERM", "truecolor");
+        assert_eq!(
+            detect_env_capabilities(&dumb).color_depth,
+            ColorDepth::NoColor
+        );
+    }
+
+    #[test]
     fn parses_osc7501_reply_and_ignores_echoed_query() {
         assert!(!parse_osc7501_response(b"\x1b]7501;?\x1b\\"));
         assert!(!parse_osc7501_response(b"\x1b]7501;\x07"));
@@ -2493,6 +2865,28 @@ mod tests {
             "stalled write must terminate cleanly at deadline"
         );
         assert!(started3.elapsed() < Duration::from_millis(250));
+
+        // 4. Split reply chunks (OSC 11 arrives before DA1 in a separate write): collects both.
+        let (local4, mut peer4) = UnixStream::pair().expect("socket pair 4");
+        local4.set_nonblocking(true).expect("nonblocking 4");
+        let split_responder = std::thread::spawn(move || {
+            let mut q = [0u8; 64];
+            let _ = peer4.read(&mut q);
+            let _ = peer4.write_all(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07");
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = peer4.write_all(b"\x1b[?62;22c");
+        });
+        let (reply4, timed_out4) = probe_nonblocking_rw(
+            local4.as_fd(),
+            local4.as_fd(),
+            Instant::now() + TTY_PROBE_DEADLINE,
+        );
+        split_responder.join().expect("join split responder");
+        assert!(!timed_out4);
+        assert_eq!(
+            parse_osc11_rgb(&reply4),
+            Some(RgbColor::new(0x1E, 0x1E, 0x2E))
+        );
     }
 
     #[test]

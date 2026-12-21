@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["tz-system"] }
 riposte-app.workspace = true
 riposte-core.workspace = true
 riposte-tui.workspace = true

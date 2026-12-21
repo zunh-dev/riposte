@@ -229,6 +229,26 @@ impl Config {
         self.teams.iter().map(TeamConfig::to_team_rule).collect()
     }
 
+    /// Returns the case-insensitively deduplicated union of configured repositories across
+    /// `[[team]].repos` and `[[repo]].name`, preserving configuration order.
+    pub fn configured_repos(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for team in &self.teams {
+            for repo in &team.repos {
+                if seen.insert(repo.to_ascii_lowercase()) {
+                    out.push(repo.clone());
+                }
+            }
+        }
+        for repo in &self.repos {
+            if seen.insert(repo.name.to_ascii_lowercase()) {
+                out.push(repo.name.clone());
+            }
+        }
+        out
+    }
+
     /// Returns all teams configured with `finish = "auto"`.
     pub fn auto_teams(&self) -> Vec<&TeamConfig> {
         self.teams
@@ -3265,5 +3285,42 @@ find = "o"
                 "diagnostic for {malicious:?} must never contain ESC"
             );
         }
+    }
+
+    #[test]
+    fn configured_repos_deduplicates_team_and_repo_entries_case_insensitively() {
+        let src = r#"
+owners = ["acme"]
+
+[[team]]
+key = "WEB"
+repos = ["acme/web-app", "acme/design-kit"]
+
+[[team]]
+key = "API"
+repos = ["acme/api", "ACME/WEB-APP"]
+
+[[repo]]
+name = "acme/api"
+folder = "~/dev/api"
+
+[[repo]]
+name = "acme/cli-helper"
+folder = "~/dev/cli-helper"
+"#;
+        let cfg = Config::parse_str(src, Path::new("config.toml")).expect("valid config");
+        assert_eq!(
+            cfg.configured_repos(),
+            vec![
+                "acme/web-app",
+                "acme/design-kit",
+                "acme/api",
+                "acme/cli-helper"
+            ]
+        );
+
+        let minimal = Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml"))
+            .expect("minimal config");
+        assert_eq!(minimal.configured_repos(), Vec::<String>::new());
     }
 }

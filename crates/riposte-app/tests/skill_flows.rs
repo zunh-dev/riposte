@@ -88,6 +88,7 @@ mod tests {
             title: "WEB-311 Mark months held".to_owned(),
             author: author.to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: ts(now.as_second() - 3_600),
             updated_at: now,
@@ -1787,8 +1788,10 @@ mod tests {
             &'a self,
             owners: &'a [String],
             update_bots: &'a [String],
+            configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
-            self.inner.fetch_overview(owners, update_bots)
+            self.inner
+                .fetch_overview(owners, update_bots, configured_repos)
         }
 
         fn fetch_details_batch<'a>(

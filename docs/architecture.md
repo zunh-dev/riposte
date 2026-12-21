@@ -275,7 +275,7 @@ Every third-party crate earns its place, passes `cargo-deny` (advisories, licens
 |---|---|---|
 | `serde` | `riposte-core`, `riposte-app` *(planned: `riposte`)* | Domain model serialization, validating `PrKey` and `WorkHours` deserialization, and snapshot/JSON decoding |
 | `thiserror` | `riposte-core`, `riposte-app`, `riposte-tui` | Typed domain, edge, and terminal lifecycle errors |
-| `jiff` (`tzdb-bundle-always`, no OS clock in core) | `riposte-core`, `riposte-app`, `riposte-tui`, `riposte` | Pure DST-safe working-hours calendar, explicit timestamps, local `HH:MM` formatting, and ISO week arithmetic |
+| `jiff` (`tzdb-bundle-always`; `tz-system` only in `riposte-app`/`riposte`) | `riposte-core`, `riposte-app`, `riposte-tui`, `riposte` | Pure DST-safe working-hours calendar, explicit timestamps, local `HH:MM` formatting, ISO week arithmetic, and OS/`TZ` system time zone detection outside `riposte-core` |
 | `unicode-width`, `unicode-segmentation` | `riposte-core`, `riposte-tui` | Grapheme-safe truncation, wrapping, and exact terminal cell-width measurement across narrow and ambiguous-wide modes |
 | `serde_json` | `riposte-app`, `riposte`, `riposte-core` *(dev)* | SQLite structured JSON columns, GitHub GraphQL payload decoding, `list`/`palette` JSON output, and round-trip tests |
 | `tokio`, `tokio-util` | `riposte-app`, `riposte-tui`, `riposte` | Async orchestration, cancellation tokens, zero-CPU idle TUI event loop, subprocess/timer/signal control, and SQLite actor channels |

@@ -564,6 +564,11 @@ pub struct PullRequest {
     pub author: String,
     /// Whether GitHub flagged the author as a bot account.
     pub author_is_bot: bool,
+    /// Whether the latest overview search returned this PR in a viewer-involved bucket
+    /// (`authored`, `reviewRequested`, or `reviewed`), preserving inclusion when details are
+    /// deferred by budget.
+    #[serde(default)]
+    pub overview_viewer_involved: bool,
     /// Lifecycle state (`Open`, `Draft`, `Closed`, `Merged`).
     pub state: PrLifecycleState,
     /// Creation timestamp.
@@ -842,11 +847,12 @@ pub fn eligible_workflows(
 }
 
 /// Returns `true` if `pr` belongs on the user's dashboard according to configured `owners`,
-/// viewer involvement, and `update_bots`.
+/// `configured_repos`, viewer involvement, and `update_bots`.
 pub fn is_relevant_pr(
     pr: &PullRequest,
     viewer: &Viewer,
     owners: &[String],
+    configured_repos: &[String],
     update_bots: &[String],
 ) -> bool {
     let in_configured_owner = owners
@@ -863,7 +869,14 @@ pub fn is_relevant_pr(
         PrLifecycleState::Closed => false,
         PrLifecycleState::Merged => authored || reviewed,
         PrLifecycleState::Open | PrLifecycleState::Draft => {
-            if authored || reviewed || is_update_bot(&pr.author, update_bots) {
+            if authored || reviewed || pr.overview_viewer_involved {
+                return true;
+            }
+            let repo_slug = pr.key.repo_slug();
+            let in_configured_repo = configured_repos
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&repo_slug));
+            if in_configured_repo && is_update_bot(&pr.author, update_bots) {
                 return true;
             }
             pr.review_requests.iter().any(|req| match req {
@@ -1524,6 +1537,7 @@ mod tests {
             title: "WEB-311 Mark months held".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: ts(1_766_300_000),
             updated_at: ts(1_766_300_600),
@@ -1970,30 +1984,67 @@ mod tests {
     fn relevance_filtering_and_review_verdict_precedence_work_deterministically() {
         let viewer = Viewer::with_teams("jonas", vec!["acme/web".to_owned()]);
         let owners = vec!["acme".to_owned()];
+        let configured_repos = vec!["acme/web-app".to_owned()];
         let bots = vec!["acme-renovate".to_owned()];
 
         let mut pr = base_pr();
-        assert!(is_relevant_pr(&pr, &viewer, &owners, &bots));
+        assert!(is_relevant_pr(
+            &pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
 
         // Foreign owner is always excluded.
         pr.key = PrKey::parse("other-org/app#1").expect("valid");
-        assert!(!is_relevant_pr(&pr, &viewer, &owners, &bots));
+        assert!(!is_relevant_pr(
+            &pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
 
         // Unrelated teammate PR is excluded until team or direct request arrives.
         pr.key = PrKey::parse("acme/api#10").expect("valid");
         pr.author = "mina".to_owned();
-        assert!(!is_relevant_pr(&pr, &viewer, &owners, &bots));
+        assert!(!is_relevant_pr(
+            &pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
         pr.review_requests.push(ReviewRequest::Team {
             team_slug: "acme/web".to_owned(),
             requested_at: None,
         });
-        assert!(is_relevant_pr(&pr, &viewer, &owners, &bots));
+        assert!(is_relevant_pr(
+            &pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
 
         // Closed PR is excluded; merged PR included only if authored or reviewed.
         pr.state = PrLifecycleState::Closed;
-        assert!(!is_relevant_pr(&pr, &viewer, &owners, &bots));
+        assert!(!is_relevant_pr(
+            &pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
         pr.state = PrLifecycleState::Merged;
-        assert!(!is_relevant_pr(&pr, &viewer, &owners, &bots));
+        assert!(!is_relevant_pr(
+            &pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
         pr.reviews.push(Review {
             author: "jonas".to_owned(),
             verdict: ReviewVerdict::Approved,
@@ -2001,7 +2052,13 @@ mod tests {
             is_bot: false,
             commit_sha: None,
         });
-        assert!(is_relevant_pr(&pr, &viewer, &owners, &bots));
+        assert!(is_relevant_pr(
+            &pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
 
         // Comment-only review does not clobber approval; later ChangesRequested does.
         let mut reviewed = base_pr();
@@ -2357,6 +2414,43 @@ mod tests {
                 author: Some("Jonas".to_owned()),
             }]
         );
+    }
+
+    #[test]
+    fn relevance_filtering_scopes_update_bots_to_configured_repos() {
+        let viewer = Viewer::with_teams("jonas", vec!["acme/web".to_owned()]);
+        let owners = vec!["acme".to_owned()];
+        let configured_repos = vec!["acme/web-app".to_owned()];
+        let bots = vec!["acme-renovate".to_owned()];
+
+        let mut bot_pr = base_pr();
+        bot_pr.key = PrKey::parse("acme/other-tool#2").expect("valid");
+        bot_pr.author = "dependabot[bot]".to_owned();
+        bot_pr.author_is_bot = true;
+        assert!(!is_relevant_pr(
+            &bot_pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
+        assert!(!is_relevant_pr(&bot_pr, &viewer, &owners, &[], &bots));
+
+        bot_pr.review_requests.push(ReviewRequest::Direct {
+            login: "jonas".to_owned(),
+            requested_at: None,
+        });
+        assert!(is_relevant_pr(&bot_pr, &viewer, &owners, &[], &bots));
+
+        bot_pr.review_requests.clear();
+        bot_pr.key = PrKey::parse("acme/web-app#3").expect("valid");
+        assert!(is_relevant_pr(
+            &bot_pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &bots
+        ));
     }
 
     #[test]

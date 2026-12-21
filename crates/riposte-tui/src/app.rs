@@ -22,7 +22,7 @@ use ratatui::{Frame, Terminal};
 use riposte_app::agent::{AttachOutcome, SessionTarget};
 use riposte_app::backend::{ActionOutcome, BackendError, DashboardSnapshot, UiBackend, UserAction};
 use riposte_app::config::{FocusContext, KeyAction, KeyCode};
-use riposte_app::host::{HostCapabilities, TerminalHost};
+use riposte_app::host::{HostCapabilities, PendingOscState, TerminalHost};
 use riposte_app::program::{BoxFuture, ProgramRunner};
 use riposte_app::store::{HoldDecision, HoldDecisionRequest, QuestionAnswerRequest};
 use riposte_core::agent::{
@@ -94,6 +94,311 @@ pub fn detect_tap_only_from_env() -> bool {
 // ---------------------------------------------------------------------------
 // Local UI state, modal stack, pointer/motion/feedback trackers
 // ---------------------------------------------------------------------------
+
+/// Maximum inter-byte gap allowed while swallowing a leaked OSC terminal reply burst.
+const OSC_REPLY_INTER_BYTE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Maximum initial grace window when `TtyProbe` timed out mid-OSC and armed the filter at startup.
+const OSC_ARMED_TAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Maximum payload characters swallowed within one leaked OSC reply before resetting cleanly.
+const MAX_FILTERED_OSC_BYTES: usize = 2048;
+
+/// Maximum bytes swallowed within one split `CSI` reply tail (for example `DA1` split after `ESC`).
+const MAX_FILTERED_CSI_BYTES: usize = 64;
+
+/// Filters late `OSC` terminal replies (`OSC 11;...`, `OSC 7501;...`) and split probe reply tails
+/// that arrive after startup probing ends so Crossterm's fallback key parsing (`Alt+]`, payload
+/// chars, `Ctrl+g` / `Alt+\`) can never trigger dashboard shortcuts or agent launches.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum TerminalReplyFilter {
+    #[default]
+    Normal,
+    PendingEsc {
+        started_at: Instant,
+    },
+    InCsi {
+        last_byte_at: Instant,
+        bytes_seen: usize,
+        resume_osc: bool,
+    },
+    InOsc {
+        last_byte_at: Instant,
+        timeout: std::time::Duration,
+        bytes_seen: usize,
+        pending_esc: bool,
+    },
+}
+
+impl TerminalReplyFilter {
+    const fn arm_pending_osc(&mut self, state: PendingOscState, now: Instant) {
+        *self = match state {
+            PendingOscState::None => Self::Normal,
+            PendingOscState::PendingEsc => Self::PendingEsc { started_at: now },
+            PendingOscState::InOsc { pending_esc } => Self::InOsc {
+                last_byte_at: now,
+                timeout: OSC_ARMED_TAIL_TIMEOUT,
+                bytes_seen: 0,
+                pending_esc,
+            },
+        };
+    }
+
+    const fn is_alt_char(ke: KeyEvent, ch: char) -> bool {
+        matches!(ke.code, CtKeyCode::Char(c) if c == ch)
+            && ke.modifiers.contains(KeyModifiers::ALT)
+            && !ke.modifiers.contains(KeyModifiers::CONTROL)
+    }
+
+    const fn is_plain_char(ke: KeyEvent, ch: char) -> bool {
+        matches!(ke.code, CtKeyCode::Char(c) if c == ch)
+            && !ke.modifiers.contains(KeyModifiers::CONTROL)
+            && !ke.modifiers.contains(KeyModifiers::ALT)
+    }
+
+    const fn is_bel_key(ke: KeyEvent) -> bool {
+        matches!(ke.code, CtKeyCode::Char('g' | 'G'))
+            && ke.modifiers.contains(KeyModifiers::CONTROL)
+    }
+
+    fn is_osc_payload_char(ke: KeyEvent) -> bool {
+        matches!(ke.code, CtKeyCode::Char(c) if !c.is_control())
+            && !ke
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    }
+
+    fn should_drop(&mut self, event: &Event, now: Instant) -> bool {
+        match *self {
+            Self::Normal => self.handle_normal(event, now),
+            Self::PendingEsc { started_at } => self.handle_pending_esc(event, started_at, now),
+            Self::InCsi {
+                last_byte_at,
+                bytes_seen,
+                resume_osc,
+            } => self.handle_in_csi(event, last_byte_at, bytes_seen, resume_osc, now),
+            Self::InOsc {
+                last_byte_at,
+                timeout,
+                bytes_seen,
+                pending_esc,
+            } => self.handle_in_osc(event, last_byte_at, timeout, bytes_seen, pending_esc, now),
+        }
+    }
+
+    fn handle_pending_esc(&mut self, event: &Event, started_at: Instant, now: Instant) -> bool {
+        if now.saturating_duration_since(started_at) > OSC_ARMED_TAIL_TIMEOUT {
+            *self = Self::Normal;
+            return self.handle_normal(event, now);
+        }
+        match *event {
+            Event::Key(ke) => {
+                if ke.kind == KeyEventKind::Release {
+                    return false;
+                }
+                if Self::is_plain_char(ke, ']') {
+                    *self = Self::InOsc {
+                        last_byte_at: now,
+                        timeout: OSC_REPLY_INTER_BYTE_TIMEOUT,
+                        bytes_seen: 0,
+                        pending_esc: false,
+                    };
+                    return true;
+                }
+                if Self::is_plain_char(ke, '[') {
+                    *self = Self::InCsi {
+                        last_byte_at: now,
+                        bytes_seen: 0,
+                        resume_osc: false,
+                    };
+                    return true;
+                }
+                *self = Self::Normal;
+                self.handle_normal(event, now)
+            }
+            Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => false,
+            Event::Mouse(_) | Event::Paste(_) => {
+                *self = Self::Normal;
+                false
+            }
+        }
+    }
+
+    fn handle_in_csi(
+        &mut self,
+        event: &Event,
+        last_byte_at: Instant,
+        bytes_seen: usize,
+        resume_osc: bool,
+        now: Instant,
+    ) -> bool {
+        if now.saturating_duration_since(last_byte_at) > OSC_REPLY_INTER_BYTE_TIMEOUT
+            || bytes_seen >= MAX_FILTERED_CSI_BYTES
+        {
+            *self = Self::Normal;
+            return self.handle_normal(event, now);
+        }
+        match *event {
+            Event::Key(ke) => {
+                if ke.kind == KeyEventKind::Release {
+                    return true;
+                }
+                if !ke
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && let CtKeyCode::Char(c) = ke.code
+                {
+                    if (' '..='?').contains(&c) {
+                        *self = Self::InCsi {
+                            last_byte_at: now,
+                            bytes_seen: bytes_seen.saturating_add(1),
+                            resume_osc,
+                        };
+                        return true;
+                    }
+                    if ('@'..='~').contains(&c) {
+                        *self = if resume_osc {
+                            Self::InOsc {
+                                last_byte_at: now,
+                                timeout: OSC_REPLY_INTER_BYTE_TIMEOUT,
+                                bytes_seen: 0,
+                                pending_esc: false,
+                            }
+                        } else {
+                            Self::Normal
+                        };
+                        return true;
+                    }
+                }
+                *self = Self::Normal;
+                self.handle_normal(event, now)
+            }
+            Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => false,
+            Event::Mouse(_) | Event::Paste(_) => {
+                *self = Self::Normal;
+                false
+            }
+        }
+    }
+
+    fn handle_in_osc(
+        &mut self,
+        event: &Event,
+        last_byte_at: Instant,
+        timeout: std::time::Duration,
+        bytes_seen: usize,
+        pending_esc: bool,
+        now: Instant,
+    ) -> bool {
+        if now.saturating_duration_since(last_byte_at) > timeout
+            || bytes_seen >= MAX_FILTERED_OSC_BYTES
+        {
+            *self = Self::Normal;
+            return self.handle_normal(event, now);
+        }
+
+        match *event {
+            Event::Key(ke) => {
+                if ke.kind == KeyEventKind::Release {
+                    return true;
+                }
+                if pending_esc {
+                    if Self::is_plain_char(ke, '\\') {
+                        // Completed split ST (`ESC` then `\`).
+                        *self = Self::Normal;
+                        return true;
+                    }
+                    if Self::is_plain_char(ke, ']') {
+                        // Unterminated OSC followed immediately by a split new `OSC`.
+                        *self = Self::InOsc {
+                            last_byte_at: now,
+                            timeout: OSC_REPLY_INTER_BYTE_TIMEOUT,
+                            bytes_seen: 0,
+                            pending_esc: false,
+                        };
+                        return true;
+                    }
+                    if Self::is_plain_char(ke, '[') {
+                        // Unterminated OSC followed by a split `CSI` (for example `DA1`); resume
+                        // `InOsc` once the CSI final byte completes so any trailing OSC tail is
+                        // also swallowed.
+                        *self = Self::InCsi {
+                            last_byte_at: now,
+                            bytes_seen: 0,
+                            resume_osc: true,
+                        };
+                        return true;
+                    }
+                    *self = Self::Normal;
+                    return self.handle_normal(event, now);
+                }
+                if Self::is_bel_key(ke)
+                    || Self::is_alt_char(ke, '\\')
+                    || matches!(ke.code, CtKeyCode::Char('\u{009c}'))
+                {
+                    *self = Self::Normal;
+                    return true;
+                }
+                if ke.code == CtKeyCode::Esc && ke.modifiers.is_empty() {
+                    *self = Self::InOsc {
+                        last_byte_at: now,
+                        timeout: OSC_REPLY_INTER_BYTE_TIMEOUT,
+                        bytes_seen,
+                        pending_esc: true,
+                    };
+                    return true;
+                }
+                if Self::is_alt_char(ke, ']') {
+                    *self = Self::InOsc {
+                        last_byte_at: now,
+                        timeout: OSC_REPLY_INTER_BYTE_TIMEOUT,
+                        bytes_seen: 0,
+                        pending_esc: false,
+                    };
+                    return true;
+                }
+                if Self::is_osc_payload_char(ke) {
+                    *self = Self::InOsc {
+                        last_byte_at: now,
+                        timeout: OSC_REPLY_INTER_BYTE_TIMEOUT,
+                        bytes_seen: bytes_seen.saturating_add(1),
+                        pending_esc: false,
+                    };
+                    return true;
+                }
+                // Non-OSC control keys (including Ctrl-C, arrows, Enter) immediately exit
+                // filtering so user input is never blocked.
+                *self = Self::Normal;
+                false
+            }
+            Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => false,
+            Event::Mouse(_) | Event::Paste(_) => {
+                *self = Self::Normal;
+                false
+            }
+        }
+    }
+
+    fn handle_normal(&mut self, event: &Event, now: Instant) -> bool {
+        let Event::Key(ke) = *event else {
+            return false;
+        };
+        if ke.kind == KeyEventKind::Release {
+            return false;
+        }
+        if Self::is_alt_char(ke, ']') {
+            *self = Self::InOsc {
+                last_byte_at: now,
+                timeout: OSC_REPLY_INTER_BYTE_TIMEOUT,
+                bytes_seen: 0,
+                pending_esc: false,
+            };
+            return true;
+        }
+        // Stray ST terminator (`\x1b\\`) is never a valid Riposte keybinding.
+        Self::is_alt_char(ke, '\\')
+    }
+}
 
 /// Frontend-local dashboard state owned solely by `riposte-tui` (never pushed into `riposte-app`).
 #[allow(clippy::struct_excessive_bools)]
@@ -169,6 +474,7 @@ pub struct UiState {
     last_tab_title_key: Option<(usize, bool)>,
     auto_banner_fully_visible: bool,
     next_other_dispatch_seq: u64,
+    reply_filter: TerminalReplyFilter,
 }
 
 impl UiState {
@@ -228,7 +534,14 @@ impl UiState {
             last_tab_title_key: None,
             auto_banner_fully_visible: false,
             next_other_dispatch_seq: 1,
+            reply_filter: TerminalReplyFilter::Normal,
         }
+    }
+
+    /// Arms the leaked-OSC filter from residual startup probe parser state so trailing reply bytes
+    /// (including bare `ESC` or `OSC` split across the probe boundary) cannot reach key bindings.
+    pub const fn arm_pending_osc(&mut self, state: PendingOscState, now: Instant) {
+        self.reply_filter.arm_pending_osc(state, now);
     }
 
     /// Returns `true` when the currently selected pull request was already in `Done today` when
@@ -861,6 +1174,9 @@ impl UiState {
         snapshot: &DashboardSnapshot,
         now: Instant,
     ) -> Option<PendingEffect> {
+        if self.reply_filter.should_drop(event, now) {
+            return None;
+        }
         match event {
             Event::Resize(w, h) => {
                 // Retain modal stack and drafts verbatim; discard active pointer capture and
@@ -4335,18 +4651,66 @@ pub async fn run_tui(
     time_zone: TimeZone,
     cancel: CancellationToken,
 ) -> Result<(), TuiError> {
-    run_tui_with_streams(
+    run_tui_with_reply_guard(
         backend,
         host,
         runner,
         capabilities,
         time_zone,
+        PendingOscState::None,
         cancel,
-        || TerminalGuard::enter(CrosstermOps::stdout()),
-        || Terminal::new(CrosstermBackend::new(io::stdout())).map_err(TuiError::Io),
-        CrosstermEventSource::new,
     )
     .await
+}
+
+/// Variant of [`run_tui`] that additionally arms the startup terminal reply filter from residual
+/// [`PendingOscState`] left by startup capability probing.
+///
+/// # Errors
+/// Returns [`TuiError`] if stdin/stdout is not a TTY or terminal lifecycle operations fail.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_tui_with_reply_guard(
+    backend: Arc<dyn UiBackend>,
+    host: Arc<dyn TerminalHost>,
+    runner: Arc<dyn ProgramRunner>,
+    capabilities: HostCapabilities,
+    time_zone: TimeZone,
+    pending_osc: PendingOscState,
+    cancel: CancellationToken,
+) -> Result<(), TuiError> {
+    let result = async {
+        if !capabilities.interactive_tty {
+            return Err(TuiError::NotATty);
+        }
+
+        install_panic_hook();
+
+        let mut guard = TerminalGuard::enter(CrosstermOps::stdout())?;
+        let mut terminal =
+            Terminal::new(CrosstermBackend::new(io::stdout())).map_err(TuiError::Io)?;
+        clear_without_cursor_query(&mut terminal)?;
+
+        let mut app = TuiApp::new(backend.clone(), host, runner, capabilities, time_zone);
+        app.state.arm_pending_osc(pending_osc, Instant::now());
+        let event_source = Some(CrosstermEventSource::new());
+
+        let loop_result = app
+            .run_loop_inner(
+                &mut guard,
+                &mut terminal,
+                event_source,
+                CrosstermEventSource::new,
+                cancel,
+            )
+            .await;
+
+        guard.restore();
+        loop_result
+    }
+    .await;
+
+    backend.shutdown().await;
+    result
 }
 
 #[cfg(test)]
@@ -5463,5 +5827,260 @@ back = "left"
             assert!(ui.list_scroll < prev_scroll);
         }
         assert_eq!(ui.list_scroll, 0);
+    }
+
+    #[test]
+    fn late_osc11_and_osc7501_replies_are_swallowed_without_triggering_dialogs_or_dispatches() {
+        let backend = DemoBackend::new();
+        let snap = backend.current_snapshot();
+        let mut ui = UiState::new(
+            ThemeInput::from_capabilities(dark_caps(), true),
+            TimeZone::UTC,
+        );
+        let mut now = Instant::now();
+        ui.sync_with_snapshot_at(&snap, now);
+
+        let feed_chars = |ui: &mut UiState, text: &str, t: &mut Instant| {
+            for ch in text.chars() {
+                let mods = if ch.is_ascii_uppercase() {
+                    KeyModifiers::SHIFT
+                } else {
+                    KeyModifiers::NONE
+                };
+                let eff = ui.handle_event_at(
+                    &Event::Key(KeyEvent::new(CtKeyCode::Char(ch), mods)),
+                    &snap,
+                    *t,
+                );
+                assert!(eff.is_none(), "OSC payload char {ch:?} must not dispatch");
+                *t += Duration::from_micros(200);
+            }
+        };
+
+        // 1. Late BEL-terminated OSC 11 containing `a`, `d`, `f`, `g`, `/`.
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char(']'), KeyModifiers::ALT)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        feed_chars(&mut ui, "11;rgb:1a1a/2d2d/3f3f", &mut now);
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char('g'), KeyModifiers::CONTROL)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        assert_eq!(ui.modal_stack.len(), 0);
+        assert!(!ui.should_quit);
+
+        // 2. Late ST-terminated Rex OSC 7501 reply (Alt+\) and split ESC + '\'.
+        now += Duration::from_millis(2);
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char(']'), KeyModifiers::ALT)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        feed_chars(
+            &mut ui,
+            "7501;version=1:states=idle,working,done,blocked,error:kinds=permission,question,auth",
+            &mut now,
+        );
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char('\\'), KeyModifiers::ALT)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        assert_eq!(ui.modal_stack.len(), 0);
+
+        now += Duration::from_millis(2);
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char(']'), KeyModifiers::ALT)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        feed_chars(&mut ui, "11;rgb:aaaa/dddd/ffff", &mut now);
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Esc, KeyModifiers::NONE)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        now += Duration::from_millis(1);
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char('\\'), KeyModifiers::NONE)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        assert_eq!(ui.modal_stack.len(), 0);
+    }
+
+    #[test]
+    fn terminal_reply_filter_handles_armed_tail_burst_expiry_and_ctrl_c() {
+        let backend = DemoBackend::new();
+        let snap = backend.current_snapshot();
+        let mut ui = UiState::new(
+            ThemeInput::from_capabilities(dark_caps(), true),
+            TimeZone::UTC,
+        );
+        let mut now = Instant::now();
+        ui.sync_with_snapshot_at(&snap, now);
+
+        // 1. Armed mid-OSC startup tail swallows payload (including non-ASCII UTF-8 like `é`) up to BEL.
+        ui.arm_pending_osc(PendingOscState::InOsc { pending_esc: false }, now);
+        now += Duration::from_millis(10);
+        for ch in "é;rgb:aaaa/dddd/ffff".chars() {
+            assert!(
+                ui.handle_event_at(
+                    &Event::Key(KeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE)),
+                    &snap,
+                    now,
+                )
+                .is_none()
+            );
+            now += Duration::from_micros(200);
+        }
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char('g'), KeyModifiers::CONTROL)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        assert_eq!(ui.modal_stack.len(), 0);
+
+        // 2. Real user keypress right after OSC completes works normally (`g` opens Go ahead).
+        now += Duration::from_millis(5);
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('g'), KeyModifiers::NONE)),
+            &snap,
+            now,
+        );
+        assert_eq!(ui.modal_stack.len(), 1);
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Esc, KeyModifiers::NONE)),
+            &snap,
+            now + Duration::from_millis(5),
+        );
+        assert_eq!(ui.modal_stack.len(), 0);
+
+        // 3. Stray unterminated Alt+] expires after 50 ms, and Ctrl+C works even mid-OSC.
+        now += Duration::from_millis(10);
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char(']'), KeyModifiers::ALT)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        now += Duration::from_millis(60);
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('g'), KeyModifiers::NONE)),
+            &snap,
+            now,
+        );
+        assert_eq!(ui.modal_stack.len(), 1);
+
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char(']'), KeyModifiers::ALT)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('c'), KeyModifiers::CONTROL)),
+            &snap,
+            now + Duration::from_millis(1),
+        );
+        assert!(ui.should_quit);
+    }
+
+    #[test]
+    fn terminal_reply_filter_handles_pending_esc_split_st_and_split_csi() {
+        let backend = DemoBackend::new();
+        let snap = backend.current_snapshot();
+        let mut ui = UiState::new(
+            ThemeInput::from_capabilities(dark_caps(), true),
+            TimeZone::UTC,
+        );
+        let mut now = Instant::now();
+        ui.sync_with_snapshot_at(&snap, now);
+
+        // Bare-ESC startup tail swallows split `]11;é;rgb:...` up to BEL without opening modals.
+        ui.arm_pending_osc(PendingOscState::PendingEsc, now);
+        now += Duration::from_millis(5);
+        for ch in "]11;é;rgb:1a1a/2d2d/3f3f".chars() {
+            assert!(
+                ui.handle_event_at(
+                    &Event::Key(KeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE)),
+                    &snap,
+                    now,
+                )
+                .is_none()
+            );
+            now += Duration::from_micros(200);
+        }
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char('g'), KeyModifiers::CONTROL)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        assert_eq!(ui.modal_stack.len(), 0);
+
+        // Split-ST startup tail (`InOsc { pending_esc: true }`) swallows trailing `\` cleanly.
+        now += Duration::from_millis(5);
+        ui.arm_pending_osc(PendingOscState::InOsc { pending_esc: true }, now);
+        now += Duration::from_millis(2);
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char('\\'), KeyModifiers::NONE)),
+                &snap,
+                now,
+            )
+            .is_none()
+        );
+        assert_eq!(ui.modal_stack.len(), 0);
+
+        // Bare-ESC startup tail also swallows a split DA1 CSI reply (`[?62;22c`).
+        now += Duration::from_millis(5);
+        ui.arm_pending_osc(PendingOscState::PendingEsc, now);
+        now += Duration::from_millis(2);
+        for ch in "[?62;22c".chars() {
+            assert!(
+                ui.handle_event_at(
+                    &Event::Key(KeyEvent::new(CtKeyCode::Char(ch), KeyModifiers::NONE)),
+                    &snap,
+                    now,
+                )
+                .is_none()
+            );
+            now += Duration::from_micros(200);
+        }
+        assert_eq!(ui.modal_stack.len(), 0);
     }
 }

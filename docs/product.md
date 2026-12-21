@@ -50,7 +50,7 @@ Riposte includes open pull requests inside your configured `owners` when any of 
 - You are the PR author.
 - Your review is directly requested (or requested via a team you belong to).
 - You previously submitted a review and the PR is still open.
-- The PR is a package update opened by Renovate, Dependabot, or a login listed in `update_bots` inside one of your configured repositories.
+- The PR is a package update opened by Renovate, Dependabot, or a login listed in `update_bots` inside one of your configured repositories (listed in `[[team]].repos` or `[[repo]]`). A minimal `owners`-only configuration with no configured repositories omits org-wide unrequested package updates and shows bot PRs only when your review is requested or you have already reviewed them.
 
 Pull requests from other organizations or unrelated teammates are excluded. Recently merged PRs that you authored or reviewed appear in **Done today** until the next local day.
 

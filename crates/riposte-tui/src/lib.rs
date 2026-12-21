@@ -13,7 +13,8 @@ pub mod week_view;
 
 pub use app::{
     CrosstermEventSource, EventSource, PendingEffect, TuiApp, UiState, detect_tap_only_from_env,
-    detect_tap_only_with_env, run_tui, run_tui_with_streams, shift_iso_week,
+    detect_tap_only_with_env, run_tui, run_tui_with_reply_guard, run_tui_with_streams,
+    shift_iso_week,
 };
 pub use interaction::{
     DOUBLE_TAP_GUARD, FEEDBACK_BANNER_DURATION, FeedbackState, FindFilter, FrozenHoldInfo,
