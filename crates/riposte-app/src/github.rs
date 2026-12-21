@@ -1,1 +1,4176 @@
-//! Strictly read-only GitHub client and event listener adapter.
+//! Strictly read-only GitHub GraphQL client, query guard, and budgeted two-step refresh engine.
+//!
+//! Riposte contains zero GitHub write/mutation code. Every GraphQL document passes through
+//! [`ReadOnlyQuery::parse`] before invoking `gh api graphql` via [`crate::program::ProgramRunner`].
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{self, Write as _};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use riposte_core::clean::clean_single_line;
+use riposte_core::pull::{
+    CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
+    PullRequest, Review, ReviewRequest, ReviewTarget, ReviewVerdict, Viewer, is_update_bot,
+    is_valid_github_login, is_valid_github_owner,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tracing::debug;
+
+use crate::program::{BoxFuture, Clock, ProgramError, ProgramRunner, ProgramSpec};
+use crate::store::{BudgetDecision, RefreshMetadata, SqliteStore, StoreError, StoredSnapshot};
+
+/// Steady-state refresh cadence while the dashboard is focused (`60 s`).
+pub const FOCUSED_CADENCE: Duration = Duration::from_secs(60);
+
+/// Steady-state refresh cadence while the dashboard is unfocused (`5 min`).
+pub const UNFOCUSED_CADENCE: Duration = Duration::from_secs(300);
+
+/// Minimum cooldown coalescing non-hold immediate refreshes (`5 s`).
+pub const IMMEDIATE_COALESCE_WINDOW: Duration = Duration::from_secs(5);
+
+/// Age threshold after which an unchanged PR becomes eligible for stale detail re-read (`5 min`).
+pub const DETAIL_STALE_AFTER: Duration = Duration::from_secs(300);
+
+/// Maximum number of stale PRs re-read per refresh cycle (`4`).
+pub const MAX_STALE_PRS_PER_REFRESH: usize = 4;
+
+/// Maximum number of PRs batched into one aliased cross-repo detail GraphQL query (`4`).
+pub const DETAIL_BATCH_SIZE: usize = 4;
+
+/// Remaining GitHub GraphQL quota below which refresh cadence backs off (`500`).
+pub const LOW_QUOTA_BACKOFF_THRESHOLD: u32 = 500;
+
+/// Remaining GitHub GraphQL quota below which historical backfill defers (`1,000`).
+pub const BACKFILL_DEFER_THRESHOLD: u32 = 1_000;
+
+/// Polling cadence used by `riposte watch` when `gh event listen` is unavailable (`90 s`).
+pub const WATCH_POLL_FALLBACK_CADENCE: Duration = Duration::from_secs(90);
+
+/// Worst-case estimated GraphQL point cost reserved for the 4-bucket overview query.
+pub const ESTIMATED_OVERVIEW_COST: u32 = 2;
+
+/// Worst-case estimated GraphQL point cost reserved for a multi-PR (2..=4) detail batch.
+pub const ESTIMATED_BATCH_DETAIL_COST: u32 = 2;
+
+/// Worst-case estimated GraphQL point cost reserved for a single-PR detail query.
+pub const ESTIMATED_SINGLE_DETAIL_COST: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// ReadOnlyQuery guard
+// ---------------------------------------------------------------------------
+
+/// Error returned when a GraphQL document fails strict read-only validation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ReadOnlyQueryError {
+    /// Document contains a GraphQL `mutation` operation.
+    #[error("GraphQL mutation operations are strictly forbidden in Riposte")]
+    MutationForbidden,
+    /// Document contains a GraphQL `subscription` operation.
+    #[error("GraphQL subscription operations are strictly forbidden in Riposte")]
+    SubscriptionForbidden,
+    /// Document was empty or contained no executable query operation.
+    #[error("GraphQL document contains no executable query operation")]
+    EmptyDocument,
+    /// Document had malformed lexical or structural syntax (unterminated string, unbalanced braces,
+    /// or unexpected top-level definition).
+    #[error("invalid GraphQL document syntax: {0}")]
+    InvalidSyntax(String),
+}
+
+/// Strictly validated read-only GraphQL document guaranteed to contain zero `mutation` or
+/// `subscription` operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadOnlyQuery(String);
+
+impl ReadOnlyQuery {
+    /// Lexes `document` skipping `#` line comments, `"..."` strings, and `"""..."""` block
+    /// strings, and accepts ONLY read-only GraphQL `query` operations (named or shorthand) plus
+    /// optional `fragment` definitions.
+    ///
+    /// # Errors
+    /// Returns [`ReadOnlyQueryError`] if the document contains any `mutation`, `subscription`,
+    /// syntax error, or lacks a query operation.
+    pub fn parse(document: impl Into<String>) -> Result<Self, ReadOnlyQueryError> {
+        let doc = document.into();
+        validate_read_only_graphql(&doc)?;
+        Ok(Self(doc))
+    }
+
+    /// Underlying validated GraphQL document string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ReadOnlyQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GqlToken<'a> {
+    Name(&'a str),
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Punct,
+    StringLiteral,
+}
+
+fn skip_block_string(bytes: &[u8], start: usize) -> Result<usize, ReadOnlyQueryError> {
+    let len = bytes.len();
+    let mut i = start + 3;
+    while i < len {
+        if i + 3 < len && &bytes[i..i + 4] == b"\\\"\"\"" {
+            i += 4;
+            continue;
+        }
+        if i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
+            return Ok(i + 3);
+        }
+        i += 1;
+    }
+    Err(ReadOnlyQueryError::InvalidSyntax(
+        "unterminated triple-quoted block string".to_owned(),
+    ))
+}
+
+fn skip_quoted_string(bytes: &[u8], start: usize) -> Result<usize, ReadOnlyQueryError> {
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= len {
+                    return Err(ReadOnlyQueryError::InvalidSyntax(
+                        "unterminated escape sequence in string literal".to_owned(),
+                    ));
+                }
+                i += 2;
+            }
+            b'"' => return Ok(i + 1),
+            b'\n' | b'\r' => {
+                return Err(ReadOnlyQueryError::InvalidSyntax(
+                    "unterminated single-line string literal".to_owned(),
+                ));
+            }
+            _ => i += 1,
+        }
+    }
+    Err(ReadOnlyQueryError::InvalidSyntax(
+        "unterminated string literal".to_owned(),
+    ))
+}
+
+fn lex_graphql(src: &str) -> Result<Vec<GqlToken<'_>>, ReadOnlyQueryError> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        if i + 3 <= len && bytes[i] == 0xEF && bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF {
+            i += 3;
+            continue;
+        }
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',') {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 2 < len && &bytes[i..i + 3] == b"\"\"\"" {
+            i = skip_block_string(bytes, i)?;
+            tokens.push(GqlToken::StringLiteral);
+            continue;
+        }
+        if b == b'"' {
+            i = skip_quoted_string(bytes, i)?;
+            tokens.push(GqlToken::StringLiteral);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(GqlToken::Name(&src[start..i]));
+            continue;
+        }
+        if b.is_ascii_digit() || b == b'-' {
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'.' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            tokens.push(GqlToken::Punct);
+            continue;
+        }
+        if i + 2 < len && &bytes[i..i + 3] == b"..." {
+            i += 3;
+            tokens.push(GqlToken::Punct);
+            continue;
+        }
+        let tok = match b {
+            b'{' => GqlToken::LBrace,
+            b'}' => GqlToken::RBrace,
+            b'(' => GqlToken::LParen,
+            b')' => GqlToken::RParen,
+            b'[' => GqlToken::LBracket,
+            b']' => GqlToken::RBracket,
+            b':' | b'=' | b'@' | b'$' | b'!' | b'&' | b'|' => GqlToken::Punct,
+            other => {
+                return Err(ReadOnlyQueryError::InvalidSyntax(format!(
+                    "unexpected byte 0x{other:02x} in GraphQL document"
+                )));
+            }
+        };
+        i += 1;
+        tokens.push(tok);
+    }
+
+    Ok(tokens)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopLevelState {
+    ExpectDefinition,
+    InQueryHeader,
+    InFragmentHeader,
+}
+
+#[derive(Default)]
+struct GqlValidator {
+    brace_depth: usize,
+    paren_depth: usize,
+    bracket_depth: usize,
+    has_query_operation: bool,
+    saw_shorthand_query: bool,
+    operation_count: usize,
+}
+
+impl GqlValidator {
+    fn step(
+        &mut self,
+        state: &mut TopLevelState,
+        token: GqlToken<'_>,
+    ) -> Result<(), ReadOnlyQueryError> {
+        match token {
+            GqlToken::LParen => {
+                self.paren_depth += 1;
+                return Ok(());
+            }
+            GqlToken::RParen => {
+                self.paren_depth = self.paren_depth.checked_sub(1).ok_or_else(|| {
+                    ReadOnlyQueryError::InvalidSyntax("unbalanced ')'".to_owned())
+                })?;
+                return Ok(());
+            }
+            GqlToken::LBracket => {
+                self.bracket_depth += 1;
+                return Ok(());
+            }
+            GqlToken::RBracket => {
+                self.bracket_depth = self.bracket_depth.checked_sub(1).ok_or_else(|| {
+                    ReadOnlyQueryError::InvalidSyntax("unbalanced ']'".to_owned())
+                })?;
+                return Ok(());
+            }
+            _ => {}
+        }
+        if self.paren_depth > 0 || self.bracket_depth > 0 {
+            return Ok(());
+        }
+        if self.brace_depth > 0 {
+            match token {
+                GqlToken::LBrace => self.brace_depth += 1,
+                GqlToken::RBrace => {
+                    self.brace_depth -= 1;
+                    if self.brace_depth == 0 {
+                        *state = TopLevelState::ExpectDefinition;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        match (*state, token) {
+            (TopLevelState::ExpectDefinition, GqlToken::Name("query")) => {
+                self.has_query_operation = true;
+                self.operation_count += 1;
+                *state = TopLevelState::InQueryHeader;
+            }
+            (TopLevelState::ExpectDefinition, GqlToken::Name("mutation")) => {
+                return Err(ReadOnlyQueryError::MutationForbidden);
+            }
+            (TopLevelState::ExpectDefinition, GqlToken::Name("subscription")) => {
+                return Err(ReadOnlyQueryError::SubscriptionForbidden);
+            }
+            (TopLevelState::ExpectDefinition, GqlToken::Name("fragment")) => {
+                *state = TopLevelState::InFragmentHeader;
+            }
+            (TopLevelState::ExpectDefinition, GqlToken::LBrace) => {
+                self.has_query_operation = true;
+                self.saw_shorthand_query = true;
+                self.operation_count += 1;
+                self.brace_depth = 1;
+            }
+            (TopLevelState::ExpectDefinition, other) => {
+                return Err(ReadOnlyQueryError::InvalidSyntax(format!(
+                    "unexpected top-level token {other:?}; expected query, fragment, or '{{'"
+                )));
+            }
+            (TopLevelState::InQueryHeader | TopLevelState::InFragmentHeader, GqlToken::LBrace) => {
+                self.brace_depth = 1;
+            }
+            (TopLevelState::InQueryHeader | TopLevelState::InFragmentHeader, GqlToken::RBrace) => {
+                return Err(ReadOnlyQueryError::InvalidSyntax(
+                    "unbalanced '}'".to_owned(),
+                ));
+            }
+            (TopLevelState::InQueryHeader | TopLevelState::InFragmentHeader, _) => {}
+        }
+        Ok(())
+    }
+}
+
+fn validate_read_only_graphql(src: &str) -> Result<(), ReadOnlyQueryError> {
+    let tokens = lex_graphql(src)?;
+    let mut state = TopLevelState::ExpectDefinition;
+    let mut validator = GqlValidator::default();
+    for token in tokens {
+        validator.step(&mut state, token)?;
+    }
+    if validator.brace_depth != 0 || validator.paren_depth != 0 || validator.bracket_depth != 0 {
+        return Err(ReadOnlyQueryError::InvalidSyntax(
+            "unclosed delimiter in GraphQL document".to_owned(),
+        ));
+    }
+    if state != TopLevelState::ExpectDefinition {
+        return Err(ReadOnlyQueryError::InvalidSyntax(
+            "incomplete top-level GraphQL definition".to_owned(),
+        ));
+    }
+    if !validator.has_query_operation {
+        return Err(ReadOnlyQueryError::EmptyDocument);
+    }
+    if validator.saw_shorthand_query && validator.operation_count > 1 {
+        return Err(ReadOnlyQueryError::InvalidSyntax(
+            "anonymous query shorthand cannot be combined with other operations".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GitHub errors, rate limits, overview/detail payloads, and event-stream probe
+// ---------------------------------------------------------------------------
+
+/// GitHub GraphQL rate-limit telemetry parsed from every response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitInfo {
+    /// Actual points charged by GitHub for this query (`rateLimit.cost`).
+    pub cost: u32,
+    /// Remaining points in GitHub's hourly budget (`rateLimit.remaining`).
+    pub remaining: u32,
+    /// Hourly reset timestamp (`rateLimit.resetAt`), if parsed.
+    pub reset_at: Option<Timestamp>,
+}
+
+/// Runtime detection result for optional GitHub event streaming (spike `#1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EventStreamSupport {
+    /// Verified optional `gh` event extension/subcommand is available.
+    Available {
+        /// Subcommand or extension name.
+        extension: String,
+    },
+    /// Built-in `gh event listen` is absent; fall back cleanly to 90-second GraphQL polling.
+    PollingFallback {
+        /// Fallback polling interval (`90 s`).
+        interval: Duration,
+    },
+}
+
+/// Errors produced by [`GitHubReader`] and [`RefreshEngine`].
+#[derive(Debug, Error)]
+pub enum GitHubError {
+    /// GitHub CLI is unauthenticated or token expired (maps to CLI exit code `3`).
+    #[error("GitHub authentication required (run `gh auth login`): {0}")]
+    AuthRequired(String),
+    /// GitHub rate limit exhausted or secondary rate limit triggered.
+    #[error("GitHub rate limited ({message})")]
+    RateLimited {
+        /// Remaining points if known.
+        remaining: u32,
+        /// Reset timestamp if known.
+        reset_at: Option<Timestamp>,
+        /// Clean diagnostic text.
+        message: String,
+    },
+    /// Connectivity unavailable or network timeout.
+    #[error("GitHub unreachable (offline): {0}")]
+    Offline(String),
+    /// Read-only GraphQL guard rejected a query.
+    #[error(transparent)]
+    QueryRejected(#[from] ReadOnlyQueryError),
+    /// Caller supplied an invalid owner or bot login before building a GitHub query.
+    #[error("invalid GitHub query input: {0}")]
+    InvalidInput(String),
+    /// Subprocess runner error.
+    #[error(transparent)]
+    Program(#[from] ProgramError),
+    /// Malformed or unexpected JSON/GraphQL payload.
+    #[error("failed to decode GitHub response: {0}")]
+    Decode(String),
+    /// Local SQLite store error.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+impl GitHubError {
+    /// Returns `true` when this error requires CLI exit code `3` (`gh auth login`).
+    pub const fn is_auth_required(&self) -> bool {
+        matches!(self, Self::AuthRequired(_))
+    }
+
+    /// Returns `true` when the request likely never reached GitHub so budget reservations should
+    /// reconcile to `0`.
+    pub const fn is_pre_network_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::AuthRequired(_)
+                | Self::Offline(_)
+                | Self::QueryRejected(_)
+                | Self::InvalidInput(_)
+                | Self::Program(
+                    ProgramError::BinaryNotFound { .. }
+                        | ProgramError::TimedOut { .. }
+                        | ProgramError::Cancelled { .. }
+                        | ProgramError::Io { .. }
+                )
+        )
+    }
+}
+
+/// Lightweight sanitized overview row from Step 1 (4-bucket aliased GraphQL search, no comments).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverviewItem {
+    /// Validated GitHub pull request identifier.
+    pub key: PrKey,
+    /// Sanitized single-line PR title.
+    pub title: String,
+    /// Sanitized author login.
+    pub author: String,
+    /// Whether GitHub flagged the author as a bot account.
+    pub author_is_bot: bool,
+    /// Pull request lifecycle state.
+    pub state: PrLifecycleState,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Merge timestamp when merged.
+    pub merged_at: Option<Timestamp>,
+    /// Target base branch name.
+    pub base_branch: String,
+    /// Repository default branch name.
+    pub default_branch: String,
+    /// Head commit SHA observed in overview.
+    pub head_sha: String,
+    /// Status check rollup state string (`SUCCESS`, `FAILURE`, `PENDING`, etc.) if present.
+    pub check_rollup_state: Option<String>,
+    /// GitHub review decision string (`APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`), if any.
+    pub review_decision: Option<String>,
+    /// Total review count from connection metadata.
+    pub review_count: u32,
+    /// Total review thread count from connection metadata.
+    pub thread_count: u32,
+    /// Total issue comment count from connection metadata.
+    pub comment_count: u32,
+}
+
+impl OverviewItem {
+    /// Computes a deterministic canonical fingerprint detecting any overview-visible change.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|dec={}|rev={}|thr={}|cmt={}",
+            self.state,
+            self.updated_at,
+            self.merged_at.map_or_else(String::new, |t| t.to_string()),
+            self.head_sha,
+            self.base_branch,
+            self.default_branch,
+            self.title,
+            self.check_rollup_state.as_deref().unwrap_or(""),
+            self.review_decision.as_deref().unwrap_or(""),
+            self.review_count,
+            self.thread_count,
+            self.comment_count,
+        )
+    }
+
+    /// Converts this overview row into an overview-only sanitized [`PullRequest`] used when a
+    /// new or changed PR's detail fetch is deferred by budget.
+    pub fn to_overview_pull_request(&self) -> PullRequest {
+        sanitize_pull_request(PullRequest {
+            key: self.key.clone(),
+            title: self.title.clone(),
+            author: self.author.clone(),
+            author_is_bot: self.author_is_bot,
+            state: self.state,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            ready_at: (self.state != PrLifecycleState::Draft).then_some(self.created_at),
+            merged_at: self.merged_at,
+            base_branch: self.base_branch.clone(),
+            default_branch: self.default_branch.clone(),
+            head_sha: self.head_sha.clone(),
+            head_pushed_at: None,
+            checks: None,
+            mergeability: Mergeability::Unknown,
+            required_approvals: 1,
+            reviews: Vec::new(),
+            review_requests: Vec::new(),
+            resolved_threads: 0,
+            total_threads: self.thread_count,
+            timeline: Vec::new(),
+        })
+    }
+}
+
+/// Result of Step 1 (4-bucket aliased overview query).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverviewResponse {
+    /// Authenticated GitHub viewer identity.
+    pub viewer: Viewer,
+    /// Deduplicated overview rows matching configured owners and viewer involvement.
+    pub items: Vec<OverviewItem>,
+    /// Reported GraphQL rate limit telemetry.
+    pub rate_limit: RateLimitInfo,
+}
+
+/// Result of Step 2 (batched up to 4 PRs incremental detail query).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailResponse {
+    /// Detailed sanitized pull request records.
+    pub pull_requests: Vec<PullRequest>,
+    /// Reported GraphQL rate limit telemetry.
+    pub rate_limit: RateLimitInfo,
+}
+
+/// Strictly read-only GitHub data source trait.
+pub trait GitHubReader: fmt::Debug + Send + Sync {
+    /// Step 1: 4-bucket overview query (authored, review-requested, reviewed, bot PRs).
+    fn fetch_overview<'a>(
+        &'a self,
+        owners: &'a [String],
+        update_bots: &'a [String],
+    ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>>;
+
+    /// Step 2: Batched incremental detail query (caller passes `1..=4` PR keys per batch).
+    fn fetch_details_batch<'a>(
+        &'a self,
+        keys: &'a [PrKey],
+    ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>>;
+
+    /// Runtime probe for optional GitHub event-stream support (defaults cleanly to 90 s polling).
+    fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport>;
+}
+
+// ---------------------------------------------------------------------------
+// External text sanitization helper for PullRequest snapshots
+// ---------------------------------------------------------------------------
+
+/// Sanitizes every untrusted string field inside a [`PullRequest`] via `riposte_core::clean`
+/// before persisting to SQLite or publishing to frontends.
+pub fn sanitize_pull_request(mut pr: PullRequest) -> PullRequest {
+    let raw_base = pr.base_branch.clone();
+    let raw_default = pr.default_branch.clone();
+
+    pr.title = clean_single_line(&pr.title);
+    pr.author = clean_single_line(&pr.author);
+    pr.base_branch = clean_single_line(&pr.base_branch);
+    pr.default_branch = clean_single_line(&pr.default_branch);
+    // Preserve stacked-base distinction if invisible characters or escapes made distinct raw
+    // branch refs collapse identically or become empty after display sanitization.
+    if !raw_base.is_empty() && !raw_default.is_empty() && raw_base != raw_default {
+        if pr.default_branch.is_empty() {
+            "[default]".clone_into(&mut pr.default_branch);
+        }
+        if pr.base_branch.is_empty() {
+            "[non-default]".clone_into(&mut pr.base_branch);
+        } else if pr.base_branch == pr.default_branch {
+            pr.base_branch = format!("{} [non-default]", pr.base_branch);
+        }
+    }
+    pr.head_sha = clean_single_line(&pr.head_sha);
+
+    if let Some(checks) = &mut pr.checks {
+        for check in checks {
+            check.name = clean_single_line(&check.name);
+        }
+    }
+
+    for review in &mut pr.reviews {
+        review.author = clean_single_line(&review.author);
+        if let Some(sha) = &mut review.commit_sha {
+            *sha = clean_single_line(sha);
+        }
+    }
+
+    for req in &mut pr.review_requests {
+        match req {
+            ReviewRequest::Direct { login, .. } => *login = clean_single_line(login),
+            ReviewRequest::Team { team_slug, .. } => *team_slug = clean_single_line(team_slug),
+        }
+    }
+
+    for ev in &mut pr.timeline {
+        ev.id = clean_single_line(&ev.id);
+        match &mut ev.kind {
+            PrEventKind::CommitPushed { sha, author } => {
+                *sha = clean_single_line(sha);
+                *author = clean_single_line(author);
+            }
+            PrEventKind::ReviewSubmitted { author, .. }
+            | PrEventKind::CommentAdded { author, .. } => {
+                *author = clean_single_line(author);
+            }
+            PrEventKind::ReviewRequested { target } => match target {
+                ReviewTarget::User { login } => *login = clean_single_line(login),
+                ReviewTarget::Team { team_slug } => *team_slug = clean_single_line(team_slug),
+            },
+            PrEventKind::ThreadResolved { thread_id } => {
+                *thread_id = clean_single_line(thread_id);
+            }
+            PrEventKind::Merged { by } => {
+                if let Some(merger) = by {
+                    *merger = clean_single_line(merger);
+                }
+            }
+            PrEventKind::MarkedReadyForReview
+            | PrEventKind::ConvertedToDraft
+            | PrEventKind::Closed
+            | PrEventKind::Reopened => {}
+        }
+    }
+
+    pr
+}
+
+// ---------------------------------------------------------------------------
+// Production GhCliReader (wraps ProgramRunner + ReadOnlyQuery)
+// ---------------------------------------------------------------------------
+
+/// Strictly read-only GitHub reader backed by `gh api graphql` through [`ProgramRunner`].
+#[derive(Debug, Clone)]
+pub struct GhCliReader {
+    runner: Arc<dyn ProgramRunner>,
+    gh_binary: String,
+    timeout: Duration,
+}
+
+impl GhCliReader {
+    /// Creates a [`GhCliReader`] invoking `gh` through `runner`.
+    pub fn new(runner: Arc<dyn ProgramRunner>) -> Self {
+        Self {
+            runner,
+            gh_binary: "gh".to_owned(),
+            timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// Overrides the `gh` executable name/path (primarily for testing).
+    #[must_use]
+    pub fn with_binary(mut self, binary: impl Into<String>) -> Self {
+        self.gh_binary = binary.into();
+        self
+    }
+
+    /// Executes a validated [`ReadOnlyQuery`] via `gh api graphql` and decodes the JSON response.
+    ///
+    /// # Errors
+    /// Returns [`GitHubError::AuthRequired`], [`GitHubError::RateLimited`],
+    /// [`GitHubError::Offline`], [`GitHubError::Decode`], or [`GitHubError::Program`].
+    pub async fn execute_read_only_graphql(
+        &self,
+        query: &ReadOnlyQuery,
+        variables: &[(&str, &str)],
+    ) -> Result<Value, GitHubError> {
+        let mut spec = ProgramSpec::new(&self.gh_binary)
+            .args(["api", "graphql", "-f", &format!("query={}", query.as_str())])
+            .timeout(Some(self.timeout));
+        for (k, v) in variables {
+            spec = spec.args(["-f", &format!("{k}={v}")]);
+        }
+
+        let output = self.runner.run(&spec).await.map_err(|err| match err {
+            ProgramError::TimedOut { program, timeout } => {
+                GitHubError::Offline(format!("{program} timed out after {timeout:?}"))
+            }
+            other => GitHubError::Program(other),
+        })?;
+
+        if !output.success() {
+            return Err(classify_gh_cli_failure(
+                output.status_code,
+                &output.stdout_lossy(),
+                &output.stderr_lossy(),
+            ));
+        }
+
+        let payload: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|err| GitHubError::Decode(format!("invalid JSON from gh: {err}")))?;
+
+        if let Some(errors) = payload.get("errors").and_then(Value::as_array)
+            && !errors.is_empty()
+        {
+            return Err(classify_graphql_errors(errors));
+        }
+
+        Ok(payload)
+    }
+}
+
+impl GitHubReader for GhCliReader {
+    fn fetch_overview<'a>(
+        &'a self,
+        owners: &'a [String],
+        update_bots: &'a [String],
+    ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
+        Box::pin(async move {
+            validate_refresh_inputs(owners, update_bots)?;
+            let doc = build_overview_query()?;
+            let owner_qualifier = build_owner_search_qualifier(owners)?;
+            let authored_q = format!("is:pr author:@me {owner_qualifier} sort:updated-desc");
+            let review_req_q =
+                format!("is:pr is:open review-requested:@me {owner_qualifier} sort:updated-desc");
+            let reviewed_q =
+                format!("is:pr is:open reviewed-by:@me {owner_qualifier} sort:updated-desc");
+            let bot_q = build_bot_search_query(&owner_qualifier, update_bots)?;
+
+            let payload = self
+                .execute_read_only_graphql(
+                    &doc,
+                    &[
+                        ("authoredQuery", &authored_q),
+                        ("reviewRequestedQuery", &review_req_q),
+                        ("reviewedQuery", &reviewed_q),
+                        ("botQuery", &bot_q),
+                    ],
+                )
+                .await?;
+
+            parse_overview_payload(&payload, owners, update_bots)
+        })
+    }
+
+    fn fetch_details_batch<'a>(
+        &'a self,
+        keys: &'a [PrKey],
+    ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>> {
+        Box::pin(async move {
+            if keys.is_empty() {
+                return Ok(DetailResponse {
+                    pull_requests: Vec::new(),
+                    rate_limit: RateLimitInfo {
+                        cost: 0,
+                        remaining: 5_000,
+                        reset_at: None,
+                    },
+                });
+            }
+            let doc = build_batched_detail_query(keys)?;
+            let payload = self.execute_read_only_graphql(&doc, &[]).await?;
+            parse_details_payload(&payload, keys)
+        })
+    }
+
+    fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
+        Box::pin(async move {
+            // Spike #1 verified built-in `gh event listen` does not exist in gh 2.100.0.
+            // Probe `gh event --help` with a short timeout; default cleanly to 90 s polling.
+            let spec = ProgramSpec::new(&self.gh_binary)
+                .args(["event", "--help"])
+                .timeout(Some(Duration::from_secs(3)));
+            if let Ok(output) = self.runner.run(&spec).await
+                && output.success()
+                && output.stdout_lossy().contains("listen")
+            {
+                return EventStreamSupport::Available {
+                    extension: "gh event listen".to_owned(),
+                };
+            }
+            EventStreamSupport::PollingFallback {
+                interval: WATCH_POLL_FALLBACK_CADENCE,
+            }
+        })
+    }
+}
+
+fn validate_refresh_inputs(owners: &[String], update_bots: &[String]) -> Result<(), GitHubError> {
+    if owners.is_empty() {
+        return Err(GitHubError::InvalidInput(
+            "at least one GitHub owner is required".to_owned(),
+        ));
+    }
+    for owner in owners {
+        if !is_valid_github_owner(owner) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub owner {:?}",
+                clean_single_line(owner)
+            )));
+        }
+    }
+    for bot in update_bots {
+        if !is_valid_github_login(bot) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub bot login {:?}",
+                clean_single_line(bot)
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_owner_search_qualifier(owners: &[String]) -> Result<String, GitHubError> {
+    if owners.is_empty() {
+        return Err(GitHubError::InvalidInput(
+            "at least one GitHub owner is required".to_owned(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(owners.len());
+    for owner in owners {
+        if !is_valid_github_owner(owner) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub owner {:?}",
+                clean_single_line(owner)
+            )));
+        }
+        parts.push(format!("user:{owner}"));
+    }
+    Ok(parts.join(" "))
+}
+
+fn build_bot_search_query(
+    owner_qualifier: &str,
+    update_bots: &[String],
+) -> Result<String, GitHubError> {
+    let mut authors = vec![
+        "author:app/renovate".to_owned(),
+        "author:app/dependabot".to_owned(),
+    ];
+    for bot in update_bots {
+        if !is_valid_github_login(bot) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub bot login {:?}",
+                clean_single_line(bot)
+            )));
+        }
+        if let Some(app_name) = bot.strip_suffix("[bot]") {
+            authors.push(format!("author:app/{app_name}"));
+        } else {
+            authors.push(format!("author:{bot}"));
+        }
+    }
+    Ok(format!(
+        "is:pr is:open {owner_qualifier} {} sort:updated-desc",
+        authors.join(" ")
+    ))
+}
+
+/// Builds the strictly read-only 4-bucket aliased GraphQL overview query (zero comment bodies).
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
+pub fn build_overview_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    ReadOnlyQuery::parse(
+        r"
+query RiposteOverview(
+  $authoredQuery: String!
+  $reviewRequestedQuery: String!
+  $reviewedQuery: String!
+  $botQuery: String!
+) {
+  viewer {
+    login
+  }
+  rateLimit {
+    cost
+    remaining
+    resetAt
+  }
+  authored: search(query: $authoredQuery, type: ISSUE, first: 50) {
+    nodes { ...OverviewPrFields }
+  }
+  reviewRequested: search(query: $reviewRequestedQuery, type: ISSUE, first: 50) {
+    nodes { ...OverviewPrFields }
+  }
+  reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50) {
+    nodes { ...OverviewPrFields }
+  }
+  botPrs: search(query: $botQuery, type: ISSUE, first: 50) {
+    nodes { ...OverviewPrFields }
+  }
+}
+
+fragment OverviewPrFields on PullRequest {
+  number
+  title
+  state
+  isDraft
+  createdAt
+  updatedAt
+  mergedAt
+  baseRefName
+  headRefOid
+  reviewDecision
+  author {
+    __typename
+    login
+  }
+  repository {
+    name
+    owner { login }
+    defaultBranchRef { name }
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        statusCheckRollup { state }
+      }
+    }
+  }
+  reviews { totalCount }
+  reviewThreads { totalCount }
+  comments { totalCount }
+}
+",
+    )
+}
+
+const DETAIL_PR_FIELDS_FRAGMENT: &str = r"}
+
+fragment DetailPrFields on PullRequest {
+  number
+  title
+  state
+  isDraft
+  createdAt
+  updatedAt
+  mergedAt
+  baseRefName
+  baseRef {
+    branchProtectionRule {
+      requiredApprovingReviewCount
+      requiresApprovingReviews
+      requiresStatusChecks
+    }
+  }
+  headRefOid
+  mergeable
+  mergeStateStatus
+  reviewDecision
+  author {
+    __typename
+    login
+  }
+  reviews(last: 30) {
+    pageInfo {
+      hasPreviousPage
+    }
+    nodes {
+      state
+      submittedAt
+      author {
+        __typename
+        login
+      }
+      commit { oid }
+    }
+  }
+  reviewRequests(first: 20) {
+    nodes {
+      requestedReviewer {
+        __typename
+        ... on User { login }
+        ... on Team { slug }
+      }
+    }
+  }
+  reviewThreads(first: 50) {
+    totalCount
+    pageInfo {
+      hasNextPage
+    }
+    nodes {
+      isResolved
+    }
+  }
+  timelineItems(last: 50) {
+    nodes {
+      __typename
+      ... on PullRequestCommit {
+        id
+        commit {
+          oid
+          committedDate
+          author {
+            user { login }
+            name
+          }
+        }
+      }
+      ... on PullRequestReview {
+        id
+        state
+        submittedAt
+        author {
+          __typename
+          login
+        }
+        comments { totalCount }
+      }
+      ... on IssueComment {
+        id
+        createdAt
+        author {
+          __typename
+          login
+        }
+      }
+      ... on ReadyForReviewEvent {
+        id
+        createdAt
+      }
+      ... on ConvertToDraftEvent {
+        id
+        createdAt
+      }
+      ... on MergedEvent {
+        id
+        createdAt
+        actor { login }
+      }
+      ... on ClosedEvent {
+        id
+        createdAt
+      }
+      ... on ReopenedEvent {
+        id
+        createdAt
+      }
+    }
+  }
+}
+";
+
+/// Builds a strictly read-only aliased cross-repo detail GraphQL query for `1..=4` validated
+/// [`PrKey`]s (zero comment bodies).
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if the key slice is empty or validation fails.
+pub fn build_batched_detail_query(keys: &[PrKey]) -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    if keys.is_empty() {
+        return Err(ReadOnlyQueryError::EmptyDocument);
+    }
+    let mut body = String::from(
+        "query RiposteDetailBatch {\n  rateLimit {\n    cost\n    remaining\n    resetAt\n  }\n",
+    );
+    for (idx, key) in keys.iter().enumerate() {
+        // PrKey fields are strictly validated ASCII identifiers and positive integers.
+        let num = key.number();
+        let _ = write!(
+            body,
+            r#"  pr{idx}: repository(owner: "{}", name: "{}") {{
+    defaultBranchRef {{ name }}
+    pullRequest(number: {num}) {{
+      ...DetailPrFields
+      commits(last: 1) {{
+        nodes {{
+          commit {{
+            committedDate
+            statusCheckRollup {{
+              state
+              contexts(first: 50) {{
+                totalCount
+                pageInfo {{
+                  hasNextPage
+                }}
+                nodes {{
+                  __typename
+                  ... on CheckRun {{
+                    name
+                    status
+                    conclusion
+                    isRequired(pullRequestNumber: {num})
+                  }}
+                  ... on StatusContext {{
+                    context
+                    state
+                    isRequired(pullRequestNumber: {num})
+                  }}
+                }}
+              }}
+            }}
+          }}
+        }}
+      }}
+    }}
+  }}
+"#,
+            key.owner(),
+            key.repo(),
+        );
+    }
+    body.push_str(DETAIL_PR_FIELDS_FRAGMENT);
+    ReadOnlyQuery::parse(body)
+}
+
+fn classify_gh_cli_failure(status_code: i32, stdout: &str, stderr: &str) -> GitHubError {
+    let combined = format!("{stderr} {stdout}").to_ascii_lowercase();
+    let clean_msg = clean_single_line(if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    });
+
+    if combined.contains("gh auth login")
+        || combined.contains("not logged into")
+        || combined.contains("bad credentials")
+        || combined.contains("http 401")
+        || combined.contains("requires authentication")
+        || combined.contains("token is expired")
+        || combined.contains("unauthorized")
+    {
+        return GitHubError::AuthRequired(clean_msg);
+    }
+
+    if combined.contains("rate limit")
+        || combined.contains("http 429")
+        || (combined.contains("http 403") && combined.contains("limit"))
+    {
+        return GitHubError::RateLimited {
+            remaining: 0,
+            reset_at: None,
+            message: clean_msg,
+        };
+    }
+
+    if combined.contains("error connecting to")
+        || combined.contains("no such host")
+        || combined.contains("network is unreachable")
+        || combined.contains("connection refused")
+        || combined.contains("connection reset")
+        || combined.contains("i/o timeout")
+        || combined.contains("tls handshake timeout")
+        || combined.contains("dial tcp")
+        || combined.contains("temporary failure in name resolution")
+    {
+        return GitHubError::Offline(clean_msg);
+    }
+
+    GitHubError::Program(ProgramError::NonZeroExit {
+        program: "gh".to_owned(),
+        status_code,
+        stdout: clean_single_line(stdout),
+        stderr: clean_msg,
+    })
+}
+
+fn classify_graphql_errors(errors: &[Value]) -> GitHubError {
+    let first_msg = errors
+        .first()
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .map_or_else(|| "unknown GraphQL error".to_owned(), clean_single_line);
+    let first_type = errors
+        .first()
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let lower_msg = first_msg.to_ascii_lowercase();
+
+    if first_type == "RATE_LIMITED" || lower_msg.contains("rate limit") {
+        return GitHubError::RateLimited {
+            remaining: 0,
+            reset_at: None,
+            message: first_msg,
+        };
+    }
+    if first_type == "UNAUTHORIZED" || lower_msg.contains("bad credentials") {
+        return GitHubError::AuthRequired(first_msg);
+    }
+    GitHubError::Decode(format!("GraphQL returned error: {first_msg}"))
+}
+
+fn parse_rate_limit(data: &Value) -> RateLimitInfo {
+    let rl = data.get("rateLimit");
+    let cost = rl
+        .and_then(|v| v.get("cost"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(1);
+    let remaining = rl
+        .and_then(|v| v.get("remaining"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(5_000);
+    let reset_at = rl
+        .and_then(|v| v.get("resetAt"))
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Timestamp>().ok());
+    RateLimitInfo {
+        cost,
+        remaining,
+        reset_at,
+    }
+}
+
+fn parse_timestamp_field(obj: &Value, field: &str) -> Result<Timestamp, GitHubError> {
+    let raw = obj
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| GitHubError::Decode(format!("missing timestamp field {field:?}")))?;
+    raw.parse::<Timestamp>()
+        .map_err(|err| GitHubError::Decode(format!("invalid timestamp in {field:?}: {err}")))
+}
+
+fn parse_opt_timestamp_field(obj: &Value, field: &str) -> Option<Timestamp> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Timestamp>().ok())
+}
+
+fn parse_lifecycle_state(state_str: &str, is_draft: bool) -> PrLifecycleState {
+    match state_str {
+        "MERGED" => PrLifecycleState::Merged,
+        "CLOSED" => PrLifecycleState::Closed,
+        _ if is_draft => PrLifecycleState::Draft,
+        _ => PrLifecycleState::Open,
+    }
+}
+
+fn parse_author_fields(node: &Value) -> (String, bool) {
+    let Some(author) = node.get("author").filter(|v| !v.is_null()) else {
+        return ("ghost".to_owned(), false);
+    };
+    let login = author
+        .get("login")
+        .and_then(Value::as_str)
+        .map(clean_single_line)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ghost".to_owned());
+    let is_bot = author
+        .get("__typename")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t == "Bot" || t == "Mannequin");
+    (login, is_bot)
+}
+
+fn parse_overview_node(
+    node: &Value,
+    bucket: &str,
+    owners: &[String],
+    update_bots: &[String],
+) -> Result<Option<OverviewItem>, GitHubError> {
+    if node.is_null() {
+        return Ok(None);
+    }
+    let Some(repo_obj) = node.get("repository") else {
+        return Ok(None);
+    };
+    let Some(owner) = repo_obj
+        .get("owner")
+        .and_then(|o| o.get("login"))
+        .and_then(Value::as_str)
+    else {
+        return Ok(None);
+    };
+    if !owners
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(owner))
+    {
+        return Ok(None);
+    }
+    let Some(repo) = repo_obj.get("name").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(number) = node.get("number").and_then(Value::as_u64) else {
+        return Ok(None);
+    };
+    let Ok(key) = PrKey::new(owner, repo, number) else {
+        return Ok(None);
+    };
+
+    let (author, author_is_bot_flag) = parse_author_fields(node);
+    let author_is_bot = author_is_bot_flag || is_update_bot(&author, update_bots);
+    if bucket == "botPrs" && !author_is_bot {
+        return Ok(None);
+    }
+
+    let is_draft = node
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let state = parse_lifecycle_state(
+        node.get("state").and_then(Value::as_str).unwrap_or("OPEN"),
+        is_draft,
+    );
+    let title = node
+        .get("title")
+        .and_then(Value::as_str)
+        .map_or_default(clean_single_line);
+    let created_at = parse_timestamp_field(node, "createdAt")?;
+    let updated_at = parse_timestamp_field(node, "updatedAt")?;
+    let merged_at = parse_opt_timestamp_field(node, "mergedAt");
+    // Keep raw branch names until `sanitize_pull_request` compares them for stacked-base protection.
+    let base_branch = node
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_owned();
+    let default_branch = repo_obj
+        .get("defaultBranchRef")
+        .and_then(|r| r.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("main")
+        .to_owned();
+    let head_sha = node
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .map_or_default(clean_single_line);
+    let check_rollup_state = node
+        .get("commits")
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|n| n.get("commit"))
+        .and_then(|c| c.get("statusCheckRollup"))
+        .and_then(|r| r.get("state"))
+        .and_then(Value::as_str)
+        .map(clean_single_line);
+    let review_decision = node
+        .get("reviewDecision")
+        .and_then(Value::as_str)
+        .map(clean_single_line);
+
+    Ok(Some(OverviewItem {
+        key,
+        title,
+        author,
+        author_is_bot,
+        state,
+        created_at,
+        updated_at,
+        merged_at,
+        base_branch,
+        default_branch,
+        head_sha,
+        check_rollup_state,
+        review_decision,
+        review_count: extract_total_count(node, "reviews"),
+        thread_count: extract_total_count(node, "reviewThreads"),
+        comment_count: extract_total_count(node, "comments"),
+    }))
+}
+
+/// Parses a GitHub GraphQL overview JSON payload into a deduplicated, sanitized
+/// [`OverviewResponse`] filtered to configured `owners` and `update_bots`.
+///
+/// # Errors
+/// Returns [`GitHubError::Decode`] if required fields are absent or invalid.
+pub fn parse_overview_payload(
+    payload: &Value,
+    owners: &[String],
+    update_bots: &[String],
+) -> Result<OverviewResponse, GitHubError> {
+    let data = payload
+        .get("data")
+        .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
+
+    let viewer_login = data
+        .get("viewer")
+        .and_then(|v| v.get("login"))
+        .and_then(Value::as_str)
+        .map(clean_single_line)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| GitHubError::Decode("missing viewer.login".to_owned()))?;
+    let rate_limit = parse_rate_limit(data);
+
+    let mut by_key: BTreeMap<PrKey, OverviewItem> = BTreeMap::new();
+    for bucket in ["authored", "reviewRequested", "reviewed", "botPrs"] {
+        let Some(nodes) = data
+            .get(bucket)
+            .and_then(|b| b.get("nodes"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for node in nodes {
+            if let Some(item) = parse_overview_node(node, bucket, owners, update_bots)? {
+                by_key.entry(item.key.clone()).or_insert(item);
+            }
+        }
+    }
+
+    Ok(OverviewResponse {
+        viewer: Viewer::new(viewer_login),
+        items: by_key.into_values().collect(),
+        rate_limit,
+    })
+}
+
+fn extract_total_count(node: &Value, field: &str) -> u32 {
+    node.get(field)
+        .and_then(|v| v.get("totalCount"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// Parses a GitHub GraphQL batched detail JSON payload into sanitized [`PullRequest`] values
+/// (never reading or storing comment bodies).
+///
+/// # Errors
+/// Returns [`GitHubError::Decode`] if required top-level fields are malformed.
+pub fn parse_details_payload(
+    payload: &Value,
+    keys: &[PrKey],
+) -> Result<DetailResponse, GitHubError> {
+    let data = payload
+        .get("data")
+        .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
+    let rate_limit = parse_rate_limit(data);
+
+    let mut pull_requests = Vec::with_capacity(keys.len());
+    for (idx, key) in keys.iter().enumerate() {
+        let alias = format!("pr{idx}");
+        let Some(repo_obj) = data.get(&alias).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(pr_node) = repo_obj.get("pullRequest").filter(|v| !v.is_null()) else {
+            continue;
+        };
+
+        // Keep raw default branch name so `sanitize_pull_request` compares raw branch identity.
+        let default_branch = repo_obj
+            .get("defaultBranchRef")
+            .and_then(|r| r.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("main");
+
+        let pr = parse_detail_pr_node(key.clone(), default_branch, pr_node)?;
+        pull_requests.push(sanitize_pull_request(pr));
+    }
+
+    Ok(DetailResponse {
+        pull_requests,
+        rate_limit,
+    })
+}
+
+fn count_active_approvals(pr_author: &str, reviews: &[Review]) -> u32 {
+    let mut latest: BTreeMap<String, (ReviewVerdict, Timestamp)> = BTreeMap::new();
+    for review in reviews {
+        if review.author.eq_ignore_ascii_case(pr_author)
+            || review.verdict == ReviewVerdict::Commented
+        {
+            continue;
+        }
+        let key = review.author.to_ascii_lowercase();
+        let replace = latest
+            .get(&key)
+            .is_none_or(|(_, prev_at)| review.submitted_at >= *prev_at);
+        if replace {
+            latest.insert(key, (review.verdict, review.submitted_at));
+        }
+    }
+    let count = latest
+        .into_values()
+        .filter(|(verdict, _)| *verdict == ReviewVerdict::Approved)
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+fn parse_detail_checks(
+    head_commit: Option<&Value>,
+    requires_status_checks: Option<bool>,
+) -> Option<Vec<CheckStatus>> {
+    let rollup = head_commit
+        .and_then(|c| c.get("statusCheckRollup"))
+        .filter(|v| !v.is_null());
+    let rollup_state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
+    let contexts = rollup
+        .and_then(|r| r.get("contexts"))
+        .filter(|v| !v.is_null());
+    let contexts_has_next_page = contexts
+        .and_then(|c| c.get("pageInfo"))
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let contexts_total_count = contexts
+        .and_then(|c| c.get("totalCount"))
+        .and_then(Value::as_u64);
+    let context_nodes = contexts
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array);
+    let contexts_truncated = contexts_has_next_page
+        || match (contexts_total_count, context_nodes) {
+            (Some(total), Some(nodes)) => {
+                u64::try_from(nodes.len()).is_ok_and(|loaded| total > loaded)
+            }
+            _ => false,
+        };
+    if contexts_truncated {
+        // Truncated check contexts cannot establish that every required check passed; fail closed.
+        return None;
+    }
+    let nodes = context_nodes?;
+    // Fail closed if any context node is null or undecodable so incomplete check evidence can never
+    // appear merge-ready.
+    let parsed = parse_check_nodes(nodes)?;
+    if contexts_total_count
+        .is_some_and(|total| u64::try_from(parsed.len()).is_ok_and(|loaded| total > loaded))
+    {
+        return None;
+    }
+    if requires_status_checks == Some(true)
+        && !parsed.iter().any(|c| c.required)
+        && (parsed.is_empty() || rollup_state != Some("SUCCESS"))
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn resolve_detail_approval_policy(
+    node: &Value,
+    author: &str,
+    reviews: &[Review],
+    mergeability: &mut Mergeability,
+) -> (u32, Option<bool>) {
+    let protection_rule = node
+        .get("baseRef")
+        .and_then(|b| b.get("branchProtectionRule"))
+        .filter(|v| !v.is_null());
+    let requires_approving_reviews = protection_rule
+        .and_then(|r| r.get("requiresApprovingReviews"))
+        .and_then(Value::as_bool);
+    let required_approving_review_count = protection_rule
+        .and_then(|r| r.get("requiredApprovingReviewCount"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let requires_status_checks = protection_rule
+        .and_then(|r| r.get("requiresStatusChecks"))
+        .and_then(Value::as_bool);
+
+    let reviews_truncated = node
+        .get("reviews")
+        .and_then(|r| r.get("pageInfo"))
+        .and_then(|p| p.get("hasPreviousPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let review_decision = node.get("reviewDecision").and_then(Value::as_str);
+    let active_approvals = count_active_approvals(author, reviews);
+
+    let mut required_approvals = match (requires_approving_reviews, required_approving_review_count)
+    {
+        (Some(true), Some(n)) => n.max(1),
+        (Some(true) | None, None) => 1,
+        (Some(false), _) => 0,
+        (None, Some(n)) => n,
+    };
+    if matches!(
+        review_decision,
+        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED")
+    ) {
+        required_approvals = required_approvals.max(active_approvals.saturating_add(1));
+        if review_decision == Some("CHANGES_REQUESTED") && *mergeability == Mergeability::Mergeable
+        {
+            *mergeability = Mergeability::Unknown;
+        }
+    }
+    if reviews_truncated && *mergeability == Mergeability::Mergeable {
+        // Truncated review history could hide an older change request or dismissal; fail closed.
+        *mergeability = Mergeability::Unknown;
+    }
+
+    (required_approvals, requires_status_checks)
+}
+
+fn parse_detail_pr_node(
+    key: PrKey,
+    default_branch: &str,
+    node: &Value,
+) -> Result<PullRequest, GitHubError> {
+    let (author, author_is_bot) = parse_author_fields(node);
+    let is_draft = node
+        .get("isDraft")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let state = parse_lifecycle_state(
+        node.get("state").and_then(Value::as_str).unwrap_or("OPEN"),
+        is_draft,
+    );
+    let title = node
+        .get("title")
+        .and_then(Value::as_str)
+        .map_or_default(clean_single_line);
+    let created_at = parse_timestamp_field(node, "createdAt")?;
+    let updated_at = parse_timestamp_field(node, "updatedAt")?;
+    let merged_at = parse_opt_timestamp_field(node, "mergedAt");
+    let raw_base = node
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .unwrap_or(default_branch);
+    let base_branch = raw_base.to_owned();
+    let head_sha = node
+        .get("headRefOid")
+        .and_then(Value::as_str)
+        .map_or_default(clean_single_line);
+
+    let raw_mergeable = node.get("mergeable").and_then(Value::as_str);
+    let merge_state_status = node.get("mergeStateStatus").and_then(Value::as_str);
+    let mut mergeability = match (raw_mergeable, merge_state_status) {
+        (Some("CONFLICTING"), _) | (_, Some("DIRTY")) => Mergeability::Conflicting,
+        (Some("MERGEABLE"), Some("CLEAN" | "HAS_HOOKS")) => Mergeability::Mergeable,
+        // Fail closed on BLOCKED, BEHIND, UNSTABLE, UNKNOWN, DRAFT, or missing mergeStateStatus.
+        _ => Mergeability::Unknown,
+    };
+
+    let reviews = parse_review_nodes(node);
+    let (required_approvals, requires_status_checks) =
+        resolve_detail_approval_policy(node, &author, &reviews, &mut mergeability);
+
+    let head_commit = node
+        .get("commits")
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|n| n.get("commit"));
+    let head_pushed_at = head_commit.and_then(|c| parse_opt_timestamp_field(c, "committedDate"));
+    let checks = parse_detail_checks(head_commit, requires_status_checks);
+
+    let review_requests = parse_review_request_nodes(node);
+    let (resolved_threads, total_threads) = parse_thread_counts(node);
+    let timeline = parse_timeline_nodes(node);
+
+    let ready_at = timeline
+        .iter()
+        .filter(|ev| matches!(ev.kind, PrEventKind::MarkedReadyForReview))
+        .map(|ev| ev.at)
+        .max()
+        .or_else(|| (state != PrLifecycleState::Draft).then_some(created_at));
+
+    Ok(PullRequest {
+        key,
+        title,
+        author,
+        author_is_bot,
+        state,
+        created_at,
+        updated_at,
+        ready_at,
+        merged_at,
+        base_branch,
+        default_branch: default_branch.to_owned(),
+        head_sha,
+        head_pushed_at,
+        checks,
+        mergeability,
+        required_approvals,
+        reviews,
+        review_requests,
+        resolved_threads,
+        total_threads,
+        timeline,
+    })
+}
+
+fn parse_check_nodes(nodes: &[Value]) -> Option<Vec<CheckStatus>> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let typename = node.get("__typename").and_then(Value::as_str)?;
+        let required = node
+            .get("isRequired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        match typename {
+            "CheckRun" => {
+                let name = node
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "check".to_owned(), clean_single_line);
+                let status = node.get("status").and_then(Value::as_str).unwrap_or("");
+                let conclusion = if status == "COMPLETED" {
+                    match node.get("conclusion").and_then(Value::as_str) {
+                        Some("SUCCESS") => CheckConclusion::Passing,
+                        Some("SKIPPED") => CheckConclusion::Skipped,
+                        Some("NEUTRAL") => CheckConclusion::Neutral,
+                        _ => CheckConclusion::Failing,
+                    }
+                } else {
+                    CheckConclusion::Pending
+                };
+                out.push(CheckStatus {
+                    name,
+                    required,
+                    conclusion,
+                });
+            }
+            "StatusContext" => {
+                let name = node
+                    .get("context")
+                    .and_then(Value::as_str)
+                    .map_or_else(|| "status".to_owned(), clean_single_line);
+                let conclusion = match node.get("state").and_then(Value::as_str) {
+                    Some("SUCCESS") => CheckConclusion::Passing,
+                    Some("PENDING" | "EXPECTED") => CheckConclusion::Pending,
+                    _ => CheckConclusion::Failing,
+                };
+                out.push(CheckStatus {
+                    name,
+                    required,
+                    conclusion,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn parse_review_verdict(raw: &str) -> ReviewVerdict {
+    match raw {
+        "APPROVED" => ReviewVerdict::Approved,
+        "CHANGES_REQUESTED" => ReviewVerdict::ChangesRequested,
+        "DISMISSED" => ReviewVerdict::Dismissed,
+        _ => ReviewVerdict::Commented,
+    }
+}
+
+fn parse_review_nodes(node: &Value) -> Vec<Review> {
+    let Some(nodes) = node
+        .get("reviews")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for rev in nodes {
+        let Some(submitted_at) = parse_opt_timestamp_field(rev, "submittedAt") else {
+            continue;
+        };
+        let (author, is_bot) = parse_author_fields(rev);
+        let verdict = parse_review_verdict(
+            rev.get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("COMMENTED"),
+        );
+        let commit_sha = rev
+            .get("commit")
+            .and_then(|c| c.get("oid"))
+            .and_then(Value::as_str)
+            .map(clean_single_line);
+        out.push(Review {
+            author,
+            verdict,
+            submitted_at,
+            is_bot,
+            commit_sha,
+        });
+    }
+    out
+}
+
+fn parse_review_request_nodes(node: &Value) -> Vec<ReviewRequest> {
+    let Some(nodes) = node
+        .get("reviewRequests")
+        .and_then(|r| r.get("nodes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for req in nodes {
+        let Some(reviewer) = req.get("requestedReviewer") else {
+            continue;
+        };
+        match reviewer.get("__typename").and_then(Value::as_str) {
+            Some("User") => {
+                if let Some(login) = reviewer.get("login").and_then(Value::as_str) {
+                    out.push(ReviewRequest::Direct {
+                        login: clean_single_line(login),
+                        requested_at: None,
+                    });
+                }
+            }
+            Some("Team") => {
+                if let Some(slug) = reviewer.get("slug").and_then(Value::as_str) {
+                    out.push(ReviewRequest::Team {
+                        team_slug: clean_single_line(slug),
+                        requested_at: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_thread_counts(node: &Value) -> (u32, u32) {
+    let Some(threads) = node.get("reviewThreads") else {
+        return (0, 0);
+    };
+    let total = threads
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let has_next_page = threads
+        .get("pageInfo")
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let resolved = threads
+        .get("nodes")
+        .and_then(Value::as_array)
+        .map_or(0, |arr| {
+            let count = arr
+                .iter()
+                .filter(|n| {
+                    n.get("isResolved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                })
+                .count();
+            u32::try_from(count).unwrap_or(u32::MAX)
+        });
+    if has_next_page {
+        // Truncated review threads cannot claim all threads are resolved; fail closed.
+        let safe_total = total.max(resolved.saturating_add(1));
+        return (resolved.min(safe_total.saturating_sub(1)), safe_total);
+    }
+    (resolved.min(total), total)
+}
+
+fn parse_single_timeline_node(idx: usize, item: &Value) -> Option<PrEvent> {
+    let typename = item.get("__typename").and_then(Value::as_str)?;
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map_or_else(|| format!("tl-{idx}"), clean_single_line);
+
+    match typename {
+        "PullRequestCommit" => {
+            let commit = item.get("commit")?;
+            let at = parse_opt_timestamp_field(commit, "committedDate")?;
+            let sha = commit
+                .get("oid")
+                .and_then(Value::as_str)
+                .map_or_default(clean_single_line);
+            let author = commit
+                .get("author")
+                .and_then(|a| {
+                    a.get("user")
+                        .and_then(|u| u.get("login"))
+                        .and_then(Value::as_str)
+                        .or_else(|| a.get("name").and_then(Value::as_str))
+                })
+                .map_or_default(clean_single_line);
+            Some(PrEvent {
+                id,
+                at,
+                kind: PrEventKind::CommitPushed { sha, author },
+            })
+        }
+        "PullRequestReview" => {
+            let at = parse_opt_timestamp_field(item, "submittedAt")?;
+            let (author, is_bot) = parse_author_fields(item);
+            let verdict = parse_review_verdict(
+                item.get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("COMMENTED"),
+            );
+            let points_raised = extract_total_count(item, "comments");
+            Some(PrEvent {
+                id,
+                at,
+                kind: PrEventKind::ReviewSubmitted {
+                    author,
+                    verdict,
+                    is_bot,
+                    points_raised,
+                },
+            })
+        }
+        "IssueComment" => {
+            let at = parse_opt_timestamp_field(item, "createdAt")?;
+            let (author, is_bot) = parse_author_fields(item);
+            Some(PrEvent {
+                id,
+                at,
+                kind: PrEventKind::CommentAdded { author, is_bot },
+            })
+        }
+        "ReadyForReviewEvent" => parse_opt_timestamp_field(item, "createdAt").map(|at| PrEvent {
+            id,
+            at,
+            kind: PrEventKind::MarkedReadyForReview,
+        }),
+        "ConvertToDraftEvent" => parse_opt_timestamp_field(item, "createdAt").map(|at| PrEvent {
+            id,
+            at,
+            kind: PrEventKind::ConvertedToDraft,
+        }),
+        "MergedEvent" => parse_opt_timestamp_field(item, "createdAt").map(|at| {
+            let by = item
+                .get("actor")
+                .and_then(|a| a.get("login"))
+                .and_then(Value::as_str)
+                .map(clean_single_line);
+            PrEvent {
+                id,
+                at,
+                kind: PrEventKind::Merged { by },
+            }
+        }),
+        "ClosedEvent" => parse_opt_timestamp_field(item, "createdAt").map(|at| PrEvent {
+            id,
+            at,
+            kind: PrEventKind::Closed,
+        }),
+        "ReopenedEvent" => parse_opt_timestamp_field(item, "createdAt").map(|at| PrEvent {
+            id,
+            at,
+            kind: PrEventKind::Reopened,
+        }),
+        _ => None,
+    }
+}
+
+fn parse_timeline_nodes(node: &Value) -> Vec<PrEvent> {
+    let Some(nodes) = node
+        .get("timelineItems")
+        .and_then(|t| t.get("nodes"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| parse_single_timeline_node(idx, item))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic FixtureReader for offline tests
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct FixtureState {
+    overview: Option<Result<OverviewResponse, String>>,
+    details: BTreeMap<PrKey, PullRequest>,
+    detail_rate_limit: RateLimitInfo,
+    overview_calls: usize,
+    detail_batches: Vec<Vec<PrKey>>,
+    event_stream: EventStreamSupport,
+    fail_overview_with_auth: bool,
+    fail_overview_with_offline: bool,
+}
+
+/// Deterministic in-memory [`GitHubReader`] backed by sanitized invented fixtures.
+#[derive(Debug, Clone)]
+pub struct FixtureReader {
+    state: Arc<Mutex<FixtureState>>,
+}
+
+impl FixtureReader {
+    /// Creates an empty fixture reader defaulting to 90-second polling fallback.
+    pub fn new(viewer: Viewer) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(FixtureState {
+                overview: Some(Ok(OverviewResponse {
+                    viewer,
+                    items: Vec::new(),
+                    rate_limit: RateLimitInfo {
+                        cost: 1,
+                        remaining: 4_900,
+                        reset_at: None,
+                    },
+                })),
+                details: BTreeMap::new(),
+                detail_rate_limit: RateLimitInfo {
+                    cost: 2,
+                    remaining: 4_898,
+                    reset_at: None,
+                },
+                overview_calls: 0,
+                detail_batches: Vec::new(),
+                event_stream: EventStreamSupport::PollingFallback {
+                    interval: WATCH_POLL_FALLBACK_CADENCE,
+                },
+                fail_overview_with_auth: false,
+                fail_overview_with_offline: false,
+            })),
+        }
+    }
+
+    /// Replaces the overview response served on subsequent `fetch_overview` calls.
+    pub fn set_overview(&self, response: OverviewResponse) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_overview_with_auth = false;
+            guard.fail_overview_with_offline = false;
+            guard.overview = Some(Ok(response));
+        }
+    }
+
+    /// Configures `fetch_overview` to simulate an authentication error (`gh auth login`).
+    pub fn set_auth_error(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_overview_with_auth = enabled;
+        }
+    }
+
+    /// Configures `fetch_overview` to simulate an offline network failure.
+    pub fn set_offline_error(&self, enabled: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.fail_overview_with_offline = enabled;
+        }
+    }
+
+    /// Inserts or replaces a detailed fixture pull request.
+    pub fn set_detail(&self, pr: PullRequest) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.details.insert(pr.key.clone(), pr);
+        }
+    }
+
+    /// Configures the `RateLimitInfo` returned by detail batch calls.
+    pub fn set_detail_rate_limit(&self, rate_limit: RateLimitInfo) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.detail_rate_limit = rate_limit;
+        }
+    }
+
+    /// Number of overview calls received.
+    pub fn overview_calls(&self) -> usize {
+        self.state.lock().map_or(0, |g| g.overview_calls)
+    }
+
+    /// Exact sequence of detail batches requested so tests can assert 4-PR batching and rotation.
+    pub fn recorded_detail_batches(&self) -> Vec<Vec<PrKey>> {
+        self.state
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.detail_batches.clone())
+    }
+
+    /// Clears recorded call counters and batch history.
+    pub fn reset_call_log(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.overview_calls = 0;
+            guard.detail_batches.clear();
+        }
+    }
+}
+
+impl GitHubReader for FixtureReader {
+    fn fetch_overview<'a>(
+        &'a self,
+        owners: &'a [String],
+        update_bots: &'a [String],
+    ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
+        Box::pin(async move {
+            validate_refresh_inputs(owners, update_bots)?;
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| GitHubError::Decode("fixture lock poisoned".to_owned()))?;
+            guard.overview_calls += 1;
+            if guard.fail_overview_with_auth {
+                return Err(GitHubError::AuthRequired(
+                    "To get started with GitHub CLI, please run: gh auth login".to_owned(),
+                ));
+            }
+            if guard.fail_overview_with_offline {
+                return Err(GitHubError::Offline(
+                    "error connecting to api.github.com".to_owned(),
+                ));
+            }
+            let Some(Ok(resp)) = guard.overview.clone() else {
+                return Err(GitHubError::Decode(
+                    "no overview fixture configured".to_owned(),
+                ));
+            };
+            drop(guard);
+            let filtered = resp
+                .items
+                .into_iter()
+                .filter(|item| {
+                    owners
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(item.key.owner()))
+                })
+                .collect();
+            Ok(OverviewResponse {
+                viewer: resp.viewer,
+                items: filtered,
+                rate_limit: resp.rate_limit,
+            })
+        })
+    }
+
+    fn fetch_details_batch<'a>(
+        &'a self,
+        keys: &'a [PrKey],
+    ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>> {
+        Box::pin(async move {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| GitHubError::Decode("fixture lock poisoned".to_owned()))?;
+            guard.detail_batches.push(keys.to_vec());
+            let mut prs = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some(pr) = guard.details.get(key) {
+                    prs.push(sanitize_pull_request(pr.clone()));
+                }
+            }
+            let mut rate_limit = guard.detail_rate_limit;
+            drop(guard);
+            if keys.len() <= 1 && rate_limit.cost > 1 {
+                rate_limit.cost = 1;
+            }
+            Ok(DetailResponse {
+                pull_requests: prs,
+                rate_limit,
+            })
+        })
+    }
+
+    fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
+        Box::pin(async move {
+            self.state.lock().map_or(
+                EventStreamSupport::PollingFallback {
+                    interval: WATCH_POLL_FALLBACK_CADENCE,
+                },
+                |g| g.event_stream.clone(),
+            )
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-step budgeted RefreshEngine
+// ---------------------------------------------------------------------------
+
+/// Reason a refresh cycle was requested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshTrigger {
+    /// Normal periodic background tick (60 s focused / 5 min unfocused).
+    Scheduled,
+    /// User-triggered (`r`), focus gain, or non-hold SQLite change (coalesced with 5 s cooldown).
+    Immediate,
+    /// Targeted hold-verification refresh bypassing general cooldown and 500-point soft cap.
+    HoldVerification {
+        /// Opaque hold ID being verified.
+        hold_id: String,
+        /// Exact hold revision being verified.
+        revision: u64,
+        /// Pull request pinned by the hold.
+        pr_key: PrKey,
+    },
+}
+
+/// Sanitized snapshots and refresh metadata loaded immediately from SQLite on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedStartupSnapshot {
+    /// Cached pull request snapshots (no network call performed).
+    pub snapshots: Vec<StoredSnapshot>,
+    /// Last recorded refresh timestamp, rate-limit status, and offline status.
+    pub metadata: RefreshMetadata,
+}
+
+/// Result of a [`RefreshEngine::refresh`] invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// Refresh cycle completed with fresh details for every changed pull request.
+    Completed {
+        /// Current persisted sanitized snapshots after this cycle.
+        snapshots: Vec<StoredSnapshot>,
+        /// Number of PRs observed in the overview stage (`1` for targeted hold verification).
+        overview_count: usize,
+        /// Number of PRs refreshed with full detail queries during this cycle.
+        detailed_count: usize,
+        /// Subset of `detailed_count` that were stale (`>= 5 min`) re-reads.
+        stale_detailed_count: usize,
+        /// Number of GraphQL detail batch requests issued.
+        detail_batches: usize,
+        /// Latest rate-limit telemetry observed during this cycle.
+        rate_limit: Option<RateLimitInfo>,
+        /// `true` when remaining GitHub quota fell below `1,000` points.
+        backfill_deferred: bool,
+        /// `true` when stale re-reads were paused due to the `400`-point rolling threshold.
+        budget_paused_stale: bool,
+        /// `true` when non-essential reads deferred due to the `500`-point rolling cap.
+        budget_deferred: bool,
+        /// Recommended delay until the next scheduled refresh.
+        next_delay: Duration,
+    },
+    /// Overview succeeded, but one or more changed pull requests had their detail fetches
+    /// deferred; outdated readiness evidence for those PRs was invalidated and
+    /// `last_complete_refresh_at` was NOT advanced.
+    Partial {
+        /// Current persisted sanitized snapshots after this cycle.
+        snapshots: Vec<StoredSnapshot>,
+        /// Number of PRs observed in the overview stage.
+        overview_count: usize,
+        /// Number of PRs refreshed with full detail queries during this cycle.
+        detailed_count: usize,
+        /// Number of changed PRs whose detail fetches were deferred and invalidated.
+        deferred_changed_count: usize,
+        /// Subset of `detailed_count` that were stale (`>= 5 min`) re-reads.
+        stale_detailed_count: usize,
+        /// Number of GraphQL detail batch requests issued.
+        detail_batches: usize,
+        /// Latest rate-limit telemetry observed during this cycle.
+        rate_limit: Option<RateLimitInfo>,
+        /// `true` when remaining GitHub quota fell below `1,000` points.
+        backfill_deferred: bool,
+        /// `true` when stale re-reads were paused due to the `400`-point rolling threshold.
+        budget_paused_stale: bool,
+        /// `true` when non-essential reads deferred due to the `500`-point rolling cap.
+        budget_deferred: bool,
+        /// Recommended delay until the next scheduled refresh.
+        next_delay: Duration,
+    },
+    /// Immediate refresh coalesced within the 5-second minimum window.
+    Coalesced {
+        /// Remaining time until the cooldown elapses.
+        retry_after: Duration,
+    },
+    /// Overview refresh deferred because the rolling 60-minute budget hit the 500-point cap.
+    DeferredByBudget {
+        /// Current rolling 60-minute points reserved + spent.
+        rolling_used: u32,
+        /// Recommended delay until next attempt.
+        next_delay: Duration,
+    },
+}
+
+const fn estimate_detail_batch_cost(batch_len: usize) -> u32 {
+    if batch_len <= 1 {
+        ESTIMATED_SINGLE_DETAIL_COST
+    } else {
+        ESTIMATED_BATCH_DETAIL_COST
+    }
+}
+
+/// Orchestrates two-step read-only GitHub refreshes with atomic SQLite budget reservations,
+/// coalescing, stale-4 rotation, rate-limit backoff, and cached startup loads.
+#[derive(Debug)]
+pub struct RefreshEngine<R: GitHubReader, C: Clock> {
+    reader: R,
+    store: SqliteStore,
+    clock: C,
+    last_immediate_at: Option<Instant>,
+    last_hold_refresh_at: HashMap<(String, u64), Instant>,
+    last_rate_limit: Option<RateLimitInfo>,
+}
+
+impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
+    /// Constructs a new [`RefreshEngine`] around `reader`, `store`, and `clock`.
+    pub fn new(reader: R, store: SqliteStore, clock: C) -> Self {
+        Self {
+            reader,
+            store,
+            clock,
+            last_immediate_at: None,
+            last_hold_refresh_at: HashMap::new(),
+            last_rate_limit: None,
+        }
+    }
+
+    /// Accessor for the underlying [`GitHubReader`].
+    pub const fn reader(&self) -> &R {
+        &self.reader
+    }
+
+    /// Accessor for the underlying [`SqliteStore`].
+    pub const fn store(&self) -> &SqliteStore {
+        &self.store
+    }
+
+    /// Accessor for the injected [`Clock`].
+    pub const fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    /// Returns `true` when remaining GitHub quota is below `1,000` points so historical backfill
+    /// defers to protect the live dashboard.
+    pub const fn should_defer_backfill(remaining_quota: Option<u32>) -> bool {
+        matches!(remaining_quota, Some(rem) if rem < BACKFILL_DEFER_THRESHOLD)
+    }
+
+    /// Computes the next scheduled refresh cadence (`60 s` focused, `5 min` unfocused), applying
+    /// backoff when remaining GitHub quota drops below `500` points.
+    pub const fn next_refresh_delay(
+        &self,
+        focused: bool,
+        remaining_quota: Option<u32>,
+    ) -> Duration {
+        let base = if focused {
+            FOCUSED_CADENCE
+        } else {
+            UNFOCUSED_CADENCE
+        };
+        match remaining_quota {
+            Some(rem) if rem < 100 => base.saturating_mul(4),
+            Some(rem) if rem < LOW_QUOTA_BACKOFF_THRESHOLD => base.saturating_mul(2),
+            _ => base,
+        }
+    }
+
+    /// Loads sanitized cached snapshots and last refresh timestamp immediately from SQLite without
+    /// making any network calls.
+    ///
+    /// # Errors
+    /// Returns [`GitHubError::Store`] if SQLite reading fails.
+    pub async fn load_cached_snapshot(&self) -> Result<CachedStartupSnapshot, GitHubError> {
+        let snapshots = self.store.load_snapshots().await?;
+        let metadata = self.store.load_refresh_metadata().await?;
+        Ok(CachedStartupSnapshot {
+            snapshots,
+            metadata,
+        })
+    }
+
+    /// Probes whether an optional event-stream extension is installed, defaulting cleanly to
+    /// 90-second read-only polling.
+    pub async fn detect_event_stream_support(&self) -> EventStreamSupport {
+        self.reader.detect_event_stream_support().await
+    }
+
+    /// Executes one budgeted refresh cycle (overview + batched incremental detail, or targeted
+    /// hold verification).
+    ///
+    /// # Errors
+    /// Returns [`GitHubError`] on authentication failure, offline error, rate limit, decode error,
+    /// or SQLite error.
+    #[allow(clippy::too_many_lines)]
+    pub async fn refresh(
+        &mut self,
+        owners: &[String],
+        update_bots: &[String],
+        trigger: RefreshTrigger,
+        focused: bool,
+    ) -> Result<RefreshOutcome, GitHubError> {
+        let now_mono = self.clock.monotonic_now();
+        let now_wall = self.clock.now();
+
+        match trigger {
+            RefreshTrigger::HoldVerification {
+                hold_id,
+                revision,
+                pr_key,
+            } => {
+                return self
+                    .refresh_hold_verification(
+                        hold_id, revision, pr_key, focused, now_mono, now_wall,
+                    )
+                    .await;
+            }
+            RefreshTrigger::Immediate => {
+                if let Some(prev) = self.last_immediate_at {
+                    let elapsed = now_mono.saturating_duration_since(prev);
+                    if elapsed < IMMEDIATE_COALESCE_WINDOW {
+                        return Ok(RefreshOutcome::Coalesced {
+                            retry_after: IMMEDIATE_COALESCE_WINDOW.saturating_sub(elapsed),
+                        });
+                    }
+                }
+            }
+            RefreshTrigger::Scheduled => {}
+        }
+
+        // Validate owners and update_bots before reserving budget or invoking GitHub.
+        validate_refresh_inputs(owners, update_bots)?;
+
+        // Step 1: Reserve worst-case cost for 4-bucket overview query before calling GitHub.
+        let overview_res = match self
+            .store
+            .reserve_graphql_points(now_wall, ESTIMATED_OVERVIEW_COST, false, false)
+            .await?
+        {
+            BudgetDecision::Reserved(res) => res,
+            BudgetDecision::DeferredCap { rolling_used, .. }
+            | BudgetDecision::PausedStale { rolling_used, .. } => {
+                let next_delay =
+                    self.next_refresh_delay(focused, self.last_rate_limit.map(|r| r.remaining));
+                return Ok(RefreshOutcome::DeferredByBudget {
+                    rolling_used,
+                    next_delay,
+                });
+            }
+        };
+
+        let overview = match self.reader.fetch_overview(owners, update_bots).await {
+            Ok(resp) => {
+                let _ = self
+                    .store
+                    .reconcile_graphql_points(overview_res.reservation_id, resp.rate_limit.cost)
+                    .await?;
+                resp
+            }
+            Err(err) => {
+                if err.is_pre_network_failure() {
+                    let _ = self
+                        .store
+                        .reconcile_graphql_points(overview_res.reservation_id, 0)
+                        .await;
+                }
+                if matches!(err, GitHubError::Offline(_)) {
+                    self.record_offline(now_wall).await;
+                }
+                return Err(err);
+            }
+        };
+
+        self.last_immediate_at = Some(now_mono);
+        let mut latest_rl = overview.rate_limit;
+        self.last_rate_limit = Some(latest_rl);
+
+        // Load existing snapshots to compute fingerprint diffs and stale candidates.
+        let existing_list = self.store.load_snapshots().await?;
+        let existing_map: BTreeMap<PrKey, StoredSnapshot> = existing_list
+            .into_iter()
+            .map(|s| (s.pr.key.clone(), s))
+            .collect();
+
+        let mut overview_by_key: BTreeMap<PrKey, (OverviewItem, String)> = BTreeMap::new();
+        let mut changed_keys: Vec<PrKey> = Vec::new();
+        let mut stale_candidates: Vec<(PrKey, Timestamp)> = Vec::new();
+
+        for item in overview.items {
+            let fp = item.fingerprint();
+            match existing_map.get(&item.key) {
+                None => changed_keys.push(item.key.clone()),
+                Some(prev) => {
+                    if prev.overview_fingerprint != fp || prev.detail_refreshed_at.is_none() {
+                        changed_keys.push(item.key.clone());
+                    } else if let Some(detailed_at) = prev.detail_refreshed_at {
+                        let age_secs = now_wall.as_second().saturating_sub(detailed_at.as_second());
+                        let stale_secs = i64::try_from(DETAIL_STALE_AFTER.as_secs()).unwrap_or(300);
+                        if age_secs >= stale_secs {
+                            stale_candidates.push((item.key.clone(), detailed_at));
+                        }
+                    }
+                }
+            }
+            overview_by_key.insert(item.key.clone(), (item, fp));
+        }
+
+        // Oldest detailed PRs rotate first, capped at 4 per refresh.
+        stale_candidates.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        stale_candidates.truncate(MAX_STALE_PRS_PER_REFRESH);
+
+        let mut budget_paused_stale = false;
+        let mut budget_deferred = false;
+        let mut detailed_keys = BTreeMap::new();
+        let mut detail_batches = 0usize;
+        let mut stale_detailed_count = 0usize;
+
+        // Check rolling budget before combining stale candidates with changed PRs.
+        let stale_keys: Vec<PrKey> = if stale_candidates.is_empty() {
+            Vec::new()
+        } else {
+            let used_now = self.store.graphql_budget_used(now_wall).await?;
+            if used_now >= crate::store::GRAPHQL_STALE_PAUSE_THRESHOLD {
+                budget_paused_stale = true;
+                Vec::new()
+            } else {
+                stale_candidates.into_iter().map(|(k, _)| k).collect()
+            }
+        };
+
+        let changed_set: BTreeSet<PrKey> = changed_keys.iter().cloned().collect();
+        let stale_set: BTreeSet<PrKey> = stale_keys.iter().cloned().collect();
+        let mut queue = changed_keys;
+        queue.extend(stale_keys);
+
+        for chunk in queue.chunks(DETAIL_BATCH_SIZE) {
+            let mut effective_chunk: Vec<PrKey> = chunk.to_vec();
+            if budget_paused_stale {
+                effective_chunk.retain(|k| !stale_set.contains(k));
+                if effective_chunk.is_empty() {
+                    continue;
+                }
+            }
+            let has_stale = effective_chunk.iter().any(|k| stale_set.contains(k));
+            let estimated = estimate_detail_batch_cost(effective_chunk.len());
+
+            let batch_res = match self
+                .store
+                .reserve_graphql_points(now_wall, estimated, false, has_stale)
+                .await?
+            {
+                BudgetDecision::Reserved(res) => res,
+                BudgetDecision::PausedStale { .. } => {
+                    budget_paused_stale = true;
+                    // Mixed batch crossed 400 pts: drop stale PRs and retry with changed PRs only.
+                    effective_chunk.retain(|k| !stale_set.contains(k));
+                    if effective_chunk.is_empty() {
+                        continue;
+                    }
+                    let changed_cost = estimate_detail_batch_cost(effective_chunk.len());
+                    match self
+                        .store
+                        .reserve_graphql_points(now_wall, changed_cost, false, false)
+                        .await?
+                    {
+                        BudgetDecision::Reserved(res) => res,
+                        BudgetDecision::DeferredCap { .. } | BudgetDecision::PausedStale { .. } => {
+                            budget_deferred = true;
+                            break;
+                        }
+                    }
+                }
+                BudgetDecision::DeferredCap { .. } => {
+                    budget_deferred = true;
+                    break;
+                }
+            };
+
+            match self.reader.fetch_details_batch(&effective_chunk).await {
+                Ok(detail_resp) => {
+                    let _ = self
+                        .store
+                        .reconcile_graphql_points(
+                            batch_res.reservation_id,
+                            detail_resp.rate_limit.cost,
+                        )
+                        .await?;
+                    detail_batches += 1;
+                    latest_rl = detail_resp.rate_limit;
+                    self.last_rate_limit = Some(latest_rl);
+
+                    for pr in detail_resp.pull_requests {
+                        let clean_pr = sanitize_pull_request(pr);
+                        if stale_set.contains(&clean_pr.key) {
+                            stale_detailed_count += 1;
+                        }
+                        detailed_keys.insert(clean_pr.key.clone(), clean_pr);
+                    }
+                }
+                Err(err) => {
+                    if err.is_pre_network_failure() {
+                        let _ = self
+                            .store
+                            .reconcile_graphql_points(batch_res.reservation_id, 0)
+                            .await;
+                    }
+                    if matches!(err, GitHubError::Offline(_)) {
+                        self.record_offline(now_wall).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        // Persist detailed snapshots and update overview metadata while invalidating outdated
+        // readiness evidence for any new or changed PR whose detail fetch was deferred.
+        let active_keys: Vec<PrKey> = overview_by_key.keys().cloned().collect();
+        for (key, (overview_item, fp)) in &overview_by_key {
+            if let Some(detailed_pr) = detailed_keys.get(key) {
+                self.store
+                    .upsert_snapshot(StoredSnapshot {
+                        pr: detailed_pr.clone(),
+                        overview_fingerprint: fp.clone(),
+                        updated_at: now_wall,
+                        detail_refreshed_at: Some(now_wall),
+                    })
+                    .await?;
+            } else if changed_set.contains(key) {
+                self.store
+                    .upsert_snapshot(StoredSnapshot {
+                        pr: overview_item.to_overview_pull_request(),
+                        overview_fingerprint: fp.clone(),
+                        updated_at: now_wall,
+                        detail_refreshed_at: None,
+                    })
+                    .await?;
+            }
+        }
+
+        let _ = self.store.delete_snapshots_except(active_keys).await?;
+
+        let deferred_changed_count = changed_set
+            .iter()
+            .filter(|key| !detailed_keys.contains_key(*key))
+            .count();
+        let prev_meta = self.store.load_refresh_metadata().await?;
+        let last_complete_refresh_at = if deferred_changed_count == 0 {
+            Some(now_wall)
+        } else {
+            prev_meta.last_complete_refresh_at
+        };
+
+        self.store
+            .save_refresh_metadata(RefreshMetadata {
+                last_complete_refresh_at,
+                rate_limit_remaining: Some(latest_rl.remaining),
+                rate_limit_reset_at: latest_rl.reset_at,
+                offline_since: None,
+            })
+            .await?;
+
+        let snapshots = self.store.load_snapshots().await?;
+        let next_delay = self.next_refresh_delay(focused, Some(latest_rl.remaining));
+
+        debug!(
+            overview_count = overview_by_key.len(),
+            detailed_count = detailed_keys.len(),
+            deferred_changed_count,
+            stale_detailed_count,
+            detail_batches,
+            remaining = latest_rl.remaining,
+            "finished two-step read-only GitHub refresh"
+        );
+
+        if deferred_changed_count > 0 {
+            return Ok(RefreshOutcome::Partial {
+                snapshots,
+                overview_count: overview_by_key.len(),
+                detailed_count: detailed_keys.len(),
+                deferred_changed_count,
+                stale_detailed_count,
+                detail_batches,
+                rate_limit: Some(latest_rl),
+                backfill_deferred: Self::should_defer_backfill(Some(latest_rl.remaining)),
+                budget_paused_stale,
+                budget_deferred,
+                next_delay,
+            });
+        }
+
+        Ok(RefreshOutcome::Completed {
+            snapshots,
+            overview_count: overview_by_key.len(),
+            detailed_count: detailed_keys.len(),
+            stale_detailed_count,
+            detail_batches,
+            rate_limit: Some(latest_rl),
+            backfill_deferred: Self::should_defer_backfill(Some(latest_rl.remaining)),
+            budget_paused_stale,
+            budget_deferred,
+            next_delay,
+        })
+    }
+
+    async fn refresh_hold_verification(
+        &mut self,
+        hold_id: String,
+        revision: u64,
+        pr_key: PrKey,
+        focused: bool,
+        now_mono: Instant,
+        now_wall: Timestamp,
+    ) -> Result<RefreshOutcome, GitHubError> {
+        let dedup_key = (hold_id, revision);
+        if let Some(prev) = self.last_hold_refresh_at.get(&dedup_key) {
+            let elapsed = now_mono.saturating_duration_since(*prev);
+            if elapsed < IMMEDIATE_COALESCE_WINDOW {
+                return Ok(RefreshOutcome::Coalesced {
+                    retry_after: IMMEDIATE_COALESCE_WINDOW.saturating_sub(elapsed),
+                });
+            }
+        }
+
+        // Hold verification is always permitted by the budget ledger (recorded for visibility).
+        let reservation = match self
+            .store
+            .reserve_graphql_points(now_wall, ESTIMATED_SINGLE_DETAIL_COST, true, false)
+            .await?
+        {
+            BudgetDecision::Reserved(res) => res,
+            BudgetDecision::PausedStale { rolling_used, .. }
+            | BudgetDecision::DeferredCap { rolling_used, .. } => {
+                let next_delay =
+                    self.next_refresh_delay(focused, self.last_rate_limit.map(|r| r.remaining));
+                return Ok(RefreshOutcome::DeferredByBudget {
+                    rolling_used,
+                    next_delay,
+                });
+            }
+        };
+
+        let detail_resp = match self
+            .reader
+            .fetch_details_batch(std::slice::from_ref(&pr_key))
+            .await
+        {
+            Ok(resp) => {
+                let _ = self
+                    .store
+                    .reconcile_graphql_points(reservation.reservation_id, resp.rate_limit.cost)
+                    .await?;
+                resp
+            }
+            Err(err) => {
+                if err.is_pre_network_failure() {
+                    let _ = self
+                        .store
+                        .reconcile_graphql_points(reservation.reservation_id, 0)
+                        .await;
+                }
+                if matches!(err, GitHubError::Offline(_)) {
+                    self.record_offline(now_wall).await;
+                }
+                return Err(err);
+            }
+        };
+
+        self.last_hold_refresh_at.insert(dedup_key, now_mono);
+        let latest_rl = detail_resp.rate_limit;
+        self.last_rate_limit = Some(latest_rl);
+
+        let existing_list = self.store.load_snapshots().await?;
+        let existing_fp = existing_list
+            .iter()
+            .find(|s| s.pr.key == pr_key)
+            .map_or_default(|s| s.overview_fingerprint.clone());
+
+        let detailed_count = detail_resp.pull_requests.len();
+        for pr in detail_resp.pull_requests {
+            self.store
+                .upsert_snapshot(StoredSnapshot {
+                    pr: sanitize_pull_request(pr),
+                    overview_fingerprint: existing_fp.clone(),
+                    updated_at: now_wall,
+                    detail_refreshed_at: Some(now_wall),
+                })
+                .await?;
+        }
+
+        let snapshots = self.store.load_snapshots().await?;
+        let next_delay = self.next_refresh_delay(focused, Some(latest_rl.remaining));
+
+        Ok(RefreshOutcome::Completed {
+            snapshots,
+            overview_count: 1,
+            detailed_count,
+            stale_detailed_count: 0,
+            detail_batches: 1,
+            rate_limit: Some(latest_rl),
+            backfill_deferred: Self::should_defer_backfill(Some(latest_rl.remaining)),
+            budget_paused_stale: false,
+            budget_deferred: false,
+            next_delay,
+        })
+    }
+
+    async fn record_offline(&self, now: Timestamp) {
+        if let Ok(mut meta) = self.store.load_refresh_metadata().await {
+            if meta.offline_since.is_none() {
+                meta.offline_since = Some(now);
+            }
+            let _ = self.store.save_refresh_metadata(meta).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use crate::program::{FakeClock, ProgramOutput, ProgramStream};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+
+    fn ts(seconds: i64) -> Timestamp {
+        Timestamp::from_second(seconds).expect("valid timestamp")
+    }
+
+    fn sha(digit: char) -> String {
+        std::iter::repeat_n(digit, 40).collect()
+    }
+
+    fn make_overview_item(
+        slug: &str,
+        title: &str,
+        author: &str,
+        updated_at: Timestamp,
+    ) -> OverviewItem {
+        OverviewItem {
+            key: PrKey::parse(slug).expect("valid PrKey"),
+            title: title.to_owned(),
+            author: author.to_owned(),
+            author_is_bot: author.contains("renovate"),
+            state: PrLifecycleState::Open,
+            created_at: ts(updated_at.as_second() - 3_600),
+            updated_at,
+            merged_at: None,
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: sha('a'),
+            check_rollup_state: Some("SUCCESS".to_owned()),
+            review_decision: Some("APPROVED".to_owned()),
+            review_count: 1,
+            thread_count: 2,
+            comment_count: 0,
+        }
+    }
+
+    fn make_detail_pr(item: &OverviewItem) -> PullRequest {
+        PullRequest {
+            key: item.key.clone(),
+            title: item.title.clone(),
+            author: item.author.clone(),
+            author_is_bot: item.author_is_bot,
+            state: item.state,
+            created_at: item.created_at,
+            updated_at: item.updated_at,
+            ready_at: Some(item.created_at),
+            merged_at: item.merged_at,
+            base_branch: item.base_branch.clone(),
+            default_branch: item.default_branch.clone(),
+            head_sha: item.head_sha.clone(),
+            head_pushed_at: Some(item.updated_at),
+            checks: Some(vec![CheckStatus::required(
+                "ci\x1b[31m-build\x1b[0m",
+                CheckConclusion::Passing,
+            )]),
+            mergeability: Mergeability::Mergeable,
+            required_approvals: 1,
+            reviews: vec![Review {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                submitted_at: item.updated_at,
+                is_bot: false,
+                commit_sha: Some(item.head_sha.clone()),
+            }],
+            review_requests: Vec::new(),
+            resolved_threads: 2,
+            total_threads: 2,
+            timeline: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn read_only_query_guard_blocks_mutations_and_subscriptions_and_allows_comments_and_strings() {
+        // Built-in production queries MUST pass ReadOnlyQuery.
+        assert!(build_overview_query().is_ok());
+        assert!(
+            build_batched_detail_query(&[
+                PrKey::parse("acme/web-app#95").expect("key"),
+                PrKey::parse("acme/api#121").expect("key"),
+            ])
+            .is_ok()
+        );
+
+        // Allowed queries including "mutation"/"subscription" inside comments, strings, block strings.
+        let allowed = [
+            "{ viewer { login } }",
+            "query { viewer { login } }",
+            "# mutation { mergePullRequest }\nquery Safe { viewer { login } }",
+            r#"query Search($q: String = "mutation { evil }") { search(query: $q, type: ISSUE, first: 5) { issueCount } }"#,
+            "query BlockStr { search(query: \"\"\"mutation { delete } \\\"\"\" subscription { x }\"\"\", type: ISSUE, first: 1) { issueCount } }",
+            "fragment F on PullRequest { number } query UseFrag { viewer { login } }",
+        ];
+        for doc in allowed {
+            assert!(
+                ReadOnlyQuery::parse(doc).is_ok(),
+                "expected read-only query to be accepted: {doc}"
+            );
+        }
+
+        // Rejected mutations, subscriptions, mixed documents, and invalid syntax.
+        let rejected_mutations = [
+            "mutation { mergePullRequest(input: {}) { clientMutationId } }",
+            "mutation{mergePullRequest(input:{}){clientMutationId}}",
+            "mutation ApprovePr { addPullRequestReview(input: {}) { clientMutationId } }",
+            "# comment\nmutation { closePullRequest(input: {}) { clientMutationId } }",
+            "query A { viewer { login } } mutation B { merge { id } }",
+            "query A{viewer{login}}mutation{merge{id}}",
+            r#"query A { search(query: "escaped backslash \\") { issueCount } } mutation B { merge { id } }"#,
+            "fragment F on PullRequest { id } mutation B { merge { id } }",
+        ];
+        for doc in rejected_mutations {
+            assert_eq!(
+                ReadOnlyQuery::parse(doc),
+                Err(ReadOnlyQueryError::MutationForbidden),
+                "expected mutation to be rejected: {doc}"
+            );
+        }
+
+        let rejected_subscriptions = [
+            "subscription { pullRequestUpdated { id } }",
+            "query A { viewer { login } } subscription S { updated { id } }",
+        ];
+        for doc in rejected_subscriptions {
+            assert_eq!(
+                ReadOnlyQuery::parse(doc),
+                Err(ReadOnlyQueryError::SubscriptionForbidden),
+                "expected subscription to be rejected: {doc}"
+            );
+        }
+
+        assert_eq!(
+            ReadOnlyQuery::parse("   # only a comment\n"),
+            Err(ReadOnlyQueryError::EmptyDocument)
+        );
+        assert!(matches!(
+            ReadOnlyQuery::parse("query { search(query: \"unterminated) { id } }"),
+            Err(ReadOnlyQueryError::InvalidSyntax(_))
+        ));
+        assert!(matches!(
+            ReadOnlyQuery::parse("query { search(query: \"\"\"unterminated) { id } }"),
+            Err(ReadOnlyQueryError::InvalidSyntax(_))
+        ));
+    }
+
+    #[test]
+    fn recorded_graphql_json_payloads_decode_and_sanitize_cleanly() {
+        let overview_json = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 2, "remaining": 4910, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": {
+                    "nodes": [
+                        {
+                            "number": 95,
+                            "title": "\x1b[31mWEB-311\x1b[0m Mark months \u{202E}held",
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "createdAt": "2026-12-20T09:00:00Z",
+                            "updatedAt": "2026-12-21T10:00:00Z",
+                            "mergedAt": null,
+                            "baseRefName": "main",
+                            "headRefOid": sha('3'),
+                            "reviewDecision": "APPROVED",
+                            "author": { "__typename": "User", "login": "jonas" },
+                            "repository": {
+                                "name": "web-app",
+                                "owner": { "login": "acme" },
+                                "defaultBranchRef": { "name": "main" }
+                            },
+                            "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS" } } }] },
+                            "reviews": { "totalCount": 1 },
+                            "reviewThreads": { "totalCount": 3 },
+                            "comments": { "totalCount": 2 }
+                        },
+                        {
+                            "number": 999,
+                            "title": "Outside org PR",
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "createdAt": "2026-12-20T09:00:00Z",
+                            "updatedAt": "2026-12-21T10:00:00Z",
+                            "mergedAt": null,
+                            "baseRefName": "main",
+                            "headRefOid": sha('9'),
+                            "author": { "__typename": "User", "login": "jonas" },
+                            "repository": {
+                                "name": "other-repo",
+                                "owner": { "login": "other-org" },
+                                "defaultBranchRef": { "name": "main" }
+                            }
+                        }
+                    ]
+                },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "botPrs": {
+                    "nodes": [
+                        {
+                            "number": 64,
+                            "title": "Update tokens to 4.2.1",
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "createdAt": "2026-12-21T09:00:00Z",
+                            "updatedAt": "2026-12-21T09:42:00Z",
+                            "mergedAt": null,
+                            "baseRefName": "main",
+                            "headRefOid": sha('4'),
+                            "author": { "__typename": "Bot", "login": "acme-renovate" },
+                            "repository": {
+                                "name": "design-kit",
+                                "owner": { "login": "acme" },
+                                "defaultBranchRef": { "name": "main" }
+                            },
+                            "reviews": { "totalCount": 0 },
+                            "reviewThreads": { "totalCount": 0 },
+                            "comments": { "totalCount": 1 }
+                        }
+                    ]
+                }
+            }
+        });
+
+        let overview = parse_overview_payload(
+            &overview_json,
+            &["acme".to_owned()],
+            &["acme-renovate".to_owned()],
+        )
+        .expect("decode overview");
+        assert_eq!(overview.viewer.login, "jonas");
+        assert_eq!(overview.rate_limit.cost, 2);
+        assert_eq!(overview.rate_limit.remaining, 4_910);
+        // Outside org PR filtered out; 2 acme PRs remain with sanitized titles.
+        assert_eq!(overview.items.len(), 2);
+        let web_pr = overview
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/web-app#95")
+            .expect("web-app#95 present");
+        assert_eq!(web_pr.title, "WEB-311 Mark months held");
+        assert!(!web_pr.title.contains('\x1b'));
+        assert!(!web_pr.title.contains('\u{202E}'));
+    }
+
+    #[test]
+    fn recorded_detail_graphql_json_decodes_sanitizes_and_guards_spoofed_branch() {
+        let keys = vec![
+            PrKey::parse("acme/web-app#95").expect("key"),
+            PrKey::parse("acme/api#121").expect("key"),
+        ];
+        let detail_query = build_batched_detail_query(&keys).expect("valid detail query");
+        assert!(
+            detail_query
+                .as_str()
+                .contains("isRequired(pullRequestNumber: 95)")
+        );
+        assert!(
+            detail_query
+                .as_str()
+                .contains("isRequired(pullRequestNumber: 121)")
+        );
+        assert!(!detail_query.as_str().contains("body"));
+
+        let detail_json = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 2, "remaining": 4908, "resetAt": "2026-12-21T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": "main" },
+                    "pullRequest": {
+                        "number": 95,
+                        "title": "\x1b[31mWEB-311\x1b[0m Mark months held",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-20T09:00:00Z",
+                        "updatedAt": "2026-12-21T10:00:00Z",
+                        "mergedAt": null,
+                        "baseRefName": "ma\u{200B}in",
+                        "headRefOid": sha('3'),
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "committedDate": "2026-12-21T09:30:00Z",
+                                    "statusCheckRollup": {
+                                        "contexts": {
+                                            "nodes": [
+                                                { "__typename": "CheckRun", "name": "lint\x1b[0m", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true },
+                                                { "__typename": "StatusContext", "context": "deploy-preview", "state": "PENDING", "isRequired": false }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        },
+                        "reviews": {
+                            "nodes": [{ "state": "APPROVED", "submittedAt": "2026-12-21T09:45:00Z", "author": { "__typename": "User", "login": "Mina" }, "commit": { "oid": sha('3') } }]
+                        },
+                        "reviewRequests": {
+                            "nodes": [{ "requestedReviewer": { "__typename": "User", "login": "Aiko" } }]
+                        },
+                        "reviewThreads": { "totalCount": 2, "nodes": [{ "isResolved": true }, { "isResolved": false }] },
+                        "timelineItems": {
+                            "nodes": [
+                                { "__typename": "PullRequestCommit", "id": "ev-c1", "commit": { "oid": sha('3'), "committedDate": "2026-12-21T09:30:00Z", "author": { "user": { "login": "jonas" } } } },
+                                { "__typename": "PullRequestReview", "id": "ev-r1", "state": "APPROVED", "submittedAt": "2026-12-21T09:45:00Z", "author": { "__typename": "User", "login": "Mina" }, "comments": { "totalCount": 0 } }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let detail = parse_details_payload(&detail_json, &keys).expect("decode detail");
+        assert_eq!(detail.pull_requests.len(), 1);
+        let pr0 = &detail.pull_requests[0];
+        assert_eq!(pr0.title, "WEB-311 Mark months held");
+        assert_eq!(pr0.resolved_threads, 1);
+        assert_eq!(pr0.total_threads, 2);
+        assert_eq!(pr0.checks.as_ref().expect("checks").len(), 2);
+        assert_eq!(pr0.checks.as_ref().expect("checks")[0].name, "lint");
+        assert!(riposte_core::pull::is_stacked_base(pr0));
+        assert!(!pr0.base_branch.contains('\u{200B}'));
+    }
+
+    #[derive(Debug)]
+    struct MockRunner {
+        response: Mutex<Result<ProgramOutput, String>>,
+    }
+
+    impl ProgramRunner for MockRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            Box::pin(async move {
+                let guard = self.response.lock().expect("lock");
+                match &*guard {
+                    Ok(out) => Ok(out.clone()),
+                    Err(msg) => Err(ProgramError::BinaryNotFound {
+                        program: msg.clone(),
+                    }),
+                }
+            })
+        }
+
+        fn run_cancellable<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.run(spec)
+        }
+
+        fn spawn_stream(&self, spec: &ProgramSpec) -> Result<ProgramStream, ProgramError> {
+            Err(ProgramError::BinaryNotFound {
+                program: spec.program.clone(),
+            })
+        }
+
+        fn run_interactive_handoff<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<i32, ProgramError>> {
+            Box::pin(async move {
+                Err(ProgramError::BinaryNotFound {
+                    program: spec.program.clone(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn gh_cli_reader_classifies_auth_error_and_falls_back_from_missing_event_listen() {
+        let auth_runner = Arc::new(MockRunner {
+            response: Mutex::new(Ok(ProgramOutput {
+                status_code: 4,
+                stdout: Vec::new(),
+                stderr: b"To get started with GitHub CLI, please run:  gh auth login".to_vec(),
+            })),
+        });
+        let reader = GhCliReader::new(auth_runner);
+        let q = ReadOnlyQuery::parse("{ viewer { login } }").expect("valid query");
+        let err = reader
+            .execute_read_only_graphql(&q, &[])
+            .await
+            .expect_err("must classify auth required");
+        assert!(err.is_auth_required());
+
+        // Absent `gh event listen` cleanly defaults to 90-second polling (spike #1).
+        let no_event_runner = Arc::new(MockRunner {
+            response: Mutex::new(Ok(ProgramOutput {
+                status_code: 1,
+                stdout: Vec::new(),
+                stderr: b"unknown command \"event\" for \"gh\"".to_vec(),
+            })),
+        });
+        let reader2 = GhCliReader::new(no_event_runner);
+        assert_eq!(
+            reader2.detect_event_stream_support().await,
+            EventStreamSupport::PollingFallback {
+                interval: Duration::from_secs(90),
+            }
+        );
+    }
+
+    fn build_six_pr_fixture(t0: Timestamp) -> FixtureReader {
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        let slugs = [
+            (
+                "acme/web-app#95",
+                "\x1b[31mWEB-311\x1b[0m Mark months held",
+                "jonas",
+            ),
+            ("acme/web-app#98", "WEB-319 Date picker", "jonas"),
+            ("acme/api#118", "API-402 Retry webhook", "Mina"),
+            ("acme/api#121", "API-408 Export history", "Mina"),
+            (
+                "acme/design-kit#64",
+                "Update tokens to 4.2.1",
+                "acme-renovate",
+            ),
+            ("acme/design-kit#72", "KIT-90 Form labels", "Aiko"),
+        ];
+        let mut overview_items = Vec::new();
+        for (slug, title, author) in slugs {
+            let item = make_overview_item(slug, title, author, t0);
+            reader.set_detail(make_detail_pr(&item));
+            overview_items.push(item);
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: overview_items,
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_800,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+        });
+        reader
+    }
+
+    fn hold_trigger(hold_id: &str, revision: u64, slug: &str) -> RefreshTrigger {
+        RefreshTrigger::HoldVerification {
+            hold_id: hold_id.to_owned(),
+            revision,
+            pr_key: PrKey::parse(slug).expect("valid PrKey"),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_engine_batches_4_prs_rotates_4_stale_sanitizes_and_serves_cached_startup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = build_six_pr_fixture(t0);
+        let mut engine = RefreshEngine::new(reader.clone(), store, FakeClock::new(t0));
+        let owners = vec!["acme".to_owned()];
+        let bots = vec!["acme-renovate".to_owned()];
+
+        let out1 = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("first refresh");
+        let RefreshOutcome::Completed {
+            snapshots,
+            detailed_count,
+            detail_batches,
+            next_delay,
+            backfill_deferred,
+            ..
+        } = out1
+        else {
+            assert!(matches!(out1, RefreshOutcome::Completed { .. }));
+            return;
+        };
+        assert_eq!((snapshots.len(), detailed_count, detail_batches), (6, 6, 2));
+        assert_eq!(next_delay, FOCUSED_CADENCE);
+        assert!(!backfill_deferred);
+        assert_eq!(
+            reader
+                .recorded_detail_batches()
+                .iter()
+                .map(Vec::len)
+                .collect::<Vec<_>>(),
+            vec![4, 2]
+        );
+        let web_snap = snapshots
+            .iter()
+            .find(|s| s.pr.key.slug() == "acme/web-app#95")
+            .expect("cached");
+        assert_eq!(web_snap.pr.title, "WEB-311 Mark months held");
+        assert_eq!(
+            web_snap.pr.checks.as_ref().expect("checks")[0].name,
+            "ci-build"
+        );
+
+        // Immediate refresh within 5 s coalesces; hold verification bypasses per revision.
+        reader.reset_call_log();
+        assert!(matches!(
+            engine
+                .refresh(&owners, &bots, RefreshTrigger::Immediate, true)
+                .await
+                .expect("coalesced"),
+            RefreshOutcome::Coalesced { .. }
+        ));
+        assert_eq!(reader.overview_calls(), 0);
+        assert!(matches!(
+            engine
+                .refresh(
+                    &owners,
+                    &bots,
+                    hold_trigger("hold-1", 1, "acme/web-app#95"),
+                    true
+                )
+                .await
+                .expect("hold refresh"),
+            RefreshOutcome::Completed {
+                detailed_count: 1,
+                ..
+            }
+        ));
+
+        // 2 min later (< 5 min): zero detail calls; unfocused cadence = 5 min.
+        engine.clock().advance(Duration::from_secs(120));
+        reader.reset_call_log();
+        assert!(matches!(
+            engine.refresh(&owners, &bots, RefreshTrigger::Scheduled, false).await.expect("fresh"),
+            RefreshOutcome::Completed { detailed_count: 0, detail_batches: 0, next_delay, .. }
+                if next_delay == UNFOCUSED_CADENCE
+        ));
+
+        // +4 min later (6 min >= 5 min): rotates max 4 stale PRs in 1 batch.
+        engine.clock().advance(Duration::from_secs(240));
+        reader.reset_call_log();
+        assert!(matches!(
+            engine
+                .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+                .await
+                .expect("stale"),
+            RefreshOutcome::Completed {
+                detailed_count: 4,
+                stale_detailed_count: 4,
+                detail_batches: 1,
+                ..
+            }
+        ));
+
+        // Startup cache loads immediately from SQLite without hitting GitHub.
+        reader.reset_call_log();
+        let cached = engine.load_cached_snapshot().await.expect("cached startup");
+        assert_eq!(cached.snapshots.len(), 6);
+        assert!(cached.metadata.last_complete_refresh_at.is_some());
+        assert_eq!(reader.overview_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn refresh_engine_applies_low_quota_backoff_backfill_deferral_and_budget_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+
+        let item = make_overview_item("acme/api#121", "API-408 Export history", "Mina", t0);
+        reader.set_detail(make_detail_pr(&item));
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![item],
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 420,
+                reset_at: Some(ts(t0.as_second() + 1_800)),
+            },
+        });
+        reader.set_detail_rate_limit(RateLimitInfo {
+            cost: 1,
+            remaining: 419,
+            reset_at: Some(ts(t0.as_second() + 1_800)),
+        });
+
+        let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
+        let owners = vec!["acme".to_owned()];
+        let bots: Vec<String> = Vec::new();
+
+        assert!(matches!(
+            engine.refresh(&owners, &bots, RefreshTrigger::Scheduled, true).await.expect("low quota"),
+            RefreshOutcome::Completed { backfill_deferred: true, next_delay, .. }
+                if next_delay > FOCUSED_CADENCE
+        ));
+
+        // Saturate rolling 60-minute ledger to 500 points -> scheduled defers, hold still runs.
+        let _ = store
+            .reserve_graphql_points(t0, 497, false, false)
+            .await
+            .expect("fill budget to 500");
+        reader.reset_call_log();
+        assert!(matches!(
+            engine
+                .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+                .await
+                .expect("deferred refresh"),
+            RefreshOutcome::DeferredByBudget { .. }
+        ));
+        assert_eq!(reader.overview_calls(), 0);
+
+        assert!(matches!(
+            engine
+                .refresh(
+                    &owners,
+                    &bots,
+                    hold_trigger("hold-99", 1, "acme/api#121"),
+                    true
+                )
+                .await
+                .expect("hold rev 1"),
+            RefreshOutcome::Completed {
+                detailed_count: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            engine
+                .refresh(
+                    &owners,
+                    &bots,
+                    hold_trigger("hold-99", 1, "acme/api#121"),
+                    true
+                )
+                .await
+                .expect("same hold rev coalesces"),
+            RefreshOutcome::Coalesced { .. }
+        ));
+        assert!(matches!(
+            engine
+                .refresh(
+                    &owners,
+                    &bots,
+                    hold_trigger("hold-99", 2, "acme/api#121"),
+                    true
+                )
+                .await
+                .expect("new hold rev runs"),
+            RefreshOutcome::Completed {
+                detailed_count: 1,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn refresh_engine_pauses_stale_at_400_and_preserves_cache_when_offline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = build_six_pr_fixture(t0);
+        let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
+        let owners = vec!["acme".to_owned()];
+        let bots = vec!["acme-renovate".to_owned()];
+
+        let _ = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("initial populate");
+
+        // Advance 6 minutes (all 6 PRs stale) and push rolling budget to 400.
+        engine.clock().advance(Duration::from_secs(360));
+        let t1 = engine.clock().now();
+        let _ = store
+            .reserve_graphql_points(t1, 396, false, false)
+            .await
+            .expect("push rolling budget to >= 400");
+        reader.reset_call_log();
+
+        let paused_out = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("stale paused at 400");
+        assert!(matches!(
+            paused_out,
+            RefreshOutcome::Completed {
+                detailed_count: 0,
+                stale_detailed_count: 0,
+                budget_paused_stale: true,
+                ..
+            }
+        ));
+
+        // Offline error records offline_since while preserving cached snapshots.
+        reader.set_offline_error(true);
+        let err = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect_err("offline error");
+        assert!(matches!(err, GitHubError::Offline(_)));
+        let cached = engine
+            .load_cached_snapshot()
+            .await
+            .expect("cached survives offline");
+        assert_eq!(cached.snapshots.len(), 6);
+        assert!(cached.metadata.offline_since.is_some());
+    }
+
+    struct DetailFixtureOpts<'a> {
+        base_ref: &'a str,
+        default_branch: &'a str,
+        merge_state_status: Option<&'a str>,
+        review_decision: Option<&'a str>,
+        protection_rule: Value,
+        contexts_has_next_page: bool,
+        threads_has_next_page: bool,
+        reviews_has_previous_page: bool,
+    }
+
+    impl Default for DetailFixtureOpts<'_> {
+        fn default() -> Self {
+            Self {
+                base_ref: "main",
+                default_branch: "main",
+                merge_state_status: Some("CLEAN"),
+                review_decision: Some("APPROVED"),
+                protection_rule: Value::Null,
+                contexts_has_next_page: false,
+                threads_has_next_page: false,
+                reviews_has_previous_page: false,
+            }
+        }
+    }
+
+    fn decode_single_detail(opts: &DetailFixtureOpts<'_>) -> PullRequest {
+        let keys = vec![PrKey::parse("acme/web-app#95").expect("valid key")];
+        let payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": opts.default_branch },
+                    "pullRequest": {
+                        "number": 95,
+                        "title": "WEB-311 Mark months held",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-20T09:00:00Z",
+                        "updatedAt": "2026-12-21T10:00:00Z",
+                        "mergedAt": null,
+                        "baseRefName": opts.base_ref,
+                        "baseRef": {
+                            "branchProtectionRule": opts.protection_rule
+                        },
+                        "headRefOid": sha('3'),
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": opts.merge_state_status,
+                        "reviewDecision": opts.review_decision,
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "committedDate": "2026-12-21T09:30:00Z",
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "totalCount": if opts.contexts_has_next_page { 55 } else { 1 },
+                                            "pageInfo": { "hasNextPage": opts.contexts_has_next_page },
+                                            "nodes": [
+                                                { "__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasPreviousPage": opts.reviews_has_previous_page },
+                            "nodes": [
+                                { "state": "APPROVED", "submittedAt": "2026-12-21T09:45:00Z", "author": { "__typename": "User", "login": "Mina" }, "commit": { "oid": sha('3') } }
+                            ]
+                        },
+                        "reviewRequests": { "nodes": [] },
+                        "reviewThreads": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": opts.threads_has_next_page },
+                            "nodes": [{ "isResolved": true }]
+                        },
+                        "timelineItems": { "nodes": [] }
+                    }
+                }
+            }
+        });
+        parse_details_payload(&payload, &keys)
+            .expect("decode detail")
+            .pull_requests
+            .into_iter()
+            .next()
+            .expect("single decoded PR")
+    }
+
+    #[test]
+    fn detail_decoding_fails_closed_on_approvals_truncation_and_merge_state_status() {
+        let keys = vec![PrKey::parse("acme/web-app#95").expect("valid key")];
+        let query = build_batched_detail_query(&keys).expect("valid read-only detail query");
+        let q = query.as_str();
+        for required_field in [
+            "reviewDecision",
+            "mergeStateStatus",
+            "branchProtectionRule",
+            "requiredApprovingReviewCount",
+            "hasNextPage",
+            "hasPreviousPage",
+        ] {
+            assert!(q.contains(required_field), "missing {required_field}");
+        }
+        assert!(!q.contains("body"));
+
+        // Baseline CLEAN and HAS_HOOKS with complete passing evidence are merge-ready.
+        let ready_pr = decode_single_detail(&DetailFixtureOpts {
+            protection_rule: serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true
+            }),
+            ..DetailFixtureOpts::default()
+        });
+        assert!(riposte_core::pull::is_merge_ready(&ready_pr));
+        let hooks_pr = decode_single_detail(&DetailFixtureOpts {
+            merge_state_status: Some("HAS_HOOKS"),
+            ..DetailFixtureOpts::default()
+        });
+        assert!(riposte_core::pull::is_merge_ready(&hooks_pr));
+
+        // 2 required approvals (branchProtectionRule or reviewDecision=REVIEW_REQUIRED) -> not ready.
+        let pr_bp = decode_single_detail(&DetailFixtureOpts {
+            review_decision: Some("REVIEW_REQUIRED"),
+            protection_rule: serde_json::json!({
+                "requiredApprovingReviewCount": 2,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true
+            }),
+            ..DetailFixtureOpts::default()
+        });
+        assert_eq!(pr_bp.required_approvals, 2);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_bp));
+
+        let pr_rr = decode_single_detail(&DetailFixtureOpts {
+            review_decision: Some("REVIEW_REQUIRED"),
+            ..DetailFixtureOpts::default()
+        });
+        assert!(pr_rr.required_approvals >= 2);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_rr));
+
+        // Truncated checks, reviewThreads, or reviews MUST fail closed.
+        let pr_trunc_checks = decode_single_detail(&DetailFixtureOpts {
+            contexts_has_next_page: true,
+            ..DetailFixtureOpts::default()
+        });
+        assert!(pr_trunc_checks.checks.is_none());
+        assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_checks));
+
+        let pr_trunc_threads = decode_single_detail(&DetailFixtureOpts {
+            threads_has_next_page: true,
+            ..DetailFixtureOpts::default()
+        });
+        assert!(pr_trunc_threads.resolved_threads < pr_trunc_threads.total_threads);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_threads));
+
+        let pr_trunc_reviews = decode_single_detail(&DetailFixtureOpts {
+            reviews_has_previous_page: true,
+            ..DetailFixtureOpts::default()
+        });
+        assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_reviews));
+
+        // Non-CLEAN/non-HAS_HOOKS mergeStateStatus values MUST fail closed.
+        for status in [
+            Some("BLOCKED"),
+            Some("BEHIND"),
+            Some("UNKNOWN"),
+            Some("UNSTABLE"),
+            Some("DIRTY"),
+            Some("DRAFT"),
+            None,
+        ] {
+            let pr = decode_single_detail(&DetailFixtureOpts {
+                merge_state_status: status,
+                ..DetailFixtureOpts::default()
+            });
+            assert!(
+                !riposte_core::pull::is_merge_ready(&pr),
+                "mergeStateStatus {status:?} must never be reported merge-ready"
+            );
+        }
+    }
+
+    #[test]
+    fn null_check_context_fails_closed_and_fingerprint_tracks_default_branch() {
+        let keys = vec![PrKey::parse("acme/web-app#95").expect("valid key")];
+
+        // Null or undecodable check context node with totalCount=1 and SUCCESS rollup MUST fail closed.
+        let mut null_ctx_node = serde_json::json!({
+            "number": 95,
+            "title": "WEB-311 Mark months held",
+            "state": "OPEN",
+            "isDraft": false,
+            "createdAt": "2026-12-21T09:00:00Z",
+            "updatedAt": "2026-12-21T12:00:00Z",
+            "mergedAt": null,
+            "baseRefName": "main",
+            "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "author": { "__typename": "User", "login": "jonas" },
+            "baseRef": {
+                "branchProtectionRule": {
+                    "requiredApprovingReviewCount": 1,
+                    "requiresApprovingReviews": true,
+                    "requiresStatusChecks": true
+                }
+            },
+            "commits": {
+                "nodes": [{
+                    "commit": {
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "totalCount": 1,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [null]
+                            }
+                        }
+                    }
+                }]
+            },
+            "reviews": {
+                "pageInfo": { "hasPreviousPage": false },
+                "nodes": [{
+                    "author": { "__typename": "User", "login": "mina" },
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-21T11:30:00Z",
+                    "commit": { "oid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10" }
+                }]
+            },
+            "reviewRequests": { "nodes": [] },
+            "reviewThreads": {
+                "totalCount": 0,
+                "pageInfo": { "hasNextPage": false },
+                "nodes": []
+            },
+            "timelineItems": { "nodes": [] }
+        });
+        let null_ctx_payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": "main" },
+                    "pullRequest": null_ctx_node
+                }
+            }
+        });
+        let pr_null_ctx = parse_details_payload(&null_ctx_payload, &keys)
+            .expect("decode null context payload")
+            .pull_requests
+            .into_iter()
+            .next()
+            .expect("single PR");
+        assert!(pr_null_ctx.checks.is_none());
+        assert!(!riposte_core::pull::is_merge_ready(&pr_null_ctx));
+
+        // Unknown context typename must also fail closed.
+        null_ctx_node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] =
+            serde_json::json!([{ "__typename": "FutureContext", "isRequired": true }]);
+        let unknown_ctx_payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": "main" },
+                    "pullRequest": null_ctx_node
+                }
+            }
+        });
+        let pr_unknown_ctx = parse_details_payload(&unknown_ctx_payload, &keys)
+            .expect("decode unknown context payload")
+            .pull_requests
+            .into_iter()
+            .next()
+            .expect("single PR");
+        assert!(pr_unknown_ctx.checks.is_none());
+        assert!(!riposte_core::pull::is_merge_ready(&pr_unknown_ctx));
+    }
+
+    #[test]
+    fn overview_fingerprint_tracks_default_branch() {
+        // Overview fingerprint MUST change when repository default_branch changes.
+        let mut ov_main = make_overview_item(
+            "acme/web-app#95",
+            "WEB-311 Mark months held",
+            "jonas",
+            ts(1_766_300_000),
+        );
+        ov_main.base_branch = "main".to_owned();
+        ov_main.default_branch = "main".to_owned();
+        let mut ov_release = ov_main.clone();
+        ov_release.default_branch = "release".to_owned();
+        assert_ne!(
+            ov_main.fingerprint(),
+            ov_release.fingerprint(),
+            "changing default_branch must change the overview fingerprint"
+        );
+    }
+
+    #[test]
+    fn stacked_base_protection_preserves_raw_branch_identity_in_overview_and_detail() {
+        // 1. Overview decoding: spoofed "ma\u{200B}in" vs default "main" -> stacked & not ready.
+        let overview_json = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": {
+                    "nodes": [{
+                        "number": 95,
+                        "title": "WEB-311 Stacked check",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-20T09:00:00Z",
+                        "updatedAt": "2026-12-21T10:00:00Z",
+                        "mergedAt": null,
+                        "baseRefName": "ma\u{200B}in",
+                        "headRefOid": sha('3'),
+                        "reviewDecision": "APPROVED",
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "repository": {
+                            "name": "web-app",
+                            "owner": { "login": "acme" },
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "reviews": { "totalCount": 1 },
+                        "reviewThreads": { "totalCount": 0 },
+                        "comments": { "totalCount": 0 }
+                    }]
+                },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "botPrs": { "nodes": [] }
+            }
+        });
+        let overview =
+            parse_overview_payload(&overview_json, &["acme".to_owned()], &[]).expect("overview");
+        let overview_pr = overview.items[0].to_overview_pull_request();
+        assert!(riposte_core::pull::is_stacked_base(&overview_pr));
+        assert!(!riposte_core::pull::is_merge_ready(&overview_pr));
+        assert!(!overview_pr.base_branch.contains('\u{200B}'));
+
+        // 2. Detail decoding: spoofed "ma\u{200B}in" vs default "main" -> stacked & not ready.
+        let detail_spoof_pr = decode_single_detail(&DetailFixtureOpts {
+            base_ref: "ma\u{200B}in",
+            default_branch: "main",
+            ..DetailFixtureOpts::default()
+        });
+        assert!(riposte_core::pull::is_stacked_base(&detail_spoof_pr));
+        assert!(!riposte_core::pull::is_merge_ready(&detail_spoof_pr));
+        assert!(!detail_spoof_pr.base_branch.contains('\u{200B}'));
+
+        // 3. Detail decoding: identical raw names (zero-width or non-ASCII) -> NOT stacked.
+        for identical_name in ["ma\u{200B}in", "release/日本語"] {
+            let same_pr = decode_single_detail(&DetailFixtureOpts {
+                base_ref: identical_name,
+                default_branch: identical_name,
+                ..DetailFixtureOpts::default()
+            });
+            assert!(
+                !riposte_core::pull::is_stacked_base(&same_pr),
+                "identical raw branch names {identical_name:?} must not trigger stacked-base guard"
+            );
+            assert!(riposte_core::pull::is_merge_ready(&same_pr));
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_detail_batch_strips_stale_prs_when_rolling_spend_crosses_400() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = build_six_pr_fixture(t0);
+        let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
+        let owners = vec!["acme".to_owned()];
+        let bots = vec!["acme-renovate".to_owned()];
+
+        let _ = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("initial populate");
+
+        // Advance 6 minutes so all 6 PRs are stale, then mutate 5 of them so queue is:
+        // [5 changed PRs, 1 stale PR] -> batch 1 = 4 changed, batch 2 = mixed [1 changed, 1 stale].
+        engine.clock().advance(Duration::from_secs(360));
+        let t1 = engine.clock().now();
+        let stale_key = PrKey::parse("acme/design-kit#72").expect("stale key");
+        let updated_slugs = [
+            ("acme/web-app#95", "WEB-311 v2", "jonas", true),
+            ("acme/web-app#98", "WEB-319 v2", "jonas", true),
+            ("acme/api#118", "API-402 v2", "Mina", true),
+            ("acme/api#121", "API-408 v2", "Mina", true),
+            (
+                "acme/design-kit#64",
+                "Update tokens 4.2.2",
+                "acme-renovate",
+                true,
+            ),
+            ("acme/design-kit#72", "KIT-90 Form labels", "Aiko", false),
+        ];
+        let mut next_items = Vec::new();
+        for (slug, title, author, changed) in updated_slugs {
+            let item = make_overview_item(slug, title, author, if changed { t1 } else { t0 });
+            reader.set_detail(make_detail_pr(&item));
+            next_items.push(item);
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: next_items,
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_750,
+                reset_at: Some(ts(t1.as_second() + 3_600)),
+            },
+        });
+
+        // Initial spend = 6 (overview 2 + batch1 2 + batch2 2). Add 390 -> 396.
+        // Next refresh: overview (+2 = 398 < 400 so stale candidate enters queue),
+        // batch 1 of 4 changed (+2 = 400!), batch 2 mixed [changed, stale] hits PausedStale ->
+        // strips stale PR and fetches ONLY the 1 remaining changed PR (+1 = 401)!
+        let _ = store
+            .reserve_graphql_points(t1, 390, false, false)
+            .await
+            .expect("push spend to 396");
+        reader.reset_call_log();
+
+        let out = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("refresh with mixed batch");
+        assert!(matches!(
+            out,
+            RefreshOutcome::Completed {
+                detailed_count: 5,
+                stale_detailed_count: 0,
+                detail_batches: 2,
+                budget_paused_stale: true,
+                budget_deferred: false,
+                ..
+            }
+        ));
+        let batches = reader.recorded_detail_batches();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 4);
+        assert_eq!(batches[1].len(), 1);
+        assert!(
+            batches.iter().flatten().all(|k| k != &stale_key),
+            "stale PR must be stripped when rolling spend reaches 400"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_reader_rejects_malicious_bot_and_owner_search_qualifiers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+
+        // Valid logins succeed cleanly.
+        let owner_q = build_owner_search_qualifier(&["acme".to_owned()]).expect("valid owner");
+        let bot_q = build_bot_search_query(
+            &owner_q,
+            &["acme-renovate".to_owned(), "custom[bot]".to_owned()],
+        )
+        .expect("valid bots");
+        assert!(bot_q.contains("author:acme-renovate"));
+        assert!(bot_q.contains("author:app/custom"));
+
+        // Malicious search qualifier payloads are rejected BEFORE invoking gh or consuming budget.
+        let runner = Arc::new(MockRunner {
+            response: Mutex::new(Err("gh must never be invoked for invalid input".to_owned())),
+        });
+        let cli_reader = GhCliReader::new(runner);
+        for bad_bot in ["bot is:private org:other", "bot\nauthor:evil"] {
+            assert!(matches!(
+                build_bot_search_query(&owner_q, &[bad_bot.to_owned()]),
+                Err(GitHubError::InvalidInput(_))
+            ));
+            let err = cli_reader
+                .fetch_overview(&["acme".to_owned()], &[bad_bot.to_owned()])
+                .await
+                .expect_err("malicious bot must fail before spawning gh");
+            assert!(matches!(err, GitHubError::InvalidInput(_)));
+        }
+
+        let mut engine = RefreshEngine::new(cli_reader, store.clone(), FakeClock::new(t0));
+        let err = engine
+            .refresh(
+                &["acme".to_owned()],
+                &["bot is:private org:other".to_owned()],
+                RefreshTrigger::Scheduled,
+                true,
+            )
+            .await
+            .expect_err("engine must reject malicious update_bots");
+        assert!(matches!(err, GitHubError::InvalidInput(_)));
+        assert_eq!(
+            store.graphql_budget_used(t0).await.expect("budget used"),
+            0,
+            "invalid inputs must fail before reserving GraphQL budget"
+        );
+    }
+
+    fn set_two_pr_overview(reader: &FixtureReader, items: Vec<OverviewItem>, at: Timestamp) {
+        for item in &items {
+            reader.set_detail(make_detail_pr(item));
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items,
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_800,
+                reset_at: Some(ts(at.as_second() + 3_600)),
+            },
+        });
+    }
+
+    fn assert_invalidated_snapshot(
+        snap: &StoredSnapshot,
+        expected_title: &str,
+        expected_sha: &str,
+    ) {
+        assert_eq!(snap.pr.title, expected_title);
+        assert_eq!(snap.pr.head_sha, expected_sha);
+        assert_eq!(snap.detail_refreshed_at, None);
+        assert!(snap.pr.checks.is_none());
+        assert_eq!(snap.pr.mergeability, Mergeability::Unknown);
+        assert_eq!(snap.pr.reviews.len(), 0);
+        assert!(!riposte_core::pull::is_merge_ready(&snap.pr));
+    }
+
+    async fn assert_last_complete(store: &SqliteStore, expected: Option<Timestamp>) {
+        let meta = store.load_refresh_metadata().await.expect("meta");
+        assert_eq!(meta.last_complete_refresh_at, expected);
+    }
+
+    fn find_snap<'a>(snaps: &'a [StoredSnapshot], slug: &str) -> &'a StoredSnapshot {
+        snaps
+            .iter()
+            .find(|s| s.pr.key.slug() == slug)
+            .expect("expected snapshot")
+    }
+
+    #[tokio::test]
+    async fn deferred_changed_pr_updates_overview_invalidates_readiness_and_preserves_complete_time()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        let owners = vec!["acme".to_owned()];
+        let bots: Vec<String> = Vec::new();
+
+        set_two_pr_overview(
+            &reader,
+            vec![
+                make_overview_item("acme/web-app#95", "WEB-311 Ready v1", "jonas", t0),
+                make_overview_item("acme/api#121", "API-408 Ready v1", "Aiko", t0),
+            ],
+            t0,
+        );
+
+        let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
+        let first = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("initial complete refresh");
+        assert!(matches!(
+            first,
+            RefreshOutcome::Completed {
+                detailed_count: 2,
+                ..
+            }
+        ));
+        assert_last_complete(&store, Some(t0)).await;
+        assert!(
+            store
+                .load_snapshots()
+                .await
+                .expect("snaps 1")
+                .iter()
+                .all(|s| riposte_core::pull::is_merge_ready(&s.pr)
+                    && s.detail_refreshed_at == Some(t0))
+        );
+
+        // Advance 1 min, update both PRs, and push rolling budget to 499/500 after overview
+        // (4 initial + 493 reserved + 2 overview = 499) so the 2-PR detail batch defers.
+        engine.clock().advance(Duration::from_mins(1));
+        let t1 = engine.clock().now();
+        let mut item1_v2 = make_overview_item("acme/web-app#95", "WEB-311 WIP v2", "jonas", t1);
+        item1_v2.head_sha = sha('b');
+        item1_v2.state = PrLifecycleState::Draft;
+        let mut item2_v2 = make_overview_item("acme/api#121", "API-408 Updated v2", "Aiko", t1);
+        item2_v2.head_sha = sha('c');
+
+        set_two_pr_overview(&reader, vec![item1_v2.clone(), item2_v2], t1);
+        let _ = store
+            .reserve_graphql_points(t1, 493, false, false)
+            .await
+            .expect("reserve 493");
+        reader.reset_call_log();
+
+        let partial = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("partial refresh at 499/500");
+        assert!(matches!(
+            partial,
+            RefreshOutcome::Partial {
+                detailed_count: 0,
+                deferred_changed_count: 2,
+                budget_deferred: true,
+                ..
+            }
+        ));
+        assert_eq!(store.graphql_budget_used(t1).await.expect("budget"), 499);
+
+        let stored = store.load_snapshots().await.expect("stored partial snaps");
+        let snap95 = find_snap(&stored, "acme/web-app#95");
+        assert_invalidated_snapshot(snap95, "WEB-311 WIP v2", &sha('b'));
+        assert_eq!(snap95.pr.state, PrLifecycleState::Draft);
+        assert_eq!(snap95.overview_fingerprint, item1_v2.fingerprint());
+        assert_invalidated_snapshot(
+            find_snap(&stored, "acme/api#121"),
+            "API-408 Updated v2",
+            &sha('c'),
+        );
+        assert_last_complete(&store, Some(t0)).await;
+
+        // Once the rolling budget window clears, both deferred PRs re-fetch and complete refresh.
+        engine.clock().advance(Duration::from_mins(61));
+        let t2 = engine.clock().now();
+        let recovered = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("recovered complete refresh");
+        assert!(matches!(
+            recovered,
+            RefreshOutcome::Completed {
+                detailed_count: 2,
+                budget_deferred: false,
+                ..
+            }
+        ));
+        assert_last_complete(&store, Some(t2)).await;
+    }
+}

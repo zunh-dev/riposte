@@ -267,30 +267,31 @@ A native desktop GUI client is explicitly scoped as a **separate future workstre
 
 ## Dependencies
 
-Every third-party crate earns its place, passes `cargo-deny` (advisories, licenses, bans, sources), and is recorded here before merging. `deny.toml` allows `MIT`, `Apache-2.0`, and `Unicode-3.0` (the OSI-approved Unicode data license required by `unicode-ident`, pulled transitively by `serde` and `thiserror` derive macros).
+Every third-party crate earns its place, passes `cargo-deny` (advisories, licenses, bans, sources), and is recorded here before merging. `deny.toml` allows `MIT`, `Apache-2.0`, `Unicode-3.0` (required by `unicode-ident`), and `Zlib` (required by `foldhash`, pulled transitively via `hashbrown` by `rusqlite` and `toml_edit`). XDG configuration and data directories are resolved directly from `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `HOME` without extra directory-crate dependencies so macOS and Linux both follow `$XDG_*` consistently.
 
 ### Active in workspace
 
 | Crate | Target crate(s) | Purpose |
 |---|---|---|
-| `serde` | `riposte-core` *(planned: `riposte-app`, `riposte`)* | Domain model serialization, validating `PrKey` and `WorkHours` deserialization, and snapshot/JSON decoding |
-| `thiserror` | `riposte-core` *(planned: `riposte-app`, `riposte-tui`)* | Typed domain and edge errors |
-| `jiff` (`tzdb-bundle-always`, no OS clock in core) | `riposte-core` *(planned: `riposte-app`)* | Pure DST-safe working-hours calendar, explicit timestamps, and ISO week arithmetic |
+| `serde` | `riposte-core`, `riposte-app` *(planned: `riposte`)* | Domain model serialization, validating `PrKey` and `WorkHours` deserialization, and snapshot/JSON decoding |
+| `thiserror` | `riposte-core`, `riposte-app` *(planned: `riposte-tui`)* | Typed domain and edge errors |
+| `jiff` (`tzdb-bundle-always`, no OS clock in core) | `riposte-core`, `riposte-app` | Pure DST-safe working-hours calendar, explicit timestamps, and ISO week arithmetic |
 | `unicode-width`, `unicode-segmentation` | `riposte-core` *(planned: `riposte-tui`)* | Grapheme-safe truncation and exact terminal cell-width measurement |
-| `serde_json` *(dev only in core; planned runtime in `riposte-app`, `riposte`)* | `riposte-core` tests | JSON round-trip verification and GitHub/agent payload decoding |
+| `serde_json` | `riposte-app`, `riposte-core` *(dev)* *(planned: `riposte`)* | SQLite structured JSON columns, GitHub GraphQL payload decoding, and round-trip tests |
+| `tokio`, `tokio-util` | `riposte-app` *(planned: `riposte-tui`, `riposte`)* | Async orchestration, cancellation tokens, subprocess/timer control, and SQLite actor channels |
+| `rusqlite` (`bundled`) | `riposte-app` | Local SQLite WAL persistence, atomic decision/budget transactions, and embedded versioned migrations |
+| `toml_edit` | `riposte-app` | Span-aware TOML config parsing, line-numbered diagnostics, and comment-preserving setup appends |
+| `tracing` | `riposte-app` *(planned: `riposte`)* | Opt-in structured diagnostics (redacting sensitive fields) |
+| `clap` | `riposte` | Typed CLI parsing, help output, and shell completions |
 | `proptest` *(dev only)* | Workspace tests | Property testing on hostile input |
+| `tempfile` *(dev only)* | `riposte-app`, `riposte` tests | Isolated temporary directories for config, SQLite WAL concurrency, and CLI tests |
 
 ### Planned for TUI milestones (introduced per OpenSpec change)
 
 | Crate | Target crate(s) | Purpose |
 |---|---|---|
-| `tokio`, `tokio-util` | `riposte-app`, `riposte-tui`, `riposte` | Async orchestration, cancellation tokens, subprocess/timer control |
-| `rusqlite` (`bundled`) | `riposte-app` | Local SQLite WAL persistence and embedded versioned migrations |
-| `toml`, `toml_edit` | `riposte-app` | Span-aware config validation and comment-preserving setup appends |
-| `directories` | `riposte-app` | XDG-compliant config and data directory resolution |
-| `tracing`, `tracing-subscriber` | `riposte-app`, `riposte` | Opt-in structured diagnostics (redacting sensitive fields) |
+| `tracing-subscriber` | `riposte` | Opt-in CLI/TUI structured log subscriber |
 | `ratatui`, `crossterm` | `riposte-tui` | Responsive terminal rendering, mouse/tap events, headless `TestBackend` |
-| `clap` | `riposte` | Typed CLI parsing, help output, and shell completions |
 | `insta` *(dev only)* | Workspace tests | Golden TUI frame snapshots |
 
 ## Testing and quality strategy
