@@ -38,7 +38,8 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
-      - run: mise run release-try
+          install_args: rust
+      - run: cargo build --release --locked --bin riposte
       - name: Smoke-test release binary (no-write)
         run: |
           ./target/release/riposte --version
@@ -57,9 +58,6 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             archive: riposte-darwin-arm64.tar.gz
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: riposte-darwin-amd64.tar.gz
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: riposte-linux-amd64.tar.gz
@@ -130,6 +128,7 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
+          install_args: rust
       - run: cargo build --release --locked --bin riposte
       - name: Verify binary version and no-write demo smoke tests
         env:
@@ -177,13 +176,13 @@ jobs:
         run: |
           (cd dist && LC_ALL=C sha256sum riposte-*.tar.gz > checksums.txt)
           count=$(wc -l < dist/checksums.txt | tr -d '[:space:]')
-          if [ "$count" -ne 4 ]; then
-            echo "Expected 4 checksums in dist/checksums.txt, got $count" >&2
+          if [ "$count" -ne 3 ]; then
+            echo "Expected 3 checksums in dist/checksums.txt, got $count" >&2
             cat dist/checksums.txt >&2
             exit 1
           fi
 
-          args=(--generate-notes)
+          args=()
           case "$TAG" in
             *-*) args+=(--prerelease) ;;
           esac
@@ -203,6 +202,8 @@ jobs:
               { seen = 1; print }
             ' "$notes_src" > "$notes_body"
             args+=(--notes-file "$notes_body")
+          else
+            args+=(--generate-notes)
           fi
 
           gh release create "$TAG" dist/* --title "$title" "${args[@]}"

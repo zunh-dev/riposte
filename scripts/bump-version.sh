@@ -87,6 +87,10 @@ for skill in attack defend fleche riposte; do
 done
 
 awk -v ver="$version" '
+  /^#   RIPOSTE_VERSION           Release version to install \(default: [^)]+\)$/ {
+    print "#   RIPOSTE_VERSION           Release version to install (default: " ver ")"
+    next
+  }
   /^RIPOSTE_VERSION="\$\{RIPOSTE_VERSION:-[^}]+\}"$/ {
     print "RIPOSTE_VERSION=\"${RIPOSTE_VERSION:-" ver "}\""
     updated = 1
