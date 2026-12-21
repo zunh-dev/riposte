@@ -274,16 +274,18 @@ Every third-party crate earns its place, passes `cargo-deny` (advisories, licens
 | Crate | Target crate(s) | Purpose |
 |---|---|---|
 | `serde` | `riposte-core`, `riposte-app` *(planned: `riposte`)* | Domain model serialization, validating `PrKey` and `WorkHours` deserialization, and snapshot/JSON decoding |
-| `thiserror` | `riposte-core`, `riposte-app` *(planned: `riposte-tui`)* | Typed domain and edge errors |
-| `jiff` (`tzdb-bundle-always`, no OS clock in core) | `riposte-core`, `riposte-app`, `riposte` | Pure DST-safe working-hours calendar, explicit timestamps, and ISO week arithmetic |
-| `unicode-width`, `unicode-segmentation` | `riposte-core` *(planned: `riposte-tui`)* | Grapheme-safe truncation and exact terminal cell-width measurement |
+| `thiserror` | `riposte-core`, `riposte-app`, `riposte-tui` | Typed domain, edge, and terminal lifecycle errors |
+| `jiff` (`tzdb-bundle-always`, no OS clock in core) | `riposte-core`, `riposte-app`, `riposte-tui`, `riposte` | Pure DST-safe working-hours calendar, explicit timestamps, local `HH:MM` formatting, and ISO week arithmetic |
+| `unicode-width`, `unicode-segmentation` | `riposte-core`, `riposte-tui` | Grapheme-safe truncation, wrapping, and exact terminal cell-width measurement across narrow and ambiguous-wide modes |
 | `serde_json` | `riposte-app`, `riposte`, `riposte-core` *(dev)* | SQLite structured JSON columns, GitHub GraphQL payload decoding, `list`/`palette` JSON output, and round-trip tests |
-| `tokio`, `tokio-util` | `riposte-app`, `riposte` *(planned: `riposte-tui`)* | Async orchestration, cancellation tokens, subprocess/timer/signal control, and SQLite actor channels |
+| `tokio`, `tokio-util` | `riposte-app`, `riposte-tui`, `riposte` | Async orchestration, cancellation tokens, zero-CPU idle TUI event loop, subprocess/timer/signal control, and SQLite actor channels |
 | `rusqlite` (`bundled`) | `riposte-app` | Local SQLite WAL persistence, atomic decision/budget transactions, and embedded versioned migrations |
 | `rustix` (`std`, `termios`, `event`, `fs`, Unix only) | `riposte-app` | Zero-`unsafe` `/dev/tty` raw `termios` guard and `poll(2)` deadline inside non-blocking `TtyProbe` |
 | `toml_edit` | `riposte-app` | Span-aware TOML config parsing, line-numbered diagnostics, and comment-preserving setup appends |
 | `tracing` | `riposte-app` *(planned: `riposte`)* | Opt-in structured diagnostics (redacting sensitive fields) |
+| `ratatui`, `crossterm`, `futures-core` | `riposte-tui` | Responsive terminal rendering, RAII terminal lifecycle, async `EventStream` (`futures-core` already transitive via `crossterm`), mouse/tap events, and headless `TestBackend` |
 | `clap` | `riposte` | Typed CLI parsing, help output, and shell completions |
+| `insta` *(dev only)* | `riposte-tui` tests | Structured golden TUI frame snapshots (rows, cell style runs, cursor, and hit rectangles) |
 | `proptest` *(dev only)* | Workspace tests | Property testing on hostile input |
 | `tempfile` *(dev only)* | `riposte-app`, `riposte` tests | Isolated temporary directories for config, SQLite WAL concurrency, and CLI tests |
 
@@ -292,8 +294,6 @@ Every third-party crate earns its place, passes `cargo-deny` (advisories, licens
 | Crate | Target crate(s) | Purpose |
 |---|---|---|
 | `tracing-subscriber` | `riposte` | Opt-in CLI/TUI structured log subscriber |
-| `ratatui`, `crossterm` | `riposte-tui` | Responsive terminal rendering, mouse/tap events, headless `TestBackend` |
-| `insta` *(dev only)* | Workspace tests | Golden TUI frame snapshots |
 
 ## Testing and quality strategy
 

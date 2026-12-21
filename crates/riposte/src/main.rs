@@ -51,7 +51,7 @@ use riposte_core::board::{
 use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{PrKey, Viewer};
 use riposte_core::week::{WorkingCalendar, WorkingSchedule};
-use riposte_tui as _;
+use riposte_tui::run_tui;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -164,6 +164,10 @@ struct Cli {
     /// Override configuration file path instead of XDG default resolution.
     #[arg(long, global = true, value_name = "PATH")]
     config: Option<PathBuf>,
+
+    /// Launch the interactive terminal dashboard with offline deterministic demo data.
+    #[arg(long)]
+    demo: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -2359,6 +2363,117 @@ fn spawn_signal_watcher(cancel: CancellationToken) {
     });
 }
 
+fn run_dashboard_command(
+    demo: bool,
+    config_override: Option<&Path>,
+    env: &CliEnv,
+    stderr: &mut dyn Write,
+) -> CliExit {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "failed to start async runtime: {}",
+                clean_single_line(&err.to_string())
+            );
+            return CliExit::Error;
+        }
+    };
+
+    runtime.block_on(async {
+        let cancel = CancellationToken::new();
+        spawn_signal_watcher(cancel.clone());
+        let runner: Arc<dyn ProgramRunner> = Arc::new(SystemProgramRunner);
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let capabilities = TtyProbe::system().probe().capabilities;
+        let host: Arc<dyn TerminalHost> = Arc::new(SystemTerminalHost::stdout(
+            capabilities.clone(),
+            runner.clone(),
+            clock.clone(),
+        ));
+
+        if demo {
+            let backend: Arc<dyn UiBackend> = Arc::new(DemoBackend::new());
+            return match run_tui(backend, host, runner, capabilities, TimeZone::UTC, cancel).await {
+                Ok(()) => CliExit::Ok,
+                Err(err) => {
+                    let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
+                    CliExit::Error
+                }
+            };
+        }
+
+        let config_path = match resolve_config_path_with_env(
+            config_override,
+            env.xdg_config_home.as_deref(),
+            env.home.as_deref(),
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = writeln!(stderr, "{}", clean_single_line(&err.to_string()));
+                return CliExit::Error;
+            }
+        };
+        let reloader = match ConfigReloader::load(&config_path) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
+                let _ = writeln!(stderr, "Run `riposte setup` to create or fix config.toml.");
+                return CliExit::Error;
+            }
+        };
+        let store = match SqliteStore::open_with_env(
+            None,
+            env.xdg_data_home.as_deref(),
+            env.home.as_deref(),
+        )
+        .await
+        {
+            Ok(store) => store,
+            Err(err) => {
+                let _ = writeln!(stderr, "{}", clean_single_line(&err.to_string()));
+                return CliExit::Error;
+            }
+        };
+        let refresh_meta = store.load_refresh_metadata().await.unwrap_or_default();
+        let initial_viewer =
+            restore_viewer_from_metadata(&build_initial_viewer(env), &refresh_meta);
+        let reader: Arc<dyn GitHubReader> = Arc::new(GhCliReader::new(runner.clone()));
+        let agent_env: Arc<dyn AgentEnvProbe> = Arc::new(SystemAgentEnvProbe);
+        let tz = TimeZone::system();
+        let mut options = LiveBackendOptions::new(
+            store,
+            reloader,
+            reader,
+            runner.clone(),
+            agent_env,
+            host.clone(),
+            clock,
+            tz.clone(),
+        );
+        options.initial_viewer = initial_viewer;
+        let backend: Arc<dyn UiBackend> = match LiveBackend::start(options).await {
+            Ok(live) => Arc::new(live),
+            Err(err) => {
+                let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
+                return CliExit::Error;
+            }
+        };
+
+        match run_tui(backend, host, runner, capabilities, tz, cancel).await {
+            Ok(()) => CliExit::Ok,
+            Err(err) => {
+                let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
+                CliExit::Error
+            }
+        }
+    })
+}
+
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let env = CliEnv::from_process();
@@ -2380,10 +2495,7 @@ fn main() -> ExitCode {
     };
 
     let code = match cli.command {
-        None => {
-            let _ = writeln!(stdout, "riposte {}", env!("CARGO_PKG_VERSION"));
-            CliExit::Ok
-        }
+        None => run_dashboard_command(cli.demo, cli.config.as_deref(), &env, &mut stderr),
         Some(Command::Config { action }) => run_config_command(
             action,
             cli.config.as_deref(),
