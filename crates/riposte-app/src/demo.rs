@@ -24,7 +24,10 @@ use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
     PullRequest, Review, ReviewRequest, ReviewVerdict, Viewer,
 };
-use riposte_core::week::{IsoWeek, WorkingCalendar};
+use riposte_core::week::{
+    IsoWeek, ProviderParticipation, StuckPr, TrendDirection as CoreTrendDirection,
+    WeeklyMetricSeries, WeeklyMetrics, WorkingCalendar,
+};
 use tokio::sync::watch;
 
 use crate::agent::{
@@ -33,16 +36,19 @@ use crate::agent::{
 };
 use crate::backend::{
     ActionOutcome, ActionOutcomeKind, ActionOutcomeRecord, ActionStateSnapshot, AlertsSnapshot,
-    AutoExposureSnapshot, BackendError, ConfigSnapshot, DashboardSnapshot, MetricSeriesSnapshot,
-    PrDetailSnapshot, ProviderWeekShare, RefreshSnapshot, ReportSnapshot, ReportStatus,
-    SessionSnapshot, StuckPrSnapshot, TrendDirection, UiBackend, UserAction, WeekSnapshot,
-    compute_observed_pr_counts, merge_newest_first_history,
+    AutoExposureSnapshot, BackendError, BackfillState, ConfigSnapshot, DashboardSnapshot,
+    PrDetailSnapshot, RefreshSnapshot, ReportSnapshot, ReportStatus, SessionSnapshot, UiBackend,
+    UserAction, WeekSnapshot, compute_observed_pr_counts, merge_newest_first_history,
 };
 use crate::config::{
     AgentConfig, AlertsConfig, Config, Keymap, LookConfig, MeConfig, RepoConfig, TeamConfig,
 };
 use crate::host::{ColorDepth, HostCapabilities, HostPlatform, RgbColor, TerminalAppearance};
 use crate::program::BoxFuture;
+use crate::report::{
+    WeeklyReportFacts, build_weekly_report_facts, render_facts_only_markdown, verify_report_draft,
+};
+use crate::skills::sha256_hex;
 use crate::store::{HoldDecision, SessionLaunchState, StoredSession};
 
 /// Frozen demo instant: Wednesday `2026-03-18 14:30:00 UTC`.
@@ -54,6 +60,13 @@ pub const DEMO_HOLD_SHA: &str = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
 /// Canonical current ISO week for the deterministic demo Week screen (`docs/design.md#week`).
 pub const DEMO_ISO_WEEK: &str = "2026-W51";
 const DEMO_WEEK_RANGE: &str = "14\u{2013}20 Dec 2026";
+
+#[derive(Debug, Clone)]
+struct DemoSavedReport {
+    snapshot: ReportSnapshot,
+    markdown: String,
+    sha256_hex: String,
+}
 
 #[derive(Debug)]
 struct DemoState {
@@ -75,7 +88,7 @@ struct DemoState {
     last_outcome: Option<ActionOutcomeRecord>,
     week: WeekSnapshot,
     report: ReportSnapshot,
-    saved_reports: BTreeMap<String, ReportSnapshot>,
+    saved_reports: BTreeMap<String, DemoSavedReport>,
 }
 
 /// Completely offline, deterministic [`UiBackend`] driving `--demo` and golden snapshot fixtures.
@@ -157,6 +170,18 @@ impl DemoBackend {
             drop(guard);
             let _ = self.snapshot_tx.send_replace(snap);
         }
+    }
+
+    /// Returns the verified in-memory `(markdown, sha256_hex)` produced by `WriteReport` for
+    /// `iso_week`, if generated.
+    pub fn saved_demo_report(&self, iso_week: &str) -> Option<(String, String)> {
+        let key = clean_single_line(iso_week);
+        self.state.lock().ok().and_then(|guard| {
+            guard
+                .saved_reports
+                .get(&key)
+                .map(|r| (r.markdown.clone(), r.sha256_hex.clone()))
+        })
     }
 }
 
@@ -288,18 +313,17 @@ impl DemoState {
                     Ok(target_week) => {
                         let week_id = target_week.to_string();
                         self.week = build_demo_week_snapshot(target_week, current_demo);
-                        self.report =
-                            self.saved_reports
-                                .get(&week_id)
-                                .cloned()
-                                .unwrap_or_else(|| ReportSnapshot {
-                                    iso_week: week_id.clone(),
-                                    reminder_due: false,
-                                    provider: self.config.agent.report,
-                                    status: ReportStatus::Absent,
-                                    local_path: None,
-                                    can_open: false,
-                                });
+                        self.report = self.saved_reports.get(&week_id).map_or_else(
+                            || ReportSnapshot {
+                                iso_week: week_id.clone(),
+                                reminder_due: false,
+                                provider: self.config.agent.report,
+                                status: ReportStatus::Absent,
+                                local_path: None,
+                                can_open: false,
+                            },
+                            |r| r.snapshot.clone(),
+                        );
                         self.report.reminder_due = false;
                         ActionOutcome::Accepted {
                             message: format!("Loaded {week_id} (demo)."),
@@ -309,29 +333,73 @@ impl DemoState {
                 }
             }
             UserAction::WriteReport { iso_week } => {
+                let current_demo = demo_current_iso_week();
                 let clean_week = clean_single_line(&iso_week);
-                let path = PathBuf::from(format!("/demo/reports/{clean_week}.md"));
-                let saved = ReportSnapshot {
-                    iso_week: clean_week.clone(),
-                    reminder_due: false,
+                let target_week = match IsoWeek::parse(&clean_week) {
+                    Ok(w) if w <= current_demo => w,
+                    Ok(_) => {
+                        return ActionOutcome::Refused {
+                            message: "Cannot draft a weekly report for a future week.".to_owned(),
+                        };
+                    }
+                    Err(_) => {
+                        return ActionOutcome::Refused {
+                            message: format!("Invalid ISO week {clean_week:?}; expected YYYY-WNN."),
+                        };
+                    }
+                };
+                let week_id = target_week.to_string();
+                let facts = build_demo_weekly_report_facts(target_week);
+                let raw_md = render_facts_only_markdown(&facts);
+                let verified = verify_report_draft(&raw_md, &facts);
+                let digest = sha256_hex(verified.markdown.as_bytes());
+                let status = if verified.needs_review {
+                    ReportStatus::NeedsReview
+                } else {
+                    ReportStatus::FactsOnly
+                };
+                let reminder_due = if target_week == current_demo {
+                    false
+                } else {
+                    self.report.reminder_due
+                };
+                // Pure in-memory demo mode NEVER fabricates a nonexistent filesystem path.
+                let saved_snap = ReportSnapshot {
+                    iso_week: week_id.clone(),
+                    reminder_due,
                     provider: self.config.agent.report,
-                    status: ReportStatus::Draft,
-                    local_path: Some(path),
+                    status,
+                    local_path: None,
                     can_open: true,
                 };
-                self.saved_reports.insert(clean_week.clone(), saved.clone());
-                self.report = saved;
+                self.saved_reports.insert(
+                    week_id.clone(),
+                    DemoSavedReport {
+                        snapshot: saved_snap.clone(),
+                        markdown: verified.markdown,
+                        sha256_hex: digest,
+                    },
+                );
+                self.week = build_demo_week_snapshot(target_week, current_demo);
+                self.report = saved_snap;
                 ActionOutcome::Accepted {
-                    message: format!("Draft saved for {clean_week} (demo)."),
+                    message: format!("Facts verified in memory for {week_id} (demo)."),
                 }
             }
-            UserAction::OpenReport { iso_week, path } => ActionOutcome::FocusedExternal {
-                message: format!(
-                    "Opened {} report at {} (demo).",
-                    clean_single_line(&iso_week),
-                    clean_single_line(&path.to_string_lossy())
-                ),
-            },
+            UserAction::OpenReport { iso_week, .. } => {
+                let clean_week = clean_single_line(&iso_week);
+                self.saved_reports.get(&clean_week).map_or_else(
+                    || ActionOutcome::Refused {
+                        message: format!("No demo report generated for {clean_week} yet."),
+                    },
+                    |saved| ActionOutcome::FocusedExternal {
+                        message: format!(
+                            "Opened {clean_week} demo report in memory ({} bytes).",
+                            saved.markdown.len()
+                        ),
+                    },
+                )
+            }
         };
 
         let (kind, message) = match &outcome {
@@ -1625,18 +1693,86 @@ fn build_initial_demo_state() -> DemoState {
     }
 }
 
-/// Builds a deterministic [`WeekSnapshot`] for `selected` in `DemoBackend`, matching the
-/// `docs/design.md#week` wireframe (`2026-W51 · 14–20 Dec 2026`) on the current demo week and
-/// producing realistic navigable older weeks across the 8-week window.
+fn demo_current_iso_week() -> IsoWeek {
+    IsoWeek::parse(DEMO_ISO_WEEK).unwrap_or_else(|_| {
+        IsoWeek::new(2026, 51).unwrap_or_else(|_| {
+            IsoWeek::from_timestamp_in_tz(Timestamp::UNIX_EPOCH, &TimeZone::UTC)
+        })
+    })
+}
+
+fn build_demo_config() -> Config {
+    Config {
+        owners: vec!["acme".to_owned()],
+        update_bots: vec!["acme-renovate".to_owned()],
+        agent: AgentConfig {
+            default: AgentProvider::Claude,
+            report: AgentProvider::Claude,
+        },
+        me: MeConfig {
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            ..MeConfig::default()
+        },
+        teams: vec![
+            TeamConfig {
+                key: "WEB".to_owned(),
+                repos: vec!["acme/web-app".to_owned()],
+                finish: FinishMode::Hold,
+                agent: None,
+            },
+            TeamConfig {
+                key: "API".to_owned(),
+                repos: vec!["acme/api".to_owned()],
+                finish: FinishMode::Hold,
+                agent: Some(AgentProvider::Antigravity),
+            },
+            TeamConfig {
+                key: "KIT".to_owned(),
+                repos: vec!["acme/design-kit".to_owned()],
+                finish: FinishMode::Hold,
+                agent: Some(AgentProvider::Grok),
+            },
+        ],
+        repos: vec![
+            RepoConfig {
+                name: "acme/web-app".to_owned(),
+                folder: "/demo/acme/web-app".to_owned(),
+                rex_session: "web-app".to_owned(),
+                agent: None,
+            },
+            RepoConfig {
+                name: "acme/api".to_owned(),
+                folder: "/demo/acme/api".to_owned(),
+                rex_session: "backend".to_owned(),
+                agent: Some(AgentProvider::Codex),
+            },
+            RepoConfig {
+                name: "acme/design-kit".to_owned(),
+                folder: "/demo/acme/design-kit".to_owned(),
+                rex_session: "design-kit".to_owned(),
+                agent: None,
+            },
+        ],
+        alerts: AlertsConfig::default(),
+        look: LookConfig::default(),
+        keys: Keymap::default(),
+    }
+}
+
+/// Builds deterministic [`WeeklyMetrics`] for `selected` in demo mode.
+///
+/// Matches the `docs/design.md#week` wireframe (`2026-W51 · 14–20 Dec 2026`) on the current demo
+/// week and produces realistic navigable older weeks across the 8-week window.
 #[allow(clippy::too_many_lines)]
-fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSnapshot {
+pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> WeeklyMetrics {
     if selected == current_demo {
-        return WeekSnapshot {
-            iso_week: DEMO_ISO_WEEK.to_owned(),
+        return WeeklyMetrics {
+            selected_week: selected,
             date_range_label: DEMO_WEEK_RANGE.to_owned(),
+            compact_date_range_label: selected.format_date_range(false),
+            rolling_weeks: selected.rolling_eight_weeks(),
             has_previous_week: true,
             has_next_week: false,
-            backfill_state: crate::backend::BackfillState::Complete,
             team_merged_counts: vec![
                 ("WEB".to_owned(), 3),
                 ("API".to_owned(), 2),
@@ -1645,7 +1781,7 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
             // Produces exact `docs/design.md#week` sparklines:
             // Merged: `▂▄▃▅▃█▄▆`, Ready: `▅▆▄█▃▅▃▂`, First rev: `▃▄█▃▂▃▂▂`,
             // Rounds: `▄▃█▃▃▂▂▂`, Given: `▃▄▃█▃▆▄▇`, Response: `▄▅▃█▄▃▂▁`.
-            merged_series: MetricSeriesSnapshot {
+            merged_series: WeeklyMetricSeries {
                 samples: [
                     Some(1),
                     Some(3),
@@ -1661,7 +1797,7 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
                 median_display: None,
                 trend: None,
             },
-            ready_to_merged_series: MetricSeriesSnapshot {
+            ready_to_merged_series: WeeklyMetricSeries {
                 samples: [
                     Some(120),
                     Some(150),
@@ -1675,9 +1811,9 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
                 latest_display: Some("4.2h".to_owned()),
                 sample_size: 6,
                 median_display: Some("4.2h".to_owned()),
-                trend: Some(TrendDirection::Faster),
+                trend: Some(CoreTrendDirection::Faster),
             },
-            first_human_review_series: MetricSeriesSnapshot {
+            first_human_review_series: WeeklyMetricSeries {
                 samples: [
                     Some(16),
                     Some(24),
@@ -1691,9 +1827,9 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
                 latest_display: Some("1.1h".to_owned()),
                 sample_size: 6,
                 median_display: Some("1.1h".to_owned()),
-                trend: Some(TrendDirection::Steady),
+                trend: Some(CoreTrendDirection::Steady),
             },
-            rounds_series: MetricSeriesSnapshot {
+            rounds_series: WeeklyMetricSeries {
                 samples: [
                     Some(32),
                     Some(22),
@@ -1707,9 +1843,9 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
                 latest_display: Some("1.5".to_owned()),
                 sample_size: 6,
                 median_display: Some("1.5".to_owned()),
-                trend: Some(TrendDirection::Steady),
+                trend: Some(CoreTrendDirection::Steady),
             },
-            reviews_given_series: MetricSeriesSnapshot {
+            reviews_given_series: WeeklyMetricSeries {
                 samples: [
                     Some(3),
                     Some(5),
@@ -1725,7 +1861,7 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
                 median_display: None,
                 trend: None,
             },
-            review_response_series: MetricSeriesSnapshot {
+            review_response_series: WeeklyMetricSeries {
                 samples: [
                     Some(90),
                     Some(120),
@@ -1739,7 +1875,7 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
                 latest_display: Some("1.4h".to_owned()),
                 sample_size: 9,
                 median_display: Some("1.4h".to_owned()),
-                trend: Some(TrendDirection::Faster),
+                trend: Some(CoreTrendDirection::Faster),
             },
             handled_rounds: 14,
             total_rounds: 18,
@@ -1747,35 +1883,35 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
             total_prs: 6,
             interventions: 2,
             provider_shares: vec![
-                ProviderWeekShare {
+                ProviderParticipation {
                     provider: AgentProvider::Claude,
                     rounds: 6,
                     distinct_prs: 2,
                 },
-                ProviderWeekShare {
+                ProviderParticipation {
                     provider: AgentProvider::Antigravity,
                     rounds: 4,
                     distinct_prs: 1,
                 },
-                ProviderWeekShare {
+                ProviderParticipation {
                     provider: AgentProvider::Codex,
                     rounds: 3,
                     distinct_prs: 1,
                 },
-                ProviderWeekShare {
+                ProviderParticipation {
                     provider: AgentProvider::Grok,
                     rounds: 1,
                     distinct_prs: 1,
                 },
             ],
             stuck: vec![
-                StuckPrSnapshot {
+                StuckPr {
                     pr_key: demo_key("acme", "api", 110),
                     title: "API-390 Backfill ledger".to_owned(),
                     idle_secs: 6 * 86_400,
                     waiting_summary: "Waiting for Jonas to review".to_owned(),
                 },
-                StuckPrSnapshot {
+                StuckPr {
                     pr_key: demo_key("acme", "web-app", 88),
                     title: "WEB-303 Search filters".to_owned(),
                     idle_secs: 4 * 86_400,
@@ -1795,18 +1931,19 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
     let ready_tenths = [46u64, 55, 41, 78, 48, 62, 54, 50][(offset.saturating_sub(1) as usize) % 8];
     let resp_tenths = [15u64, 18, 22, 35, 19, 28, 24, 20][(offset.saturating_sub(1) as usize) % 8];
 
-    WeekSnapshot {
-        iso_week: selected.to_string(),
+    WeeklyMetrics {
+        selected_week: selected,
         date_range_label: selected.format_date_range(true),
+        compact_date_range_label: selected.format_date_range(false),
+        rolling_weeks: selected.rolling_eight_weeks(),
         has_previous_week: selected.shift(-1).is_some(),
         has_next_week: selected < current_demo,
-        backfill_state: crate::backend::BackfillState::Complete,
         team_merged_counts: vec![
             ("WEB".to_owned(), web_n),
             ("API".to_owned(), api_n),
             ("KIT".to_owned(), kit_n),
         ],
-        merged_series: MetricSeriesSnapshot {
+        merged_series: WeeklyMetricSeries {
             samples: [
                 Some(2),
                 Some(1),
@@ -1822,7 +1959,7 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
             median_display: None,
             trend: None,
         },
-        ready_to_merged_series: MetricSeriesSnapshot {
+        ready_to_merged_series: WeeklyMetricSeries {
             samples: [
                 Some(110),
                 Some(120),
@@ -1836,9 +1973,9 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
             latest_display: Some(format!("{}.{}h", ready_tenths / 10, ready_tenths % 10)),
             sample_size: merged_total as usize,
             median_display: Some(format!("{}.{}h", ready_tenths / 10, ready_tenths % 10)),
-            trend: (merged_total >= 3).then_some(TrendDirection::Steady),
+            trend: (merged_total >= 3).then_some(CoreTrendDirection::Steady),
         },
-        first_human_review_series: MetricSeriesSnapshot {
+        first_human_review_series: WeeklyMetricSeries {
             samples: [
                 Some(18),
                 Some(16),
@@ -1852,9 +1989,9 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
             latest_display: Some("1.3h".to_owned()),
             sample_size: merged_total as usize,
             median_display: Some("1.3h".to_owned()),
-            trend: (merged_total >= 3).then_some(TrendDirection::Steady),
+            trend: (merged_total >= 3).then_some(CoreTrendDirection::Steady),
         },
-        rounds_series: MetricSeriesSnapshot {
+        rounds_series: WeeklyMetricSeries {
             samples: [
                 Some(20),
                 Some(32),
@@ -1868,9 +2005,9 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
             latest_display: Some("1.5".to_owned()),
             sample_size: merged_total as usize,
             median_display: Some("1.5".to_owned()),
-            trend: (merged_total >= 3).then_some(TrendDirection::Steady),
+            trend: (merged_total >= 3).then_some(CoreTrendDirection::Steady),
         },
-        reviews_given_series: MetricSeriesSnapshot {
+        reviews_given_series: WeeklyMetricSeries {
             samples: [
                 Some(4),
                 Some(3),
@@ -1886,7 +2023,7 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
             median_display: None,
             trend: None,
         },
-        review_response_series: MetricSeriesSnapshot {
+        review_response_series: WeeklyMetricSeries {
             samples: [
                 Some(80),
                 Some(90),
@@ -1900,7 +2037,7 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
             latest_display: Some(format!("{}.{}h", resp_tenths / 10, resp_tenths % 10)),
             sample_size: given_n as usize,
             median_display: Some(format!("{}.{}h", resp_tenths / 10, resp_tenths % 10)),
-            trend: (given_n >= 3).then_some(TrendDirection::Steady),
+            trend: (given_n >= 3).then_some(CoreTrendDirection::Steady),
         },
         handled_rounds: merged_total.saturating_mul(2),
         total_rounds: merged_total.saturating_mul(3),
@@ -1908,34 +2045,152 @@ fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSna
         total_prs: merged_total,
         interventions: 1,
         provider_shares: vec![
-            ProviderWeekShare {
+            ProviderParticipation {
                 provider: AgentProvider::Claude,
                 rounds: merged_total,
                 distinct_prs: 1,
             },
-            ProviderWeekShare {
+            ProviderParticipation {
                 provider: AgentProvider::Antigravity,
                 rounds: merged_total / 2,
                 distinct_prs: 1,
             },
-            ProviderWeekShare {
+            ProviderParticipation {
                 provider: AgentProvider::Codex,
                 rounds: merged_total.saturating_sub(merged_total / 2),
                 distinct_prs: 1,
             },
-            ProviderWeekShare {
+            ProviderParticipation {
                 provider: AgentProvider::Grok,
                 rounds: 0,
                 distinct_prs: 0,
             },
         ],
-        stuck: vec![StuckPrSnapshot {
+        stuck: vec![StuckPr {
             pr_key: demo_key("acme", "api", 110),
             title: "API-390 Backfill ledger".to_owned(),
             idle_secs: 6 * 86_400,
             waiting_summary: "Waiting for Jonas to review".to_owned(),
         }],
     }
+}
+
+/// Builds a deterministic [`WeekSnapshot`] for `selected` in `DemoBackend`.
+fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSnapshot {
+    WeekSnapshot::from_metrics(
+        &build_demo_weekly_metrics(selected, current_demo),
+        BackfillState::Complete,
+    )
+}
+
+/// Builds deterministic [`WeeklyReportFacts`] for `selected` in demo mode.
+///
+/// Passes invented demo pull requests and computed demo [`WeeklyMetrics`] through the real
+/// [`build_weekly_report_facts`] pipeline with zero network calls or private names.
+pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
+    let current_demo = demo_current_iso_week();
+    let metrics = build_demo_weekly_metrics(selected, current_demo);
+    let config = build_demo_config();
+    let week_mid = Timestamp::from_second(
+        selected
+            .start_timestamp(&TimeZone::UTC)
+            .as_second()
+            .saturating_add(2 * 86_400 + 14 * 3_600),
+    )
+    .unwrap_or(Timestamp::UNIX_EPOCH);
+
+    let make_pr = |repo: &str,
+                   num: u64,
+                   title: &str,
+                   author: &str,
+                   state: PrLifecycleState,
+                   merged: bool,
+                   reviewed_by_jonas: bool| PullRequest {
+        key: demo_key("acme", repo, num),
+        title: title.to_owned(),
+        author: author.to_owned(),
+        author_is_bot: false,
+        state,
+        created_at: week_mid,
+        updated_at: week_mid,
+        ready_at: Some(week_mid),
+        merged_at: merged.then_some(week_mid),
+        base_branch: "main".to_owned(),
+        default_branch: "main".to_owned(),
+        head_sha: DEMO_HOLD_SHA.to_owned(),
+        head_pushed_at: Some(week_mid),
+        checks: Some(vec![CheckStatus::required(
+            "ci/test",
+            CheckConclusion::Passing,
+        )]),
+        mergeability: Mergeability::Mergeable,
+        required_approvals: 1,
+        reviews: if reviewed_by_jonas {
+            vec![Review {
+                author: "jonas".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                submitted_at: week_mid,
+                is_bot: false,
+                commit_sha: Some(DEMO_HOLD_SHA.to_owned()),
+            }]
+        } else {
+            Vec::new()
+        },
+        review_requests: Vec::new(),
+        resolved_threads: 1,
+        total_threads: 1,
+        timeline: Vec::new(),
+    };
+
+    let demo_week_prs = vec![
+        make_pr(
+            "web-app",
+            94,
+            "WEB-307 Save filters",
+            "jonas",
+            PrLifecycleState::Merged,
+            true,
+            false,
+        ),
+        make_pr(
+            "api",
+            115,
+            "API-399 Parse dates",
+            "jonas",
+            PrLifecycleState::Merged,
+            true,
+            false,
+        ),
+        make_pr(
+            "design-kit",
+            61,
+            "KIT-88 Focus rings",
+            "aiko",
+            PrLifecycleState::Merged,
+            true,
+            true,
+        ),
+        make_pr(
+            "api",
+            121,
+            "API-408 Export history",
+            "mina",
+            PrLifecycleState::Open,
+            false,
+            true,
+        ),
+        make_pr(
+            "web-app",
+            98,
+            "WEB-319 Date picker",
+            "jonas",
+            PrLifecycleState::Open,
+            false,
+            false,
+        ),
+    ];
+
+    build_weekly_report_facts(metrics, &demo_week_prs, "jonas", &config, &TimeZone::UTC)
 }
 
 #[cfg(test)]
@@ -2164,8 +2419,18 @@ mod tests {
             .await
             .expect("write report");
         assert!(matches!(wrote, ActionOutcome::Accepted { .. }));
-        assert_eq!(rx.borrow().report.status, ReportStatus::Draft);
+        assert_eq!(rx.borrow().report.status, ReportStatus::FactsOnly);
+        assert!(rx.borrow().report.local_path.is_none());
         assert!(rx.borrow().report.can_open);
+        let (demo_md, demo_sha) = backend
+            .saved_demo_report(DEMO_ISO_WEEK)
+            .expect("verified demo report stored in memory");
+        assert!(demo_md.contains("## Shipped"));
+        assert!(demo_md.contains("## Reviewed"));
+        assert!(demo_md.contains("## Stuck"));
+        assert!(demo_md.contains("## Next"));
+        assert_eq!(demo_sha.len(), 64);
+        assert_eq!(demo_sha, sha256_hex(demo_md.as_bytes()));
 
         backend.shutdown().await;
     }

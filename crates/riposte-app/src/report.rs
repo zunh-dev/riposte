@@ -16,6 +16,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -30,6 +31,7 @@ use riposte_core::week::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentEnvProbe, adapter_for};
@@ -45,6 +47,73 @@ const MAX_REPORT_VERSION: u32 = 999;
 const OPEN_REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 
 static REPORT_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+type ReportLockMap = BTreeMap<PathBuf, Weak<AsyncMutex<()>>>;
+
+static REPORT_WRITE_LOCKS: OnceLock<StdMutex<ReportLockMap>> = OnceLock::new();
+
+fn in_process_report_lock(lock_key: &Path) -> Arc<AsyncMutex<()>> {
+    let map_mutex = REPORT_WRITE_LOCKS.get_or_init(|| StdMutex::new(BTreeMap::new()));
+    let mut guard = map_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = guard.get(lock_key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(AsyncMutex::new(()));
+    guard.insert(lock_key.to_path_buf(), Arc::downgrade(&created));
+    created
+}
+
+/// Escapes Markdown link/image/HTML metacharacters in untrusted external text.
+///
+/// Strips terminal control and `BiDi` sequences first, then escapes `\`, `[`, `]`, `(`, `)`, `<`,
+/// `>`, `!`, and `` ` `` so PR titles and waiting summaries can never synthesize links, images,
+/// autolinks, inline code, or HTML tags.
+pub fn escape_markdown_text(raw: &str) -> String {
+    let clean = clean_single_line(raw);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        if is_markdown_escape_char(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+const fn is_markdown_escape_char(ch: char) -> bool {
+    matches!(ch, '\\' | '[' | ']' | '(' | ')' | '<' | '>' | '!' | '`')
+}
+
+/// Idempotently ensures untrusted text inserted into Markdown has all Markdown link/image/HTML
+/// metacharacters escaped without double-escaping text that already passed
+/// [`escape_markdown_text`].
+fn ensure_markdown_escaped(raw: &str) -> String {
+    let clean = clean_single_line(raw);
+    let mut out = String::with_capacity(clean.len());
+    let mut chars = clean.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek()
+                && is_markdown_escape_char(next)
+            {
+                out.push('\\');
+                out.push(next);
+                let _ = chars.next();
+            } else {
+                out.push_str("\\\\");
+            }
+        } else if is_markdown_escape_char(ch) {
+            out.push('\\');
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 /// Error returned by weekly report generation, persistence, or opening.
 #[derive(Debug, Error)]
@@ -271,7 +340,7 @@ pub fn build_weekly_report_facts(
             continue;
         }
         let team = assign_team(&pr.key, &pr.title, &team_rules);
-        let title = clean_single_line(&pr.title);
+        let title = escape_markdown_text(&pr.title);
         let is_authored = viewer_known && pr.author.eq_ignore_ascii_case(&viewer);
 
         if is_authored
@@ -330,12 +399,12 @@ pub fn build_weekly_report_facts(
         .map(|s| ReportPrFact {
             pr_key: s.pr_key.clone(),
             url: s.pr_key.github_url(),
-            title: clean_single_line(&s.title),
+            title: escape_markdown_text(&s.title),
             team: assign_team(&s.pr_key, &s.title, &team_rules),
             detail: format!(
                 "{}, {}",
                 format_compact_age(s.idle_secs),
-                clean_single_line(&s.waiting_summary)
+                escape_markdown_text(&s.waiting_summary)
             ),
         })
         .collect();
@@ -377,7 +446,7 @@ pub fn render_facts_only_markdown(facts: &WeeklyReportFacts) -> String {
                 "- [{}]({}) — {}",
                 item.pr_key.slug(),
                 item.url,
-                item.title
+                ensure_markdown_escaped(&item.title)
             );
         }
     }
@@ -434,7 +503,7 @@ pub fn render_facts_only_markdown(facts: &WeeklyReportFacts) -> String {
                 "- [{}]({}) — {}",
                 item.pr_key.slug(),
                 item.url,
-                item.title
+                ensure_markdown_escaped(&item.title)
             );
         }
     }
@@ -467,8 +536,8 @@ pub fn render_facts_only_markdown(facts: &WeeklyReportFacts) -> String {
                 "- [{}]({}) — {} ({})",
                 item.pr_key.slug(),
                 item.url,
-                item.title,
-                item.detail
+                ensure_markdown_escaped(&item.title),
+                ensure_markdown_escaped(&item.detail)
             );
         }
     }
@@ -484,7 +553,7 @@ pub fn render_facts_only_markdown(facts: &WeeklyReportFacts) -> String {
                 "- [{}]({}) — {}",
                 item.pr_key.slug(),
                 item.url,
-                item.title
+                ensure_markdown_escaped(&item.title)
             );
         }
     } else if !facts.stuck.is_empty() {
@@ -493,7 +562,11 @@ pub fn render_facts_only_markdown(facts: &WeeklyReportFacts) -> String {
         let _ = writeln!(out, "- No open pull requests waiting.");
     }
 
-    clean_multiline(&out)
+    // Run final link/image/HTML/URL invariant sanitization so hostile external PR titles or
+    // waiting summaries can never leak unauthorized URLs even in facts-only fallback mode.
+    let allow = FactAllowlist::from_facts(facts);
+    let mut ignored_issues = Vec::new();
+    enforce_document_link_invariants(&out, &allow, &mut ignored_issues)
 }
 
 fn percent_rounded(part: u32, total: u32) -> u32 {
@@ -593,34 +666,26 @@ struct FactAllowlist {
     urls: BTreeSet<String>,
     slugs_lower: BTreeSet<String>,
     pr_numbers: BTreeSet<u64>,
-    numbers: BTreeSet<ScaledNum>,
+    metric_numbers: BTreeSet<ScaledNum>,
+    calendar_tokens_lower: Vec<String>,
+    source_titles_lower: Vec<String>,
+    source_issue_keys_lower: BTreeSet<String>,
+    source_versions_lower: BTreeSet<String>,
 }
 
 impl FactAllowlist {
+    #[allow(clippy::too_many_lines)]
     fn from_facts(facts: &WeeklyReportFacts) -> Self {
         let mut urls = BTreeSet::new();
         let mut slugs_lower = BTreeSet::new();
         let mut pr_numbers = BTreeSet::new();
-        let mut numbers = BTreeSet::new();
+        let mut metric_numbers = BTreeSet::new();
+        let mut source_titles_set = BTreeSet::new();
+        let mut source_issue_keys_lower = BTreeSet::new();
+        let mut source_versions_lower = BTreeSet::new();
 
-        // Allow week header calendar numbers (week number, Monday/Sunday day and year).
-        let mon = facts.iso_week.monday();
-        let sun = facts.iso_week.sunday();
-        insert_int(&mut numbers, u64::from(facts.iso_week.week()));
-        for val in [
-            i64::from(facts.iso_week.year()),
-            i64::from(mon.year()),
-            i64::from(sun.year()),
-            i64::from(mon.day()),
-            i64::from(sun.day()),
-        ] {
-            if let Ok(n) = u64::try_from(val) {
-                insert_int(&mut numbers, n);
-            }
-        }
-
-        // Allow every PR slug, canonical GitHub URL, PR number, and numbers present in source
-        // titles/details (for example issue keys `WEB-311`, version strings `4.2.1`, stuck ages).
+        // PR numbers (`#95`, `owner/repo#95`) and canonical URLs stay strictly in their own
+        // namespaces — NEVER pooled into `metric_numbers` so `Merged 95 PRs` fails verification.
         for item in facts
             .shipped
             .iter()
@@ -631,14 +696,30 @@ impl FactAllowlist {
             urls.insert(item.url.clone());
             slugs_lower.insert(item.pr_key.slug().to_ascii_lowercase());
             pr_numbers.insert(item.pr_key.number());
-            insert_int(&mut numbers, item.pr_key.number());
-            extract_numbers_into(&item.title, &mut numbers);
-            extract_numbers_into(&item.detail, &mut numbers);
+
+            for variant in [
+                clean_single_line(&item.title),
+                ensure_markdown_escaped(&item.title),
+            ] {
+                let lower = variant.to_ascii_lowercase();
+                if lower.len() >= 4 && lower.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    source_titles_set.insert(lower);
+                }
+            }
+            extract_issue_keys_into(&item.title, &mut source_issue_keys_lower);
+            extract_semver_tokens_into(&item.title, &mut source_versions_lower);
         }
 
+        // Only real computed metrics enter `metric_numbers`.
         let m = &facts.metrics;
         for (_, count) in &m.team_merged_counts {
-            insert_int(&mut numbers, u64::from(*count));
+            insert_int(&mut metric_numbers, u64::from(*count));
+        }
+
+        if m.merged_series.latest_display.is_none()
+            || m.reviews_given_series.latest_display.is_none()
+        {
+            insert_int(&mut metric_numbers, 0);
         }
 
         for series in [
@@ -650,65 +731,252 @@ impl FactAllowlist {
             &m.review_response_series,
         ] {
             if let Some(disp) = &series.latest_display {
-                extract_numbers_into(disp, &mut numbers);
+                extract_numbers_into(disp, &mut metric_numbers);
             }
             if let Some(disp) = &series.median_display {
-                extract_numbers_into(disp, &mut numbers);
+                extract_numbers_into(disp, &mut metric_numbers);
             }
             if series.sample_size > 0 {
-                insert_int(&mut numbers, u64::try_from(series.sample_size).unwrap_or(0));
+                insert_int(
+                    &mut metric_numbers,
+                    u64::try_from(series.sample_size).unwrap_or(0),
+                );
             }
         }
 
-        insert_int(&mut numbers, u64::from(m.handled_rounds));
-        insert_int(&mut numbers, u64::from(m.total_rounds));
-        insert_int(&mut numbers, u64::from(m.handled_prs));
-        insert_int(&mut numbers, u64::from(m.total_prs));
-        insert_int(&mut numbers, u64::from(m.interventions));
-        if m.total_rounds > 0 {
-            insert_int(
-                &mut numbers,
-                u64::from(percent_rounded(m.handled_rounds, m.total_rounds)),
-            );
-        }
-        if m.total_prs > 0 {
-            insert_int(
-                &mut numbers,
-                u64::from(percent_rounded(m.handled_prs, m.total_prs)),
-            );
+        if m.total_rounds > 0 || m.total_prs > 0 {
+            insert_int(&mut metric_numbers, u64::from(m.handled_rounds));
+            insert_int(&mut metric_numbers, u64::from(m.total_rounds));
+            insert_int(&mut metric_numbers, u64::from(m.handled_prs));
+            insert_int(&mut metric_numbers, u64::from(m.total_prs));
+            insert_int(&mut metric_numbers, u64::from(m.interventions));
+            if m.total_rounds > 0 {
+                insert_int(
+                    &mut metric_numbers,
+                    u64::from(percent_rounded(m.handled_rounds, m.total_rounds)),
+                );
+            }
+            if m.total_prs > 0 {
+                insert_int(
+                    &mut metric_numbers,
+                    u64::from(percent_rounded(m.handled_prs, m.total_prs)),
+                );
+            }
         }
 
         for share in &m.provider_shares {
             if share.rounds > 0 || share.distinct_prs > 0 {
-                insert_int(&mut numbers, u64::from(share.rounds));
-                insert_int(&mut numbers, u64::from(share.distinct_prs));
+                insert_int(&mut metric_numbers, u64::from(share.rounds));
+                insert_int(&mut metric_numbers, u64::from(share.distinct_prs));
             }
         }
 
         for stuck in &m.stuck {
-            extract_numbers_into(&format_compact_age(stuck.idle_secs), &mut numbers);
+            extract_numbers_into(&format_compact_age(stuck.idle_secs), &mut metric_numbers);
         }
 
-        // Section list counts (`facts.shipped.len()`, `reviewed.len()`, `stuck.len()`, `next.len()`).
-        insert_int(
-            &mut numbers,
-            u64::try_from(facts.shipped.len()).unwrap_or(0),
-        );
-        insert_int(
-            &mut numbers,
-            u64::try_from(facts.reviewed.len()).unwrap_or(0),
-        );
-        insert_int(&mut numbers, u64::try_from(facts.stuck.len()).unwrap_or(0));
-        insert_int(
-            &mut numbers,
-            u64::try_from(facts.next_items.len()).unwrap_or(0),
-        );
+        // Non-zero section list counts (`facts.shipped.len()`, `reviewed.len()`, `stuck.len()`,
+        // `next_items.len()`).
+        for count in [
+            facts.shipped.len(),
+            facts.reviewed.len(),
+            facts.stuck.len(),
+            facts.next_items.len(),
+        ] {
+            if count > 0 {
+                insert_int(&mut metric_numbers, u64::try_from(count).unwrap_or(0));
+            }
+        }
+
+        let calendar_tokens_lower = build_calendar_tokens(facts.iso_week, &facts.date_range_label);
+        let mut source_titles_lower: Vec<String> = source_titles_set.into_iter().collect();
+        source_titles_lower.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
         Self {
             urls,
             slugs_lower,
             pr_numbers,
-            numbers,
+            metric_numbers,
+            calendar_tokens_lower,
+            source_titles_lower,
+            source_issue_keys_lower,
+            source_versions_lower,
+        }
+    }
+}
+
+const fn month_names(month: i8) -> [&'static str; 2] {
+    match month {
+        1 => ["jan", "january"],
+        2 => ["feb", "february"],
+        3 => ["mar", "march"],
+        4 => ["apr", "april"],
+        5 => ["may", "may"],
+        6 => ["jun", "june"],
+        7 => ["jul", "july"],
+        8 => ["aug", "august"],
+        9 => ["sep", "september"],
+        10 => ["oct", "october"],
+        11 => ["nov", "november"],
+        _ => ["dec", "december"],
+    }
+}
+
+/// Builds recognized calendar/week tokens for `iso_week` (`2026-W51`, `Week 51`, `14–20 Dec 2026`,
+/// `2026-12-20`, etc.) so calendar dates are matched strictly inside recognized date/week
+/// expressions and NEVER pooled into general metric counts.
+#[allow(clippy::too_many_lines)]
+fn build_calendar_tokens(iso_week: IsoWeek, date_range_label: &str) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    let y = iso_week.year();
+    let w = iso_week.week();
+
+    // ISO week & Week N headers
+    set.insert(iso_week.to_string().to_ascii_lowercase());
+    set.insert(format!("{y}-w{w}"));
+    set.insert(format!("week {w}, {y}"));
+    set.insert(format!("week {w} of {y}"));
+    set.insert(format!("week {w} ({y})"));
+    set.insert(format!("week {w:02}, {y}"));
+    set.insert(format!("week {w:02} of {y}"));
+    set.insert(format!("week {w:02} ({y})"));
+    set.insert(format!("week {w}"));
+    set.insert(format!("week {w:02}"));
+    set.insert(format!("w{w:02}"));
+    set.insert(format!("w{w}"));
+
+    // Date range labels (en-dash, hyphen, spaced variants, both short and full month names)
+    for label in [
+        clean_single_line(date_range_label),
+        iso_week.format_date_range(true),
+        iso_week.format_date_range(false),
+    ] {
+        let lower = label.to_ascii_lowercase();
+        if !lower.is_empty() {
+            set.insert(lower.clone());
+            set.insert(lower.replace('\u{2013}', "-"));
+            set.insert(lower.replace('\u{2013}', " - "));
+            set.insert(lower.replace('\u{2013}', " \u{2013} "));
+        }
+    }
+
+    let mon = iso_week.monday();
+    let sun = iso_week.sunday();
+    let [m1_s, m1_f] = month_names(mon.month());
+    let [m2_s, m2_f] = month_names(sun.month());
+    let d1 = mon.day();
+    let d2 = sun.day();
+    let y1 = mon.year();
+    let y2 = sun.year();
+
+    for dash in ["\u{2013}", "-", " \u{2013} ", " - "] {
+        if mon.month() == sun.month() && y1 == y2 {
+            for m in [m1_s, m1_f] {
+                set.insert(format!("{d1}{dash}{d2} {m} {y1}"));
+                set.insert(format!("{d1}{dash}{d2} {m}"));
+                set.insert(format!("{m} {d1}{dash}{d2}, {y1}"));
+                set.insert(format!("{m} {d1}{dash}{d2} {y1}"));
+                set.insert(format!("{m} {d1}{dash}{d2}"));
+            }
+        } else if y1 == y2 {
+            for (ma, mb) in [(m1_s, m2_s), (m1_f, m2_f)] {
+                set.insert(format!("{d1} {ma}{dash}{d2} {mb} {y1}"));
+                set.insert(format!("{d1} {ma}{dash}{d2} {mb}"));
+                set.insert(format!("{ma} {d1}{dash}{mb} {d2}, {y1}"));
+                set.insert(format!("{ma} {d1}{dash}{mb} {d2} {y1}"));
+                set.insert(format!("{ma} {d1}{dash}{mb} {d2}"));
+            }
+        } else {
+            for (ma, mb) in [(m1_s, m2_s), (m1_f, m2_f)] {
+                set.insert(format!("{d1} {ma} {y1}{dash}{d2} {mb} {y2}"));
+                set.insert(format!("{ma} {d1}, {y1}{dash}{mb} {d2}, {y2}"));
+            }
+        }
+    }
+
+    // Every individual calendar day inside the 7-day ISO week (`mon..=sun`).
+    let mut cur = mon;
+    for _ in 0..7 {
+        let cy = cur.year();
+        let cm = cur.month();
+        let cd = cur.day();
+        let names = month_names(cm);
+        set.insert(format!("{cy:04}-{cm:02}-{cd:02}"));
+        for m in names {
+            set.insert(format!("{cd} {m} {cy}"));
+            set.insert(format!("{cd:02} {m} {cy}"));
+            set.insert(format!("{cd} {m}"));
+            set.insert(format!("{m} {cd}, {cy}"));
+            set.insert(format!("{m} {cd} {cy}"));
+            set.insert(format!("{m} {cd}"));
+        }
+        if let Ok(next) = cur.tomorrow() {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+
+    let mut tokens: Vec<String> = set.into_iter().collect();
+    tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    tokens
+}
+
+fn extract_issue_keys_into(text: &str, set: &mut BTreeSet<String>) {
+    let clean = clean_single_line(text);
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-'))
+        {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let prefix_len = i - start;
+            if (2..=12).contains(&prefix_len)
+                && i < bytes.len()
+                && bytes[i] == b'-'
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_digit()
+            {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == bytes.len() || !bytes[i].is_ascii_alphanumeric() {
+                    set.insert(clean[start..i].to_ascii_lowercase());
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn extract_semver_tokens_into(text: &str, set: &mut BTreeSet<String>) {
+    let clean = clean_single_line(text);
+    let bytes = clean.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            let mut dots = 0usize;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit()
+                    || (bytes[i] == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit()))
+            {
+                if bytes[i] == b'.' {
+                    dots += 1;
+                }
+                i += 1;
+            }
+            if dots >= 2 && (i == bytes.len() || !bytes[i].is_ascii_alphanumeric()) {
+                set.insert(clean[start..i].to_ascii_lowercase());
+            }
+        } else {
+            i += 1;
         }
     }
 }
@@ -737,23 +1005,10 @@ fn extract_numbers_into(text: &str, set: &mut BTreeSet<ScaledNum>) {
                 i += 1;
             }
             let slice = &text[start..i];
-            if dots <= 1 {
-                if let Some(val) = ScaledNum::parse_decimal_str(slice) {
-                    set.insert(val);
-                }
-            } else {
-                // Multi-dot semantic version (e.g. `4.2.1`): allow each segment AND leading `X.Y`.
-                for seg in slice.split('.') {
-                    if let Some(val) = ScaledNum::parse_decimal_str(seg) {
-                        set.insert(val);
-                    }
-                }
-                if let Some((a, rest)) = slice.split_once('.')
-                    && let Some((b, _)) = rest.split_once('.')
-                    && let Some(val) = ScaledNum::parse_decimal_str(&format!("{a}.{b}"))
-                {
-                    set.insert(val);
-                }
+            if dots <= 1
+                && let Some(val) = ScaledNum::parse_decimal_str(slice)
+            {
+                set.insert(val);
             }
         } else {
             i += 1;
@@ -761,16 +1016,39 @@ fn extract_numbers_into(text: &str, set: &mut BTreeSet<ScaledNum>) {
     }
 }
 
+/// Runs a full-document control/BiDi and unauthorized link/image/HTML/URL invariant pass across
+/// every line of `markdown`.
+fn enforce_document_link_invariants(
+    markdown: &str,
+    allow: &FactAllowlist,
+    issues: &mut Vec<FactIssue>,
+) -> String {
+    let cleaned = clean_multiline(markdown);
+    let sanitized_lines: Vec<String> = cleaned
+        .lines()
+        .map(|line| sanitize_and_strip_urls_in_line(line, allow, issues))
+        .collect();
+    let mut out = sanitized_lines.join("\n");
+    if cleaned.ends_with('\n') && !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    clean_multiline(&out)
+}
+
 /// Pure automated fact-checker verifying an agent-authored weekly report against deterministic
 /// source facts (`docs/product.md#weekly-report-draft`).
 ///
 /// 1. Strips all escape/control/BiDi characters (`clean_multiline`).
-/// 2. Strips any URL not present in source canonical GitHub PR URLs (`NeedsReview`).
+/// 2. Strips any unauthorized Markdown link, image, reference link definition, HTML link/image,
+///    angle-bracket autolink, protocol-relative URL, bare scheme URL, or bare `www.` domain
+///    (`NeedsReview`).
 /// 3. Marks any unknown PR reference (`owner/repo#N` or `#N`) visibly for review (`NeedsReview`).
-/// 4. Marks any unverified numeric literal OR spelled-out English number (cardinals, compounds,
-///    ordinals, multipliers) visibly for review (`NeedsReview`).
-/// 5. Appends a clean `## Verified facts (appended)` section for any omitted source PRs or key
-///    metrics so zero real facts are lost.
+/// 4. Marks any unverified numeric literal, signed negative number, or spelled-out English number
+///    using strictly separated PR, calendar, title, and metric namespaces (`NeedsReview`).
+/// 5. Appends a clean `## Verified facts (appended)` section (with Markdown-escaped external
+///    titles) for any omitted Shipped/Reviewed/Stuck/Next PRs or core computed metrics.
+/// 6. Runs a final post-assembly invariant pass over the complete final Markdown document so zero
+///    unauthorized links, images, or unsanitized control characters can survive into saved files.
 pub fn verify_report_draft(raw_draft: &str, facts: &WeeklyReportFacts) -> ReportVerification {
     let cleaned = clean_multiline(raw_draft);
     let allow = FactAllowlist::from_facts(facts);
@@ -796,7 +1074,9 @@ pub fn verify_report_draft(raw_draft: &str, facts: &WeeklyReportFacts) -> Report
         }
     }
 
-    let final_md = clean_multiline(&markdown);
+    // Final post-assembly verification/invariant pass across the complete Markdown document
+    // (including appended omission sections) guaranteeing zero unauthorized links/images/escapes.
+    let final_md = enforce_document_link_invariants(&markdown, &allow, &mut issues);
     let needs_review = !issues.is_empty();
     ReportVerification {
         markdown: final_md,
@@ -806,67 +1086,427 @@ pub fn verify_report_draft(raw_draft: &str, facts: &WeeklyReportFacts) -> Report
     }
 }
 
+/// Checks if a line is a Markdown reference link definition (`[label]: destination`) and extracts
+/// its destination target.
+fn parse_reference_link_definition(line: &str) -> Option<String> {
+    let mut rest = line;
+    // Allow optional Markdown blockquote prefixes (`> `) before up to 3 leading spaces.
+    while let Some(stripped) = rest.strip_prefix('>') {
+        rest = stripped.strip_prefix(' ').unwrap_or(stripped);
+    }
+    let leading_spaces = rest.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let trimmed = &rest[leading_spaces..];
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let close_bracket = find_unescaped_close_bracket(trimmed, 0)?;
+    if close_bracket <= 1 {
+        return None;
+    }
+    let after_bracket = &trimmed[close_bracket + 1..];
+    let after_colon = after_bracket.strip_prefix(':')?;
+    let dest_rest = after_colon.trim_start_matches([' ', '\t']);
+    if dest_rest.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(angle_inner) = dest_rest.strip_prefix('<')
+        && let Some(end_angle) = angle_inner.find('>')
+    {
+        return Some(angle_inner[..end_angle].trim().to_owned());
+    }
+    let token = dest_rest
+        .split(|c: char| c.is_ascii_whitespace())
+        .next()
+        .unwrap_or("");
+    Some(token.to_owned())
+}
+
+/// Finds the matching unescaped `]` for an opening `[` at `open_idx`, supporting nested `[...]`.
+fn find_unescaped_close_bracket(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the matching `)` for an opening `(` at `open_idx`, supporting balanced nested parentheses,
+/// angle-bracketed destinations `<...>`, and backslash escapes.
+fn find_matching_link_close_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_angle = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if in_angle {
+            if bytes[i] == b'>' {
+                in_angle = false;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'<' if depth == 1 => in_angle = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the closing `>` of an HTML tag or angle-bracket autolink starting at `open_idx`,
+/// respecting quoted attribute values so `<img alt="a>b" src="...">` is parsed intact.
+fn find_closing_angle_bracket(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'<') {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    let mut i = open_idx + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_link_dest_for_report(raw_inside: &str) -> String {
+    let trimmed = raw_inside.trim();
+    if let Some(rest) = trimmed.strip_prefix('<')
+        && let Some(end) = rest.find('>')
+    {
+        return rest[..end].trim().to_owned();
+    }
+    trimmed
+        .split(|c: char| c.is_ascii_whitespace())
+        .next()
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn looks_like_angle_autolink(inner: &str) -> bool {
+    if inner.is_empty() || inner.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let lower = inner.to_ascii_lowercase();
+    if lower.starts_with("//") || lower.starts_with("www.") {
+        return true;
+    }
+    // RFC 3986 scheme `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`
+    if let Some(colon) = inner.find(':')
+        && colon >= 2
+    {
+        let scheme = &inner.as_bytes()[..colon];
+        if scheme[0].is_ascii_alphabetic()
+            && scheme[1..]
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        {
+            return true;
+        }
+    }
+    // Email autolink `<user@host.tld>`
+    if let Some((local, host)) = inner.split_once('@')
+        && !local.is_empty()
+        && host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+    {
+        return true;
+    }
+    false
+}
+
+/// Checks if the interior of `<...>` is a raw HTML link/image/active tag (or contains link/src
+/// attributes) and returns `Some(extracted_url_or_tag)` when it must be stripped.
+fn inspect_html_tag_for_strip(inner: &str) -> Option<(bool, String)> {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let is_closing = trimmed.starts_with('/');
+    let after_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let tag_end = after_slash
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':'))
+        .count();
+    if tag_end == 0 || !after_slash.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let tag_lower = after_slash[..tag_end].to_ascii_lowercase();
+    let rest_lower = after_slash[tag_end..].to_ascii_lowercase();
+
+    let is_dangerous_tag = matches!(
+        tag_lower.as_str(),
+        "a" | "img"
+            | "iframe"
+            | "script"
+            | "link"
+            | "area"
+            | "base"
+            | "form"
+            | "object"
+            | "embed"
+            | "source"
+            | "video"
+            | "audio"
+            | "svg"
+            | "meta"
+    );
+    let has_url_attr = ["href", "src", "xlink:href", "action", "poster", "srcset"]
+        .iter()
+        .any(|attr| has_html_attr(&rest_lower, attr));
+
+    if !is_dangerous_tag && !has_url_attr {
+        return None;
+    }
+
+    if is_closing {
+        return Some((true, format!("</{tag_lower}>")));
+    }
+
+    let extracted = extract_html_attr_value(&after_slash[tag_end..], "src")
+        .or_else(|| extract_html_attr_value(&after_slash[tag_end..], "href"))
+        .or_else(|| extract_html_attr_value(&after_slash[tag_end..], "xlink:href"))
+        .or_else(|| extract_html_attr_value(&after_slash[tag_end..], "action"))
+        .unwrap_or_else(|| format!("<{trimmed}>"));
+    Some((false, extracted))
+}
+
+fn has_html_attr(rest_lower: &str, attr: &str) -> bool {
+    let bytes = rest_lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = rest_lower[offset..].find(attr) {
+        let pos = offset + rel;
+        let boundary_ok = pos == 0
+            || !(bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'-' | b'_'));
+        if boundary_ok {
+            let after = rest_lower[pos + attr.len()..].trim_start();
+            if after.starts_with('=') {
+                return true;
+            }
+        }
+        offset = pos + attr.len();
+    }
+    false
+}
+
+fn extract_html_attr_value(rest: &str, attr: &str) -> Option<String> {
+    let lower = rest.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find(attr) {
+        let pos = offset + rel;
+        let boundary_ok = pos == 0
+            || !(bytes[pos - 1].is_ascii_alphanumeric() || matches!(bytes[pos - 1], b'-' | b'_'));
+        if boundary_ok {
+            let after_attr = &rest[pos + attr.len()..];
+            let trimmed_ws = after_attr.trim_start();
+            if let Some(after_eq) = trimmed_ws.strip_prefix('=') {
+                let val_start = after_eq.trim_start();
+                if let Some(quoted) = val_start.strip_prefix('"') {
+                    let end = quoted.find('"').unwrap_or(quoted.len());
+                    return Some(quoted[..end].trim().to_owned());
+                }
+                if let Some(quoted) = val_start.strip_prefix('\'') {
+                    let end = quoted.find('\'').unwrap_or(quoted.len());
+                    return Some(quoted[..end].trim().to_owned());
+                }
+                let end = val_start
+                    .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+                    .unwrap_or(val_start.len());
+                return Some(val_start[..end].trim().to_owned());
+            }
+        }
+        offset = pos + attr.len();
+    }
+    None
+}
+
 #[allow(clippy::too_many_lines)]
 fn sanitize_and_strip_urls_in_line(
     line: &str,
     allow: &FactAllowlist,
     issues: &mut Vec<FactIssue>,
 ) -> String {
-    // Pass 1: Markdown links `[label](target)` and angle-bracket autolinks `<url>`.
+    // Pass 0: Markdown reference link definitions (`[id]: https://...`).
+    if let Some(dest) = parse_reference_link_definition(line) {
+        if !dest.is_empty() && allow.urls.contains(&dest) {
+            return line.to_owned();
+        }
+        issues.push(FactIssue::UnauthorizedUrlRemoved {
+            url: if dest.is_empty() {
+                line.trim().to_owned()
+            } else {
+                dest
+            },
+        });
+        return "[unverified link removed]".to_owned();
+    }
+
+    // Pass 1: Markdown images (`![alt](dest)` / `![alt][ref]`), Markdown inline links
+    // (`[label](dest)` — deny-by-default unless strictly equal to canonical allowlisted URL),
+    // angle-bracket autolinks (`<scheme:...>`, `<//...>`, `<www....>`), and HTML link/image tags.
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let bytes = line.as_bytes();
+    let mut open_stripped_html_tags = 0usize;
 
     while i < bytes.len() {
-        // Markdown link `[label](url)`
-        if bytes[i] == b'['
-            && let Some(close_bracket_rel) = line[i + 1..].find(']')
+        // Respect backslash-escaped Markdown punctuation (`\!`, `\[`, `\<`, etc.) so our own
+        // escaped external PR titles are not misread as Markdown syntax (Pass 2 still strips any
+        // bare URLs inside them).
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+            out.push('\\');
+            out.push(char::from(bytes[i + 1]));
+            i += 2;
+            continue;
+        }
+
+        // 1a. Markdown images: `![alt](dest)` or `![alt][ref]` / `![alt][]` — ALWAYS stripped!
+        if bytes[i] == b'!'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'['
+            && let Some(close_bracket) = find_unescaped_close_bracket(line, i + 1)
         {
-            let close_bracket = i + 1 + close_bracket_rel;
             if close_bracket + 1 < bytes.len()
                 && bytes[close_bracket + 1] == b'('
-                && let Some(close_paren_rel) = line[close_bracket + 2..].find(')')
+                && let Some(close_paren) = find_matching_link_close_paren(line, close_bracket + 1)
             {
-                let close_paren = close_bracket + 2 + close_paren_rel;
-                let label = &line[i + 1..close_bracket];
-                let raw_target = line[close_bracket + 2..close_paren].trim();
-                let target = raw_target
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches(|c| c == '<' || c == '>');
-                if looks_like_url(target) {
-                    if allow.urls.contains(target) {
-                        out.push_str(&line[i..=close_paren]);
+                let raw_inside = &line[close_bracket + 2..close_paren];
+                let dest = extract_link_dest_for_report(raw_inside);
+                issues.push(FactIssue::UnauthorizedUrlRemoved {
+                    url: if dest.is_empty() {
+                        line[i..=close_paren].to_owned()
                     } else {
-                        issues.push(FactIssue::UnauthorizedUrlRemoved {
-                            url: target.to_owned(),
-                        });
-                        if !label.trim().is_empty() {
-                            out.push_str(label);
-                            out.push(' ');
-                        }
-                        out.push_str("[unverified link removed]");
-                    }
-                    i = close_paren + 1;
-                    continue;
-                }
+                        dest
+                    },
+                });
+                out.push_str("[unverified link removed]");
+                i = close_paren + 1;
+                continue;
+            }
+            if close_bracket + 1 < bytes.len()
+                && bytes[close_bracket + 1] == b'['
+                && let Some(close_ref) = find_unescaped_close_bracket(line, close_bracket + 1)
+            {
+                issues.push(FactIssue::UnauthorizedUrlRemoved {
+                    url: line[i..=close_ref].to_owned(),
+                });
+                out.push_str("[unverified link removed]");
+                i = close_ref + 1;
+                continue;
             }
         }
 
-        // Angle-bracket autolink `<https://...>`
-        if bytes[i] == b'<'
-            && let Some(close_rel) = line[i + 1..].find('>')
+        // 1b. Markdown inline links: `[label](raw_dest)` — strict canonical allowlist only!
+        if bytes[i] == b'['
+            && let Some(close_bracket) = find_unescaped_close_bracket(line, i)
+            && close_bracket + 1 < bytes.len()
+            && bytes[close_bracket + 1] == b'('
+            && let Some(close_paren) = find_matching_link_close_paren(line, close_bracket + 1)
         {
-            let close = i + 1 + close_rel;
+            let label = &line[i + 1..close_bracket];
+            let raw_inside = &line[close_bracket + 2..close_paren];
+            let sanitized_label = sanitize_and_strip_urls_in_line(label, allow, issues);
+            if allow.urls.contains(raw_inside) {
+                out.push('[');
+                out.push_str(&sanitized_label);
+                out.push_str("](");
+                out.push_str(raw_inside);
+                out.push(')');
+            } else {
+                let dest = extract_link_dest_for_report(raw_inside);
+                issues.push(FactIssue::UnauthorizedUrlRemoved {
+                    url: if dest.is_empty() {
+                        raw_inside.to_owned()
+                    } else {
+                        dest
+                    },
+                });
+                if !sanitized_label.trim().is_empty() {
+                    out.push_str(&sanitized_label);
+                    out.push(' ');
+                }
+                out.push_str("[unverified link removed]");
+            }
+            i = close_paren + 1;
+            continue;
+        }
+
+        // 1c. Angle-bracket autolinks `<scheme:...>`, `<//...>`, `<www....>` and HTML tags.
+        if bytes[i] == b'<'
+            && let Some(close) = find_closing_angle_bracket(line, i)
+        {
             let inner = line[i + 1..close].trim();
-            if looks_like_url(inner) {
+            if looks_like_angle_autolink(inner) {
                 if allow.urls.contains(inner) {
                     out.push_str(&line[i..=close]);
                 } else {
                     issues.push(FactIssue::UnauthorizedUrlRemoved {
                         url: inner.to_owned(),
                     });
+                    out.push_str("[unverified link removed]");
+                }
+                i = close + 1;
+                continue;
+            }
+            if let Some((is_closing, extracted)) = inspect_html_tag_for_strip(inner) {
+                if is_closing {
+                    if open_stripped_html_tags > 0 {
+                        open_stripped_html_tags -= 1;
+                    } else {
+                        issues.push(FactIssue::UnauthorizedUrlRemoved { url: extracted });
+                        out.push_str("[unverified link removed]");
+                    }
+                } else {
+                    issues.push(FactIssue::UnauthorizedUrlRemoved { url: extracted });
+                    if !inner.ends_with('/') {
+                        open_stripped_html_tags = open_stripped_html_tags.saturating_add(1);
+                    }
                     out.push_str("[unverified link removed]");
                 }
                 i = close + 1;
@@ -881,24 +1521,17 @@ fn sanitize_and_strip_urls_in_line(
         i += ch.len_utf8();
     }
 
-    // Pass 2: Bare URLs (`http://`, `https://`, `ftp://`, `file://`, `javascript:`) outside
-    // already-kept markdown `(...)` or `<...>` verified URLs.
+    // Pass 2: Bare URLs (`http://`, `https://`, `ftp://`, `file:`, `mailto:`, `javascript:`,
+    // `data:`, protocol-relative `//host/...`, and bare `www.host.tld...` case-insensitively).
     let pass1 = out;
     let mut final_out = String::with_capacity(pass1.len());
     let mut j = 0usize;
     let pbytes = pass1.as_bytes();
     while j < pbytes.len() {
-        if let Some(scheme_len) = url_scheme_prefix_len_bytes(&pbytes[j..]) {
-            let mut end = j + scheme_len;
-            while end < pbytes.len()
-                && !pbytes[end].is_ascii_whitespace()
-                && !matches!(pbytes[end], b')' | b'>' | b'"' | b'\'')
-            {
-                end += 1;
-            }
-            // Trim trailing sentence punctuation (`.,;:!?`) from bare URLs.
-            let mut url_end = end;
-            while url_end > j + scheme_len
+        if let Some(url_end_raw) = match_bare_url_or_domain(&pass1, j) {
+            let mut url_end = url_end_raw;
+            // Trim trailing sentence punctuation (`.,;:!?]`).
+            while url_end > j
                 && matches!(
                     pbytes[url_end - 1],
                     b'.' | b',' | b';' | b':' | b'!' | b'?' | b']'
@@ -908,15 +1541,15 @@ fn sanitize_and_strip_urls_in_line(
             }
             let url = &pass1[j..url_end];
             if allow.urls.contains(url) {
-                final_out.push_str(&pass1[j..end]);
+                final_out.push_str(&pass1[j..url_end_raw]);
             } else {
                 issues.push(FactIssue::UnauthorizedUrlRemoved {
                     url: url.to_owned(),
                 });
                 final_out.push_str("[unverified link removed]");
-                final_out.push_str(&pass1[url_end..end]);
+                final_out.push_str(&pass1[url_end..url_end_raw]);
             }
-            j = end;
+            j = url_end_raw;
             continue;
         }
         let Some(ch) = pass1[j..].chars().next() else {
@@ -929,27 +1562,94 @@ fn sanitize_and_strip_urls_in_line(
     final_out
 }
 
-fn looks_like_url(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("ftp://")
-        || lower.starts_with("file://")
-        || lower.starts_with("javascript:")
-        || lower.starts_with("data:")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("www.")
+const fn is_bare_url_terminator(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b')' | b'>' | b'"' | b'\'' | b'\\' | b'`')
 }
 
-fn url_scheme_prefix_len_bytes(bytes: &[u8]) -> Option<usize> {
-    const PREFIXES: [&[u8]; 7] = [
+fn match_bare_url_or_domain(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let tail = &bytes[start..];
+
+    // 1. Standard double-slash schemes (`https://`, `http://`, `ftp://`, etc.) case-insensitively.
+    if let Some(scheme_len) = double_slash_scheme_prefix_len(tail) {
+        let mut end = start + scheme_len;
+        while end < bytes.len() && !is_bare_url_terminator(bytes[end]) {
+            end += 1;
+        }
+        if end > start + scheme_len {
+            return Some(end);
+        }
+    }
+
+    // 2. Single-colon URI schemes (`file:`, `javascript:`, `vbscript:`, `data:`, `mailto:`)
+    //    at a non-word boundary, followed immediately by a non-whitespace payload character.
+    let word_start_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+    if word_start_ok && let Some(scheme_len) = single_colon_scheme_prefix_len(tail) {
+        let after = start + scheme_len;
+        if after < bytes.len() && !is_bare_url_terminator(bytes[after]) {
+            let mut end = after;
+            while end < bytes.len() && !is_bare_url_terminator(bytes[end]) {
+                end += 1;
+            }
+            return Some(end);
+        }
+    }
+
+    // 3. Protocol-relative URL (`//outside.example/path` or `//outside.example`).
+    if tail.starts_with(b"//")
+        && (start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b':' | b'/')))
+        && start + 2 < bytes.len()
+        && bytes[start + 2].is_ascii_alphanumeric()
+    {
+        let mut end = start + 2;
+        while end < bytes.len() && !is_bare_url_terminator(bytes[end]) {
+            end += 1;
+        }
+        let body = &s[start + 2..end];
+        let host = body.split('/').next().unwrap_or("");
+        if host.contains('.') || body.contains('/') {
+            return Some(end);
+        }
+    }
+
+    // 4. Bare `www.host.tld...` domains (case-insensitive) at a word/host boundary.
+    if tail.len() > 4
+        && tail[..4].eq_ignore_ascii_case(b"www.")
+        && (start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b'.' | b'/' | b'-' | b'_')))
+    {
+        let mut end = start + 4;
+        while end < bytes.len() && !is_bare_url_terminator(bytes[end]) {
+            end += 1;
+        }
+        let candidate = &s[start..end];
+        let host_raw = candidate.split('/').next().unwrap_or("");
+        let host = host_raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ']']);
+        if let Some(after_www) = host.get(4..)
+            && let Some((_, tld)) = after_www.rsplit_once('.')
+            && tld.len() >= 2
+            && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return Some(end);
+        }
+    }
+
+    None
+}
+
+fn double_slash_scheme_prefix_len(bytes: &[u8]) -> Option<usize> {
+    const PREFIXES: [&[u8]; 8] = [
         b"https://",
         b"http://",
+        b"ftps://",
         b"ftp://",
-        b"file://",
-        b"javascript:",
-        b"data:",
-        b"mailto:",
+        b"ssh://",
+        b"git://",
+        b"wss://",
+        b"ws://",
     ];
     for p in PREFIXES {
         if bytes.len() >= p.len() && bytes[..p.len()].eq_ignore_ascii_case(p) {
@@ -957,6 +1657,20 @@ fn url_scheme_prefix_len_bytes(bytes: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+fn single_colon_scheme_prefix_len(bytes: &[u8]) -> Option<usize> {
+    const PREFIXES: [&[u8]; 5] = [b"javascript:", b"vbscript:", b"mailto:", b"file:", b"data:"];
+    for p in PREFIXES {
+        if bytes.len() >= p.len() && bytes[..p.len()].eq_ignore_ascii_case(p) {
+            return Some(p.len());
+        }
+    }
+    None
+}
+
+fn url_scheme_prefix_len_bytes(bytes: &[u8]) -> Option<usize> {
+    double_slash_scheme_prefix_len(bytes).or_else(|| single_colon_scheme_prefix_len(bytes))
 }
 
 fn find_protected_spans(line: &str) -> Vec<(usize, usize)> {
@@ -1106,16 +1820,32 @@ fn try_match_pr_slug(line: &str, start: usize) -> Option<(usize, &str)> {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn verify_numbers_and_words_in_line(
-    line: &str,
-    allow: &FactAllowlist,
-    issues: &mut Vec<FactIssue>,
-) -> String {
-    let protected = find_protected_spans(line);
-    // Also protect PR slug spans (`owner/repo#N`) and bare `#N` spans (already verified).
-    let mut skip_spans = protected;
+fn find_word_bounded_matches(lower: &str, needle: &str, spans: &mut Vec<(usize, usize)>) {
+    if needle.is_empty() {
+        return;
+    }
+    let bytes = lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let start_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let end_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if start_ok && end_ok {
+            spans.push((start, end));
+        }
+        offset = start + 1;
+        while offset < bytes.len() && !lower.is_char_boundary(offset) {
+            offset += 1;
+        }
+    }
+}
+
+fn find_number_skip_spans(line: &str, allow: &FactAllowlist) -> Vec<(usize, usize)> {
+    let mut skip_spans = find_protected_spans(line);
     let bytes = line.as_bytes();
+
+    // Protect already-verified PR slug spans (`owner/repo#N`) and bare `#N` spans.
     let mut scan = 0usize;
     while scan < bytes.len() {
         if !in_spans(scan, &skip_spans) {
@@ -1145,7 +1875,67 @@ fn verify_numbers_and_words_in_line(
         scan += 1;
     }
 
-    // Pass 1: Numeric literals (integers, decimals, comma-grouped, percentages, ratios `A/B`).
+    // Protect recognized calendar/week tokens (`2026-W51`, `Week 51`, `14–20 Dec 2026`,
+    // `2026-12-20`) AND exact source PR titles/issue keys/versions without pooling their digits
+    // into `metric_numbers`.
+    let lower = line.to_ascii_lowercase();
+    for cal in &allow.calendar_tokens_lower {
+        find_word_bounded_matches(&lower, cal, &mut skip_spans);
+    }
+    for title in &allow.source_titles_lower {
+        find_word_bounded_matches(&lower, title, &mut skip_spans);
+    }
+    for issue_key in &allow.source_issue_keys_lower {
+        find_word_bounded_matches(&lower, issue_key, &mut skip_spans);
+    }
+    for ver in &allow.source_versions_lower {
+        find_word_bounded_matches(&lower, ver, &mut skip_spans);
+    }
+
+    skip_spans
+}
+
+const fn is_negative_sign_preceder(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'(' | b'[' | b'{' | b':' | b',' | b';' | b'=' | b'~' | b'"' | b'\''
+        )
+}
+
+/// Checks whether the text immediately before `digit_pos` ends with the standalone English sign
+/// word `"minus"` or `"negative"` separated by spaces (for example `"minus 3"` or `"negative 3"`).
+fn preceding_negative_word(line: &str, digit_pos: usize) -> Option<&'static str> {
+    let prefix = &line[..digit_pos];
+    let trimmed = prefix.trim_end_matches(' ');
+    if trimmed.len() == prefix.len() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for word in ["minus", "negative"] {
+        if let Some(before) = lower.strip_suffix(word)
+            && before
+                .as_bytes()
+                .last()
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+        {
+            return Some(word);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_numbers_and_words_in_line(
+    line: &str,
+    allow: &FactAllowlist,
+    issues: &mut Vec<FactIssue>,
+) -> String {
+    let skip_spans = find_number_skip_spans(line, allow);
+    let bytes = line.as_bytes();
+
+    // Pass 1: Numeric literals (integers, decimals, comma-grouped, percentages, ratios `A/B`,
+    // and signed negative numbers `-3`, `−3`, `minus 3`, `negative 3`).
     let mut num_checked = String::with_capacity(line.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1158,8 +1948,28 @@ fn verify_numbers_and_words_in_line(
             continue;
         }
 
-        if bytes[i].is_ascii_digit() {
-            let start = i;
+        // Detect signed negative literal (`-3` or Unicode minus `−3`) immediately before a digit.
+        let negative_sign_len: usize = if bytes[i] == b'-'
+            && (i == 0 || is_negative_sign_preceder(bytes[i - 1]))
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && !in_spans(i + 1, &skip_spans)
+        {
+            1
+        } else if line[i..].starts_with('\u{2212}')
+            && i + 3 < bytes.len()
+            && bytes[i + 3].is_ascii_digit()
+            && !in_spans(i + 3, &skip_spans)
+        {
+            3
+        } else {
+            0
+        };
+
+        if negative_sign_len > 0 || bytes[i].is_ascii_digit() {
+            let token_start = i;
+            let digit_start = i + negative_sign_len;
+            i = digit_start;
             let mut dots = 0usize;
             while i < bytes.len()
                 && (bytes[i].is_ascii_digit()
@@ -1171,7 +1981,7 @@ fn verify_numbers_and_words_in_line(
                 }
                 i += 1;
             }
-            let num_part = &line[start..i];
+            let num_part = &line[digit_start..i];
 
             // Capture optional immediate unit suffix (`%`, `h`, `m`, `d`, `s`) if not followed by
             // more letters.
@@ -1185,20 +1995,30 @@ fn verify_numbers_and_words_in_line(
                 token_end += 1;
             }
 
-            let full_token = &line[start..token_end];
-            let valid = if dots <= 1 {
-                ScaledNum::parse_decimal_str(num_part).is_some_and(|v| allow.numbers.contains(&v))
+            let full_token = &line[token_start..token_end];
+            let neg_word = if negative_sign_len == 0 {
+                preceding_negative_word(line, digit_start)
             } else {
-                // Multi-dot semantic version (e.g. `4.2.1`): every component must be allowed.
-                num_part.split('.').all(|seg| {
-                    ScaledNum::parse_decimal_str(seg).is_some_and(|v| allow.numbers.contains(&v))
-                })
+                None
+            };
+            let is_negative = negative_sign_len > 0 || neg_word.is_some();
+
+            let valid = if is_negative {
+                // Weekly metrics are never negative; any signed negative claim fails verification.
+                false
+            } else if dots <= 1 {
+                ScaledNum::parse_decimal_str(num_part)
+                    .is_some_and(|v| allow.metric_numbers.contains(&v))
+            } else {
+                false
             };
 
             num_checked.push_str(full_token);
             if !valid {
+                let reported_token =
+                    neg_word.map_or_else(|| full_token.to_owned(), |w| format!("{w} {full_token}"));
                 issues.push(FactIssue::UnverifiedNumber {
-                    token: full_token.to_owned(),
+                    token: reported_token,
                 });
                 num_checked.push_str(" [verify number]");
             }
@@ -1213,7 +2033,8 @@ fn verify_numbers_and_words_in_line(
         i += ch.len_utf8();
     }
 
-    // Pass 2: Spelled-out English number words, compounds, ordinals, and multipliers.
+    // Pass 2: Spelled-out English number words, compounds, ordinals, multipliers, and negative
+    // phrases (`minus three`, `negative five`).
     verify_english_number_words_in_line(&num_checked, allow, issues)
 }
 
@@ -1229,7 +2050,7 @@ fn verify_english_number_words_in_line(
     allow: &FactAllowlist,
     issues: &mut Vec<FactIssue>,
 ) -> String {
-    let protected = find_protected_spans(line);
+    let protected = find_number_skip_spans(line, allow);
     let bytes = line.as_bytes();
     let mut words: Vec<WordSpan> = Vec::new();
     let mut i = 0usize;
@@ -1262,6 +2083,23 @@ fn verify_english_number_words_in_line(
     let mut annotations: Vec<(usize, String)> = Vec::new();
     let mut w_idx = 0usize;
     while w_idx < words.len() {
+        // Negative spelled-out number (`minus three`, `negative twenty-five`) is ALWAYS unverified.
+        if matches!(words[w_idx].lower.as_str(), "minus" | "negative")
+            && w_idx + 1 < words.len()
+            && is_space_only(&line[words[w_idx].end..words[w_idx + 1].start])
+            && let Some((consumed, _)) = parse_english_number_phrase(line, &words, w_idx + 1)
+        {
+            let phrase_start = words[w_idx].start;
+            let phrase_end = words[w_idx + consumed].end;
+            let phrase = &line[phrase_start..phrase_end];
+            issues.push(FactIssue::UnverifiedNumber {
+                token: phrase.to_owned(),
+            });
+            annotations.push((phrase_end, " [verify number]".to_owned()));
+            w_idx += 1 + consumed;
+            continue;
+        }
+
         // Safe metric label exception: `"first human review"` or `"first review"`.
         if words[w_idx].lower == "first"
             && w_idx + 1 < words.len()
@@ -1280,7 +2118,8 @@ fn verify_english_number_words_in_line(
             let phrase_start = words[w_idx].start;
             let phrase_end = words[w_idx + consumed - 1].end;
             let phrase = &line[phrase_start..phrase_end];
-            let allowed = ScaledNum::from_int(val).is_some_and(|sn| allow.numbers.contains(&sn));
+            let allowed =
+                ScaledNum::from_int(val).is_some_and(|sn| allow.metric_numbers.contains(&sn));
             if !allowed {
                 issues.push(FactIssue::UnverifiedNumber {
                     token: phrase.to_owned(),
@@ -1520,45 +2359,341 @@ fn english_multiplier(w: &str) -> Option<u64> {
     }
 }
 
-fn collect_omitted_facts(draft: &str, facts: &WeeklyReportFacts) -> Vec<String> {
+/// Checks whether `draft` mentions `pr_key` or its canonical `url` with strict token boundaries
+/// so `#950` NEVER satisfies `#95` and `acme/web-app#950` NEVER satisfies `acme/web-app#95`.
+fn draft_mentions_pr(draft: &str, pr_key: &PrKey, url: &str) -> bool {
     let lower = draft.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+
+    // 1. Exact canonical URL not followed by another digit/alphanumeric/path segment.
+    let url_l = url.to_ascii_lowercase();
+    if !url_l.is_empty() {
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(&url_l) {
+            let start = offset + rel;
+            let end = start + url_l.len();
+            let start_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let end_ok =
+                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'/');
+            if start_ok && end_ok {
+                return true;
+            }
+            offset = start + 1;
+        }
+    }
+
+    // 2. Exact `owner/repo#N` slug with owner boundary before and non-digit after.
+    let slug_l = pr_key.slug().to_ascii_lowercase();
+    {
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(&slug_l) {
+            let start = offset + rel;
+            let end = start + slug_l.len();
+            let start_ok = is_owner_start_boundary(bytes, start);
+            let end_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+            if start_ok && end_ok {
+                return true;
+            }
+            offset = start + 1;
+        }
+    }
+
+    // 3. Exact bare `#N` not preceded by word/`/`/`-`/`_`/`.` and NOT followed by another digit.
+    let bare_hash = format!("#{}", pr_key.number());
+    {
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(&bare_hash) {
+            let start = offset + rel;
+            let end = start + bare_hash.len();
+            let start_ok = start == 0
+                || !(bytes[start - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[start - 1], b'/' | b'-' | b'_' | b'.'));
+            let end_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+            if start_ok && end_ok {
+                return true;
+            }
+            offset = start + 1;
+        }
+    }
+
+    false
+}
+
+/// Masks URLs, `[verify ...]`/`[unverified ...]` markers, and PR references (`owner/repo#N`, `#N`)
+/// to spaces so metric omission matching never confuses a PR number or URL digit for a metric.
+fn mask_non_metric_spans_for_omission(line: &str) -> String {
+    let mut masked = line.as_bytes().to_vec();
+    let protected = find_protected_spans(line);
+    for (s, e) in protected {
+        for b in &mut masked[s..e] {
+            *b = b' ';
+        }
+    }
+    let bytes = line.as_bytes();
+    let mut scan = 0usize;
+    while scan < bytes.len() {
+        if is_owner_start_boundary(bytes, scan)
+            && let Some((end, _)) = try_match_pr_slug(line, scan)
+        {
+            for b in &mut masked[scan..end] {
+                *b = b' ';
+            }
+            scan = end;
+            continue;
+        }
+        if bytes[scan] == b'#'
+            && (scan == 0
+                || !(bytes[scan - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[scan - 1], b'/' | b'-' | b'_' | b'.')))
+            && scan + 1 < bytes.len()
+            && bytes[scan + 1].is_ascii_digit()
+        {
+            let mut end = scan + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            for b in &mut masked[scan..end] {
+                *b = b' ';
+            }
+            scan = end;
+            continue;
+        }
+        scan += 1;
+    }
+    String::from_utf8(masked)
+        .unwrap_or_else(|_| line.to_owned())
+        .to_ascii_lowercase()
+}
+
+fn line_has_exact_metric_token(masked_lower: &str, token: &str) -> bool {
+    let needle = token.to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = masked_lower.as_bytes();
+    let is_ratio = needle.contains('/');
+    let mut offset = 0usize;
+    while let Some(rel) = masked_lower[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b'.' | b'#' | b'/')
+                || (bytes[start - 1] == b'-'
+                    && (start == 1 || is_negative_sign_preceder(bytes[start - 2]))));
+        let after_ok = end == bytes.len()
+            || !(bytes[end].is_ascii_alphanumeric()
+                || (bytes[end] == b'.'
+                    && end + 1 < bytes.len()
+                    && bytes[end + 1].is_ascii_digit())
+                || (!is_ratio && matches!(bytes[end], b'%' | b'/')));
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn line_has_word(masked_lower: &str, word: &str) -> bool {
+    let needle = word.to_ascii_lowercase();
+    let bytes = masked_lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel) = masked_lower[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let before_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'-');
+        let after_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-');
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn small_int_cardinal_word(raw: &str) -> Option<&'static str> {
+    match raw {
+        "0" => Some("zero"),
+        "1" => Some("one"),
+        "2" => Some("two"),
+        "3" => Some("three"),
+        "4" => Some("four"),
+        "5" => Some("five"),
+        "6" => Some("six"),
+        "7" => Some("seven"),
+        "8" => Some("eight"),
+        "9" => Some("nine"),
+        "10" => Some("ten"),
+        "11" => Some("eleven"),
+        "12" => Some("twelve"),
+        "13" => Some("thirteen"),
+        "14" => Some("fourteen"),
+        "15" => Some("fifteen"),
+        "16" => Some("sixteen"),
+        "17" => Some("seventeen"),
+        "18" => Some("eighteen"),
+        "19" => Some("nineteen"),
+        "20" => Some("twenty"),
+        _ => None,
+    }
+}
+
+fn line_has_count_value(masked_lower: &str, val: &str) -> bool {
+    line_has_exact_metric_token(masked_lower, val)
+        || small_int_cardinal_word(val).is_some_and(|w| line_has_word(masked_lower, w))
+}
+
+#[allow(clippy::too_many_lines)]
+fn collect_omitted_facts(draft: &str, facts: &WeeklyReportFacts) -> Vec<String> {
     let mut omitted = Vec::new();
 
+    // 1. Every Shipped, Reviewed, Stuck, and Next PR MUST appear with exact token boundaries.
     for (section, list) in [
         ("Shipped", &facts.shipped),
         ("Reviewed", &facts.reviewed),
         ("Stuck", &facts.stuck),
+        ("Next", &facts.next_items),
     ] {
         for item in list {
-            let slug_l = item.pr_key.slug().to_ascii_lowercase();
-            let url_l = item.url.to_ascii_lowercase();
-            let bare_hash = format!("#{}", item.pr_key.number());
-            if !lower.contains(&slug_l) && !lower.contains(&url_l) && !lower.contains(&bare_hash) {
-                omitted.push(format!(
-                    "{section}: [{}]({}) — {}",
-                    item.pr_key.slug(),
-                    item.url,
-                    item.title
-                ));
+            if !draft_mentions_pr(draft, &item.pr_key, &item.url) {
+                let escaped_title = ensure_markdown_escaped(&item.title);
+                if section == "Stuck" && !item.detail.trim().is_empty() {
+                    omitted.push(format!(
+                        "{section}: [{}]({}) — {} ({})",
+                        item.pr_key.slug(),
+                        item.url,
+                        escaped_title,
+                        ensure_markdown_escaped(&item.detail)
+                    ));
+                } else {
+                    omitted.push(format!(
+                        "{section}: [{}]({}) — {}",
+                        item.pr_key.slug(),
+                        item.url,
+                        escaped_title
+                    ));
+                }
             }
         }
     }
 
+    // 2. Every core computed metric MUST appear in the draft (checking masked lines so PR
+    //    numbers and URLs can never accidentally satisfy missing metric counts).
+    let masked_lines: Vec<String> = draft
+        .lines()
+        .map(mask_non_metric_spans_for_omission)
+        .collect();
     let m = &facts.metrics;
-    if let Some(disp) = &m.ready_to_merged_series.latest_display
-        && !lower.contains(&disp.to_ascii_lowercase())
-    {
-        omitted.push(format!("Median ready to merged: {disp}"));
+
+    if let Some(disp) = &m.merged_series.latest_display {
+        let mentioned = masked_lines.iter().any(|l| {
+            (l.contains("merged") || l.contains("shipped") || l.contains("landed"))
+                && line_has_count_value(l, disp)
+        });
+        if !mentioned {
+            omitted.push(format!("Merged PRs: {disp}"));
+        }
     }
-    if let Some(disp) = &m.first_human_review_series.latest_display
-        && !lower.contains(&disp.to_ascii_lowercase())
-    {
-        omitted.push(format!("Median first human review: {disp}"));
+
+    if !m.team_merged_counts.is_empty() {
+        let missing_teams: Vec<String> = m
+            .team_merged_counts
+            .iter()
+            .filter(|(team, count)| {
+                let count_s = count.to_string();
+                !masked_lines
+                    .iter()
+                    .any(|l| line_has_word(l, team) && line_has_count_value(l, &count_s))
+            })
+            .map(|(team, count)| format!("{} {count}", ensure_markdown_escaped(team)))
+            .collect();
+        if !missing_teams.is_empty() {
+            omitted.push(format!("Team merged counts: {}", missing_teams.join(", ")));
+        }
     }
-    if let Some(disp) = &m.review_response_series.latest_display
-        && !lower.contains(&disp.to_ascii_lowercase())
-    {
-        omitted.push(format!("Median direct review response: {disp}"));
+
+    if let Some(disp) = &m.ready_to_merged_series.latest_display {
+        let mentioned = masked_lines.iter().any(|l| {
+            (l.contains("ready") || l.contains("merged") || l.contains("cycle"))
+                && line_has_exact_metric_token(l, disp)
+        });
+        if !mentioned {
+            omitted.push(format!("Median ready to merged: {disp}"));
+        }
+    }
+
+    if let Some(disp) = &m.first_human_review_series.latest_display {
+        let mentioned = masked_lines.iter().any(|l| {
+            (l.contains("first") || l.contains("human")) && line_has_exact_metric_token(l, disp)
+        });
+        if !mentioned {
+            omitted.push(format!("Median first human review: {disp}"));
+        }
+    }
+
+    if let Some(disp) = &m.rounds_series.latest_display {
+        let mentioned = masked_lines
+            .iter()
+            .any(|l| l.contains("round") && line_has_exact_metric_token(l, disp));
+        if !mentioned {
+            omitted.push(format!("Median rounds: {disp}"));
+        }
+    }
+
+    if let Some(disp) = &m.reviews_given_series.latest_display {
+        let mentioned = masked_lines
+            .iter()
+            .any(|l| l.contains("review") && line_has_count_value(l, disp));
+        if !mentioned {
+            omitted.push(format!("Reviews given: {disp}"));
+        }
+    }
+
+    if let Some(disp) = &m.review_response_series.latest_display {
+        let mentioned = masked_lines
+            .iter()
+            .any(|l| l.contains("response") && line_has_exact_metric_token(l, disp));
+        if !mentioned {
+            omitted.push(format!("Median direct review response: {disp}"));
+        }
+    }
+
+    if m.total_rounds > 0 || m.total_prs > 0 {
+        let rounds_ratio = format!("{}/{}", m.handled_rounds, m.total_rounds);
+        let prs_ratio = format!("{}/{}", m.handled_prs, m.total_prs);
+        let rounds_handled_s = m.handled_rounds.to_string();
+        let rounds_total_s = m.total_rounds.to_string();
+        let prs_handled_s = m.handled_prs.to_string();
+        let prs_total_s = m.total_prs.to_string();
+        let interventions_s = m.interventions.to_string();
+
+        let has_rounds_share = masked_lines.iter().any(|l| {
+            line_has_exact_metric_token(l, &rounds_ratio)
+                || (l.contains("round")
+                    && line_has_count_value(l, &rounds_handled_s)
+                    && line_has_count_value(l, &rounds_total_s))
+        });
+        let has_prs_share = masked_lines.iter().any(|l| {
+            line_has_exact_metric_token(l, &prs_ratio)
+                || ((l.contains("agent") || l.contains("pr"))
+                    && line_has_count_value(l, &prs_handled_s)
+                    && line_has_count_value(l, &prs_total_s))
+        });
+        let has_interventions = masked_lines.iter().any(|l| {
+            (l.contains("called") || l.contains("intervention") || l.contains("agent"))
+                && line_has_count_value(l, &interventions_s)
+        });
+        if !has_rounds_share || !has_prs_share || !has_interventions {
+            let rounds_pct = percent_rounded(m.handled_rounds, m.total_rounds);
+            let prs_pct = percent_rounded(m.handled_prs, m.total_prs);
+            omitted.push(format!(
+                "Agents' share: {}/{} rounds ({rounds_pct}%), {}/{} PRs ({prs_pct}%), called you in {}",
+                m.handled_rounds, m.total_rounds, m.handled_prs, m.total_prs, m.interventions
+            ));
+        }
     }
 
     omitted
@@ -1813,61 +2948,106 @@ pub async fn save_weekly_report_local(
     clock: &dyn Clock,
 ) -> Result<SavedReport, ReportError> {
     let week_str = iso_week.to_string();
-    let stored = store.load_report(week_str.clone()).await?;
     let clean_content = clean_multiline(markdown);
     let bytes = clean_content.as_bytes().to_vec();
     let new_sha = sha256_hex(&bytes);
 
-    let dir_owned = reports_dir.to_path_buf();
-    let week_for_fs = week_str.clone();
-    let stored_for_fs = stored.clone();
-    let bytes_for_fs = bytes;
-
-    let (saved_path, preserved_hand_edit) = tokio::task::spawn_blocking(move || {
-        write_report_file_locked(
-            &dir_owned,
-            &week_for_fs,
-            &bytes_for_fs,
-            stored_for_fs.as_ref(),
-        )
+    // 1. Validate/create the 0700 reports directory off-worker and normalize its canonical lock key
+    //    so concurrent intra-process and cross-process writers coordinate on the exact same lock.
+    let dir_for_prep = reports_dir.to_path_buf();
+    let week_for_prep = week_str.clone();
+    let canon_lock_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, ReportError> {
+        ensure_safe_reports_dir_0700(&dir_for_prep)?;
+        let canon_dir = fs::canonicalize(&dir_for_prep).map_err(|source| ReportError::Io {
+            path: dir_for_prep.clone(),
+            source,
+        })?;
+        Ok(canon_dir.join(format!(".{week_for_prep}.md.riposte.lock")))
     })
     .await
     .map_err(|err| ReportError::Io {
         path: reports_dir.to_path_buf(),
-        source: io::Error::other(format!("report writer task failed: {err}")),
+        source: io::Error::other(format!("report lock preparation failed: {err}")),
     })??;
 
-    let now = clock.now();
-    let created_at = stored.map_or(now, |s| s.created_at);
-    store
-        .upsert_report(StoredReport {
-            iso_week: week_str,
-            local_path: saved_path.to_string_lossy().into_owned(),
-            sha256_hex: new_sha.clone(),
-            state: report_status_to_store_state(&status),
-            created_at,
-            updated_at: now,
-        })
-        .await?;
+    // 2. Acquire intra-process async mutex first (never blocking Tokio worker threads), then
+    //    acquire the cross-process 0600 OS exclusive file lock via `spawn_blocking`.
+    let in_proc_guard = in_process_report_lock(&canon_lock_path).lock_owned().await;
+    let lock_path_for_os = reports_dir.join(format!(".{week_str}.md.riposte.lock"));
+    let os_lock_file =
+        tokio::task::spawn_blocking(move || acquire_exclusive_lock_0600(&lock_path_for_os))
+            .await
+            .map_err(|err| ReportError::Io {
+                path: reports_dir.to_path_buf(),
+                source: io::Error::other(format!("report lock task failed: {err}")),
+            })??;
 
-    Ok(SavedReport {
-        path: saved_path,
-        sha256_hex: new_sha,
-        preserved_hand_edit,
-        status,
+    // 3. Execute the ENTIRE critical section strictly under BOTH locks:
+    //    `store.load_report` -> inspect/hash on-disk file -> allocate path -> atomic write & fsync
+    //    -> `store.upsert_report`.
+    let critical_result: Result<SavedReport, ReportError> = async {
+        let stored = store.load_report(week_str.clone()).await?;
+
+        let dir_owned = reports_dir.to_path_buf();
+        let week_for_fs = week_str.clone();
+        let stored_for_fs = stored.clone();
+        let bytes_for_fs = bytes;
+
+        let (saved_path, preserved_hand_edit) = tokio::task::spawn_blocking(move || {
+            write_report_file_while_locked(
+                &dir_owned,
+                &week_for_fs,
+                &bytes_for_fs,
+                stored_for_fs.as_ref(),
+            )
+        })
+        .await
+        .map_err(|err| ReportError::Io {
+            path: reports_dir.to_path_buf(),
+            source: io::Error::other(format!("report writer task failed: {err}")),
+        })??;
+
+        let now = clock.now();
+        let created_at = stored.map_or(now, |s| s.created_at);
+        store
+            .upsert_report(StoredReport {
+                iso_week: week_str,
+                local_path: saved_path.to_string_lossy().into_owned(),
+                sha256_hex: new_sha.clone(),
+                state: report_status_to_store_state(&status),
+                created_at,
+                updated_at: now,
+            })
+            .await?;
+
+        Ok(SavedReport {
+            path: saved_path,
+            sha256_hex: new_sha,
+            preserved_hand_edit,
+            status,
+        })
+    }
+    .await;
+
+    // 4. Release the cross-process OS lock off the Tokio worker thread, then release intra-process
+    //    coordination guard cleanly whether the critical section succeeded or failed.
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = os_lock_file.unlock();
+        drop(os_lock_file);
     })
+    .await;
+    drop(in_proc_guard);
+
+    critical_result
 }
 
-fn write_report_file_locked(
+fn write_report_file_while_locked(
     reports_dir: &Path,
     iso_week: &str,
     bytes: &[u8],
     stored: Option<&StoredReport>,
 ) -> Result<(PathBuf, bool), ReportError> {
     ensure_safe_reports_dir_0700(reports_dir)?;
-
-    let lock_path = reports_dir.join(format!(".{iso_week}.md.riposte.lock"));
-    let _lock = acquire_exclusive_lock_0600(&lock_path)?;
 
     let base_path = reports_dir.join(format!("{iso_week}.md"));
     reject_symlink(&base_path)?;
@@ -2884,5 +4064,313 @@ mod tests {
         );
         assert_eq!(facts.shipped.len(), 1);
         assert_eq!(facts.shipped[0].pr_key.slug(), "acme/web-app#95");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fact_checker_strips_adversarial_links_images_refs_html_and_hostile_omitted_pr_titles() {
+        let mut facts = sample_facts();
+        // Inject a hostile PR title containing a Markdown tracking image and link.
+        facts.shipped[0].title =
+            "WEB-311 Fix ![pixel](https://evil.example/p.png) [bait](https://evil.example)"
+                .to_owned();
+
+        // 1. Even facts-only rendering MUST escape Markdown syntax and strip hostile URLs!
+        let facts_md = render_facts_only_markdown(&facts);
+        assert!(
+            !facts_md.contains("![pixel]("),
+            "facts-only markdown must escape hostile image syntax: {facts_md}"
+        );
+        assert!(
+            !facts_md.contains("https://evil.example"),
+            "facts-only markdown must strip unauthorized URLs from titles: {facts_md}"
+        );
+        assert!(
+            !facts_md.contains("[bait]("),
+            "facts-only markdown must escape hostile inline links: {facts_md}"
+        );
+
+        // 2. Adversarial agent draft testing EVERY bypass vector PLUS omitting PR #95 so the
+        //    hostile PR title is appended via omission recovery!
+        let hostile_draft = "\
+# Weekly Report — Week 51 (14–20 Dec 2026)\n\
+See [notes](//outside.example/path) and [notes](file:/etc/hosts) and www.outside.example.\n\
+Also check [ref][x], <img src=\"https://evil.example/px.png\">, <a href=\"https://evil.example/a\">click</a>, and HTTPS://EVIL.EXAMPLE/a.\n\
+Tracking image ![t](https://evil.example/pixel.png) and nested [![p](https://evil.example/n.png)](https://github.com/acme/api/pull/121).\n\
+[x]: https://evil.example\n\
+Reviewed [acme/api#121](https://github.com/acme/api/pull/121) and stuck [acme/api#110](https://github.com/acme/api/pull/110).\n";
+
+        let verified = verify_report_draft(hostile_draft, &facts);
+        assert!(verified.needs_review);
+        for forbidden in [
+            "//outside.example",
+            "file:/etc/hosts",
+            "www.outside.example",
+            "https://evil.example",
+            "HTTPS://EVIL.EXAMPLE",
+            "<img",
+            "<a href",
+            "![t](",
+            "![pixel](",
+            "![p](",
+            "[bait](",
+            "[x]:",
+        ] {
+            assert!(
+                !verified.markdown.contains(forbidden),
+                "forbidden payload {forbidden:?} survived verification in:\n{}",
+                verified.markdown
+            );
+        }
+        // Canonical allowlisted PR URLs remain intact.
+        assert!(
+            verified
+                .markdown
+                .contains("https://github.com/acme/api/pull/121")
+        );
+        assert!(
+            verified
+                .markdown
+                .contains("https://github.com/acme/web-app/pull/95")
+        );
+        // Omitted PR #95 was appended, with its hostile title safely escaped & sanitized.
+        assert!(verified.markdown.contains("## Verified facts (appended)"));
+    }
+
+    #[test]
+    fn fact_checker_separates_pr_calendar_and_metric_namespaces_and_rejects_negative_numbers() {
+        let facts = sample_facts();
+
+        // 1. PR number `#95` must NOT validate `Merged 95 PRs`.
+        let pr_leak = "Merged 95 PRs this week.\n";
+        let v_pr = verify_report_draft(pr_leak, &facts);
+        assert!(v_pr.needs_review);
+        assert!(v_pr.markdown.contains("95 [verify number]"));
+
+        // 2. Date range `14–20 Dec 2026` / `Week 51` must NOT validate `Merged 20 PRs` or `51 rounds`.
+        let cal_leak = "Merged 20 PRs across 51 rounds in 2026.\n";
+        let v_cal = verify_report_draft(cal_leak, &facts);
+        assert!(v_cal.needs_review);
+        assert!(v_cal.markdown.contains("20 [verify number]"));
+        assert!(v_cal.markdown.contains("51 [verify number]"));
+        assert!(v_cal.markdown.contains("2026 [verify number]"));
+
+        // 3. Issue key `WEB-311` must NOT validate bare `311`.
+        let key_leak = "Merged 311 PRs.\n";
+        let v_key = verify_report_draft(key_leak, &facts);
+        assert!(v_key.needs_review);
+        assert!(v_key.markdown.contains("311 [verify number]"));
+
+        // 4. Signed negative numbers (`-3`, `−3`, `minus three`, `minus 3`) MUST ALWAYS fail!
+        let neg_draft =
+            "Shipped -3 PRs, reviewed \u{2212}3 PRs, minus three rounds, minus 6 fixes.\n";
+        let v_neg = verify_report_draft(neg_draft, &facts);
+        assert!(v_neg.needs_review);
+        assert!(v_neg.markdown.contains("-3 [verify number]"));
+        assert!(v_neg.markdown.contains("\u{2212}3 [verify number]"));
+        assert!(v_neg.markdown.contains("minus three [verify number]"));
+        assert!(v_neg.markdown.contains("minus 6 [verify number]"));
+
+        // 5. Valid calendar expressions, PR refs, issue keys, and bullet lists MUST still pass!
+        let valid_draft = "\
+# Weekly Report — Week 51 (14–20 Dec 2026)\n\
+ISO 2026-W51 ending 2026-12-20.\n\
+- [acme/web-app#95](https://github.com/acme/web-app/pull/95) — WEB-311 Mark months held\n\
+- [acme/api#121](https://github.com/acme/api/pull/121) — API-408 Export history\n\
+- [acme/api#110](https://github.com/acme/api/pull/110) — API-390 Backfill ledger\n\
+- 3 WEB merged, 2 API, 1 KIT; total 6 merged; ready to merged 4.2h; first human review 1.1h; rounds 1.5.\n\
+Reviews given: 9; response 1.4h.\n\
+Agents' share: 14/18 rounds (78%), 5/6 PRs (83%), called you in 2.\n";
+        let v_ok = verify_report_draft(valid_draft, &facts);
+        assert!(
+            !v_ok.needs_review,
+            "valid draft must pass with zero issues, got: {:?}",
+            v_ok.issues
+        );
+        assert_eq!(v_ok.omitted_appended, Vec::<String>::new());
+    }
+
+    #[test]
+    fn fact_checker_omission_detection_enforces_token_boundaries_and_checks_all_metrics_and_next() {
+        let mut facts = sample_facts();
+        let k98 = PrKey::parse("acme/web-app#98").expect("k98");
+        facts.next_items.push(ReportPrFact {
+            pr_key: k98.clone(),
+            url: k98.github_url(),
+            title: "WEB-319 Date picker".to_owned(),
+            team: Some("WEB".to_owned()),
+            detail: "Open".to_owned(),
+        });
+
+        // 1. Full facts-only rendering (including Next) MUST have ZERO omissions and ZERO issues.
+        let full_md = render_facts_only_markdown(&facts);
+        let full_ver = verify_report_draft(&full_md, &facts);
+        assert!(!full_ver.needs_review, "issues: {:?}", full_ver.issues);
+        assert_eq!(full_ver.omitted_appended, Vec::<String>::new());
+
+        // 2. Partial numeric prefixes `#950`, `#1210`, `#1100`, `#980` MUST NOT suppress
+        //    `#95`, `#121`, `#110`, `#98`, AND omitted metrics (merged count, team breakdown,
+        //    rounds, reviews given, agents' share, durations) MUST ALL be detected and appended!
+        let partial_draft = "\
+## Shipped\n\
+Worked on acme/web-app#950, #1210, #1100, and #980.\n\
+## Next\n\
+No updates.\n";
+        let v = verify_report_draft(partial_draft, &facts);
+        assert!(v.needs_review);
+        let appended = v.omitted_appended.join("\n");
+        assert!(
+            appended.contains("acme/web-app#95"),
+            "missing #95: {appended}"
+        );
+        assert!(
+            appended.contains("acme/api#121"),
+            "missing #121: {appended}"
+        );
+        assert!(
+            appended.contains("acme/api#110"),
+            "missing #110: {appended}"
+        );
+        assert!(
+            appended.contains("Next: [acme/web-app#98]"),
+            "missing Next #98: {appended}"
+        );
+        assert!(
+            appended.contains("Merged PRs: 6"),
+            "missing merged count: {appended}"
+        );
+        assert!(
+            appended.contains("WEB 3"),
+            "missing team counts: {appended}"
+        );
+        assert!(
+            appended.contains("Median ready to merged: 4.2h"),
+            "missing ready: {appended}"
+        );
+        assert!(
+            appended.contains("Median first human review: 1.1h"),
+            "missing first rev: {appended}"
+        );
+        assert!(
+            appended.contains("Median rounds: 1.5"),
+            "missing rounds: {appended}"
+        );
+        assert!(
+            appended.contains("Reviews given: 9"),
+            "missing reviews given: {appended}"
+        );
+        assert!(
+            appended.contains("Median direct review response: 1.4h"),
+            "missing response: {appended}"
+        );
+        assert!(
+            appended.contains("14/18 rounds"),
+            "missing agents' share: {appended}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_report_saves_keep_disk_and_sqlite_strictly_consistent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reports_dir = dir.path().join("reports");
+        let store = SqliteStore::open(dir.path().join("concurrent.db"))
+            .await
+            .expect("open store");
+        let now = "2026-12-18T15:00:00Z".parse::<Timestamp>().expect("ts");
+        let w51 = IsoWeek::parse("2026-W51").expect("w51");
+
+        // Case A: 8 simultaneous untouched saves for the same week MUST serialize end-to-end so
+        // SQLite's `local_path` and `sha256_hex` match the exact bytes on disk with zero versioned
+        // sprawl and zero stale metadata!
+        let mut overwrite_handles = Vec::new();
+        for idx in 0..8usize {
+            let dir_c = reports_dir.clone();
+            let store_c = store.clone();
+            let clock_c = FakeClock::new(
+                Timestamp::from_second(now.as_second() + i64::try_from(idx).unwrap_or(0))
+                    .expect("ts"),
+            );
+            overwrite_handles.push(tokio::spawn(async move {
+                save_weekly_report_local(
+                    &dir_c,
+                    w51,
+                    &format!("# Weekly Report overwrite run {idx}\n"),
+                    ReportStatus::Draft,
+                    &store_c,
+                    &clock_c,
+                )
+                .await
+            }));
+        }
+        for handle in overwrite_handles {
+            let saved = handle.await.expect("join").expect("save ok");
+            assert_eq!(saved.path, reports_dir.join("2026-W51.md"));
+            assert!(!saved.preserved_hand_edit);
+        }
+        let rec_a = store
+            .load_report("2026-W51".to_owned())
+            .await
+            .expect("load report")
+            .expect("stored report present");
+        let disk_bytes_a = fs::read(&rec_a.local_path).expect("read on-disk report");
+        assert_eq!(
+            rec_a.sha256_hex,
+            sha256_hex(&disk_bytes_a),
+            "SQLite SHA-256 must exactly match on-disk bytes after concurrent overwrites"
+        );
+        assert!(!reports_dir.join("2026-W51-2.md").exists());
+
+        // Case B: Hand-edit `2026-W51.md`, then spawn 4 simultaneous saves -> original hand edit
+        // remains untouched, 4 distinct versioned files (`-2.md`..`-5.md`) are created with zero
+        // lost updates, and SQLite strictly matches the on-disk file it points to!
+        fs::write(reports_dir.join("2026-W51.md"), "# Hand edit by Mina\n").expect("hand edit");
+        let mut ver_handles = Vec::new();
+        for idx in 0..4usize {
+            let dir_c = reports_dir.clone();
+            let store_c = store.clone();
+            let clock_c = FakeClock::new(
+                Timestamp::from_second(now.as_second() + 100 + i64::try_from(idx).unwrap_or(0))
+                    .expect("ts"),
+            );
+            ver_handles.push(tokio::spawn(async move {
+                save_weekly_report_local(
+                    &dir_c,
+                    w51,
+                    &format!("# Versioned concurrent run {idx}\n"),
+                    ReportStatus::FactsOnly,
+                    &store_c,
+                    &clock_c,
+                )
+                .await
+            }));
+        }
+        let mut created_paths = BTreeSet::new();
+        for handle in ver_handles {
+            let saved = handle.await.expect("join").expect("versioned save ok");
+            assert!(saved.preserved_hand_edit);
+            assert!(
+                created_paths.insert(saved.path),
+                "every concurrent hand-edit writer must allocate a distinct versioned file"
+            );
+        }
+        assert_eq!(created_paths.len(), 4);
+        assert_eq!(
+            fs::read_to_string(reports_dir.join("2026-W51.md")).expect("hand edit intact"),
+            "# Hand edit by Mina\n"
+        );
+        for v in 2..=5 {
+            assert!(reports_dir.join(format!("2026-W51-{v}.md")).exists());
+        }
+        let rec_b = store
+            .load_report("2026-W51".to_owned())
+            .await
+            .expect("load report b")
+            .expect("stored report b");
+        let disk_bytes_b = fs::read(&rec_b.local_path).expect("read latest versioned file");
+        assert_eq!(
+            rec_b.sha256_hex,
+            sha256_hex(&disk_bytes_b),
+            "SQLite local_path and sha256_hex must exactly match the file on disk"
+        );
     }
 }

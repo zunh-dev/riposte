@@ -3,7 +3,7 @@
 //! Riposte contains zero GitHub write/mutation code. Every GraphQL document passes through
 //! [`ReadOnlyQuery::parse`] before invoking `gh api graphql` via [`crate::program::ProgramRunner`].
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -457,21 +457,19 @@ impl GitHubError {
         matches!(self, Self::AuthRequired(_))
     }
 
-    /// Returns `true` when the request likely never reached GitHub so budget reservations should
-    /// reconcile to `0`.
+    /// Returns `true` ONLY when `self` is guaranteed to have failed locally before transmitting
+    /// a request to GitHub (read-only query guard rejection, local input validation, or missing
+    /// `gh` binary before spawn).
+    ///
+    /// Timeouts, `Offline` / connection resets, `AuthRequired`, `Cancelled`, decode errors, I/O
+    /// pipe errors, and non-zero exits retain reserved worst-case GraphQL points so potentially
+    /// consumed queries are never silently refunded.
     pub const fn is_pre_network_failure(&self) -> bool {
         matches!(
             self,
-            Self::AuthRequired(_)
-                | Self::Offline(_)
-                | Self::QueryRejected(_)
+            Self::QueryRejected(_)
                 | Self::InvalidInput(_)
-                | Self::Program(
-                    ProgramError::BinaryNotFound { .. }
-                        | ProgramError::TimedOut { .. }
-                        | ProgramError::Cancelled { .. }
-                        | ProgramError::Io { .. }
-                )
+                | Self::Program(ProgramError::BinaryNotFound { .. })
         )
     }
 }
@@ -617,13 +615,83 @@ pub struct RecentPrsResponse {
     pub rate_limit: RateLimitInfo,
 }
 
-/// Decoded strictly read-only eight-week historical backfill response (zero comment bodies).
+/// Relay-style GraphQL pagination cursor state for a single connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageCursor {
+    /// Whether additional pages exist after this page.
+    pub has_next_page: bool,
+    /// Opaque GraphQL cursor passed as `after:` to fetch the next page.
+    pub end_cursor: Option<String>,
+}
+
+/// Pagination parameters for a single read-only historical backfill search page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillSearchPageRequest {
+    /// Whether to query a page of `author:@me` PRs.
+    pub include_authored: bool,
+    /// Optional GraphQL cursor (`after:`) for `authored`.
+    pub authored_after: Option<String>,
+    /// Whether to query a page of `reviewed-by:@me` PRs.
+    pub include_reviewed: bool,
+    /// Optional GraphQL cursor (`after:`) for `reviewed`.
+    pub reviewed_after: Option<String>,
+}
+
+impl BackfillSearchPageRequest {
+    /// Initial first page fetching both `authored` and `reviewed` search buckets.
+    pub const fn first_page() -> Self {
+        Self {
+            include_authored: true,
+            authored_after: None,
+            include_reviewed: true,
+            reviewed_after: None,
+        }
+    }
+}
+
+/// Per-PR pagination cursors for `reviews` and `timelineItems` connections during backfill.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrHistoryCursors {
+    /// Pagination state for `reviews(first: 50)`.
+    pub reviews: PageCursor,
+    /// Pagination state for `timelineItems(first: 50)`.
+    pub timeline: PageCursor,
+}
+
+impl PrHistoryCursors {
+    /// Returns `true` when either `reviews` or `timelineItems` still has additional pages.
+    pub const fn has_more(&self) -> bool {
+        self.reviews.has_next_page || self.timeline.has_next_page
+    }
+}
+
+/// Decoded strictly read-only eight-week historical backfill search page (zero comment bodies).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackfillResponse {
     /// Authenticated GitHub viewer identity.
     pub viewer: Viewer,
     /// Deduplicated sanitized historical pull requests with raw timeline events.
     pub pull_requests: Vec<PullRequest>,
+    /// Pagination state for the `authored` search connection.
+    pub authored_page: PageCursor,
+    /// Pagination state for the `reviewed` search connection.
+    pub reviewed_page: PageCursor,
+    /// Per-PR pagination state for truncated `reviews` and `timelineItems` connections.
+    pub pr_cursors: BTreeMap<PrKey, PrHistoryCursors>,
+    /// Reported GraphQL rate limit telemetry.
+    pub rate_limit: RateLimitInfo,
+}
+
+/// Decoded strictly read-only per-PR history pagination page (`reviews` + `timelineItems`, zero
+/// comment bodies).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillPrHistoryResponse {
+    /// Additional sanitized reviews from this page.
+    pub reviews: Vec<Review>,
+    /// Additional sanitized timeline events from this page.
+    pub timeline: Vec<PrEvent>,
+    /// Updated pagination cursors for `reviews` and `timelineItems`.
+    pub cursors: PrHistoryCursors,
     /// Reported GraphQL rate limit telemetry.
     pub rate_limit: RateLimitInfo,
 }
@@ -692,17 +760,44 @@ pub trait GitHubReader: fmt::Debug + Send + Sync {
         })
     }
 
-    /// Strictly read-only eight-week historical pull request backfill for one configured owner
-    /// (metadata, reviews, review requests, and raw timeline events only — zero comment bodies).
-    fn fetch_backfill_prs<'a>(
+    /// Strictly read-only paginated eight-week historical pull request backfill search page for
+    /// one configured owner (metadata, reviews, review requests, and raw timeline events only —
+    /// zero comment bodies).
+    fn fetch_backfill_prs_page<'a>(
         &'a self,
         _owner: &'a str,
         _since_date: &'a str,
+        _page: &'a BackfillSearchPageRequest,
     ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
         Box::pin(async {
             Ok(BackfillResponse {
                 viewer: Viewer::new(""),
                 pull_requests: Vec::new(),
+                authored_page: PageCursor::default(),
+                reviewed_page: PageCursor::default(),
+                pr_cursors: BTreeMap::new(),
+                rate_limit: RateLimitInfo {
+                    cost: 0,
+                    remaining: 5_000,
+                    reset_at: None,
+                },
+            })
+        })
+    }
+
+    /// Strictly read-only per-PR history pagination page fetching additional `reviews` and/or
+    /// `timelineItems` after the supplied cursors (zero comment bodies).
+    fn fetch_backfill_pr_history<'a>(
+        &'a self,
+        _key: &'a PrKey,
+        _reviews_after: Option<&'a str>,
+        _timeline_after: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BackfillPrHistoryResponse, GitHubError>> {
+        Box::pin(async {
+            Ok(BackfillPrHistoryResponse {
+                reviews: Vec::new(),
+                timeline: Vec::new(),
+                cursors: PrHistoryCursors::default(),
                 rate_limit: RateLimitInfo {
                     cost: 0,
                     remaining: 5_000,
@@ -1003,10 +1098,11 @@ impl GitHubReader for GhCliReader {
         })
     }
 
-    fn fetch_backfill_prs<'a>(
+    fn fetch_backfill_prs_page<'a>(
         &'a self,
         owner: &'a str,
         since_date: &'a str,
+        page: &'a BackfillSearchPageRequest,
     ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
         Box::pin(async move {
             if !is_valid_github_owner(owner) {
@@ -1016,23 +1112,61 @@ impl GitHubReader for GhCliReader {
                 )));
             }
             validate_iso_date_str(since_date)?;
-            let doc = build_backfill_query()?;
+            if !page.include_authored && !page.include_reviewed {
+                return Err(GitHubError::InvalidInput(
+                    "backfill search page must request at least one bucket".to_owned(),
+                ));
+            }
+            let doc = build_backfill_page_query(page.include_authored, page.include_reviewed)?;
             let authored_q =
                 format!("is:pr author:@me user:{owner} updated:>={since_date} sort:updated-desc");
             let reviewed_q = format!(
                 "is:pr reviewed-by:@me user:{owner} updated:>={since_date} sort:updated-desc"
             );
 
-            let payload = self
-                .execute_read_only_graphql(
-                    &doc,
-                    &[
-                        ("authoredQuery", &authored_q),
-                        ("reviewedQuery", &reviewed_q),
-                    ],
-                )
-                .await?;
+            let mut vars: Vec<(&str, &str)> = Vec::new();
+            if page.include_authored {
+                vars.push(("authoredQuery", &authored_q));
+                if let Some(cursor) = page.authored_after.as_deref() {
+                    vars.push(("authoredAfter", cursor));
+                }
+            }
+            if page.include_reviewed {
+                vars.push(("reviewedQuery", &reviewed_q));
+                if let Some(cursor) = page.reviewed_after.as_deref() {
+                    vars.push(("reviewedAfter", cursor));
+                }
+            }
+
+            let payload = self.execute_read_only_graphql(&doc, &vars).await?;
             parse_backfill_payload(&payload, owner)
+        })
+    }
+
+    fn fetch_backfill_pr_history<'a>(
+        &'a self,
+        key: &'a PrKey,
+        reviews_after: Option<&'a str>,
+        timeline_after: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BackfillPrHistoryResponse, GitHubError>> {
+        Box::pin(async move {
+            let include_reviews = reviews_after.is_some();
+            let include_timeline = timeline_after.is_some();
+            if !include_reviews && !include_timeline {
+                return Err(GitHubError::InvalidInput(
+                    "backfill PR history query requires a reviews or timeline cursor".to_owned(),
+                ));
+            }
+            let doc = build_backfill_pr_history_query(key, include_reviews, include_timeline)?;
+            let mut vars: Vec<(&str, &str)> = Vec::new();
+            if let Some(cursor) = reviews_after {
+                vars.push(("reviewsAfter", cursor));
+            }
+            if let Some(cursor) = timeline_after {
+                vars.push(("timelineAfter", cursor));
+            }
+            let payload = self.execute_read_only_graphql(&doc, &vars).await?;
+            parse_backfill_pr_history_payload(&payload, timeline_after.unwrap_or("hist"))
         })
     }
 
@@ -1364,78 +1498,7 @@ pub fn parse_recent_prs_payload(payload: &Value) -> Result<RecentPrsResponse, Gi
     })
 }
 
-/// Builds the strictly read-only eight-week historical backfill GraphQL query (metadata, reviews,
-/// review requests, and raw timeline events only — ZERO comment bodies and ZERO mutations).
-///
-/// # Errors
-/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
-#[allow(clippy::too_many_lines)]
-pub fn build_backfill_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
-    ReadOnlyQuery::parse(
-        r"
-query RiposteWeeklyBackfill(
-  $authoredQuery: String!
-  $reviewedQuery: String!
-) {
-  viewer {
-    login
-  }
-  rateLimit {
-    cost
-    remaining
-    resetAt
-  }
-  authored: search(query: $authoredQuery, type: ISSUE, first: 50) {
-    nodes { ...BackfillPrFields }
-  }
-  reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50) {
-    nodes { ...BackfillPrFields }
-  }
-}
-
-fragment BackfillPrFields on PullRequest {
-  number
-  title
-  state
-  isDraft
-  createdAt
-  updatedAt
-  mergedAt
-  baseRefName
-  headRefOid
-  mergeable
-  author {
-    __typename
-    login
-  }
-  repository {
-    name
-    owner { login }
-    defaultBranchRef { name }
-  }
-  reviews(last: 30) {
-    nodes {
-      state
-      submittedAt
-      author {
-        __typename
-        login
-      }
-      commit { oid }
-    }
-  }
-  reviewRequests(first: 20) {
-    nodes {
-      requestedReviewer {
-        __typename
-        ... on User { login }
-        ... on Team { slug }
-      }
-    }
-  }
-  timelineItems(last: 50) {
-    nodes {
-      __typename
+const BACKFILL_TIMELINE_NODE_FIELDS: &str = r"      __typename
       ... on PullRequestCommit {
         id
         commit {
@@ -1506,16 +1569,232 @@ fragment BackfillPrFields on PullRequest {
       ... on ReopenedEvent {
         id
         createdAt
-      }
-    }
-  }
+      }";
+
+/// Builds the strictly read-only eight-week historical backfill GraphQL query.
+///
+/// Covers both `authored` and `reviewed` search buckets with `pageInfo` cursors, metadata,
+/// reviews, review requests, and raw timeline events (zero comment bodies and zero mutations).
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
+pub fn build_backfill_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    build_backfill_page_query(true, true)
 }
+
+/// Builds a strictly read-only paginated eight-week historical backfill GraphQL query selecting
+/// whichever search buckets (`authored` and/or `reviewed`) still have unfetched pages.
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if neither bucket is enabled or read-only validation fails.
+pub fn build_backfill_page_query(
+    include_authored: bool,
+    include_reviewed: bool,
+) -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    if !include_authored && !include_reviewed {
+        return Err(ReadOnlyQueryError::EmptyDocument);
+    }
+    let mut vars = Vec::new();
+    let mut buckets = String::new();
+    if include_authored {
+        vars.push("  $authoredQuery: String!\n  $authoredAfter: String");
+        buckets.push_str(
+            "  authored: search(query: $authoredQuery, type: ISSUE, first: 50, after: $authoredAfter) {\n\
+             \x20   pageInfo {\n\
+             \x20     hasNextPage\n\
+             \x20     endCursor\n\
+             \x20   }\n\
+             \x20   nodes { ...BackfillPrFields }\n\
+             \x20 }\n",
+        );
+    }
+    if include_reviewed {
+        vars.push("  $reviewedQuery: String!\n  $reviewedAfter: String");
+        buckets.push_str(
+            "  reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50, after: $reviewedAfter) {\n\
+             \x20   pageInfo {\n\
+             \x20     hasNextPage\n\
+             \x20     endCursor\n\
+             \x20   }\n\
+             \x20   nodes { ...BackfillPrFields }\n\
+             \x20 }\n",
+        );
+    }
+
+    let doc = format!(
+        r"query RiposteWeeklyBackfill(
+{}
+) {{
+  viewer {{
+    login
+  }}
+  rateLimit {{
+    cost
+    remaining
+    resetAt
+  }}
+{buckets}}}
+
+fragment BackfillPrFields on PullRequest {{
+  number
+  title
+  state
+  isDraft
+  createdAt
+  updatedAt
+  mergedAt
+  baseRefName
+  headRefOid
+  mergeable
+  author {{
+    __typename
+    login
+  }}
+  repository {{
+    name
+    owner {{ login }}
+    defaultBranchRef {{ name }}
+  }}
+  reviews(first: 50) {{
+    pageInfo {{
+      hasNextPage
+      endCursor
+    }}
+    nodes {{
+      state
+      submittedAt
+      author {{
+        __typename
+        login
+      }}
+      commit {{ oid }}
+    }}
+  }}
+  reviewRequests(first: 20) {{
+    nodes {{
+      requestedReviewer {{
+        __typename
+        ... on User {{ login }}
+        ... on Team {{ slug }}
+      }}
+    }}
+  }}
+  timelineItems(first: 50) {{
+    pageInfo {{
+      hasNextPage
+      endCursor
+    }}
+    nodes {{
+{BACKFILL_TIMELINE_NODE_FIELDS}
+    }}
+  }}
+}}
 ",
-    )
+        vars.join("\n"),
+    );
+    ReadOnlyQuery::parse(doc)
+}
+
+/// Builds a strictly read-only per-PR pagination query fetching subsequent `reviews` and/or
+/// `timelineItems` pages (`after: $cursor`, zero comment bodies, zero mutations).
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if neither connection is enabled or validation fails.
+pub fn build_backfill_pr_history_query(
+    key: &PrKey,
+    include_reviews: bool,
+    include_timeline: bool,
+) -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    if !include_reviews && !include_timeline {
+        return Err(ReadOnlyQueryError::EmptyDocument);
+    }
+    let mut vars = Vec::new();
+    let mut fields = String::new();
+    if include_reviews {
+        vars.push("  $reviewsAfter: String!");
+        fields.push_str(
+            "      reviews(first: 50, after: $reviewsAfter) {\n\
+             \x20       pageInfo {\n\
+             \x20         hasNextPage\n\
+             \x20         endCursor\n\
+             \x20       }\n\
+             \x20       nodes {\n\
+             \x20         state\n\
+             \x20         submittedAt\n\
+             \x20         author {\n\
+             \x20           __typename\n\
+             \x20           login\n\
+             \x20         }\n\
+             \x20         commit { oid }\n\
+             \x20       }\n\
+             \x20     }\n",
+        );
+    }
+    if include_timeline {
+        vars.push("  $timelineAfter: String!");
+        let _ = write!(
+            fields,
+            "      timelineItems(first: 50, after: $timelineAfter) {{\n\
+             \x20       pageInfo {{\n\
+             \x20         hasNextPage\n\
+             \x20         endCursor\n\
+             \x20       }}\n\
+             \x20       nodes {{\n\
+             {BACKFILL_TIMELINE_NODE_FIELDS}\n\
+             \x20       }}\n\
+             \x20     }}\n"
+        );
+    }
+
+    let doc = format!(
+        r#"query RiposteBackfillPrHistory(
+{}
+) {{
+  rateLimit {{
+    cost
+    remaining
+    resetAt
+  }}
+  repository(owner: "{}", name: "{}") {{
+    pullRequest(number: {}) {{
+{fields}    }}
+  }}
+}}
+"#,
+        vars.join("\n"),
+        key.owner(),
+        key.repo(),
+        key.number(),
+    );
+    ReadOnlyQuery::parse(doc)
+}
+
+fn parse_page_cursor(conn: Option<&Value>) -> PageCursor {
+    let page_info = conn.and_then(|c| c.get("pageInfo"));
+    let has_next_page = page_info
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let end_cursor = page_info
+        .and_then(|p| p.get("endCursor"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    PageCursor {
+        has_next_page,
+        end_cursor,
+    }
+}
+
+fn parse_pr_history_cursors(node: &Value) -> PrHistoryCursors {
+    PrHistoryCursors {
+        reviews: parse_page_cursor(node.get("reviews")),
+        timeline: parse_page_cursor(node.get("timelineItems")),
+    }
 }
 
 /// Parses a strictly read-only eight-week historical backfill GraphQL payload into sanitized
-/// [`PullRequest`] values scoped strictly to `expected_owner`.
+/// [`PullRequest`] values and Relay pagination cursors scoped strictly to `expected_owner`.
 ///
 /// # Errors
 /// Returns [`GitHubError::Decode`] if the top-level `data` object is absent.
@@ -1532,8 +1811,11 @@ pub fn parse_backfill_payload(
         .and_then(Value::as_str)
         .map_or_default(clean_single_line);
     let rate_limit = parse_rate_limit(data);
+    let authored_page = parse_page_cursor(data.get("authored"));
+    let reviewed_page = parse_page_cursor(data.get("reviewed"));
 
     let mut by_key: BTreeMap<PrKey, PullRequest> = BTreeMap::new();
+    let mut pr_cursors: BTreeMap<PrKey, PrHistoryCursors> = BTreeMap::new();
     for bucket in ["authored", "reviewed"] {
         let Some(nodes) = data
             .get(bucket)
@@ -1571,9 +1853,14 @@ pub fn parse_backfill_payload(
                 .and_then(Value::as_str)
                 .unwrap_or("main");
             if let Ok(pr) = parse_detail_pr_node(key.clone(), default_branch, node) {
-                by_key
-                    .entry(key)
-                    .or_insert_with(|| sanitize_pull_request(pr));
+                let cursors = parse_pr_history_cursors(node);
+                let clean_pr = sanitize_pull_request(pr);
+                if let Some(existing) = by_key.get_mut(&key) {
+                    merge_pr_history_page(existing, clean_pr.reviews, clean_pr.timeline);
+                } else {
+                    by_key.insert(key.clone(), clean_pr);
+                    pr_cursors.insert(key, cursors);
+                }
             }
         }
     }
@@ -1581,24 +1868,176 @@ pub fn parse_backfill_payload(
     Ok(BackfillResponse {
         viewer: Viewer::new(viewer_login),
         pull_requests: by_key.into_values().collect(),
+        authored_page,
+        reviewed_page,
+        pr_cursors,
         rate_limit,
     })
 }
 
-/// Runs one strictly read-only, budget-guarded historical backfill pass across `owners` covering
-/// `window_start..now`.
+/// Parses a strictly read-only per-PR history pagination response into sanitized reviews,
+/// timeline events, and updated cursors.
+///
+/// # Errors
+/// Returns [`GitHubError::Decode`] if the top-level `data` object is absent.
+pub fn parse_backfill_pr_history_payload(
+    payload: &Value,
+    timeline_id_prefix: &str,
+) -> Result<BackfillPrHistoryResponse, GitHubError> {
+    let data = payload
+        .get("data")
+        .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
+    let rate_limit = parse_rate_limit(data);
+    let pr_node = data
+        .get("repository")
+        .and_then(|r| r.get("pullRequest"))
+        .filter(|v| !v.is_null());
+
+    let Some(node) = pr_node else {
+        return Ok(BackfillPrHistoryResponse {
+            reviews: Vec::new(),
+            timeline: Vec::new(),
+            cursors: PrHistoryCursors::default(),
+            rate_limit,
+        });
+    };
+
+    let reviews: Vec<Review> = parse_review_nodes(node)
+        .into_iter()
+        .map(|mut r| {
+            r.author = clean_single_line(&r.author);
+            if let Some(sha) = &mut r.commit_sha {
+                *sha = clean_single_line(sha);
+            }
+            r
+        })
+        .collect();
+    let timeline = parse_timeline_nodes_with_prefix(node, timeline_id_prefix);
+    let cursors = parse_pr_history_cursors(node);
+
+    Ok(BackfillPrHistoryResponse {
+        reviews,
+        timeline,
+        cursors,
+        rate_limit,
+    })
+}
+
+fn merge_pr_history_page(
+    pr: &mut PullRequest,
+    extra_reviews: Vec<Review>,
+    extra_timeline: Vec<PrEvent>,
+) {
+    if !extra_reviews.is_empty() {
+        let mut seen: BTreeSet<(String, u8, i64, Option<String>)> =
+            pr.reviews.iter().map(review_dedup_key).collect();
+        for rev in extra_reviews {
+            if seen.insert(review_dedup_key(&rev)) {
+                pr.reviews.push(rev);
+            }
+        }
+        pr.reviews.sort_by(|a, b| {
+            a.submitted_at
+                .cmp(&b.submitted_at)
+                .then_with(|| a.author.cmp(&b.author))
+        });
+    }
+
+    if !extra_timeline.is_empty() {
+        let mut by_id: BTreeMap<String, PrEvent> = BTreeMap::new();
+        for ev in pr.timeline.drain(..) {
+            by_id.insert(ev.id.clone(), ev);
+        }
+        for ev in extra_timeline {
+            by_id.entry(ev.id.clone()).or_insert(ev);
+        }
+        let mut merged: Vec<PrEvent> = by_id.into_values().collect();
+        merged.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+        pr.timeline = merged;
+    }
+
+    // Recompute `ready_at` from the full merged timeline in case `ReadyForReviewEvent` arrived
+    // on a subsequent pagination page.
+    pr.ready_at = pr
+        .timeline
+        .iter()
+        .filter(|ev| matches!(ev.kind, PrEventKind::MarkedReadyForReview))
+        .map(|ev| ev.at)
+        .max()
+        .or_else(|| (pr.state != PrLifecycleState::Draft).then_some(pr.created_at));
+}
+
+fn review_dedup_key(rev: &Review) -> (String, u8, i64, Option<String>) {
+    let verdict_tag = match rev.verdict {
+        ReviewVerdict::Approved => 0,
+        ReviewVerdict::ChangesRequested => 1,
+        ReviewVerdict::Commented => 2,
+        ReviewVerdict::Dismissed => 3,
+    };
+    (
+        rev.author.to_ascii_lowercase(),
+        verdict_tag,
+        rev.submitted_at.as_second(),
+        rev.commit_sha.clone(),
+    )
+}
+
+fn advance_cursor(
+    label: &str,
+    previous: Option<&str>,
+    page: &PageCursor,
+) -> Result<Option<String>, GitHubError> {
+    if !page.has_next_page {
+        return Ok(None);
+    }
+    let Some(next) = page.end_cursor.as_deref().filter(|c| !c.is_empty()) else {
+        return Err(GitHubError::Decode(format!(
+            "truncated {label} connection returned hasNextPage=true without endCursor"
+        )));
+    };
+    if previous == Some(next) {
+        return Err(GitHubError::Decode(format!(
+            "truncated {label} connection repeated cursor without advancing"
+        )));
+    }
+    Ok(Some(next.to_owned()))
+}
+
+async fn settle_backfill_error(
+    store: &SqliteStore,
+    reservation_id: i64,
+    estimated_cost: u32,
+    err: &GitHubError,
+) {
+    let settled = if err.is_pre_network_failure() {
+        0
+    } else {
+        estimated_cost
+    };
+    let _ = store
+        .reconcile_graphql_points(reservation_id, settled)
+        .await;
+}
+
+/// Runs one strictly read-only, fully paginated, budget-guarded historical backfill pass across
+/// `owners` covering `window_start..now`.
 ///
 /// - Defers immediately with [`BackfillOutcome::DeferredLowQuota`] whenever remaining GitHub
 ///   GraphQL quota is below `1,000` points.
-/// - Atomically reserves every query against the shared SQLite GraphQL budget ledger with
-///   `is_stale_reread = true`, yielding cleanly once rolling spend reaches `400` points/hour so
-///   live refreshes and `riposte watch` are never starved.
+/// - Atomically reserves every search and per-PR pagination query against the shared SQLite
+///   GraphQL budget ledger with `is_stale_reread = true`, yielding cleanly once rolling spend
+///   reaches `400` points/hour so live refreshes and `riposte watch` are never starved.
+/// - Retains reserved GraphQL points on potentially transmitted failures (timeouts, auth failures,
+///   offline resets, cancellations, non-zero exits, decode errors) and refunds to `0` ONLY on
+///   provably pre-transmission failures (read-only rejection, invalid input, missing binary).
+/// - Advances an owner's watermark in `past` ONLY after EVERY search page AND EVERY PR's
+///   truncated `reviews` and `timelineItems` connections for that owner complete cleanly.
 /// - Persists ONLY raw sanitized PR metadata (`past_prs`), raw timeline events (`stories`), and
 ///   per-owner watermarks (`past`) — never derived weekly aggregates.
 ///
 /// # Errors
-/// Returns [`GitHubError`] on authentication failure, offline error, invalid owner input, or
-/// SQLite persistence failure.
+/// Returns [`GitHubError`] on authentication failure, offline error, invalid owner input,
+/// truncated cursor decode error, or SQLite persistence failure.
 #[allow(clippy::too_many_lines)]
 pub async fn run_historical_backfill(
     reader: &dyn GitHubReader,
@@ -1655,58 +2094,191 @@ pub async fn run_historical_backfill(
     let mut latest_rl: Option<RateLimitInfo> = None;
 
     for owner in pending_owners {
-        let reservation = match store
-            .reserve_graphql_points(now, ESTIMATED_BACKFILL_COST, false, true)
-            .await?
-        {
-            BudgetDecision::Reserved(res) => res,
-            BudgetDecision::PausedStale { rolling_used, .. }
-            | BudgetDecision::DeferredCap { rolling_used, .. } => {
-                return Ok(BackfillOutcome::DeferredByBudget { rolling_used });
-            }
-        };
+        let mut owner_prs: BTreeMap<PrKey, (PullRequest, PrHistoryCursors)> = BTreeMap::new();
+        let mut page_req = BackfillSearchPageRequest::first_page();
 
-        let resp = match reader.fetch_backfill_prs(&owner, &since_date).await {
-            Ok(resp) => {
-                let _ = store
-                    .reconcile_graphql_points(reservation.reservation_id, resp.rate_limit.cost)
-                    .await?;
-                resp
+        // 1. Fetch ALL search pages (`authored` + `reviewed`) for this owner before finalizing.
+        while page_req.include_authored || page_req.include_reviewed {
+            if let Some(rem) = meta.rate_limit_remaining
+                && RefreshEngine::<FixtureReader, crate::program::SystemClock>::should_defer_backfill(
+                    Some(rem),
+                )
+            {
+                return Ok(BackfillOutcome::DeferredLowQuota { remaining: rem });
             }
-            Err(err) => {
-                if err.is_pre_network_failure() {
-                    let _ = store
-                        .reconcile_graphql_points(reservation.reservation_id, 0)
-                        .await;
+
+            let reservation = match store
+                .reserve_graphql_points(now, ESTIMATED_BACKFILL_COST, false, true)
+                .await?
+            {
+                BudgetDecision::Reserved(res) => res,
+                BudgetDecision::PausedStale { rolling_used, .. }
+                | BudgetDecision::DeferredCap { rolling_used, .. } => {
+                    return Ok(BackfillOutcome::DeferredByBudget { rolling_used });
                 }
-                return Err(err);
+            };
+
+            let resp = match reader
+                .fetch_backfill_prs_page(&owner, &since_date, &page_req)
+                .await
+            {
+                Ok(resp) => {
+                    let _ = store
+                        .reconcile_graphql_points(reservation.reservation_id, resp.rate_limit.cost)
+                        .await?;
+                    resp
+                }
+                Err(err) => {
+                    settle_backfill_error(
+                        store,
+                        reservation.reservation_id,
+                        reservation.estimated_cost,
+                        &err,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
+
+            latest_rl = Some(resp.rate_limit);
+            meta.rate_limit_remaining = Some(resp.rate_limit.remaining);
+            meta.rate_limit_reset_at = resp.rate_limit.reset_at;
+            let login = clean_single_line(&resp.viewer.login);
+            if meta.viewer_login.is_none() && !login.is_empty() {
+                meta.viewer_login = Some(login);
             }
-        };
+            store.save_refresh_metadata(meta.clone()).await?;
 
-        latest_rl = Some(resp.rate_limit);
-        meta.rate_limit_remaining = Some(resp.rate_limit.remaining);
-        meta.rate_limit_reset_at = resp.rate_limit.reset_at;
-        let login = clean_single_line(&resp.viewer.login);
-        if meta.viewer_login.is_none() && !login.is_empty() {
-            meta.viewer_login = Some(login);
+            let mut resp_cursors = resp.pr_cursors;
+            for pr in resp.pull_requests {
+                let key = pr.key.clone();
+                let cursors = resp_cursors.remove(&key).unwrap_or_default();
+                let clean = sanitize_pull_request(pr);
+                if let Some((existing, _)) = owner_prs.get_mut(&key) {
+                    merge_pr_history_page(existing, clean.reviews, clean.timeline);
+                } else {
+                    owner_prs.insert(key, (clean, cursors));
+                }
+            }
+
+            let next_authored = if page_req.include_authored {
+                advance_cursor(
+                    "authored search",
+                    page_req.authored_after.as_deref(),
+                    &resp.authored_page,
+                )?
+            } else {
+                None
+            };
+            let next_reviewed = if page_req.include_reviewed {
+                advance_cursor(
+                    "reviewed search",
+                    page_req.reviewed_after.as_deref(),
+                    &resp.reviewed_page,
+                )?
+            } else {
+                None
+            };
+
+            page_req = BackfillSearchPageRequest {
+                include_authored: next_authored.is_some(),
+                authored_after: next_authored,
+                include_reviewed: next_reviewed.is_some(),
+                reviewed_after: next_reviewed,
+            };
         }
-        store.save_refresh_metadata(meta.clone()).await?;
 
-        let mut past_batch = Vec::with_capacity(resp.pull_requests.len());
-        let mut story_batch = Vec::new();
-        for pr in resp.pull_requests {
+        // 2. Fetch ALL remaining `reviews` and `timelineItems` pages for every truncated PR,
+        //    persisting each PR only once its history is 100% complete.
+        for (key, (mut pr, mut cursors)) in owner_prs {
+            let mut prev_rev_cursor: Option<String> = None;
+            let mut prev_tl_cursor: Option<String> = None;
+
+            while cursors.has_more() {
+                if let Some(rem) = meta.rate_limit_remaining
+                    && RefreshEngine::<FixtureReader, crate::program::SystemClock>::should_defer_backfill(
+                        Some(rem),
+                    )
+                {
+                    return Ok(BackfillOutcome::DeferredLowQuota { remaining: rem });
+                }
+
+                let rev_after =
+                    advance_cursor("PR reviews", prev_rev_cursor.as_deref(), &cursors.reviews)?;
+                let tl_after = advance_cursor(
+                    "PR timelineItems",
+                    prev_tl_cursor.as_deref(),
+                    &cursors.timeline,
+                )?;
+
+                let reservation = match store
+                    .reserve_graphql_points(now, ESTIMATED_SINGLE_DETAIL_COST, false, true)
+                    .await?
+                {
+                    BudgetDecision::Reserved(res) => res,
+                    BudgetDecision::PausedStale { rolling_used, .. }
+                    | BudgetDecision::DeferredCap { rolling_used, .. } => {
+                        return Ok(BackfillOutcome::DeferredByBudget { rolling_used });
+                    }
+                };
+
+                let hist = match reader
+                    .fetch_backfill_pr_history(&key, rev_after.as_deref(), tl_after.as_deref())
+                    .await
+                {
+                    Ok(resp) => {
+                        let _ = store
+                            .reconcile_graphql_points(
+                                reservation.reservation_id,
+                                resp.rate_limit.cost,
+                            )
+                            .await?;
+                        resp
+                    }
+                    Err(err) => {
+                        settle_backfill_error(
+                            store,
+                            reservation.reservation_id,
+                            reservation.estimated_cost,
+                            &err,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                };
+
+                latest_rl = Some(hist.rate_limit);
+                meta.rate_limit_remaining = Some(hist.rate_limit.remaining);
+                meta.rate_limit_reset_at = hist.rate_limit.reset_at;
+                store.save_refresh_metadata(meta.clone()).await?;
+
+                merge_pr_history_page(&mut pr, hist.reviews, hist.timeline);
+
+                if rev_after.is_some() {
+                    prev_rev_cursor = rev_after;
+                    cursors.reviews = hist.cursors.reviews;
+                }
+                if tl_after.is_some() {
+                    prev_tl_cursor = tl_after;
+                    cursors.timeline = hist.cursors.timeline;
+                }
+            }
+
             let clean = sanitize_pull_request(pr);
-            for ev in &clean.timeline {
-                story_batch.push(StoredStoryEvent {
+            let story_batch: Vec<StoredStoryEvent> = clean
+                .timeline
+                .iter()
+                .map(|ev| StoredStoryEvent {
                     pr_key: clean.key.clone(),
                     event: ev.clone(),
-                });
-            }
-            past_batch.push((clean, now));
+                })
+                .collect();
+            prs_stored += store.upsert_past_prs_batch(vec![(clean, now)]).await?;
+            events_stored += store.insert_story_events_batch(story_batch).await?;
         }
 
-        prs_stored += store.upsert_past_prs_batch(past_batch).await?;
-        events_stored += store.insert_story_events_batch(story_batch).await?;
+        // 3. Advance the owner watermark ONLY after EVERY search page AND EVERY PR's truncated
+        //    reviews/timeline connections have completed without interruption.
         store
             .upsert_backfill_watermark(BackfillWatermark {
                 owner,
@@ -1714,14 +2286,6 @@ pub async fn run_historical_backfill(
                 updated_at: now,
             })
             .await?;
-
-        if RefreshEngine::<FixtureReader, crate::program::SystemClock>::should_defer_backfill(Some(
-            resp.rate_limit.remaining,
-        )) {
-            return Ok(BackfillOutcome::DeferredLowQuota {
-                remaining: resp.rate_limit.remaining,
-            });
-        }
     }
 
     Ok(BackfillOutcome::Completed {
@@ -2885,6 +3449,10 @@ fn parse_single_timeline_node(idx: usize, item: &Value) -> Option<PrEvent> {
 }
 
 fn parse_timeline_nodes(node: &Value) -> Vec<PrEvent> {
+    parse_timeline_nodes_with_prefix(node, "tl")
+}
+
+fn parse_timeline_nodes_with_prefix(node: &Value, fallback_prefix: &str) -> Vec<PrEvent> {
     let Some(nodes) = node
         .get("timelineItems")
         .and_then(|t| t.get("nodes"))
@@ -2895,7 +3463,13 @@ fn parse_timeline_nodes(node: &Value) -> Vec<PrEvent> {
     nodes
         .iter()
         .enumerate()
-        .filter_map(|(idx, item)| parse_single_timeline_node(idx, item))
+        .filter_map(|(idx, item)| {
+            let mut ev = parse_single_timeline_node(idx, item)?;
+            if item.get("id").and_then(Value::as_str).is_none() && fallback_prefix != "tl" {
+                ev.id = clean_single_line(&format!("{fallback_prefix}-{idx}"));
+            }
+            Some(ev)
+        })
         .collect()
 }
 
@@ -2911,6 +3485,8 @@ struct FixtureState {
     recent_prs: Option<Vec<RecentPrSummary>>,
     recent_prs_cost: u32,
     backfill_prs: BTreeMap<String, Vec<PullRequest>>,
+    backfill_pages: BTreeMap<String, VecDeque<BackfillResponse>>,
+    backfill_pr_history_pages: BTreeMap<PrKey, VecDeque<BackfillPrHistoryResponse>>,
     backfill_rate_limit: RateLimitInfo,
     details: BTreeMap<PrKey, PullRequest>,
     detail_rate_limit: RateLimitInfo,
@@ -2918,6 +3494,7 @@ struct FixtureState {
     overview_calls: usize,
     recent_prs_calls: usize,
     backfill_calls: usize,
+    backfill_pr_history_calls: usize,
     detail_batches: Vec<Vec<PrKey>>,
     event_stream: EventStreamSupport,
     fail_overview_with_auth: bool,
@@ -2949,6 +3526,8 @@ impl FixtureReader {
                 recent_prs: None,
                 recent_prs_cost: 1,
                 backfill_prs: BTreeMap::new(),
+                backfill_pages: BTreeMap::new(),
+                backfill_pr_history_pages: BTreeMap::new(),
                 backfill_rate_limit: RateLimitInfo {
                     cost: 2,
                     remaining: 4_890,
@@ -2964,6 +3543,7 @@ impl FixtureReader {
                 overview_calls: 0,
                 recent_prs_calls: 0,
                 backfill_calls: 0,
+                backfill_pr_history_calls: 0,
                 detail_batches: Vec::new(),
                 event_stream: EventStreamSupport::PollingFallback {
                     interval: WATCH_POLL_FALLBACK_CADENCE,
@@ -3042,25 +3622,48 @@ impl FixtureReader {
         }
     }
 
-    /// Configures historical pull requests served by `fetch_backfill_prs` for `owner`.
+    /// Configures historical pull requests served by `fetch_backfill_prs_page` for `owner`.
     pub fn set_backfill_prs(&self, owner: impl Into<String>, prs: Vec<PullRequest>) {
         if let Ok(mut guard) = self.state.lock() {
-            guard
-                .backfill_prs
-                .insert(owner.into().to_ascii_lowercase(), prs);
+            let key = owner.into().to_ascii_lowercase();
+            guard.backfill_pages.remove(&key);
+            guard.backfill_prs.insert(key, prs);
         }
     }
 
-    /// Configures the `RateLimitInfo` returned by `fetch_backfill_prs`.
+    /// Configures a deterministic sequence of paginated [`BackfillResponse`] pages served by
+    /// `fetch_backfill_prs_page` for `owner`.
+    pub fn set_backfill_pages(&self, owner: impl Into<String>, pages: Vec<BackfillResponse>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .backfill_pages
+                .insert(owner.into().to_ascii_lowercase(), pages.into());
+        }
+    }
+
+    /// Configures a deterministic sequence of per-PR history pagination responses served by
+    /// `fetch_backfill_pr_history` for `key`.
+    pub fn set_backfill_pr_history_pages(&self, key: PrKey, pages: Vec<BackfillPrHistoryResponse>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.backfill_pr_history_pages.insert(key, pages.into());
+        }
+    }
+
+    /// Configures the `RateLimitInfo` returned by `fetch_backfill_prs_page`.
     pub fn set_backfill_rate_limit(&self, rate_limit: RateLimitInfo) {
         if let Ok(mut guard) = self.state.lock() {
             guard.backfill_rate_limit = rate_limit;
         }
     }
 
-    /// Number of `fetch_backfill_prs` calls received.
+    /// Number of `fetch_backfill_prs_page` calls received.
     pub fn backfill_calls(&self) -> usize {
         self.state.lock().map_or(0, |g| g.backfill_calls)
+    }
+
+    /// Number of `fetch_backfill_pr_history` calls received.
+    pub fn backfill_pr_history_calls(&self) -> usize {
+        self.state.lock().map_or(0, |g| g.backfill_pr_history_calls)
     }
 
     /// Inserts or replaces a detailed fixture pull request.
@@ -3110,6 +3713,7 @@ impl FixtureReader {
             guard.overview_calls = 0;
             guard.recent_prs_calls = 0;
             guard.backfill_calls = 0;
+            guard.backfill_pr_history_calls = 0;
             guard.detail_batches.clear();
         }
     }
@@ -3291,10 +3895,11 @@ impl GitHubReader for FixtureReader {
         })
     }
 
-    fn fetch_backfill_prs<'a>(
+    fn fetch_backfill_prs_page<'a>(
         &'a self,
         owner: &'a str,
         since_date: &'a str,
+        page: &'a BackfillSearchPageRequest,
     ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
         Box::pin(async move {
             if !is_valid_github_owner(owner) {
@@ -3304,6 +3909,11 @@ impl GitHubReader for FixtureReader {
                 )));
             }
             validate_iso_date_str(since_date)?;
+            if !page.include_authored && !page.include_reviewed {
+                return Err(GitHubError::InvalidInput(
+                    "backfill search page must request at least one bucket".to_owned(),
+                ));
+            }
             let mut guard = self
                 .state
                 .lock()
@@ -3320,6 +3930,17 @@ impl GitHubReader for FixtureReader {
                 ));
             }
             let owner_key = owner.to_ascii_lowercase();
+            if let Some(queue) = guard.backfill_pages.get_mut(&owner_key)
+                && let Some(mut resp) = queue.pop_front()
+            {
+                resp.pull_requests = resp
+                    .pull_requests
+                    .into_iter()
+                    .map(sanitize_pull_request)
+                    .collect();
+                drop(guard);
+                return Ok(resp);
+            }
             let prs: Vec<PullRequest> = guard
                 .backfill_prs
                 .get(&owner_key)
@@ -3331,10 +3952,57 @@ impl GitHubReader for FixtureReader {
             let resp = BackfillResponse {
                 viewer: guard.viewer.clone(),
                 pull_requests: prs,
+                authored_page: PageCursor::default(),
+                reviewed_page: PageCursor::default(),
+                pr_cursors: BTreeMap::new(),
                 rate_limit: guard.backfill_rate_limit,
             };
             drop(guard);
             Ok(resp)
+        })
+    }
+
+    fn fetch_backfill_pr_history<'a>(
+        &'a self,
+        key: &'a PrKey,
+        reviews_after: Option<&'a str>,
+        timeline_after: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BackfillPrHistoryResponse, GitHubError>> {
+        Box::pin(async move {
+            if reviews_after.is_none() && timeline_after.is_none() {
+                return Err(GitHubError::InvalidInput(
+                    "backfill PR history query requires a reviews or timeline cursor".to_owned(),
+                ));
+            }
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| GitHubError::Decode("fixture lock poisoned".to_owned()))?;
+            guard.backfill_pr_history_calls += 1;
+            if guard.fail_overview_with_auth {
+                return Err(GitHubError::AuthRequired(
+                    "To get started with GitHub CLI, please run: gh auth login".to_owned(),
+                ));
+            }
+            if guard.fail_overview_with_offline {
+                return Err(GitHubError::Offline(
+                    "error connecting to api.github.com".to_owned(),
+                ));
+            }
+            if let Some(queue) = guard.backfill_pr_history_pages.get_mut(key)
+                && let Some(resp) = queue.pop_front()
+            {
+                drop(guard);
+                return Ok(resp);
+            }
+            let rate_limit = guard.backfill_rate_limit;
+            drop(guard);
+            Ok(BackfillPrHistoryResponse {
+                reviews: Vec::new(),
+                timeline: Vec::new(),
+                cursors: PrHistoryCursors::default(),
+                rate_limit,
+            })
         })
     }
 
@@ -3613,12 +4281,13 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                 resp
             }
             Err(err) => {
-                if err.is_pre_network_failure() {
-                    let _ = self
-                        .store
-                        .reconcile_graphql_points(overview_res.reservation_id, 0)
-                        .await;
-                }
+                settle_backfill_error(
+                    &self.store,
+                    overview_res.reservation_id,
+                    overview_res.estimated_cost,
+                    &err,
+                )
+                .await;
                 if matches!(err, GitHubError::Offline(_)) {
                     self.record_offline(now_wall).await;
                 }
@@ -3753,12 +4422,13 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                     }
                 }
                 Err(err) => {
-                    if err.is_pre_network_failure() {
-                        let _ = self
-                            .store
-                            .reconcile_graphql_points(batch_res.reservation_id, 0)
-                            .await;
-                    }
+                    settle_backfill_error(
+                        &self.store,
+                        batch_res.reservation_id,
+                        batch_res.estimated_cost,
+                        &err,
+                    )
+                    .await;
                     if matches!(err, GitHubError::Offline(_)) {
                         self.record_offline(now_wall).await;
                     }
@@ -3950,12 +4620,13 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                 resp
             }
             Err(err) => {
-                if err.is_pre_network_failure() {
-                    let _ = self
-                        .store
-                        .reconcile_graphql_points(reservation.reservation_id, 0)
-                        .await;
-                }
+                settle_backfill_error(
+                    &self.store,
+                    reservation.reservation_id,
+                    reservation.estimated_cost,
+                    &err,
+                )
+                .await;
                 if matches!(err, GitHubError::Offline(_)) {
                     self.record_offline(now_wall).await;
                 }
@@ -5831,5 +6502,574 @@ mod tests {
             total_threads: 0,
             timeline: Vec::new(),
         }
+    }
+
+    #[derive(Debug)]
+    struct RecordingScriptedRunner {
+        specs: Mutex<Vec<ProgramSpec>>,
+        responses: Mutex<VecDeque<Result<ProgramOutput, ProgramError>>>,
+    }
+
+    impl RecordingScriptedRunner {
+        fn new(responses: Vec<Result<ProgramOutput, ProgramError>>) -> Self {
+            Self {
+                specs: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+            }
+        }
+
+        fn specs(&self) -> Vec<ProgramSpec> {
+            self.specs.lock().expect("specs lock").clone()
+        }
+    }
+
+    impl ProgramRunner for RecordingScriptedRunner {
+        fn run<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            Box::pin(async move {
+                self.specs.lock().expect("specs lock").push(spec.clone());
+                let mut guard = self.responses.lock().expect("responses lock");
+                guard.pop_front().unwrap_or_else(|| {
+                    Err(ProgramError::BinaryNotFound {
+                        program: spec.program.clone(),
+                    })
+                })
+            })
+        }
+
+        fn run_cancellable<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.run(spec)
+        }
+
+        fn spawn_stream(&self, spec: &ProgramSpec) -> Result<ProgramStream, ProgramError> {
+            Err(ProgramError::BinaryNotFound {
+                program: spec.program.clone(),
+            })
+        }
+
+        fn run_interactive_handoff<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<i32, ProgramError>> {
+            Box::pin(async move {
+                Err(ProgramError::BinaryNotFound {
+                    program: spec.program.clone(),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn backfill_paginates_all_search_pages_and_per_pr_reviews_and_timeline_via_gh_cli_reader()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("backfill-paginated.db"))
+            .await
+            .expect("open store");
+        let now = "2026-12-18T15:00:00Z".parse::<Timestamp>().expect("ts");
+        let window_start = "2026-10-26T00:00:00Z".parse::<Timestamp>().expect("ts");
+        let clock = FakeClock::new(now);
+
+        // Search page 1: authored hasNextPage=true (`cur-a1`), reviewed hasNextPage=false;
+        // PR #95 has truncated reviews (`cur-r1`) AND truncated timeline (`cur-t1`).
+        let search_page_1 = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 2, "remaining": 4800, "resetAt": "2026-12-18T16:00:00Z" },
+                "authored": {
+                    "pageInfo": { "hasNextPage": true, "endCursor": "cur-a1" },
+                    "nodes": [{
+                        "number": 95,
+                        "title": "WEB-311 Page 1 PR",
+                        "state": "MERGED",
+                        "isDraft": false,
+                        "createdAt": "2026-12-14T08:00:00Z",
+                        "updatedAt": "2026-12-14T16:00:00Z",
+                        "mergedAt": "2026-12-14T16:00:00Z",
+                        "baseRefName": "main",
+                        "headRefOid": sha('1'),
+                        "mergeable": "MERGEABLE",
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "repository": {
+                            "name": "web-app",
+                            "owner": { "login": "acme" },
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "cur-r1" },
+                            "nodes": [{
+                                "state": "CHANGES_REQUESTED",
+                                "submittedAt": "2026-12-14T10:00:00Z",
+                                "author": { "__typename": "User", "login": "mina" },
+                                "commit": { "oid": sha('1') }
+                            }]
+                        },
+                        "reviewRequests": { "nodes": [] },
+                        "timelineItems": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "cur-t1" },
+                            "nodes": [{
+                                "__typename": "PullRequestCommit",
+                                "id": "ev-c1",
+                                "commit": {
+                                    "oid": sha('1'),
+                                    "committedDate": "2026-12-14T08:30:00Z",
+                                    "author": { "user": { "login": "jonas" }, "name": "Jonas" }
+                                }
+                            }]
+                        }
+                    }]
+                },
+                "reviewed": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": []
+                }
+            }
+        });
+
+        // Search page 2 (authored only, after `cur-a1`): returns PR #96 with complete connections.
+        let search_page_2 = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4799, "resetAt": "2026-12-18T16:00:00Z" },
+                "authored": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "number": 96,
+                        "title": "WEB-312 Page 2 PR",
+                        "state": "MERGED",
+                        "isDraft": false,
+                        "createdAt": "2026-12-15T09:00:00Z",
+                        "updatedAt": "2026-12-15T12:00:00Z",
+                        "mergedAt": "2026-12-15T12:00:00Z",
+                        "baseRefName": "main",
+                        "headRefOid": sha('2'),
+                        "mergeable": "MERGEABLE",
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "repository": {
+                            "name": "web-app",
+                            "owner": { "login": "acme" },
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        },
+                        "reviewRequests": { "nodes": [] },
+                        "timelineItems": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [{
+                                "__typename": "MergedEvent",
+                                "id": "ev-96-m",
+                                "createdAt": "2026-12-15T12:00:00Z",
+                                "actor": { "login": "jonas" }
+                            }]
+                        }
+                    }]
+                }
+            }
+        });
+
+        // PR #95 history page 2: reviews completes (`hasNextPage: false`), timeline continues (`cur-t2`).
+        let pr95_hist_1 = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4798, "resetAt": "2026-12-18T16:00:00Z" },
+                "repository": {
+                    "pullRequest": {
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [{
+                                "state": "APPROVED",
+                                "submittedAt": "2026-12-14T15:00:00Z",
+                                "author": { "__typename": "User", "login": "aiko" },
+                                "commit": { "oid": sha('1') }
+                            }]
+                        },
+                        "timelineItems": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "cur-t2" },
+                            "nodes": [{
+                                "__typename": "ReadyForReviewEvent",
+                                "id": "ev-ready",
+                                "createdAt": "2026-12-14T09:15:00Z"
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        // PR #95 history page 3: timeline completes (`hasNextPage: false`).
+        let pr95_hist_2 = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4797, "resetAt": "2026-12-18T16:00:00Z" },
+                "repository": {
+                    "pullRequest": {
+                        "timelineItems": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [{
+                                "__typename": "MergedEvent",
+                                "id": "ev-95-m",
+                                "createdAt": "2026-12-14T16:00:00Z",
+                                "actor": { "login": "jonas" }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let ok_json = |v: Value| {
+            Ok(ProgramOutput {
+                status_code: 0,
+                stdout: serde_json::to_vec(&v).expect("json"),
+                stderr: Vec::new(),
+            })
+        };
+        let runner = Arc::new(RecordingScriptedRunner::new(vec![
+            ok_json(search_page_1),
+            ok_json(search_page_2),
+            ok_json(pr95_hist_1),
+            ok_json(pr95_hist_2),
+        ]));
+        let reader = GhCliReader::new(runner.clone());
+
+        let outcome = run_historical_backfill(
+            &reader,
+            &store,
+            &clock,
+            &["acme".to_owned()],
+            window_start,
+            &TimeZone::UTC,
+        )
+        .await
+        .expect("paginated backfill succeeds");
+
+        assert!(matches!(
+            outcome,
+            BackfillOutcome::Completed {
+                prs_stored: 2,
+                events_stored: 4,
+                ..
+            }
+        ));
+
+        // Verify all 4 GraphQL calls passed expected cursors and zero comment bodies / mutations.
+        let specs = runner.specs();
+        assert_eq!(specs.len(), 4);
+        for spec in &specs {
+            let q = spec
+                .args
+                .iter()
+                .find(|a| a.starts_with("query="))
+                .expect("query arg");
+            assert!(!q.contains("mutation"));
+            assert!(!q.contains("body"));
+        }
+        assert!(specs[1].args.iter().any(|a| a == "authoredAfter=cur-a1"));
+        assert!(
+            !specs[1]
+                .args
+                .iter()
+                .any(|a| a.starts_with("reviewedQuery="))
+        );
+        assert!(specs[2].args.iter().any(|a| a == "reviewsAfter=cur-r1"));
+        assert!(specs[2].args.iter().any(|a| a == "timelineAfter=cur-t1"));
+        assert!(!specs[3].args.iter().any(|a| a.starts_with("reviewsAfter=")));
+        assert!(specs[3].args.iter().any(|a| a == "timelineAfter=cur-t2"));
+
+        // Verify complete merged reviews, timeline, recomputed ready_at, and watermark!
+        let past_prs = store.load_past_prs().await.expect("past prs");
+        assert_eq!(past_prs.len(), 2);
+        let pr95 = past_prs
+            .iter()
+            .find(|p| p.key.slug() == "acme/web-app#95")
+            .expect("pr95");
+        assert_eq!(pr95.reviews.len(), 2);
+        assert_eq!(pr95.timeline.len(), 3);
+        assert_eq!(
+            pr95.ready_at,
+            Some("2026-12-14T09:15:00Z".parse::<Timestamp>().expect("ready"))
+        );
+        assert!(
+            store
+                .load_backfill_watermark("acme".to_owned())
+                .await
+                .expect("wm")
+                .is_some()
+        );
+        // Rolling budget reconciled to actual costs: 2 + 1 + 1 + 1 = 5.
+        assert_eq!(store.graphql_budget_used(now).await.expect("budget"), 5);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn backfill_mid_pagination_interruption_never_advances_watermark() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("backfill-interrupt.db"))
+            .await
+            .expect("open store");
+        let now = "2026-12-18T15:00:00Z".parse::<Timestamp>().expect("ts");
+        let window_start = "2026-10-26T00:00:00Z".parse::<Timestamp>().expect("ts");
+        let clock = FakeClock::new(now);
+
+        // Case A: Search page 1 returns `hasNextPage: true` AND remaining quota drops to 950 ->
+        // must stop with DeferredLowQuota and NEVER advance watermark!
+        let reader_low = FixtureReader::new(Viewer::new("jonas"));
+        let pr95 = sample_pr_for_backfill("acme/web-app#95", now);
+        reader_low.set_backfill_pages(
+            "acme",
+            vec![BackfillResponse {
+                viewer: Viewer::new("jonas"),
+                pull_requests: vec![pr95.clone()],
+                authored_page: PageCursor {
+                    has_next_page: true,
+                    end_cursor: Some("cur-p2".to_owned()),
+                },
+                reviewed_page: PageCursor::default(),
+                pr_cursors: BTreeMap::new(),
+                rate_limit: RateLimitInfo {
+                    cost: 2,
+                    remaining: 950,
+                    reset_at: None,
+                },
+            }],
+        );
+
+        let low_out = run_historical_backfill(
+            &reader_low,
+            &store,
+            &clock,
+            &["acme".to_owned()],
+            window_start,
+            &TimeZone::UTC,
+        )
+        .await
+        .expect("low quota mid-pagination");
+        assert_eq!(
+            low_out,
+            BackfillOutcome::DeferredLowQuota { remaining: 950 }
+        );
+        assert_eq!(reader_low.backfill_calls(), 1);
+        assert!(
+            store
+                .load_backfill_watermark("acme".to_owned())
+                .await
+                .expect("wm check")
+                .is_none(),
+            "watermark must NOT advance when search pagination stopped early on low quota"
+        );
+
+        // Case B: Search finishes, PR #95 has truncated timeline, and rolling budget hits 400
+        // before PR history page 2 -> DeferredByBudget and watermark still NOT advanced!
+        store
+            .save_refresh_metadata(RefreshMetadata {
+                rate_limit_remaining: Some(4_500),
+                ..RefreshMetadata::default()
+            })
+            .await
+            .expect("restore healthy quota");
+        // Bring rolling spend to 398 so search page (cost 2) fits (398+2=400), then PR history
+        // page hits the 400-point stale/background pause threshold!
+        let already = store.graphql_budget_used(now).await.expect("used");
+        let _ = store
+            .reserve_graphql_points(now, 398u32.saturating_sub(already), false, false)
+            .await
+            .expect("fill rolling budget");
+
+        let reader_budget = FixtureReader::new(Viewer::new("jonas"));
+        let mut pr_cursors = BTreeMap::new();
+        pr_cursors.insert(
+            pr95.key.clone(),
+            PrHistoryCursors {
+                reviews: PageCursor::default(),
+                timeline: PageCursor {
+                    has_next_page: true,
+                    end_cursor: Some("tl-cur-1".to_owned()),
+                },
+            },
+        );
+        reader_budget.set_backfill_pages(
+            "acme",
+            vec![BackfillResponse {
+                viewer: Viewer::new("jonas"),
+                pull_requests: vec![pr95.clone()],
+                authored_page: PageCursor::default(),
+                reviewed_page: PageCursor::default(),
+                pr_cursors,
+                rate_limit: RateLimitInfo {
+                    cost: 2,
+                    remaining: 4_498,
+                    reset_at: None,
+                },
+            }],
+        );
+
+        let budget_out = run_historical_backfill(
+            &reader_budget,
+            &store,
+            &clock,
+            &["acme".to_owned()],
+            window_start,
+            &TimeZone::UTC,
+        )
+        .await
+        .expect("budget defer mid-pr-history");
+        assert!(matches!(
+            budget_out,
+            BackfillOutcome::DeferredByBudget { .. }
+        ));
+        assert_eq!(reader_budget.backfill_pr_history_calls(), 0);
+        assert!(
+            store
+                .load_backfill_watermark("acme".to_owned())
+                .await
+                .expect("wm check after budget")
+                .is_none(),
+            "watermark must NOT advance when PR timeline pagination was deferred by budget"
+        );
+    }
+
+    #[derive(Debug)]
+    struct FailingBackfillReader {
+        mode: Mutex<u8>,
+    }
+
+    impl GitHubReader for FailingBackfillReader {
+        fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>> {
+            Box::pin(async { Err(GitHubError::Offline("unused".to_owned())) })
+        }
+        fn fetch_overview<'a>(
+            &'a self,
+            _owners: &'a [String],
+            _update_bots: &'a [String],
+        ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
+            Box::pin(async { Err(GitHubError::Offline("unused".to_owned())) })
+        }
+        fn fetch_details_batch<'a>(
+            &'a self,
+            _keys: &'a [PrKey],
+        ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>> {
+            Box::pin(async { Err(GitHubError::Offline("unused".to_owned())) })
+        }
+        fn fetch_backfill_prs_page<'a>(
+            &'a self,
+            _owner: &'a str,
+            _since_date: &'a str,
+            _page: &'a BackfillSearchPageRequest,
+        ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
+            let mode = *self.mode.lock().expect("mode lock");
+            Box::pin(async move {
+                match mode {
+                    0 => Err(GitHubError::Program(ProgramError::TimedOut {
+                        program: "gh".to_owned(),
+                        timeout: Duration::from_secs(30),
+                    })),
+                    1 => Err(GitHubError::AuthRequired(
+                        "gh auth login required".to_owned(),
+                    )),
+                    2 => Err(GitHubError::Offline("connection reset by peer".to_owned())),
+                    3 => Err(GitHubError::Program(ProgramError::Cancelled {
+                        program: "gh".to_owned(),
+                    })),
+                    4 => Err(GitHubError::Program(ProgramError::BinaryNotFound {
+                        program: "gh".to_owned(),
+                    })),
+                    _ => Err(GitHubError::QueryRejected(
+                        ReadOnlyQueryError::MutationForbidden,
+                    )),
+                }
+            })
+        }
+        fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
+            Box::pin(async {
+                EventStreamSupport::PollingFallback {
+                    interval: WATCH_POLL_FALLBACK_CADENCE,
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn backfill_budget_retains_points_on_ambiguous_errors_and_refunds_pre_transmission() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("backfill-ledger.db"))
+            .await
+            .expect("open store");
+        let now = "2026-12-18T15:00:00Z".parse::<Timestamp>().expect("ts");
+        let window_start = "2026-10-26T00:00:00Z".parse::<Timestamp>().expect("ts");
+        let clock = FakeClock::new(now);
+        let reader = FailingBackfillReader {
+            mode: Mutex::new(0),
+        };
+
+        // 0: Timeout, 1: AuthRequired, 2: Offline reset, 3: Cancelled -> ALL MUST RETAIN reserved points!
+        let mut expected_used = 0u32;
+        for (mode, label) in [
+            (0u8, "timeout"),
+            (1, "auth required"),
+            (2, "offline connection reset"),
+            (3, "cancelled"),
+        ] {
+            *reader.mode.lock().expect("mode lock") = mode;
+            let err = run_historical_backfill(
+                &reader,
+                &store,
+                &clock,
+                &["acme".to_owned()],
+                window_start,
+                &TimeZone::UTC,
+            )
+            .await
+            .expect_err("expected failure");
+            assert!(
+                !err.is_pre_network_failure(),
+                "{label} must not be classified as pre-transmission"
+            );
+            expected_used += ESTIMATED_BACKFILL_COST;
+            assert_eq!(
+                store.graphql_budget_used(now).await.expect("budget"),
+                expected_used,
+                "{label} must retain reserved GraphQL points in the shared SQLite ledger"
+            );
+        }
+
+        // 4: BinaryNotFound, 5: ReadOnlyQueryError -> provably pre-transmission -> REFUND to 0!
+        for (mode, label) in [(4u8, "binary not found"), (5, "read-only rejection")] {
+            *reader.mode.lock().expect("mode lock") = mode;
+            let err = run_historical_backfill(
+                &reader,
+                &store,
+                &clock,
+                &["acme".to_owned()],
+                window_start,
+                &TimeZone::UTC,
+            )
+            .await
+            .expect_err("expected pre-transmission failure");
+            assert!(
+                err.is_pre_network_failure(),
+                "{label} must be classified as pre-transmission"
+            );
+            assert_eq!(
+                store.graphql_budget_used(now).await.expect("budget"),
+                expected_used,
+                "{label} must refund its reserved points cleanly to 0"
+            );
+        }
+
+        // Watermark MUST remain unset after every error!
+        assert!(
+            store
+                .load_backfill_watermark("acme".to_owned())
+                .await
+                .expect("wm")
+                .is_none()
+        );
     }
 }

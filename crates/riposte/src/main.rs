@@ -23,7 +23,9 @@ use riposte_app::config::{
     AlertsConfig, CONFIG_DOCS, Config, ConfigEnvProbe, ConfigReloader, SystemConfigEnvProbe,
     check_config_environment, resolve_config_path_with_env,
 };
-use riposte_app::demo::{DEMO_ISO_WEEK, DemoBackend};
+use riposte_app::demo::{
+    DEMO_FROZEN_EPOCH_SECS, DEMO_ISO_WEEK, DemoBackend, build_demo_weekly_report_facts,
+};
 use riposte_app::flows::{
     AskRequest, AskSettledRequest, BudgetedPrDetail, BudgetedViewerResolve, DoneRequest, FlowError,
     HistoryRequest, HoldRequest, SessionContext, SetupDiscoveryRequest, StateRequest, WatchRequest,
@@ -37,10 +39,11 @@ use riposte_app::github::{
     BackfillOutcome, GhCliReader, GitHubError, GitHubReader, run_historical_backfill,
 };
 use riposte_app::host::{NoopHost, SystemTerminalHost, TerminalHost, TerminalProbe, TtyProbe};
-use riposte_app::program::{Clock, ProgramRunner, SystemClock, SystemProgramRunner};
+use riposte_app::program::{Clock, FakeClock, ProgramRunner, SystemClock, SystemProgramRunner};
 use riposte_app::report::{
     build_weekly_report_facts, compute_weekly_metrics_from_store, generate_weekly_report,
-    resolve_reports_dir_with_env, save_weekly_report_local,
+    render_facts_only_markdown, resolve_reports_dir_with_env, save_weekly_report_local,
+    verify_report_draft,
 };
 use riposte_app::skills::{
     SkillAsset, SkillEnv, SkillInstallState, format_skills_install_report, format_skills_status,
@@ -1097,7 +1100,8 @@ async fn run_week_command(
     stderr: &mut (dyn Write + Send),
 ) -> CliExit {
     if demo {
-        return run_week_demo_command(raw_iso_week, write_report, as_json, stdout, stderr).await;
+        return run_week_demo_command(raw_iso_week, write_report, as_json, env, stdout, stderr)
+            .await;
     }
 
     let now = deps.clock.now();
@@ -1325,10 +1329,12 @@ async fn run_week_command(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_week_demo_command(
     raw_iso_week: Option<&str>,
     write_report: bool,
     as_json: bool,
+    env: &CliEnv,
     stdout: &mut (dyn Write + Send),
     stderr: &mut (dyn Write + Send),
 ) -> CliExit {
@@ -1349,14 +1355,77 @@ async fn run_week_demo_command(
             iso_week: Some(selected_week.to_string()),
         })
         .await;
-    if write_report {
-        let _ = backend
-            .dispatch(UserAction::WriteReport {
-                iso_week: selected_week.to_string(),
-            })
-            .await;
-    }
     let snap = backend.current_snapshot();
+
+    if write_report {
+        // Run the REAL deterministic report pipeline (build_weekly_report_facts ->
+        // render_facts_only_markdown -> verify_report_draft -> save_weekly_report_local with 0600
+        // persistence and SHA-256 hand-edit protection) using an isolated demo SQLite store with
+        // zero network calls.
+        let reports_dir = match resolve_reports_dir_with_env(
+            None,
+            env.xdg_data_home.as_deref(),
+            env.home.as_deref(),
+        ) {
+            Ok(dir) => dir,
+            Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+        };
+        let demo_db_path = reports_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&reports_dir)
+            .join("demo-reports.db");
+        let demo_store = match SqliteStore::open(&demo_db_path).await {
+            Ok(store) => store,
+            Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+        };
+        let facts = build_demo_weekly_report_facts(selected_week);
+        let raw_md = render_facts_only_markdown(&facts);
+        let verified = verify_report_draft(&raw_md, &facts);
+        let status = if verified.needs_review {
+            ReportStatus::NeedsReview
+        } else {
+            ReportStatus::FactsOnly
+        };
+        let demo_clock = FakeClock::new(
+            jiff::Timestamp::from_second(DEMO_FROZEN_EPOCH_SECS)
+                .unwrap_or(jiff::Timestamp::UNIX_EPOCH),
+        );
+        let saved = match save_weekly_report_local(
+            &reports_dir,
+            selected_week,
+            &verified.markdown,
+            status,
+            &demo_store,
+            &demo_clock,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+        };
+        let report_snap = ReportSnapshot {
+            iso_week: selected_week.to_string(),
+            reminder_due: false,
+            provider: snap.report.provider,
+            status: saved.status.clone(),
+            local_path: Some(saved.path.clone()),
+            can_open: true,
+        };
+        return render_week_cli_output(
+            &snap.week,
+            &report_snap,
+            Some(&saved),
+            verified.issues.len(),
+            verified.omitted_appended.len(),
+            false,
+            true,
+            as_json,
+            stdout,
+            stderr,
+        );
+    }
+
     render_week_cli_output(
         &snap.week,
         &snap.report,
@@ -3198,10 +3267,12 @@ fn main() -> ExitCode {
                     return CliExit::Error.into();
                 }
             };
+            let cli_env = CliEnv::from_process();
             runtime.block_on(run_week_demo_command(
                 iso_week.as_deref(),
                 report,
                 json,
+                &cli_env,
                 &mut stdout,
                 &mut stderr,
             ))
@@ -5822,6 +5893,96 @@ summary = "Squash WEB-311 into main."
         assert_eq!(
             std::fs::read_to_string(&p1).expect("read p1"),
             "# Jonas hand edit\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_week_demo_report_persists_real_0600_file_with_sha256_and_preserves_hand_edits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = "2026-12-18T15:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .expect("ts");
+        let (deps, _reader) = test_deps(dir.path(), now).await;
+        let demo_data_home = dir.path().join("demo-xdg-data");
+        let env = CliEnv {
+            xdg_data_home: Some(demo_data_home.into_os_string()),
+            ..CliEnv::default()
+        };
+
+        // 1. `riposte week --demo --report --json` MUST run the real report pipeline, write a real
+        //    `0600` Markdown file on disk, and return its real `local_path` and matching `sha256_hex`!
+        let r1 = run_cli_async(
+            &["riposte", "week", "--demo", "--report", "--json"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(r1.exit, CliExit::Ok);
+        assert!(!r1.stdout.contains('\x1b'));
+        let j1: serde_json::Value = serde_json::from_str(&r1.stdout).expect("valid demo json");
+        assert_eq!(j1["demo"], json!(true));
+        assert_eq!(j1["report"]["status"]["kind"], json!("facts_only"));
+        assert_eq!(j1["report"]["can_open"], json!(true));
+        assert_eq!(j1["report"]["preserved_hand_edit"], json!(false));
+        assert_eq!(j1["report"]["issues_count"], json!(0));
+        assert_eq!(j1["report"]["omitted_appended_count"], json!(0));
+
+        let p1 = PathBuf::from(
+            j1["report"]["local_path"]
+                .as_str()
+                .expect("real local_path"),
+        );
+        assert!(p1.exists(), "demo report must actually exist on disk");
+        assert!(p1.ends_with("2026-W51.md"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&p1).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "demo report must be written with 0600 mode");
+        }
+
+        let sha1 = j1["report"]["sha256_hex"]
+            .as_str()
+            .expect("non-null 64-hex sha256_hex");
+        assert_eq!(sha1.len(), 64);
+        let bytes1 = std::fs::read(&p1).expect("read p1");
+        assert_eq!(sha1, riposte_app::skills::sha256_hex(&bytes1));
+        let text1 = String::from_utf8(bytes1).expect("utf8");
+        assert!(text1.contains("## Shipped"));
+        assert!(text1.contains("## Reviewed"));
+        assert!(text1.contains("## Stuck"));
+        assert!(text1.contains("## Next"));
+
+        // 2. Hand-edit the saved demo report -> re-running creates `2026-W51-2.md` without
+        //    overwriting the hand edit!
+        std::fs::write(&p1, "# Demo hand edit\n").expect("hand edit");
+        let r2 = run_cli_async(
+            &["riposte", "week", "--demo", "--report", "--json"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(r2.exit, CliExit::Ok);
+        let j2: serde_json::Value = serde_json::from_str(&r2.stdout).expect("valid demo json 2");
+        assert_eq!(j2["report"]["preserved_hand_edit"], json!(true));
+        let p2 = PathBuf::from(
+            j2["report"]["local_path"]
+                .as_str()
+                .expect("real versioned local_path"),
+        );
+        assert!(p2.exists());
+        assert!(p2.ends_with("2026-W51-2.md"));
+        let sha2 = j2["report"]["sha256_hex"]
+            .as_str()
+            .expect("non-null sha256_hex 2");
+        assert_eq!(
+            sha2,
+            riposte_app::skills::sha256_hex(&std::fs::read(&p2).expect("read p2"))
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p1).expect("read hand edit"),
+            "# Demo hand edit\n"
         );
     }
 }

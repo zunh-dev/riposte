@@ -57,9 +57,10 @@ use crate::flows::{
     fetch_pr_detail_for_workflow, resolve_viewer_budgeted,
 };
 use crate::github::{
-    BackfillOutcome, BackfillResponse, DetailResponse, EventStreamSupport, GitHubError,
-    GitHubReader, OverviewResponse, RecentPrsResponse, RefreshEngine, RefreshOutcome,
-    RefreshTrigger, ViewerResponse, run_historical_backfill,
+    BackfillOutcome, BackfillPrHistoryResponse, BackfillResponse, BackfillSearchPageRequest,
+    DetailResponse, EventStreamSupport, GitHubError, GitHubReader, OverviewResponse,
+    RecentPrsResponse, RefreshEngine, RefreshOutcome, RefreshTrigger, ViewerResponse,
+    run_historical_backfill,
 };
 use crate::host::{HostCapabilities, HostError, TerminalHost};
 use crate::program::{BoxFuture, Clock, ProgramRunner, ProgramSpec};
@@ -1049,12 +1050,23 @@ impl GitHubReader for DynReader {
         self.0.fetch_recent_prs_90d(since_date)
     }
 
-    fn fetch_backfill_prs<'a>(
+    fn fetch_backfill_prs_page<'a>(
         &'a self,
         owner: &'a str,
         since_date: &'a str,
+        page: &'a BackfillSearchPageRequest,
     ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
-        self.0.fetch_backfill_prs(owner, since_date)
+        self.0.fetch_backfill_prs_page(owner, since_date, page)
+    }
+
+    fn fetch_backfill_pr_history<'a>(
+        &'a self,
+        key: &'a PrKey,
+        reviews_after: Option<&'a str>,
+        timeline_after: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BackfillPrHistoryResponse, GitHubError>> {
+        self.0
+            .fetch_backfill_pr_history(key, reviews_after, timeline_after)
     }
 
     fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
@@ -1186,7 +1198,9 @@ impl LiveBackend {
             reports_dir: cfg.reports_dir,
             backfill_state: BackfillState::Idle,
             backfill_in_flight: false,
+            pending_backfill_week: None,
             writing_report_week: None,
+            failed_report_week: None,
             cleared_reminder_weeks: BTreeSet::new(),
             pending_report_waiter: None,
             last_data_version: initial_data_version,
@@ -1346,7 +1360,9 @@ struct LiveActor {
     reports_dir: Option<PathBuf>,
     backfill_state: BackfillState,
     backfill_in_flight: bool,
+    pending_backfill_week: Option<IsoWeek>,
     writing_report_week: Option<IsoWeek>,
+    failed_report_week: Option<(IsoWeek, String)>,
     cleared_reminder_weeks: BTreeSet<IsoWeek>,
     pending_report_waiter: Option<ReportWriteWaiter>,
     last_data_version: u64,
@@ -1737,8 +1753,8 @@ impl LiveActor {
                 match target_week {
                     Ok(week) => {
                         self.selected_iso_week = week;
-                        // Visiting Week clears the Friday afternoon reminder for the current week.
-                        self.cleared_reminder_weeks.insert(current_week);
+                        // Visiting Week clears the Friday afternoon reminder for that exact week.
+                        self.cleared_reminder_weeks.insert(week);
                         if self.auto_start_network_refresh
                             && let Some(tx) = bg_tx
                         {
@@ -2332,9 +2348,19 @@ impl LiveActor {
             }
             ActorEvent::Backfill { result } => {
                 self.backfill_in_flight = false;
+                let _queued_week = self.pending_backfill_week.take();
                 match result {
                     Ok(BackfillOutcome::Completed { .. } | BackfillOutcome::AlreadyCurrent) => {
-                        self.backfill_state = BackfillState::Complete;
+                        // Re-evaluate watermark coverage against the CURRENTLY selected week's
+                        // 8-week window before ever publishing `Complete`; if the user navigated
+                        // to an older week while the earlier backfill was in flight, immediately
+                        // launch the follow-up backfill and keep `Loading`.
+                        let target_week = self.selected_iso_week;
+                        if self.auto_start_network_refresh {
+                            self.spawn_background_backfill(target_week, bg_tx).await;
+                        } else {
+                            self.backfill_state = BackfillState::Complete;
+                        }
                     }
                     Ok(BackfillOutcome::DeferredLowQuota { .. }) => {
                         self.backfill_state = BackfillState::DeferredLowQuota;
@@ -2365,6 +2391,23 @@ impl LiveActor {
 
                 let outcome = match result {
                     Ok(saved) => {
+                        if matches!(saved.status, ReportStatus::Failed { .. }) {
+                            if let ReportStatus::Failed { ref reason } = saved.status {
+                                self.failed_report_week =
+                                    Some((iso_week, clean_single_line(reason)));
+                            }
+                        } else {
+                            // Clear reminder strictly for the target `iso_week` ONLY after
+                            // report generation and local persistence succeed.
+                            self.cleared_reminder_weeks.insert(iso_week);
+                            if self
+                                .failed_report_week
+                                .as_ref()
+                                .is_some_and(|(w, _)| *w == iso_week)
+                            {
+                                self.failed_report_week = None;
+                            }
+                        }
                         let name = saved
                             .path
                             .file_name()
@@ -2383,9 +2426,11 @@ impl LiveActor {
                         };
                         Ok(ActionOutcome::Accepted { message: msg })
                     }
-                    Err(err) => Ok(ActionOutcome::Refused {
-                        message: clean_single_line(&err.to_string()),
-                    }),
+                    Err(err) => {
+                        let reason = clean_single_line(&err.to_string());
+                        self.failed_report_week = Some((iso_week, reason.clone()));
+                        Ok(ActionOutcome::Refused { message: reason })
+                    }
                 };
 
                 if let Some(w) = waiter {
@@ -2419,9 +2464,16 @@ impl LiveActor {
         selected_week: IsoWeek,
         bg_tx: &mpsc::Sender<ActorEvent>,
     ) {
-        if self.network_cancel.is_cancelled() || self.backfill_in_flight {
+        if self.network_cancel.is_cancelled() {
             return;
         }
+        if self.backfill_in_flight {
+            // Track the latest requested week so completion re-checks coverage and launches a
+            // follow-up backfill rather than silently discarding navigation to an older week.
+            self.pending_backfill_week = Some(selected_week);
+            return;
+        }
+        self.pending_backfill_week = None;
         let config = self.config_reloader.active_config().clone();
         if config.owners.is_empty() {
             return;
@@ -2547,8 +2599,13 @@ impl LiveActor {
 
         self.selected_iso_week = target_week;
         self.writing_report_week = Some(target_week);
-        self.cleared_reminder_weeks.insert(current_week);
-        self.cleared_reminder_weeks.insert(target_week);
+        if self
+            .failed_report_week
+            .as_ref()
+            .is_some_and(|(w, _)| *w == target_week)
+        {
+            self.failed_report_week = None;
+        }
         self.pending_report_waiter = Some(ReportWriteWaiter { action_id, reply });
         self.update_pending_action_id();
 
@@ -3176,12 +3233,12 @@ impl LiveActor {
 
         let effective_backfill = if self.backfill_in_flight {
             BackfillState::Loading { estimated_secs: 18 }
-        } else if self.backfill_state == BackfillState::DeferredLowQuota {
-            BackfillState::DeferredLowQuota
         } else if loaded_week.backfill_covers_window {
             BackfillState::Complete
+        } else if self.backfill_state == BackfillState::DeferredLowQuota {
+            BackfillState::DeferredLowQuota
         } else {
-            self.backfill_state
+            BackfillState::Idle
         };
         let week_snapshot = WeekSnapshot::from_metrics(&loaded_week.metrics, effective_backfill);
 
@@ -3191,18 +3248,18 @@ impl LiveActor {
             .load_report(selected_week_str.clone())
             .await
             .unwrap_or(None);
-        let current_week_report_exists = if selected_week == current_week {
-            stored_report.is_some()
+        let current_week_report_succeeded = if selected_week == current_week {
+            stored_report.as_ref().is_some_and(is_saved_report_success)
         } else {
             self.store
                 .load_report(current_week.to_string())
                 .await
                 .unwrap_or(None)
-                .is_some()
+                .as_ref()
+                .is_some_and(is_saved_report_success)
         };
-        let reminder_cleared = current_week_report_exists
-            || self.cleared_reminder_weeks.contains(&current_week)
-            || self.writing_report_week == Some(current_week);
+        let reminder_cleared =
+            current_week_report_succeeded || self.cleared_reminder_weeks.contains(&current_week);
         let reminder_due = is_report_reminder_due(now, &calendar, reminder_cleared);
 
         let mut report_snapshot = build_report_snapshot(
@@ -3213,6 +3270,13 @@ impl LiveActor {
         );
         if self.writing_report_week == Some(selected_week) {
             report_snapshot.status = ReportStatus::Writing;
+        } else if stored_report.is_none()
+            && let Some((failed_week, reason)) = &self.failed_report_week
+            && *failed_week == selected_week
+        {
+            report_snapshot.status = ReportStatus::Failed {
+                reason: reason.clone(),
+            };
         }
 
         let has_cache =
@@ -3424,6 +3488,13 @@ fn classify_hold_rejection(
             message: clean_single_line(&err.to_string()),
         },
     }
+}
+
+fn is_saved_report_success(stored: &crate::store::StoredReport) -> bool {
+    matches!(
+        stored.state.as_str(),
+        "draft" | "needs_review" | "facts_only"
+    )
 }
 
 fn build_report_snapshot(
@@ -5209,6 +5280,303 @@ finish = "hold"
             .await
             .expect("valid open");
         assert!(matches!(ok_open, ActionOutcome::FocusedExternal { .. }));
+        backend.shutdown().await;
+    }
+
+    #[derive(Debug)]
+    struct GatedBackfillReader {
+        entered_first: Arc<tokio::sync::Notify>,
+        release_first: Arc<tokio::sync::Notify>,
+        entered_second: Arc<tokio::sync::Notify>,
+        release_second: Arc<tokio::sync::Notify>,
+        since_dates: Mutex<Vec<String>>,
+    }
+
+    impl GitHubReader for GatedBackfillReader {
+        fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>> {
+            Box::pin(async {
+                Ok(ViewerResponse {
+                    viewer: Viewer::new("jonas"),
+                    rate_limit: Some(RateLimitInfo {
+                        cost: 1,
+                        remaining: 4_900,
+                        reset_at: None,
+                    }),
+                    cost: 1,
+                })
+            })
+        }
+        fn fetch_overview<'a>(
+            &'a self,
+            _owners: &'a [String],
+            _update_bots: &'a [String],
+        ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
+            Box::pin(async {
+                Ok(OverviewResponse {
+                    viewer: Viewer::new("jonas"),
+                    items: Vec::new(),
+                    rate_limit: RateLimitInfo {
+                        cost: 1,
+                        remaining: 4_900,
+                        reset_at: None,
+                    },
+                })
+            })
+        }
+        fn fetch_details_batch<'a>(
+            &'a self,
+            _keys: &'a [PrKey],
+        ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>> {
+            Box::pin(async {
+                Ok(DetailResponse {
+                    pull_requests: Vec::new(),
+                    rate_limit: RateLimitInfo {
+                        cost: 1,
+                        remaining: 4_900,
+                        reset_at: None,
+                    },
+                })
+            })
+        }
+        fn fetch_backfill_prs_page<'a>(
+            &'a self,
+            _owner: &'a str,
+            since_date: &'a str,
+            _page: &'a BackfillSearchPageRequest,
+        ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
+            let since = since_date.to_owned();
+            Box::pin(async move {
+                let call_idx = {
+                    let mut dates = self.since_dates.lock().expect("dates lock");
+                    dates.push(since);
+                    dates.len()
+                };
+                if call_idx == 1 {
+                    self.entered_first.notify_one();
+                    self.release_first.notified().await;
+                } else if call_idx == 2 {
+                    self.entered_second.notify_one();
+                    self.release_second.notified().await;
+                }
+                Ok(BackfillResponse {
+                    viewer: Viewer::new("jonas"),
+                    pull_requests: Vec::new(),
+                    authored_page: crate::github::PageCursor::default(),
+                    reviewed_page: crate::github::PageCursor::default(),
+                    pr_cursors: BTreeMap::new(),
+                    rate_limit: RateLimitInfo {
+                        cost: 1,
+                        remaining: 4_850,
+                        reset_at: None,
+                    },
+                })
+            })
+        }
+        fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
+            Box::pin(async {
+                EventStreamSupport::PollingFallback {
+                    interval: Duration::from_secs(90),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn week_navigation_during_in_flight_backfill_runs_follow_up_before_complete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let store = SqliteStore::open(dir.path().join("backfill-queue.db"))
+            .await
+            .expect("store");
+        let now = ts("2026-12-18T14:30:00Z");
+
+        let entered_first = Arc::new(tokio::sync::Notify::new());
+        let release_first = Arc::new(tokio::sync::Notify::new());
+        let entered_second = Arc::new(tokio::sync::Notify::new());
+        let release_second = Arc::new(tokio::sync::Notify::new());
+        let reader = Arc::new(GatedBackfillReader {
+            entered_first: entered_first.clone(),
+            release_first: release_first.clone(),
+            entered_second: entered_second.clone(),
+            release_second: release_second.clone(),
+            since_dates: Mutex::new(Vec::new()),
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(crate::host::NoopHost::default()),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = true;
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+
+        // 1. Trigger backfill for Week A (`2026-W51`) and suspend it in flight.
+        let first_wait = entered_first.notified();
+        let _ = backend
+            .dispatch(UserAction::LoadWeek {
+                iso_week: Some("2026-W51".to_owned()),
+            })
+            .await
+            .expect("load W51");
+        tokio::time::timeout(Duration::from_secs(2), first_wait)
+            .await
+            .expect("week A backfill started");
+        assert!(matches!(
+            rx.borrow().week.backfill_state,
+            BackfillState::Loading { .. }
+        ));
+
+        // 2. While Week A is suspended, navigate to older Week B (`2026-W47`).
+        let _ = backend
+            .dispatch(UserAction::LoadWeek {
+                iso_week: Some("2026-W47".to_owned()),
+            })
+            .await
+            .expect("load W47");
+        assert_eq!(rx.borrow().week.iso_week, "2026-W47");
+        assert!(matches!(
+            rx.borrow().week.backfill_state,
+            BackfillState::Loading { .. }
+        ));
+
+        // 3. Release Week A -> backend MUST launch follow-up backfill for Week B and keep
+        //    `BackfillState::Loading` (NEVER falsely publishing `Complete`)!
+        let second_wait = entered_second.notified();
+        release_first.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), second_wait)
+            .await
+            .expect("follow-up backfill for older week B started");
+        assert!(
+            matches!(
+                rx.borrow().week.backfill_state,
+                BackfillState::Loading { .. }
+            ),
+            "must remain Loading while follow-up backfill for Week B runs, got {:?}",
+            rx.borrow().week.backfill_state
+        );
+
+        // 4. Release Week B -> NOW Week B's 8-week window is genuinely covered -> `Complete`!
+        release_second.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rx.borrow().week.backfill_state == BackfillState::Complete {
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("backfill reaches Complete once Week B window is covered");
+
+        let dates = reader.since_dates.lock().expect("dates lock").clone();
+        assert_eq!(dates.len(), 2);
+        assert!(
+            dates[1] < dates[0],
+            "follow-up backfill must fetch an earlier since_date for Week B: {dates:?}"
+        );
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn historical_and_failed_report_writes_do_not_clear_current_week_reminder() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\nreport = \"codex\"\n",
+        )
+        .expect("write cfg");
+        let store = SqliteStore::open(dir.path().join("reminder-scope.db"))
+            .await
+            .expect("open store");
+        let reports_dir = dir.path().join("reports");
+
+        // Friday 2026-12-18 14:30 UTC (2026-W51) -> Friday reminder is due!
+        let now = ts("2026-12-18T14:30:00Z");
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader,
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(crate::host::NoopHost::default()),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+        cfg.reports_dir = Some(reports_dir.clone());
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let rx = backend.subscribe();
+        assert!(rx.borrow().report.reminder_due);
+
+        // 1. Writing a report for an older week (`2026-W49`) MUST NOT clear `2026-W51`'s reminder!
+        let older = backend
+            .dispatch(UserAction::WriteReport {
+                iso_week: "2026-W49".to_owned(),
+            })
+            .await
+            .expect("write W49");
+        assert!(matches!(older, ActionOutcome::Accepted { .. }));
+        assert!(reports_dir.join("2026-W49.md").exists());
+        assert!(
+            rx.borrow().report.reminder_due,
+            "writing an older week (2026-W49) must leave current week (2026-W51) reminder_due == true"
+        );
+
+        // 2. Failing a report write for the current week (`2026-W51`) MUST NOT clear `reminder_due`!
+        //    Create a regular file at `reports_dir/2026-W51.md`? No, a symlink at `2026-W51.md`
+        //    triggers `ReportError::UnsafePath` deterministically on Unix!
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.md");
+            std::fs::write(&outside, "outside").expect("write outside");
+            let bad_link = reports_dir.join("2026-W51.md");
+            std::os::unix::fs::symlink(&outside, &bad_link).expect("symlink");
+
+            let failed = backend
+                .dispatch(UserAction::WriteReport {
+                    iso_week: "2026-W51".to_owned(),
+                })
+                .await
+                .expect("dispatch failing write");
+            assert!(matches!(failed, ActionOutcome::Refused { .. }));
+            assert!(
+                rx.borrow().report.reminder_due,
+                "failed report write for current week must leave reminder_due == true"
+            );
+            assert!(matches!(
+                rx.borrow().report.status,
+                ReportStatus::Failed { .. }
+            ));
+
+            std::fs::remove_file(&bad_link).expect("remove symlink");
+        }
+
+        // 3. Succeeding a report write for `2026-W51` clears `reminder_due` to `false`!
+        let ok = backend
+            .dispatch(UserAction::WriteReport {
+                iso_week: "2026-W51".to_owned(),
+            })
+            .await
+            .expect("write W51");
+        assert!(matches!(ok, ActionOutcome::Accepted { .. }));
+        assert!(reports_dir.join("2026-W51.md").exists());
+        assert!(
+            !rx.borrow().report.reminder_due,
+            "successful report write for current week must clear reminder_due"
+        );
         backend.shutdown().await;
     }
 }

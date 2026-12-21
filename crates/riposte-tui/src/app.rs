@@ -1281,20 +1281,36 @@ impl UiState {
                     }))
                 }
             }
-            HitTarget::WeekOpenReport => {
-                if snapshot.report.can_open
-                    && let Some(path) = snapshot.report.local_path.clone()
-                {
-                    Some(PendingEffect::Dispatch(UserAction::OpenReport {
-                        iso_week: snapshot.week.iso_week.clone(),
-                        path,
-                    }))
-                } else {
-                    self.show_feedback("No saved report for this week.", now);
-                    None
-                }
-            }
+            HitTarget::WeekOpenReport => self.open_week_report_effect(snapshot, now),
         }
+    }
+
+    fn open_week_report_effect(
+        &mut self,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let resolved_path = if snapshot.report.can_open {
+            snapshot
+                .report
+                .local_path
+                .clone()
+                .or_else(|| snapshot.is_demo.then(std::path::PathBuf::new))
+        } else {
+            None
+        };
+        resolved_path.map_or_else(
+            || {
+                self.show_feedback("No saved report for this week.", now);
+                None
+            },
+            |path| {
+                Some(PendingEffect::Dispatch(UserAction::OpenReport {
+                    iso_week: snapshot.week.iso_week.clone(),
+                    path,
+                }))
+            },
+        )
     }
 
     /// Handles one keyboard event at the current Tokio instant.
@@ -1709,19 +1725,7 @@ impl UiState {
                             }))
                         }
                     }
-                    KeyAction::OpenReport => {
-                        if snapshot.report.can_open
-                            && let Some(path) = snapshot.report.local_path.clone()
-                        {
-                            Some(PendingEffect::Dispatch(UserAction::OpenReport {
-                                iso_week: snapshot.week.iso_week.clone(),
-                                path,
-                            }))
-                        } else {
-                            self.show_feedback("No saved report for this week.", now);
-                            None
-                        }
-                    }
+                    KeyAction::OpenReport => self.open_week_report_effect(snapshot, now),
                     KeyAction::ScrollUp => {
                         self.scroll_top_modal(-1);
                         None

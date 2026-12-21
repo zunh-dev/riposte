@@ -948,19 +948,18 @@ async fn demo_backend_week_navigation_reminder_clearance_and_report_lifecycle() 
         .expect("WriteReport succeeds");
     assert!(matches!(written, ActionOutcome::Accepted { .. }));
     let after_write = backend.current_snapshot();
-    assert_eq!(after_write.report.status, ReportStatus::Draft);
+    assert_eq!(after_write.report.status, ReportStatus::FactsOnly);
     assert!(after_write.report.can_open);
     assert!(!after_write.report.reminder_due);
-    let saved_path = after_write
-        .report
-        .local_path
-        .clone()
-        .expect("demo report sets local_path");
+    assert!(
+        after_write.report.local_path.is_none(),
+        "in-memory DemoBackend must never fabricate a nonexistent filesystem path"
+    );
 
     let opened = backend
         .dispatch(UserAction::OpenReport {
             iso_week: DEMO_ISO_WEEK.to_owned(),
-            path: saved_path,
+            path: PathBuf::new(),
         })
         .await
         .expect("OpenReport succeeds");
