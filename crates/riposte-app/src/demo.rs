@@ -742,11 +742,13 @@ impl DemoState {
 
         let prs: Vec<PullRequest> = self.prs.values().cloned().collect();
         let team_rules = self.config.team_rules();
+        let configured_repos = self.config.configured_repos();
         let calendar =
             WorkingCalendar::new(self.config.me.working_schedule(), self.time_zone.clone());
         let ctx = BoardContext {
             viewer: &self.viewer,
             teams: &team_rules,
+            configured_repos: &configured_repos,
             update_bots: &self.config.update_bots,
             calendar: &calendar,
             respond_within_secs: self.config.me.respond_within_secs,

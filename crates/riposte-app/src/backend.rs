@@ -1037,8 +1037,9 @@ impl GitHubReader for DynReader {
         &'a self,
         owners: &'a [String],
         update_bots: &'a [String],
+        configured_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
-        self.0.fetch_overview(owners, update_bots)
+        self.0.fetch_overview(owners, update_bots, configured_repos)
     }
 
     fn fetch_details_batch<'a>(
@@ -1920,8 +1921,15 @@ impl LiveActor {
                     }
                 }
 
+                let configured_repos = config.configured_repos();
                 let result = engine
-                    .refresh(&config.owners, &config.update_bots, trigger, focused)
+                    .refresh(
+                        &config.owners,
+                        &config.update_bots,
+                        &configured_repos,
+                        trigger,
+                        focused,
+                    )
                     .await;
 
                 let next_delay_override = match &result {
@@ -3120,10 +3128,12 @@ impl LiveActor {
 
         let prs: Vec<PullRequest> = stored_snapshots.iter().map(|s| s.pr.clone()).collect();
         let team_rules = config.team_rules();
+        let configured_repos = config.configured_repos();
         let calendar = WorkingCalendar::new(config.me.working_schedule(), self.time_zone.clone());
         let board_ctx = BoardContext {
             viewer: &self.viewer,
             teams: &team_rules,
+            configured_repos: &configured_repos,
             update_bots: &config.update_bots,
             calendar: &calendar,
             respond_within_secs: config.me.respond_within_secs,
@@ -4559,6 +4569,7 @@ finish = "hold"
             &'a self,
             _owners: &'a [String],
             _update_bots: &'a [String],
+            _configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             let entered = self.overview_entered.clone();
             let release = self.release.clone();
@@ -5048,8 +5059,10 @@ finish = "hold"
             &'a self,
             owners: &'a [String],
             update_bots: &'a [String],
+            configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
-            self.inner.fetch_overview(owners, update_bots)
+            self.inner
+                .fetch_overview(owners, update_bots, configured_repos)
         }
 
         fn fetch_details_batch<'a>(
@@ -5363,6 +5376,7 @@ finish = "hold"
             &'a self,
             _owners: &'a [String],
             _update_bots: &'a [String],
+            _configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             Box::pin(async {
                 Ok(OverviewResponse {

@@ -19,6 +19,7 @@ no_color = sys.argv[4]
 osc_reply = sys.argv[5].encode("latin1").decode("unicode_escape").encode("latin1")
 delay_ms = int(sys.argv[6])
 inject_after_render = sys.argv[7] == "1"
+late_tail = sys.argv[8].encode("latin1").decode("unicode_escape").encode("latin1") if len(sys.argv) > 8 else b""
 
 pid, master = pty.fork()
 if pid == 0:
@@ -69,10 +70,16 @@ else:
             late_injected = True
             late_injected_at = time.monotonic()
 
+        if (not inject_after_render) and late_tail and replied and not late_injected and b"Needs you" in buf:
+            # Inject the second half of a reply split across the startup probe boundary.
+            os.write(master, late_tail)
+            late_injected = True
+            late_injected_at = time.monotonic()
+
         ready_to_quit = (
-            (not inject_after_render and b"Needs you" in buf)
+            (not inject_after_render and not late_tail and b"Needs you" in buf)
             or (
-                inject_after_render
+                (inject_after_render or bool(late_tail))
                 and late_injected
                 and late_injected_at is not None
                 and time.monotonic() - late_injected_at >= 0.15
@@ -165,6 +172,27 @@ async fn run_pty_probe(
     delay_ms: u32,
     inject_after_render: bool,
 ) -> Result<String, String> {
+    run_pty_probe_split(
+        term,
+        colorterm,
+        no_color,
+        osc_reply_escaped,
+        delay_ms,
+        inject_after_render,
+        "",
+    )
+    .await
+}
+
+async fn run_pty_probe_split(
+    term: &str,
+    colorterm: &str,
+    no_color: &str,
+    osc_reply_escaped: &str,
+    delay_ms: u32,
+    inject_after_render: bool,
+    late_tail_escaped: &str,
+) -> Result<String, String> {
     let runner = SystemProgramRunner;
     let spec = ProgramSpec::new("python3")
         .args([
@@ -177,6 +205,7 @@ async fn run_pty_probe(
             osc_reply_escaped,
             &delay_ms.to_string(),
             if inject_after_render { "1" } else { "0" },
+            late_tail_escaped,
         ])
         .timeout(Some(Duration::from_secs(15)));
     let output = runner
@@ -227,13 +256,13 @@ async fn real_pty_probes_dark_truecolor_tint_and_opens_no_spurious_dialogs() {
 
 #[tokio::test]
 async fn real_pty_late_probe_reply_never_opens_dialog_or_find() {
-    // Inject OSC 11 (with `a`, `d`, `f`, `g`, `/`) + Rex OSC 7501 + DA1 AFTER the dashboard is
-    // already live (simulating replies arriving past the 100 ms probe deadline).
+    // Inject malformed non-ASCII OSC (`ESC ] 11;é`) + OSC 11 (with `a`, `d`, `f`, `g`, `/`) + Rex
+    // OSC 7501 + DA1 AFTER the dashboard is already live (past the 100 ms probe deadline).
     let summary = run_pty_probe(
         "xterm-rex",
         "truecolor",
         "",
-        r"\x1b]11;rgb:1a1a/2d2d/3f3f\x07\x1b]7501;version=1:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?62;22c",
+        r"\x1b]11;\xc3\xa9;rgb:1a1a/2d2d/3f3f\x07\x1b]7501;version=1:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\\x1b[?62;22c",
         20,
         true,
     )
@@ -248,7 +277,57 @@ async fn real_pty_late_probe_reply_never_opens_dialog_or_find() {
         summary.contains("confirm=0")
             && summary.contains("find=0")
             && summary.contains("no_hold=0"),
-        "late OSC 11 / OSC 7501 replies must never trigger dialogs, Find, or actions, got: {summary}"
+        "late OSC 11 / OSC 7501 / non-ASCII replies must never trigger dialogs, Find, or actions, got: {summary}"
+    );
+}
+
+#[tokio::test]
+async fn real_pty_split_probe_boundary_osc_never_opens_dialog() {
+    // Case A: probe consumes only bare `ESC` before timeout; remainder arrives once TUI is live.
+    let bare_esc = run_pty_probe_split(
+        "xterm-ghostty",
+        "truecolor",
+        "",
+        r"\x1b",
+        10,
+        false,
+        r"]11;rgb:1a1a/2d2d/3f3f\x07",
+    )
+    .await
+    .expect("bare ESC split PTY probe");
+    assert!(
+        bare_esc.contains("replied=1")
+            && bare_esc.contains("late=1")
+            && bare_esc.contains("quit=1")
+            && bare_esc.contains("exit=0")
+            && bare_esc.contains("confirm=0")
+            && bare_esc.contains("find=0")
+            && bare_esc.contains("no_hold=0"),
+        "bare ESC split across probe timeout must never trigger dialogs or actions, got: {bare_esc}"
+    );
+
+    // Case B: `DA1` terminates probe cleanly (`timed_out=false`) alongside an incomplete OSC;
+    // the trailing RGB payload arrives after TUI enters the event loop.
+    let da1_split = run_pty_probe_split(
+        "xterm-ghostty",
+        "truecolor",
+        "",
+        r"\x1b[?62;22c\x1b]11;rgb:1a1a",
+        10,
+        false,
+        r"/2d2d/3f3f\x07",
+    )
+    .await
+    .expect("DA1 + incomplete OSC split PTY probe");
+    assert!(
+        da1_split.contains("replied=1")
+            && da1_split.contains("late=1")
+            && da1_split.contains("quit=1")
+            && da1_split.contains("exit=0")
+            && da1_split.contains("confirm=0")
+            && da1_split.contains("find=0")
+            && da1_split.contains("no_hold=0"),
+        "incomplete OSC paired with DA1 must never trigger dialogs or actions, got: {da1_split}"
     );
 }
 

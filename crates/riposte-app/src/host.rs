@@ -229,6 +229,27 @@ impl Default for HostCapabilities {
     }
 }
 
+/// Residual `OSC` escape-sequence parser state left at the end of startup TTY probing.
+///
+/// Passed to the TUI input filter so any partial `OSC` sequence split across the probe boundary
+/// (whether terminated by timeout or an interleaved `DA1` reply) is swallowed before reaching key
+/// bindings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PendingOscState {
+    /// No unterminated escape or `OSC` introducer remained in the probe buffer.
+    #[default]
+    None,
+    /// Probe ended immediately after reading a bare `ESC` (`0x1B`); a leading `]` in the next
+    /// input burst starts a split `OSC` sequence.
+    PendingEsc,
+    /// Probe ended inside an unterminated `OSC` sequence (`ESC ] ...`), optionally after a
+    /// trailing `ESC` that may be followed by `\` (`ST`).
+    InOsc {
+        /// `true` when the last consumed probe byte was `ESC` (`0x1B`) inside the `OSC` body.
+        pending_esc: bool,
+    },
+}
+
 /// Complete output of startup terminal capability probing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeResult {
@@ -238,9 +259,9 @@ pub struct ProbeResult {
     pub probe_duration_ms: u64,
     /// `true` when `/dev/tty` probing reached the hard `<= 100 ms` deadline before `CSI c`.
     pub timed_out: bool,
-    /// `true` when probing timed out after reading an `OSC` introducer (`\x1b]`) whose terminator
-    /// (`BEL` or `ST`) had not yet arrived, so the TUI should swallow any trailing bytes.
-    pub unterminated_osc: bool,
+    /// Residual `OSC` parser state preserved across every probe exit so partial replies cannot
+    /// leak into TUI keybindings.
+    pub pending_osc: PendingOscState,
     /// Explanation when `/dev/tty` probing was skipped immediately (non-TTY, `tmux`/`screen`, etc.).
     pub skipped_reason: Option<String>,
 }
@@ -563,38 +584,42 @@ pub fn parse_osc7501_response(buf: &[u8]) -> bool {
     false
 }
 
-/// Returns `true` when `buf` contains an `OSC` introducer (`\x1b]`) whose terminator (`BEL` or
-/// `ST`) has not yet appeared in `buf`.
-pub const fn has_unterminated_osc(buf: &[u8]) -> bool {
+/// Computes the residual [`PendingOscState`] left at the end of a raw terminal probe byte buffer.
+///
+/// Tracks bare trailing `ESC` (`0x1B`), unterminated `OSC` sequences (`\x1b]...`), and trailing
+/// `ESC` inside an unterminated `OSC` (split `ST`), regardless of whether `CSI c` also arrived.
+pub const fn probe_pending_osc_state(buf: &[u8]) -> PendingOscState {
+    let mut state = PendingOscState::None;
     let mut i = 0usize;
-    let mut in_osc = false;
     while i < buf.len() {
-        if in_osc {
-            if buf[i] == 0x07 {
-                in_osc = false;
-                i += 1;
-                continue;
-            }
-            if buf[i] == 0x1B && i + 1 < buf.len() {
-                if buf[i + 1] == b'\\' {
-                    in_osc = false;
-                    i += 2;
-                    continue;
-                }
-                if buf[i + 1] == b']' {
-                    in_osc = true;
-                    i += 2;
-                    continue;
+        let b = buf[i];
+        state = match state {
+            PendingOscState::None => {
+                if b == 0x1B {
+                    PendingOscState::PendingEsc
+                } else {
+                    PendingOscState::None
                 }
             }
-        } else if buf[i] == 0x1B && i + 1 < buf.len() && buf[i + 1] == b']' {
-            in_osc = true;
-            i += 2;
-            continue;
-        }
+            PendingOscState::PendingEsc => match b {
+                b']' => PendingOscState::InOsc { pending_esc: false },
+                0x1B => PendingOscState::PendingEsc,
+                _ => PendingOscState::None,
+            },
+            PendingOscState::InOsc { pending_esc: false } => match b {
+                0x07 => PendingOscState::None,
+                0x1B => PendingOscState::InOsc { pending_esc: true },
+                _ => PendingOscState::InOsc { pending_esc: false },
+            },
+            PendingOscState::InOsc { pending_esc: true } => match b {
+                b'\\' => PendingOscState::None,
+                0x1B => PendingOscState::InOsc { pending_esc: true },
+                _ => PendingOscState::InOsc { pending_esc: false },
+            },
+        };
         i += 1;
     }
-    in_osc
+    state
 }
 
 /// Returns `true` when raw terminal probe bytes contain a Primary Device Attributes (`CSI ? ... c`)
@@ -766,7 +791,7 @@ impl StubProbe {
                 capabilities,
                 probe_duration_ms: 0,
                 timed_out: false,
-                unterminated_osc: false,
+                pending_osc: PendingOscState::None,
                 skipped_reason: None,
             },
         }
@@ -814,7 +839,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
-                unterminated_osc: false,
+                pending_osc: PendingOscState::None,
                 skipped_reason: Some("stdin/stdout is not a TTY".to_owned()),
             };
         }
@@ -824,7 +849,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
-                unterminated_osc: false,
+                pending_osc: PendingOscState::None,
                 skipped_reason: Some("skipped raw probe inside tmux/screen".to_owned()),
             };
         }
@@ -839,7 +864,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
-                unterminated_osc: false,
+                pending_osc: PendingOscState::None,
                 skipped_reason: Some("TTY probing unsupported on non-Unix host".to_owned()),
             }
         }
@@ -1034,7 +1059,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
-            unterminated_osc: false,
+            pending_osc: PendingOscState::None,
             skipped_reason: Some("could not open controlling TTY".to_owned()),
         };
     };
@@ -1044,7 +1069,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
-            unterminated_osc: false,
+            pending_osc: PendingOscState::None,
             skipped_reason: Some("could not read TTY termios".to_owned()),
         };
     };
@@ -1061,7 +1086,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
-            unterminated_osc: false,
+            pending_osc: PendingOscState::None,
             skipped_reason: Some("could not enter raw termios mode".to_owned()),
         };
     }
@@ -1080,11 +1105,13 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
     }
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let unterminated_osc = timed_out && has_unterminated_osc(&response);
+    // Always preserve residual OSC parser state across every probe exit — even when `timed_out`
+    // is false because `CSI c` arrived alongside an incomplete `OSC` sequence.
+    let pending_osc = probe_pending_osc_state(&response);
     debug!(
         elapsed_ms,
         timed_out,
-        unterminated_osc,
+        pending_osc = ?pending_osc,
         appearance = ?caps.appearance,
         osc7501 = caps.osc7501_supported,
         "completed TTY capability probe"
@@ -1094,7 +1121,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
         capabilities: caps.clone(),
         probe_duration_ms: elapsed_ms,
         timed_out,
-        unterminated_osc,
+        pending_osc,
         skipped_reason: None,
     }
 }
@@ -2137,6 +2164,37 @@ mod tests {
         assert_eq!(parse_osc11_rgb(b"\x1b]11;#12345\x07"), None);
         assert_eq!(parse_osc11_rgb(b"\x1b]11;#12345g\x07"), None);
         assert_eq!(parse_osc11_rgb(b"\x1b]11;?\x07"), None);
+    }
+
+    #[test]
+    fn tracks_pending_osc_state_across_bare_esc_split_st_and_interleaved_da1() {
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b[?62;22c"),
+            PendingOscState::None
+        );
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]7501;ok\x1b\\\x1b[?62c"),
+            PendingOscState::None
+        );
+        // Probe exited immediately after bare ESC before `]`.
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b"),
+            PendingOscState::PendingEsc
+        );
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b"),
+            PendingOscState::PendingEsc
+        );
+        // Probe read incomplete OSC alongside interleaved DA1 (`timed_out == false`).
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]11;rgb:1a1a\x1b[?62;22c"),
+            PendingOscState::InOsc { pending_esc: false }
+        );
+        // Probe stopped right after ESC inside OSC before ST backslash.
+        assert_eq!(
+            probe_pending_osc_state(b"\x1b]7501;version=1\x1b"),
+            PendingOscState::InOsc { pending_esc: true }
+        );
     }
 
     #[test]

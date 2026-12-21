@@ -1136,6 +1136,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &teams,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: 8 * 3_600,
@@ -1241,6 +1242,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &[],
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: 8 * 3_600,

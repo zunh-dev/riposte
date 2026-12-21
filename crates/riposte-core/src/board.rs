@@ -132,6 +132,8 @@ pub struct BoardContext<'a> {
     pub viewer: &'a Viewer,
     /// Configured teams in display/matching order.
     pub teams: &'a [TeamRule],
+    /// Configured repository slugs (`"owner/repo"`) from `[[team]].repos` and `[[repo]].name`.
+    pub configured_repos: &'a [String],
     /// Additional configured update-bot logins alongside Renovate and Dependabot.
     pub update_bots: &'a [String],
     /// Explicit local timezone and working-hours schedule.
@@ -390,6 +392,18 @@ struct Classification {
     session_provider: Option<AgentProvider>,
 }
 
+fn is_configured_repo(pr_key: &PrKey, teams: &[TeamRule], configured_repos: &[String]) -> bool {
+    let repo_slug = pr_key.repo_slug();
+    configured_repos
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(&repo_slug))
+        || teams.iter().any(|team| {
+            team.repos
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&repo_slug))
+        })
+}
+
 fn classify_single_pr(
     pr: &PullRequest,
     sessions: &[AgentSessionState],
@@ -427,6 +441,15 @@ fn classify_single_pr(
     } else if let Some(signal) = best_session_signal(&pr.key, sessions, ctx.now) {
         classify_from_session(&signal)
     } else {
+        if is_bot && !is_configured_repo(&pr.key, ctx.teams, ctx.configured_repos) {
+            let viewer_involved = ctx.viewer.is_login(&pr.author)
+                || direct_request_for_viewer(pr, ctx.viewer).is_some()
+                || team_request_for_viewer(pr, ctx.viewer).is_some()
+                || latest_review_by_viewer(pr, ctx.viewer).is_some();
+            if !viewer_involved {
+                return None;
+            }
+        }
         classify_without_session(pr, role, ctx.viewer)
     };
 
@@ -1117,6 +1140,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1214,6 +1238,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &bots,
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1292,6 +1317,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1427,6 +1453,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1498,6 +1525,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1597,6 +1625,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1683,6 +1712,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1780,6 +1810,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1809,6 +1840,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1896,6 +1928,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1971,6 +2004,7 @@ mod tests {
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &rules,
+            configured_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -1991,5 +2025,144 @@ mod tests {
         let done: Vec<&BoardItem> = board.items_in_group(AttentionGroup::DoneToday).collect();
         assert_eq!(done.len(), 1);
         assert_eq!(done[0].status_sentence, "Merged at 10:00 after 2 hours");
+    }
+
+    fn make_bot_pr(slug: &str, title: &str, author: &str, at: &str) -> PullRequest {
+        let mut pr = make_pr(slug, title, author, at);
+        pr.author_is_bot = true;
+        pr
+    }
+
+    fn bot_scoping_fixtures() -> (Vec<PullRequest>, AgentSessionState) {
+        let mut direct_pr = make_bot_pr(
+            "acme/other-tool#13",
+            "ci: req",
+            "dependabot[bot]",
+            "2026-12-21T14:10:00Z",
+        );
+        direct_pr.review_requests.push(ReviewRequest::Direct {
+            login: "jonas".to_owned(),
+            requested_at: Some(parse_ts("2026-12-21T14:10:00Z")),
+        });
+        let mut team_req_pr = make_bot_pr(
+            "acme/other-tool#14",
+            "ci: team",
+            "renovate[bot]",
+            "2026-12-21T14:15:00Z",
+        );
+        team_req_pr.review_requests.push(ReviewRequest::Team {
+            team_slug: "acme/web".to_owned(),
+            requested_at: Some(parse_ts("2026-12-21T14:15:00Z")),
+        });
+        let mut reviewed_pr = make_bot_pr(
+            "acme/other-tool#15",
+            "ci: rev",
+            "dependabot[bot]",
+            "2026-12-21T14:20:00Z",
+        );
+        reviewed_pr.reviews.push(make_review(
+            "jonas",
+            ReviewVerdict::Commented,
+            "2026-12-21T14:25:00Z",
+        ));
+        let session_pr = make_bot_pr(
+            "acme/other-tool#16",
+            "ci: sess",
+            "dependabot[bot]",
+            "2026-12-21T14:30:00Z",
+        );
+        let active_session = make_session(
+            AgentProvider::Claude,
+            "sess-16",
+            session_pr.key.clone(),
+            parse_ts("2026-12-21T14:59:30Z"),
+        );
+        let prs = vec![
+            make_bot_pr(
+                "acme/web-app#10",
+                "ci: team",
+                "dependabot[bot]",
+                "2026-12-21T14:00:00Z",
+            ),
+            make_bot_pr(
+                "acme/standalone-cli#11",
+                "chore: repo",
+                "renovate[bot]",
+                "2026-12-21T14:05:00Z",
+            ),
+            make_bot_pr(
+                "acme/other-tool#12",
+                "ci: old",
+                "dependabot[bot]",
+                "2026-08-01T10:00:00Z",
+            ),
+            direct_pr,
+            team_req_pr,
+            reviewed_pr,
+            session_pr,
+        ];
+        (prs, active_session)
+    }
+
+    #[test]
+    fn bot_prs_require_configured_repo_unless_viewer_involved_or_session_active() {
+        let viewer = Viewer::with_teams("jonas", vec!["acme/web".to_owned()]);
+        let rules = teams(); // covers acme/web-app, acme/api, acme/design-kit
+        let extra_repos = vec!["acme/standalone-cli".to_owned()];
+        let cal = WorkingCalendar::default_in(TimeZone::UTC);
+        let now = parse_ts("2026-12-21T15:00:00Z");
+        let (prs, active_session) = bot_scoping_fixtures();
+
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &rules,
+            configured_repos: &extra_repos,
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+        let slugs: Vec<String> = classify_board(&prs, &[active_session], &ctx)
+            .items
+            .into_iter()
+            .map(|i| i.key.slug())
+            .collect();
+        for expected in [
+            "acme/web-app#10",
+            "acme/standalone-cli#11",
+            "acme/other-tool#13",
+            "acme/other-tool#14",
+            "acme/other-tool#15",
+            "acme/other-tool#16",
+        ] {
+            assert!(slugs.contains(&expected.to_owned()), "missing {expected}");
+        }
+        assert!(
+            !slugs.contains(&"acme/other-tool#12".to_owned()),
+            "unconfigured unrequested bot PR must be excluded: {slugs:?}"
+        );
+
+        let minimal_ctx = BoardContext {
+            viewer: &viewer,
+            teams: &[],
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+        let minimal_slugs: Vec<String> = classify_board(&prs, &[], &minimal_ctx)
+            .items
+            .into_iter()
+            .map(|i| i.key.slug())
+            .collect();
+        assert_eq!(
+            minimal_slugs,
+            vec![
+                "acme/other-tool#13",
+                "acme/other-tool#14",
+                "acme/other-tool#15"
+            ]
+        );
     }
 }

@@ -1787,8 +1787,10 @@ mod tests {
             &'a self,
             owners: &'a [String],
             update_bots: &'a [String],
+            configured_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
-            self.inner.fetch_overview(owners, update_bots)
+            self.inner
+                .fetch_overview(owners, update_bots, configured_repos)
         }
 
         fn fetch_details_batch<'a>(

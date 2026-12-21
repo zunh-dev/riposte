@@ -1737,6 +1737,7 @@ async fn load_cached_board_for_cli(
 
     let prs: Vec<_> = snapshots.into_iter().map(|s| s.pr).collect();
     let team_rules = config.map_or_else(Vec::new, Config::team_rules);
+    let configured_repos = config.map_or_else(Vec::new, Config::configured_repos);
     let team_keys = config.map_or_else(Vec::new, Config::team_keys);
     let update_bots = config.map_or_else(Vec::new, |c| c.update_bots.clone());
     let respond_within_secs =
@@ -1746,6 +1747,7 @@ async fn load_cached_board_for_cli(
     let ctx = BoardContext {
         viewer: &effective_viewer,
         teams: &team_rules,
+        configured_repos: &configured_repos,
         update_bots: &update_bots,
         calendar: &deps.calendar,
         respond_within_secs,
@@ -3040,7 +3042,7 @@ fn run_dashboard_command(
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let probe = TtyProbe::system().probe();
         let capabilities = probe.capabilities;
-        let unterminated_osc = probe.unterminated_osc;
+        let pending_osc = probe.pending_osc;
         let host: Arc<dyn TerminalHost> = Arc::new(SystemTerminalHost::stdout(
             capabilities.clone(),
             runner.clone(),
@@ -3055,7 +3057,7 @@ fn run_dashboard_command(
                 runner,
                 capabilities,
                 TimeZone::UTC,
-                unterminated_osc,
+                pending_osc,
                 cancel,
             )
             .await
@@ -3125,16 +3127,8 @@ fn run_dashboard_command(
             }
         };
 
-        match run_tui_with_reply_guard(
-            backend,
-            host,
-            runner,
-            capabilities,
-            tz,
-            unterminated_osc,
-            cancel,
-        )
-        .await
+        match run_tui_with_reply_guard(backend, host, runner, capabilities, tz, pending_osc, cancel)
+            .await
         {
             Ok(()) => CliExit::Ok,
             Err(err) => {
@@ -6007,5 +6001,84 @@ summary = "Squash WEB-311 into main."
             std::fs::read_to_string(&p1).expect("read hand edit"),
             "# Demo hand edit\n"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_list_known_scopes_cached_bot_prs_to_configured_repos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('e');
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\n\n[[repo]]\nname = \"acme/cli-helper\"\nfolder = \"~/dev/cli-helper\"\n",
+        )
+        .expect("write cfg");
+
+        let (mut deps, _reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path.clone());
+        let env = CliEnv::default();
+
+        let seed_bot = |slug: &str, title: &str, requested: bool| {
+            let mut pr = sample_ready_pr(slug, &head, now);
+            pr.title = title.to_owned();
+            pr.author = "dependabot[bot]".to_owned();
+            pr.author_is_bot = true;
+            pr.reviews.clear();
+            pr.review_requests.clear();
+            if requested {
+                pr.review_requests
+                    .push(riposte_core::pull::ReviewRequest::Direct {
+                        login: "jonas".to_owned(),
+                        requested_at: Some(now),
+                    });
+            }
+            riposte_app::store::StoredSnapshot {
+                pr,
+                overview_fingerprint: format!("fp-{slug}"),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            }
+        };
+
+        for snap in [
+            seed_bot("acme/web-app#1", "ci: configured via team", false),
+            seed_bot("acme/cli-helper#2", "ci: configured via repo", false),
+            seed_bot("acme/other-tool#3", "ci: unconfigured unrequested", false),
+            seed_bot("acme/other-tool#4", "ci: unconfigured requested", true),
+        ] {
+            deps.store.upsert_snapshot(snap).await.expect("seed cache");
+        }
+
+        let out = run_cli_async(&["riposte", "list", "--known", "--json"], &env, &deps).await;
+        assert_eq!(out.exit, CliExit::Ok);
+        let parsed: serde_json::Value = serde_json::from_str(&out.stdout).expect("valid json");
+        let slugs: Vec<String> = parsed["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .map(|item| item["pr"].as_str().expect("pr slug").to_owned())
+            .collect();
+        assert!(slugs.contains(&"acme/web-app#1".to_owned()));
+        assert!(slugs.contains(&"acme/cli-helper#2".to_owned()));
+        assert!(
+            !slugs.contains(&"acme/other-tool#3".to_owned()),
+            "unconfigured unrequested cached bot PR must be hidden immediately: {slugs:?}"
+        );
+        assert!(slugs.contains(&"acme/other-tool#4".to_owned()));
+
+        // Minimal `owners`-only config hides unrequested bot PRs everywhere while keeping requested ones.
+        fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write minimal cfg");
+        let min_out = run_cli_async(&["riposte", "list", "--known", "--json"], &env, &deps).await;
+        assert_eq!(min_out.exit, CliExit::Ok);
+        let min_parsed: serde_json::Value =
+            serde_json::from_str(&min_out.stdout).expect("valid minimal json");
+        let min_slugs: Vec<String> = min_parsed["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .map(|item| item["pr"].as_str().expect("pr slug").to_owned())
+            .collect();
+        assert_eq!(min_slugs, vec!["acme/other-tool#4"]);
     }
 }

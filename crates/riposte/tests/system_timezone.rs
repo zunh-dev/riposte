@@ -25,17 +25,18 @@ async fn binary_list_known_formats_merged_time_in_non_utc_tz() {
     )
     .expect("write config");
 
-    // Pick whichever non-UTC fixed-offset IANA zone (`Etc/GMT-2` = UTC+02:00 or `Etc/GMT-5` =
-    // UTC+05:00) is past 01:00 local time right now so `now - 5m` is guaranteed to be on today's
-    // local calendar date at every instant of the day and differs from UTC by +2h or +5h.
+    // Pick a non-UTC fixed-offset IANA zone whose local hour right now is strictly in 2..=21
+    // (at least 2 hours away from BOTH 00:00 and 24:00) so `now - 5m` is guaranteed to remain on
+    // today's local calendar date without any midnight race and always differs from UTC.
     let now = Timestamp::now();
-    let tz_plus_2 = TimeZone::get("Etc/GMT-2").expect("Etc/GMT-2");
-    let tz_plus_5 = TimeZone::get("Etc/GMT-5").expect("Etc/GMT-5");
-    let (tz_name, selected_tz) = if tz_plus_2.to_datetime(now).hour() >= 1 {
-        ("Etc/GMT-2", tz_plus_2)
-    } else {
-        ("Etc/GMT-5", tz_plus_5)
-    };
+    let (tz_name, selected_tz) = ["Etc/GMT-2", "Etc/GMT-6", "Etc/GMT-10", "Etc/GMT+4"]
+        .into_iter()
+        .find_map(|name| {
+            let tz = TimeZone::get(name).ok()?;
+            let hour = tz.to_datetime(now).hour();
+            (2..=21).contains(&hour).then_some((name, tz))
+        })
+        .expect("at least one candidate non-UTC zone is always in 02:00..21:59");
 
     let merged_at = now
         .checked_sub(SignedDuration::from_mins(5))
