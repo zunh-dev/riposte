@@ -2877,6 +2877,39 @@ fn query_schema_version(conn: &Connection) -> Result<i64, StoreError> {
 
 fn handle_upsert_snapshot(conn: &mut Connection, snap: &StoredSnapshot) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let pr_slug = snap.pr.key.slug();
+    let incoming_updated = ts_to_nanos(snap.updated_at)?;
+    let incoming_detail = opt_ts_to_nanos(snap.detail_refreshed_at)?;
+
+    // Reject stale snapshot regressions atomically so an out-of-order older refresh response can
+    // never overwrite a fresher snapshot or newer PR detail.
+    let existing: Option<(i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT updated_at, detail_refreshed_at FROM snapshots WHERE pr_key = ?1",
+            params![pr_slug],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((existing_updated, existing_detail)) = existing {
+        if incoming_updated < existing_updated {
+            tx.commit()?;
+            return Ok(());
+        }
+        if let Some(existing_det) = existing_detail {
+            match incoming_detail {
+                Some(incoming_det) if incoming_det < existing_det => {
+                    tx.commit()?;
+                    return Ok(());
+                }
+                None if incoming_updated < existing_det => {
+                    tx.commit()?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    }
+
     let pr_json = serde_json::to_string(&snap.pr)?;
     let number = i64::try_from(snap.pr.key.number())
         .map_err(|_| StoreError::CorruptData("PR number exceeds i64".to_owned()))?;
@@ -2889,14 +2922,14 @@ fn handle_upsert_snapshot(conn: &mut Connection, snap: &StoredSnapshot) -> Resul
             updated_at = excluded.updated_at,
             detail_refreshed_at = excluded.detail_refreshed_at",
         params![
-            snap.pr.key.slug(),
+            pr_slug,
             snap.pr.key.owner(),
             snap.pr.key.repo(),
             number,
             pr_json,
             snap.overview_fingerprint,
-            ts_to_nanos(snap.updated_at)?,
-            opt_ts_to_nanos(snap.detail_refreshed_at)?,
+            incoming_updated,
+            incoming_detail,
         ],
     )?;
     tx.commit()?;
@@ -7038,5 +7071,68 @@ mod tests {
         assert_eq!(cached.login, "Mina");
         assert!(cached.is_in_team("acme/web"));
         assert!(cached.is_in_team("ACME/API"));
+    }
+
+    #[tokio::test]
+    async fn upsert_snapshot_refuses_older_timestamp_and_detail_regression() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("snapshot-order.db"))
+            .await
+            .expect("open store");
+        let key = PrKey::parse("acme/web-app#95").expect("key");
+        let t_old = ts(1_766_300_000);
+        let t_new = ts(1_766_300_060);
+
+        let mut newer_pr = sample_pr("acme/web-app#95");
+        newer_pr.title = "Newer title".to_owned();
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: newer_pr,
+                overview_fingerprint: "fp-new".to_owned(),
+                updated_at: t_new,
+                detail_refreshed_at: Some(t_new),
+            })
+            .await
+            .expect("upsert newer");
+
+        // Older snapshot arriving out of order MUST NOT regress the stored snapshot.
+        let mut older_pr = sample_pr("acme/web-app#95");
+        older_pr.title = "Stale title".to_owned();
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: older_pr.clone(),
+                overview_fingerprint: "fp-old".to_owned(),
+                updated_at: t_old,
+                detail_refreshed_at: Some(t_old),
+            })
+            .await
+            .expect("upsert older ignored");
+
+        let loaded = store
+            .load_snapshot(key.clone())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(loaded.pr.title, "Newer title");
+        assert_eq!(loaded.overview_fingerprint, "fp-new");
+
+        // Even with equal `updated_at`, an older `detail_refreshed_at` must not overwrite newer detail.
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: older_pr,
+                overview_fingerprint: "fp-old-detail".to_owned(),
+                updated_at: t_new,
+                detail_refreshed_at: Some(t_old),
+            })
+            .await
+            .expect("upsert older detail ignored");
+
+        let still_newer = store
+            .load_snapshot(key)
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(still_newer.pr.title, "Newer title");
+        assert_eq!(still_newer.detail_refreshed_at, Some(t_new));
     }
 }

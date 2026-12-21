@@ -1047,6 +1047,37 @@ impl LiveBackend {
         let network_cancel = CancellationToken::new();
         let actor_cancel = CancellationToken::new();
 
+        // Spawn a dedicated FIFO background alert dispatcher gated on `network_cancel` so slow
+        // native notification / audio subprocesses (up to 5 s each) NEVER block actor polling,
+        // queued decisions, or the 2 s shutdown budget, while preserving sequential single-channel
+        // delivery.
+        let (alert_tx, mut alert_rx) =
+            mpsc::channel::<(CoalescedAlert, riposte_core::alert::AlertConfig)>(64);
+        let alert_host = host_handle.clone();
+        let alert_cancel = network_cancel.child_token();
+        tokio::spawn(async move {
+            loop {
+                let item = tokio::select! {
+                    biased;
+                    () = alert_cancel.cancelled() => break,
+                    maybe = alert_rx.recv() => match maybe {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
+                let (alert, alert_cfg) = item;
+                tokio::select! {
+                    biased;
+                    () = alert_cancel.cancelled() => break,
+                    res = alert_host.dispatch_alert(&alert, alert_cfg) => {
+                        if let Err(err) = res {
+                            debug!(error = %err, "alert host dispatch failed");
+                        }
+                    }
+                }
+            }
+        });
+
         let mut actor = LiveActor {
             store: cfg.store,
             config_reloader: cfg.config_reloader,
@@ -1057,7 +1088,9 @@ impl LiveBackend {
             clock: cfg.clock,
             time_zone: cfg.time_zone,
             refresh_engine: Some(refresh_engine),
+            refresh_gate: Arc::new(tokio::sync::Mutex::new(())),
             hold_tracker: Arc::new(HoldVerificationTracker::new()),
+            explicit_viewer: cfg.initial_viewer,
             viewer: initial_viewer,
             focused: cfg.initial_focused,
             generation: 0,
@@ -1080,6 +1113,7 @@ impl LiveBackend {
             pending_refresh_waiters: Vec::new(),
             next_force_pr_request_id: 1,
             pending_force_pr_waiters: BTreeMap::new(),
+            alert_tx,
             network_cancel: network_cancel.clone(),
             alerts_enabled: cfg.alerts_enabled,
             emit_terminal_escapes,
@@ -1208,7 +1242,9 @@ struct LiveActor {
     clock: Arc<dyn Clock>,
     time_zone: TimeZone,
     refresh_engine: Option<RefreshEngine<DynReader, DynClock>>,
+    refresh_gate: Arc<tokio::sync::Mutex<()>>,
     hold_tracker: Arc<HoldVerificationTracker>,
+    explicit_viewer: Viewer,
     viewer: Viewer,
     focused: bool,
     generation: u64,
@@ -1231,6 +1267,7 @@ struct LiveActor {
     pending_refresh_waiters: Vec<RefreshWaiter>,
     next_force_pr_request_id: u64,
     pending_force_pr_waiters: BTreeMap<u64, ForcePrWaiter>,
+    alert_tx: mpsc::Sender<(CoalescedAlert, riposte_core::alert::AlertConfig)>,
     network_cancel: CancellationToken,
     alerts_enabled: bool,
     emit_terminal_escapes: bool,
@@ -1664,16 +1701,23 @@ impl LiveActor {
         let clock = self.clock.clone();
         let runner = self.runner.clone();
         let agent_env = self.agent_env.clone();
+        let explicit_viewer = self.explicit_viewer.clone();
         let viewer = self.viewer.clone();
         let focused = self.focused;
+        let refresh_gate = self.refresh_gate.clone();
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
 
         tokio::spawn(async move {
             let work = async move {
+                // Serialize full and targeted refreshes so an earlier overview/detail response can
+                // never race and overwrite a fresher targeted PR refresh.
+                let _gate_guard = refresh_gate.lock_owned().await;
+
                 let mut resolved_viewer = None;
                 let mut signed_out_from_viewer = false;
-                if clean_single_line(&viewer.login).is_empty() {
+                let has_explicit_override = !clean_single_line(&explicit_viewer.login).is_empty();
+                if !has_explicit_override && clean_single_line(&viewer.login).is_empty() {
                     match resolve_viewer_budgeted(reader.as_ref(), &store, clock.as_ref(), &viewer)
                         .await
                     {
@@ -1709,11 +1753,41 @@ impl LiveActor {
                     _ => None,
                 };
 
-                if resolved_viewer.is_none()
-                    && clean_single_line(&viewer.login).is_empty()
+                // Always adopt the latest authenticated viewer from overview metadata when no
+                // explicit viewer override was supplied, so switching GitHub accounts (`gh auth
+                // switch`) never leaves a stale cached identity active.
+                if !has_explicit_override
+                    && matches!(
+                        result,
+                        Ok(RefreshOutcome::Completed { .. } | RefreshOutcome::Partial { .. })
+                    )
                     && let Ok(meta) = store.load_refresh_metadata().await
                 {
-                    resolved_viewer = meta.cached_viewer();
+                    let refreshed = restore_viewer_from_metadata(&explicit_viewer, &meta);
+                    let refreshed_login = clean_single_line(&refreshed.login);
+                    if !refreshed_login.is_empty() {
+                        let login_changed = !refreshed_login
+                            .eq_ignore_ascii_case(&clean_single_line(&viewer.login));
+                        if login_changed && refreshed.teams.is_empty() {
+                            match resolve_viewer_budgeted(
+                                reader.as_ref(),
+                                &store,
+                                clock.as_ref(),
+                                &explicit_viewer,
+                            )
+                            .await
+                            {
+                                Ok(crate::flows::BudgetedViewerResolve::Resolved(full)) => {
+                                    resolved_viewer = Some(full);
+                                }
+                                _ => {
+                                    resolved_viewer = Some(refreshed);
+                                }
+                            }
+                        } else {
+                            resolved_viewer = Some(refreshed);
+                        }
+                    }
                 }
 
                 let readiness_snapshot = if probe_readiness {
@@ -1784,11 +1858,13 @@ impl LiveActor {
         let store = self.store.clone();
         let clock = self.clock.clone();
         let tracker = self.hold_tracker.clone();
+        let refresh_gate = self.refresh_gate.clone();
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
 
         tokio::spawn(async move {
             let work = async move {
+                let _gate_guard = refresh_gate.lock_owned().await;
                 if let Some(hold) = matching_hold {
                     let hold_key = (hold.id.clone(), hold.revision);
                     match fetch_and_verify_hold_revision(
@@ -1905,6 +1981,11 @@ impl LiveActor {
             } => {
                 self.refresh_engine = Some(*engine);
                 if let Some(viewer) = resolved_viewer {
+                    let login_changed = !clean_single_line(&viewer.login)
+                        .eq_ignore_ascii_case(&clean_single_line(&self.viewer.login));
+                    if login_changed {
+                        self.deferred_alerts.clear();
+                    }
                     self.viewer = viewer;
                 }
                 if signed_out_from_viewer {
@@ -2614,8 +2695,8 @@ impl LiveActor {
                         )
                     };
                     if let Some(final_alert) = to_send {
-                        if let Err(err) = self.host.dispatch_alert(&final_alert, alert_cfg).await {
-                            debug!(error = %err, "alert host dispatch failed");
+                        if let Err(err) = self.alert_tx.try_send((final_alert.clone(), alert_cfg)) {
+                            debug!(error = %err, "alert dispatcher queue full or closed");
                         }
                         self.last_alert = Some(final_alert);
                     }
@@ -3485,6 +3566,10 @@ quiet = "18:00-08:30"
         })
         .await;
 
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while host.recorded_alerts().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let recorded = host.recorded_alerts();
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].alert.from_quiet_summary);
@@ -4078,5 +4163,452 @@ finish = "hold"
         assert_eq!(host_silent.recorded_resumes(), Vec::new());
         assert_eq!(host_silent.clear_resume_count(), 0);
         assert_eq!(host_silent.recorded_tab_titles(), Vec::new());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn account_switch_updates_cached_viewer_while_preserving_explicit_override() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let now = ts("2026-03-18T14:30:00Z");
+
+        // 1. Seed SQLite with cached viewer "jonas", then switch authenticated GitHub account to
+        //    "mina" with Mina's own PR. Without an explicit override, refresh MUST adopt "mina"
+        //    so Mina's own PR classifies as Author and emits zero `New` alerts!
+        let db1 = dir.path().join("switch.db");
+        let store1 = SqliteStore::open(&db1).await.expect("store 1");
+        store1
+            .save_refresh_metadata(RefreshMetadata {
+                last_complete_refresh_at: Some(ts("2026-03-18T14:00:00Z")),
+                rate_limit_remaining: Some(4_900),
+                rate_limit_reset_at: None,
+                offline_since: None,
+                viewer_login: Some("jonas".to_owned()),
+                viewer_teams: vec!["acme/old-team".to_owned()],
+            })
+            .await
+            .expect("seed old cached viewer");
+
+        let mut mina_pr = sample_pr("acme/web-app#210", "WEB-210 Mina feature", "mina", now);
+        mina_pr
+            .review_requests
+            .push(riposte_core::pull::ReviewRequest::Direct {
+                login: "aiko".to_owned(),
+                requested_at: Some(now),
+            });
+        let reader1 = Arc::new(FixtureReader::new(Viewer::with_teams(
+            "mina",
+            vec!["acme/web".to_owned()],
+        )));
+        reader1.set_overview(OverviewResponse {
+            viewer: Viewer::with_teams("mina", vec!["acme/web".to_owned()]),
+            items: vec![OverviewItem {
+                key: mina_pr.key.clone(),
+                title: mina_pr.title.clone(),
+                author: mina_pr.author.clone(),
+                author_is_bot: false,
+                state: PrLifecycleState::Open,
+                created_at: mina_pr.created_at,
+                updated_at: now,
+                merged_at: None,
+                base_branch: "main".to_owned(),
+                default_branch: "main".to_owned(),
+                head_sha: mina_pr.head_sha.clone(),
+                check_rollup_state: Some("SUCCESS".to_owned()),
+                review_decision: None,
+                review_count: 0,
+                thread_count: 0,
+                comment_count: 0,
+            }],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_890,
+                reset_at: None,
+            },
+        });
+        reader1.set_detail(mina_pr.clone());
+
+        let host1 = Arc::new(RecordingHost::new(HostCapabilities::default()));
+        let mut cfg1 = LiveBackendConfig::new(
+            store1,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader1.clone(),
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            host1.clone(),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg1.initial_focused = false;
+        cfg1.auto_start_network_refresh = false;
+        let backend1 = LiveBackend::start(cfg1).await.expect("start 1");
+        let rx1 = backend1.subscribe();
+        assert_eq!(rx1.borrow().refresh.viewer_login.as_deref(), Some("jonas"));
+
+        let _ = backend1
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("refresh");
+        let snap1 = rx1.borrow().clone();
+        assert_eq!(
+            snap1.refresh.viewer_login.as_deref(),
+            Some("mina"),
+            "overview refresh must update stale cached viewer after account switch"
+        );
+        let item = snap1
+            .board
+            .items
+            .iter()
+            .find(|i| i.key == mina_pr.key)
+            .expect("mina PR present");
+        assert_eq!(item.role, Role::Author);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            host1.recorded_alerts().is_empty(),
+            "own PR must not emit a `New` alert after account switch"
+        );
+        backend1.shutdown().await;
+
+        // 2. Explicit viewer override (`initial_viewer = Viewer::new("aiko")`) MUST be preserved.
+        let store2 = SqliteStore::open(dir.path().join("override.db"))
+            .await
+            .expect("store 2");
+        let mut cfg2 = LiveBackendConfig::new(
+            store2,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader1,
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(crate::host::NoopHost::default()),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg2.initial_viewer = Viewer::new("aiko");
+        cfg2.auto_start_network_refresh = false;
+        let backend2 = LiveBackend::start(cfg2).await.expect("start 2");
+        let _ = backend2
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("refresh 2");
+        assert_eq!(
+            backend2
+                .subscribe()
+                .borrow()
+                .refresh
+                .viewer_login
+                .as_deref(),
+            Some("aiko"),
+            "explicit viewer override must remain intact after refresh"
+        );
+        backend2.shutdown().await;
+    }
+
+    #[derive(Debug)]
+    struct StalledAlertHost {
+        caps: HostCapabilities,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl TerminalHost for StalledAlertHost {
+        fn capabilities(&self) -> &HostCapabilities {
+            &self.caps
+        }
+
+        fn dispatch_alert<'a>(
+            &'a self,
+            _alert: &'a CoalescedAlert,
+            _config: riposte_core::alert::AlertConfig,
+        ) -> BoxFuture<'a, Result<crate::host::AlertDeliveryChannel, HostError>> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_waiters();
+                release.notified().await;
+                Ok(crate::host::AlertDeliveryChannel::OsNative { with_sound: true })
+            })
+        }
+
+        fn set_tab_title(&self, _needs_you: usize, _emoji: bool) -> Result<(), HostError> {
+            Ok(())
+        }
+
+        fn emit_resume(
+            &self,
+            _pid: u32,
+            _argv: &[String],
+            _cwd: Option<&Path>,
+        ) -> Result<bool, HostError> {
+            Ok(false)
+        }
+
+        fn clear_resume(&self) -> Result<bool, HostError> {
+            Ok(false)
+        }
+
+        fn open_pr_url<'a>(
+            &'a self,
+            pr_key: &'a PrKey,
+        ) -> BoxFuture<'a, Result<String, HostError>> {
+            let url = pr_key.github_url();
+            Box::pin(async move { Ok(url) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_native_alert_delivery_does_not_block_polling_or_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let db_path = dir.path().join("stalled-alert.db");
+        let store = SqliteStore::open(&db_path).await.expect("store");
+        let now = ts("2026-03-18T14:30:00Z");
+
+        // Pre-seed a teammate PR that will fire an unfocused `New` alert immediately on startup.
+        let pr = sample_pr("acme/web-app#301", "WEB-301 Alert trigger", "mina", now);
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr,
+                overview_fingerprint: "fp-301".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed pr");
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let host = Arc::new(StalledAlertHost {
+            caps: HostCapabilities::default(),
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(FixtureReader::new(Viewer::new("jonas"))),
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            host,
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.initial_focused = false;
+        cfg.auto_start_network_refresh = false;
+        cfg.data_version_poll_interval = Duration::from_millis(50);
+
+        let entered_wait = entered.notified();
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+
+        tokio::time::timeout(Duration::from_secs(2), entered_wait)
+            .await
+            .expect("background alert dispatcher must enter dispatch_alert");
+
+        // While native alert delivery is permanently stalled, PRAGMA data_version polling MUST
+        // still observe external SQLite writes within <= 500 ms!
+        let external = SqliteStore::open(&db_path).await.expect("external");
+        external
+            .upsert_snapshot(StoredSnapshot {
+                pr: sample_pr("acme/api#302", "API-302 External write", "aiko", now),
+                overview_fingerprint: "fp-302".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("external write");
+
+        let snap = tokio::time::timeout(
+            Duration::from_millis(500),
+            wait_for_snapshot(&mut rx, |s| s.pr_details.contains_key(&key("acme/api#302"))),
+        )
+        .await
+        .expect("polling must stay <= 500 ms while native alert delivery is stalled");
+        assert!(snap.pr_details.contains_key(&key("acme/api#302")));
+
+        // Shutdown MUST complete promptly without waiting for the stalled native alert subprocess.
+        let shutdown_started = Instant::now();
+        backend.shutdown().await;
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(1),
+            "shutdown must cancel stalled alert delivery promptly (took {:?})",
+            shutdown_started.elapsed()
+        );
+    }
+
+    #[derive(Debug)]
+    struct GatedFullRefreshReader {
+        inner: FixtureReader,
+        entered_first_detail: Arc<tokio::sync::Notify>,
+        release_first_detail: Arc<tokio::sync::Notify>,
+        detail_calls: std::sync::atomic::AtomicUsize,
+        second_detail_pr: PullRequest,
+    }
+
+    impl GitHubReader for GatedFullRefreshReader {
+        fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>> {
+            self.inner.fetch_viewer()
+        }
+
+        fn fetch_overview<'a>(
+            &'a self,
+            owners: &'a [String],
+            update_bots: &'a [String],
+        ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
+            self.inner.fetch_overview(owners, update_bots)
+        }
+
+        fn fetch_details_batch<'a>(
+            &'a self,
+            keys: &'a [PrKey],
+        ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>> {
+            let call_num = self.detail_calls.fetch_add(1, Ordering::SeqCst);
+            let entered = self.entered_first_detail.clone();
+            let release = self.release_first_detail.clone();
+            let second_pr = self.second_detail_pr.clone();
+            Box::pin(async move {
+                if call_num == 0 {
+                    // First call (full refresh) returns old_pr after waiting at the gate.
+                    let res = self.inner.fetch_details_batch(keys).await;
+                    entered.notify_waiters();
+                    release.notified().await;
+                    res
+                } else {
+                    // Second call (targeted refresh) returns fresh detail.
+                    Ok(DetailResponse {
+                        pull_requests: vec![second_pr],
+                        rate_limit: RateLimitInfo {
+                            cost: 1,
+                            remaining: 4_899,
+                            reset_at: None,
+                        },
+                    })
+                }
+            })
+        }
+
+        fn fetch_recent_prs_90d<'a>(
+            &'a self,
+            since_date: &'a str,
+        ) -> BoxFuture<'a, Result<RecentPrsResponse, GitHubError>> {
+            self.inner.fetch_recent_prs_90d(since_date)
+        }
+
+        fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
+            self.inner.detect_event_stream_support()
+        }
+    }
+
+    #[tokio::test]
+    async fn serialized_full_and_targeted_refreshes_preserve_newest_pr_detail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let store = SqliteStore::open(dir.path().join("serialized.db"))
+            .await
+            .expect("store");
+        let now = ts("2026-03-18T14:30:00Z");
+
+        let pr_key = key("acme/web-app#401");
+        let old_pr = sample_pr("acme/web-app#401", "Old detail title", "mina", now);
+        let new_pr = sample_pr("acme/web-app#401", "Fresh targeted title", "mina", now);
+
+        let inner = FixtureReader::new(Viewer::new("jonas"));
+        inner.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![OverviewItem {
+                key: pr_key.clone(),
+                title: old_pr.title.clone(),
+                author: "mina".to_owned(),
+                author_is_bot: false,
+                state: PrLifecycleState::Open,
+                created_at: old_pr.created_at,
+                updated_at: now,
+                merged_at: None,
+                base_branch: "main".to_owned(),
+                default_branch: "main".to_owned(),
+                head_sha: old_pr.head_sha.clone(),
+                check_rollup_state: Some("SUCCESS".to_owned()),
+                review_decision: None,
+                review_count: 0,
+                thread_count: 0,
+                comment_count: 0,
+            }],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+        inner.set_detail(old_pr);
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let reader = Arc::new(GatedFullRefreshReader {
+            inner,
+            entered_first_detail: entered.clone(),
+            release_first_detail: release.clone(),
+            detail_calls: std::sync::atomic::AtomicUsize::new(0),
+            second_detail_pr: new_pr,
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(crate::host::NoopHost::default()),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+        let backend = LiveBackend::start(cfg).await.expect("start");
+
+        // 1. Start a full refresh that pauses mid-detail with `old_pr` while holding `refresh_gate`.
+        let entered_wait = entered.notified();
+        let b1 = backend.clone();
+        let full_task =
+            tokio::spawn(async move { b1.dispatch(UserAction::Refresh { force_pr: None }).await });
+        tokio::time::timeout(Duration::from_secs(2), entered_wait)
+            .await
+            .expect("full refresh entered detail batch");
+
+        // 2. Dispatch a targeted PR refresh concurrently while the full refresh is still paused.
+        //    Because `refresh_gate` serializes them, the targeted refresh MUST wait until the
+        //    earlier full refresh completes rather than racing and being overwritten by `old_pr`.
+        let b2 = backend.clone();
+        let key_clone = pr_key.clone();
+        let force_task = tokio::spawn(async move {
+            b2.dispatch(UserAction::Refresh {
+                force_pr: Some(key_clone),
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            reader.detail_calls.load(Ordering::SeqCst),
+            1,
+            "targeted refresh must wait for the in-flight full refresh gate rather than overlapping"
+        );
+
+        release.notify_waiters();
+        let _ = full_task.await.expect("join full").expect("full ok");
+        let _ = force_task.await.expect("join force").expect("force ok");
+
+        assert_eq!(reader.detail_calls.load(Ordering::SeqCst), 2);
+        let final_snap = backend.subscribe().borrow().clone();
+        let item = final_snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.key == pr_key)
+            .expect("pr present");
+        assert_eq!(
+            item.title, "Fresh targeted title",
+            "newer targeted detail must not be overwritten by the earlier full refresh"
+        );
+        backend.shutdown().await;
     }
 }
