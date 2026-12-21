@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use jiff::{SignedDuration, Timestamp};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStderr, ChildStdout};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -367,28 +367,20 @@ impl SystemProgramRunner {
             .spawn()
             .map_err(|err| classify_spawn_error(&spec.program, err))?;
 
-        if let Some(input) = &spec.stdin
-            && let Some(mut child_stdin) = child.stdin.take()
-        {
-            child_stdin
-                .write_all(input)
-                .await
-                .map_err(|source| ProgramError::Io {
-                    program: spec.program.clone(),
-                    source,
-                })?;
-            // Drop stdin handle immediately so the child observes EOF.
-            drop(child_stdin);
-        }
-
+        let stdin_pipe = child.stdin.take();
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
         let wait_and_read = async {
+            let stdin_task = write_optional_stdin(stdin_pipe, spec.stdin.as_deref());
             let stdout_task = read_optional_pipe(stdout_pipe);
             let stderr_task = read_optional_pipe(stderr_pipe);
-            let (status, stdout_res, stderr_res) =
-                tokio::join!(child.wait(), stdout_task, stderr_task);
+            let (stdin_res, status, stdout_res, stderr_res) =
+                tokio::join!(stdin_task, child.wait(), stdout_task, stderr_task);
+            stdin_res.map_err(|source| ProgramError::Io {
+                program: spec.program.clone(),
+                source,
+            })?;
             let status = status.map_err(|source| ProgramError::Io {
                 program: spec.program.clone(),
                 source,
@@ -527,6 +519,26 @@ fn classify_spawn_error(program: &str, err: io::Error) -> ProgramError {
     }
 }
 
+async fn write_optional_stdin(pipe: Option<ChildStdin>, input: Option<&[u8]>) -> io::Result<()> {
+    let (Some(mut writer), Some(bytes)) = (pipe, input) else {
+        return Ok(());
+    };
+    match writer.write_all(bytes).await {
+        Ok(()) => {}
+        // Child exited or closed stdin before draining input; let child.wait() report exit status.
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(err) => return Err(err),
+    }
+    match writer.shutdown().await {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(err) => return Err(err),
+    }
+    // Drop stdin handle immediately so the child observes EOF while stdout/stderr drain.
+    drop(writer);
+    Ok(())
+}
+
 async fn read_optional_pipe<R>(pipe: Option<R>) -> io::Result<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -611,5 +623,67 @@ mod tests {
             .await
             .expect_err("must cancel");
         assert!(matches!(err, ProgramError::Cancelled { .. }));
+    }
+
+    #[tokio::test]
+    async fn large_stdin_respects_timeout_and_cancellation_without_deadlock() {
+        let runner = SystemProgramRunner;
+        // 512 KiB exceeds typical OS pipe buffers (16-64 KiB), guaranteeing write_all blocks when
+        // the child never reads stdin.
+        let large_payload = vec![b'x'; 512 * 1024];
+
+        let started = Instant::now();
+        let timed_spec = ProgramSpec::new("sleep")
+            .arg("10")
+            .stdin(large_payload.clone())
+            .timeout(Some(Duration::from_millis(100)));
+        let timeout_err = runner
+            .run(&timed_spec)
+            .await
+            .expect_err("sleep ignoring large stdin must time out");
+        assert!(matches!(timeout_err, ProgramError::TimedOut { .. }));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must abort promptly instead of blocking on stdin"
+        );
+
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_clone.cancel();
+        });
+        let started_cancel = Instant::now();
+        let cancel_spec = ProgramSpec::new("sleep")
+            .arg("10")
+            .stdin(large_payload.clone())
+            .timeout(Some(Duration::from_secs(10)));
+        let cancel_err = runner
+            .run_cancellable(&cancel_spec, &cancel)
+            .await
+            .expect_err("sleep ignoring large stdin must honor cancellation");
+        assert!(matches!(cancel_err, ProgramError::Cancelled { .. }));
+        assert!(
+            started_cancel.elapsed() < Duration::from_secs(3),
+            "cancellation must abort promptly instead of blocking on stdin"
+        );
+
+        // Concurrent stdout draining prevents pipe deadlock when echoing > pipe buffer bytes.
+        let cat_spec = ProgramSpec::new("cat")
+            .stdin(large_payload.clone())
+            .timeout(Some(Duration::from_secs(5)));
+        let cat_out = runner.run(&cat_spec).await.expect("cat echoes large stdin");
+        assert!(cat_out.success());
+        assert_eq!(cat_out.stdout.len(), large_payload.len());
+
+        // Child exiting early without reading stdin returns clean exit status (not BrokenPipe).
+        let true_spec = ProgramSpec::new("true")
+            .stdin(large_payload)
+            .timeout(Some(Duration::from_secs(5)));
+        let true_out = runner
+            .run(&true_spec)
+            .await
+            .expect("true ignoring stdin succeeds without BrokenPipe error");
+        assert!(true_out.success());
     }
 }

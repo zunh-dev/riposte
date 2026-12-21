@@ -260,6 +260,23 @@ fn validate_owner(owner: &str) -> Result<(), PrKeyError> {
     Ok(())
 }
 
+/// Returns `true` if `owner` is a valid GitHub organization or user owner name: 1..=39 ASCII
+/// alphanumerics or single interior hyphens.
+pub fn is_valid_github_owner(owner: &str) -> bool {
+    validate_owner(owner).is_ok()
+}
+
+/// Returns `true` if `login` is a valid GitHub user or bot login: 1..=39 ASCII alphanumerics or
+/// single interior hyphens, with an optional literal `[bot]` suffix (for example `renovate[bot]`
+/// or `acme-renovate`).
+///
+/// Rejects whitespace, colons, quotes, parentheses, control characters, and search operators so
+/// validated logins are safe inside GitHub search queries.
+pub fn is_valid_github_login(login: &str) -> bool {
+    let base = login.strip_suffix("[bot]").unwrap_or(login);
+    validate_owner(base).is_ok()
+}
+
 fn validate_repo(repo: &str) -> Result<(), PrKeyError> {
     if repo.is_empty()
         || repo.len() > 100
@@ -2314,5 +2331,39 @@ mod tests {
                 author: Some("Jonas".to_owned()),
             }]
         );
+    }
+
+    #[test]
+    fn github_owner_and_login_validators_reject_injection_payloads() {
+        for valid_owner in ["a", "acme", "acme-org-1", &"a".repeat(39)] {
+            assert!(is_valid_github_owner(valid_owner), "owner {valid_owner:?}");
+            assert!(is_valid_github_login(valid_owner), "login {valid_owner:?}");
+        }
+        for valid_bot in ["renovate[bot]", "dependabot[bot]", "acme-renovate[bot]"] {
+            assert!(
+                !is_valid_github_owner(valid_bot),
+                "owner must reject [bot]: {valid_bot:?}"
+            );
+            assert!(is_valid_github_login(valid_bot), "bot login {valid_bot:?}");
+        }
+        for invalid in [
+            "",
+            "[bot]",
+            "-acme",
+            "acme-",
+            "acme--org",
+            &"a".repeat(40),
+            "bot is:private org:other",
+            "bot\nauthor:evil",
+            "bot\" OR is:private",
+            "bot(evil)",
+            "renovate[bot][bot]",
+            "renovate[BOT]",
+            "app/renovate",
+            "acme\x1b[31m",
+        ] {
+            assert!(!is_valid_github_owner(invalid), "owner reject {invalid:?}");
+            assert!(!is_valid_github_login(invalid), "login reject {invalid:?}");
+        }
     }
 }

@@ -13,8 +13,12 @@ use riposte_core::pull::{PrEvent, PrEventKind, PrKey};
 
 const CHILD_DB_ENV: &str = "RIPOSTE_WAL_TEST_DB";
 const CHILD_WORKER_ENV: &str = "RIPOSTE_WAL_TEST_WORKER";
+const CHILD_EVENTS_ENV: &str = "RIPOSTE_WAL_TEST_EVENTS";
 const EVENTS_PER_PROCESS: u32 = 25;
 const WORKER_PROCESSES: u32 = 4;
+const COLD_START_ITERATIONS: u32 = 5;
+const COLD_START_WORKERS: u32 = 6;
+const COLD_START_EVENTS_PER_PROCESS: u32 = 15;
 
 fn sha_for_worker(worker: u32) -> String {
     let hex_char = char::from_digit(worker % 16, 16).unwrap_or('a');
@@ -24,20 +28,24 @@ fn sha_for_worker(worker: u32) -> String {
 #[tokio::test]
 async fn multiprocess_wal_child_worker() {
     let Ok(db_path) = std::env::var(CHILD_DB_ENV) else {
-        // Only performs work when spawned as a child worker by `multiprocess_wal_writes_and_data_version`.
+        // Only performs work when spawned as a child worker by the parent integration tests.
         return;
     };
     let worker_id: u32 = std::env::var(CHILD_WORKER_ENV)
         .expect("worker id env")
         .parse()
         .expect("numeric worker id");
+    let event_count: u32 = std::env::var(CHILD_EVENTS_ENV)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(EVENTS_PER_PROCESS);
 
     let store = SqliteStore::open(PathBuf::from(db_path))
         .await
         .expect("child open WAL store");
     let pr_key = PrKey::parse("acme/web-app#95").expect("valid PrKey");
 
-    for seq in 0..EVENTS_PER_PROCESS {
+    for seq in 0..event_count {
         let at = Timestamp::from_second(1_766_300_000 + i64::from(worker_id * 1_000 + seq))
             .expect("valid timestamp");
         store
@@ -116,4 +124,66 @@ async fn multiprocess_wal_writes_and_data_version() {
         usize::try_from(WORKER_PROCESSES * EVENTS_PER_PROCESS).expect("fits usize"),
         "all multi-process WAL writes must persist with zero losses"
     );
+}
+
+#[tokio::test]
+async fn multiprocess_cold_start_initializes_brand_new_wal_without_busy_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let exe = std::env::current_exe().expect("current test binary path");
+    let exe_str = exe.to_str().expect("utf8 binary path").to_owned();
+
+    for iter in 0..COLD_START_ITERATIONS {
+        // Brand-new, non-existent DB directory and file with NO parent pre-initialization.
+        let db_path = dir
+            .path()
+            .join(format!("cold-iter-{iter}"))
+            .join("riposte.db");
+        assert!(!db_path.exists());
+        let db_str = db_path.to_str().expect("utf8 db path").to_owned();
+
+        let mut tasks = Vec::new();
+        for worker_id in 0..COLD_START_WORKERS {
+            let exe_clone = exe_str.clone();
+            let db_clone = db_str.clone();
+            tasks.push(tokio::spawn(async move {
+                let runner = SystemProgramRunner;
+                let spec = ProgramSpec::new(exe_clone)
+                    .args(["--exact", "multiprocess_wal_child_worker", "--nocapture"])
+                    .env(CHILD_DB_ENV, db_clone)
+                    .env(CHILD_WORKER_ENV, worker_id.to_string())
+                    .env(CHILD_EVENTS_ENV, COLD_START_EVENTS_PER_PROCESS.to_string())
+                    .timeout(Some(Duration::from_secs(30)));
+                runner.run(&spec).await
+            }));
+        }
+
+        for task in tasks {
+            let output = task
+                .await
+                .expect("join cold-start child task")
+                .expect("spawn cold-start child process");
+            assert!(
+                output.success(),
+                "cold-start iter {iter} child failed (code {}): stdout={} stderr={}",
+                output.status_code,
+                output.stdout_lossy(),
+                output.stderr_lossy()
+            );
+        }
+
+        let verifier = SqliteStore::open(&db_path)
+            .await
+            .expect("parent open after cold-start");
+        assert_eq!(verifier.schema_version().await.expect("schema version"), 1);
+        let events = verifier
+            .load_story_events(PrKey::parse("acme/web-app#95").expect("valid key"))
+            .await
+            .expect("load cold-start events");
+        assert_eq!(
+            events.len(),
+            usize::try_from(COLD_START_WORKERS * COLD_START_EVENTS_PER_PROCESS)
+                .expect("fits usize"),
+            "cold-start iter {iter}: every concurrent write must persist with zero losses"
+        );
+    }
 }

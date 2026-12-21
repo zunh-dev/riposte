@@ -10,8 +10,7 @@ use riposte_app::config::{
     CONFIG_DOCS, ConfigEnvProbe, SystemConfigEnvProbe, check_config_environment,
     resolve_config_path_with_env,
 };
-// Reference workspace crates so the dependency boundary stays verified as modules grow.
-use riposte_core as _;
+use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_tui as _;
 
 /// Deterministic CLI exit codes documented in `docs/architecture.md#cli-command-surface`.
@@ -160,21 +159,31 @@ fn run_config_command(
             match check_config_environment(&path, probe) {
                 Ok(report) => {
                     if !report.auto_teams.is_empty() {
+                        let clean_teams: Vec<String> = report
+                            .auto_teams
+                            .iter()
+                            .map(|team| clean_single_line(team))
+                            .collect();
                         let _ = writeln!(
                             stdout,
                             "Notice: finish = \"auto\" is enabled for team(s): {} (agents can approve or merge without asking).",
-                            report.auto_teams.join(", ")
+                            clean_teams.join(", ")
                         );
                     }
                     if report.is_healthy() {
-                        let _ = writeln!(stdout, "OK: {}", report.path.display());
+                        let _ = writeln!(
+                            stdout,
+                            "OK: {}",
+                            clean_single_line(&report.path.to_string_lossy())
+                        );
                         CliExit::Ok
                     } else {
                         for (repo, folder) in &report.missing_repo_folders {
                             let _ = writeln!(
                                 stderr,
-                                "No folder for {repo}: {} does not exist.",
-                                folder.display()
+                                "No folder for {}: {} does not exist.",
+                                clean_single_line(repo),
+                                clean_single_line(&folder.to_string_lossy())
                             );
                         }
                         for provider in &report.missing_agent_binaries {
@@ -189,7 +198,7 @@ fn run_config_command(
                     }
                 }
                 Err(err) => {
-                    let _ = writeln!(stderr, "{err}");
+                    let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
                     CliExit::Error
                 }
             }
@@ -432,5 +441,75 @@ folder = "~/code/api"
         );
         assert_eq!(code, CliExit::Usage);
         assert_ne!(err, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn config_check_never_emits_terminal_escape_sequences() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "owners = [\"acme\\u001b[31m\"]\n").expect("write hostile owner");
+
+        let env = CliEnv::default();
+        let probe = StubProbe {
+            home: Some(PathBuf::from("/home/mina")),
+            existing_dirs: BTreeSet::new(),
+            binaries: BTreeSet::from(["claude".to_owned()]),
+        };
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli(
+            [
+                "riposte",
+                "--config",
+                cfg_path.to_str().expect("utf8 path"),
+                "config",
+                "check",
+            ],
+            &env,
+            &probe,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, CliExit::Error);
+        assert!(
+            !out.contains(&0x1b),
+            "riposte config check stdout must contain zero ESC bytes"
+        );
+        assert!(
+            !err.contains(&0x1b),
+            "riposte config check stderr must contain zero ESC bytes: {:?}",
+            String::from_utf8_lossy(&err)
+        );
+        let stderr_text = String::from_utf8(err).expect("utf8 stderr");
+        assert!(stderr_text.contains("line 1"));
+
+        // Also ensure missing folder diagnostics with ESC sequences emit zero ESC bytes.
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[[repo]]\nname = \"acme/api\"\nfolder = \"~/code/\\u001b[31mapi\"\n",
+        )
+        .expect("write hostile folder");
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let code2 = run_cli(
+            [
+                "riposte",
+                "--config",
+                cfg_path.to_str().expect("utf8 path"),
+                "config",
+                "check",
+            ],
+            &env,
+            &probe,
+            &mut out2,
+            &mut err2,
+        );
+        assert_eq!(code2, CliExit::Error);
+        assert!(!out2.contains(&0x1b));
+        assert!(
+            !err2.contains(&0x1b),
+            "missing folder stderr must contain zero ESC bytes"
+        );
     }
 }

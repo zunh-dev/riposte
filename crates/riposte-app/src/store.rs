@@ -3,8 +3,10 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use jiff::Timestamp;
 use riposte_core::agent::{
@@ -32,6 +34,9 @@ pub const GRAPHQL_SOFT_CAP: u32 = 500;
 
 const ACTOR_CHANNEL_CAPACITY: usize = 256;
 const BUSY_TIMEOUT_MS: u32 = 5_000;
+const INIT_RETRY_DEADLINE: Duration = Duration::from_secs(5);
+const INIT_RETRY_MIN_BACKOFF_MS: u64 = 10;
+const INIT_RETRY_MAX_BACKOFF_MS: u64 = 100;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Alias matching the trait/handle naming in `docs/architecture.md`.
@@ -392,26 +397,61 @@ pub struct SqliteStore {
 
 impl SqliteStore {
     /// Opens (or creates) the SQLite WAL database at `path` inside a dedicated OS thread, applies
-    /// `0700`/`0600` permissions on Unix, sets `WAL`, `busy_timeout`, `synchronous`, and
-    /// `foreign_keys` PRAGMAs, and runs embedded forward-only migrations.
+    /// `0700` to directories created by Riposte (or Riposte's dedicated default XDG data dir) and
+    /// `0600` to the database file and WAL/SHM sidecars on Unix, sets `WAL`, `busy_timeout`,
+    /// `synchronous`, and `foreign_keys` PRAGMAs, and runs embedded forward-only migrations.
+    ///
+    /// Pre-existing arbitrary parent directories of explicit database paths keep their existing
+    /// permissions intact.
     ///
     /// # Errors
     /// Returns [`StoreError`] if permissions, SQLite open, PRAGMA setup, or migrations fail.
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let db_path = path.into();
+        let tighten_existing_parent = is_default_xdg_db_path(&db_path);
+        Self::open_internal(db_path, tighten_existing_parent).await
+    }
+
+    /// Resolves and opens the SQLite WAL database honoring an optional explicit override or XDG
+    /// defaults (`$XDG_DATA_HOME/riposte/riposte.db` / `~/.local/share/riposte/riposte.db`).
+    ///
+    /// When opening Riposte's own default XDG data directory, ensures `0700` on that directory
+    /// even if it already existed; explicit override paths never alter permissions on pre-existing
+    /// parent directories.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if path resolution, permissions, SQLite open, or migrations fail.
+    pub async fn open_with_env(
+        override_path: Option<&Path>,
+        xdg_data_home: Option<&OsStr>,
+        home: Option<&OsStr>,
+    ) -> Result<Self, StoreError> {
+        let default_path = resolve_db_path_with_env(None, xdg_data_home, home).ok();
+        let db_path = resolve_db_path_with_env(override_path, xdg_data_home, home)?;
+        let tighten_existing_parent =
+            override_path.is_none() || default_path.as_deref() == Some(db_path.as_path());
+        Self::open_internal(db_path, tighten_existing_parent).await
+    }
+
+    async fn open_internal(
+        db_path: PathBuf,
+        tighten_existing_parent: bool,
+    ) -> Result<Self, StoreError> {
         let worker_path = db_path.clone();
         let (tx, rx) = mpsc::channel(ACTOR_CHANNEL_CAPACITY);
         let (init_tx, init_rx) = oneshot::channel();
 
         std::thread::Builder::new()
             .name("riposte-sqlite".to_owned())
-            .spawn(move || match open_and_migrate_connection(&worker_path) {
-                Ok(conn) => {
-                    let _ = init_tx.send(Ok(()));
-                    run_actor_loop(conn, &worker_path, rx);
-                }
-                Err(err) => {
-                    let _ = init_tx.send(Err(err));
+            .spawn(move || {
+                match open_and_migrate_connection(&worker_path, tighten_existing_parent) {
+                    Ok(conn) => {
+                        let _ = init_tx.send(Ok(()));
+                        run_actor_loop(conn, &worker_path, rx);
+                    }
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err));
+                    }
                 }
             })?;
 
@@ -1112,33 +1152,117 @@ CREATE INDEX idx_graphql_budget_recorded ON graphql_budget (recorded_at);
 // Dedicated SQLite worker implementation
 // ---------------------------------------------------------------------------
 
-fn open_and_migrate_connection(db_path: &Path) -> Result<Connection, StoreError> {
+fn is_default_xdg_db_path(db_path: &Path) -> bool {
+    resolve_db_path(None).is_ok_and(|default_path| default_path == db_path)
+}
+
+const fn is_sqlite_busy_or_locked(err: &StoreError) -> bool {
+    matches!(
+        err,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi_err, _))
+            if matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+/// Computes a process-varied exponential/jittered backoff within `10ms..=100ms` so concurrent
+/// cold-start processes do not retry WAL initialization in lockstep.
+fn init_retry_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(4);
+    let base_ms = INIT_RETRY_MIN_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(INIT_RETRY_MAX_BACKOFF_MS);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| u64::from(d.subsec_nanos()));
+    let pid = u64::from(std::process::id());
+    let mixed = pid
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(nanos)
+        .wrapping_add(u64::from(attempt).wrapping_mul(1_442_695_040_888_963_407));
+    let jitter_span = (base_ms / 2).max(1);
+    let jitter_ms = mixed % jitter_span;
+    let total_ms = (base_ms / 2)
+        .saturating_add(jitter_ms)
+        .clamp(INIT_RETRY_MIN_BACKOFF_MS, INIT_RETRY_MAX_BACKOFF_MS);
+    Duration::from_millis(total_ms)
+}
+
+fn open_and_migrate_connection(
+    db_path: &Path,
+    tighten_existing_parent: bool,
+) -> Result<Connection, StoreError> {
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
-        enforce_dir_mode_0700(parent)?;
+        create_missing_dirs_0700(parent)?;
+        if tighten_existing_parent {
+            enforce_dir_mode_0700(parent)?;
+        }
     }
 
+    // Pre-create brand-new DB files with mode 0600 so there is zero umask exposure window.
+    precreate_db_file_0600(db_path)?;
+
+    let deadline = Instant::now() + INIT_RETRY_DEADLINE;
+    let mut attempt: u32 = 0;
+
+    loop {
+        match try_open_and_initialize_once(db_path) {
+            Ok(conn) => {
+                enforce_db_and_sidecar_mode_0600(db_path)?;
+                return Ok(conn);
+            }
+            Err((err, retryable)) => {
+                let now = Instant::now();
+                if (!retryable && !is_sqlite_busy_or_locked(&err)) || now >= deadline {
+                    return Err(err);
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let sleep_for = init_retry_backoff(attempt).min(remaining);
+                attempt = attempt.saturating_add(1);
+                debug!(
+                    attempt,
+                    backoff_ms = sleep_for.as_millis(),
+                    error = %err,
+                    "retrying SQLite cold-start WAL initialization after lock contention"
+                );
+                std::thread::sleep(sleep_for);
+            }
+        }
+    }
+}
+
+fn try_open_and_initialize_once(db_path: &Path) -> Result<Connection, (StoreError, bool)> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let mut conn = Connection::open_with_flags(db_path, flags)?;
+    let mut conn = Connection::open_with_flags(db_path, flags).map_err(|e| (e.into(), false))?;
 
-    // Configure busy_timeout first so journal_mode and migration transactions wait cleanly.
-    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
-    let journal_mode: String =
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    // Configure busy_timeout first, then transition to WAL and apply migrations. Because
+    // concurrent cold-start processes upgrading SHARED->EXCLUSIVE during `PRAGMA journal_mode=WAL`
+    // can receive immediate SQLITE_BUSY despite busy_timeout, callers retry on lock contention.
+    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)
+        .map_err(|e| (e.into(), false))?;
+    let journal_mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .map_err(|e| (e.into(), false))?;
     if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(StoreError::CorruptData(format!(
-            "expected SQLite WAL journal_mode, got {journal_mode:?}"
-        )));
+        return Err((
+            StoreError::CorruptData(format!(
+                "expected SQLite WAL journal_mode, got {journal_mode:?}"
+            )),
+            true,
+        ));
     }
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| (e.into(), false))?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(|e| (e.into(), false))?;
 
-    apply_migrations(&mut conn)?;
-    enforce_db_and_sidecar_mode_0600(db_path)?;
+    apply_migrations(&mut conn).map_err(|e| (e, false))?;
     Ok(conn)
 }
 
@@ -1178,6 +1302,39 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
 }
 
 #[cfg(unix)]
+fn create_missing_dirs_0700(dir: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_missing_dirs_0700(dir: &Path) -> Result<(), StoreError> {
+    fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn precreate_db_file_0600(db_path: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let _file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(db_path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn precreate_db_file_0600(_db_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn enforce_dir_mode_0700(dir: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -1193,14 +1350,20 @@ fn enforce_dir_mode_0700(_dir: &Path) -> Result<(), StoreError> {
 fn enforce_db_and_sidecar_mode_0600(db_path: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
 
+    if db_path.exists() {
+        fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))?;
+    }
+
     let mut wal = db_path.as_os_str().to_os_string();
     wal.push("-wal");
     let mut shm = db_path.as_os_str().to_os_string();
     shm.push("-shm");
 
-    for candidate in [db_path, Path::new(&wal), Path::new(&shm)] {
-        if candidate.exists() {
-            fs::set_permissions(candidate, fs::Permissions::from_mode(0o600))?;
+    for sidecar in [Path::new(&wal), Path::new(&shm)] {
+        if let Err(err) = fs::set_permissions(sidecar, fs::Permissions::from_mode(0o600))
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            return Err(err.into());
         }
     }
     Ok(())
@@ -3326,5 +3489,111 @@ mod tests {
             120,
             "zero writes may be lost under concurrency"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_db_path_preserves_existing_parent_mode_while_securing_db_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing_parent = dir.path().join("shared-workdir");
+        fs::create_dir(&existing_parent).expect("create parent");
+        fs::set_permissions(&existing_parent, fs::Permissions::from_mode(0o755))
+            .expect("set 0755 on existing parent");
+
+        let db_path = existing_parent.join("riposte.db");
+        let store = SqliteStore::open(&db_path)
+            .await
+            .expect("open explicit db path");
+
+        // Trigger WAL + SHM creation via a write.
+        let now = ts(1_766_300_000);
+        store
+            .upsert_alert(StoredAlert {
+                dedup_key: "acme/web-app#95:perm".to_owned(),
+                active_since: now,
+            })
+            .await
+            .expect("write alert");
+
+        assert_eq!(
+            fs::metadata(&existing_parent)
+                .expect("parent meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "pre-existing arbitrary parent directory mode must remain untouched"
+        );
+        assert_eq!(
+            fs::metadata(&db_path)
+                .expect("db meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            assert!(
+                Path::new(&sidecar).exists(),
+                "expected SQLite sidecar {suffix} to exist during open WAL connection"
+            );
+            assert_eq!(
+                fs::metadata(&sidecar)
+                    .expect("sidecar meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_xdg_app_dir_enforces_0700_and_0600_without_touching_xdg_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let xdg_root = dir.path().join("xdg-data");
+        fs::create_dir(&xdg_root).expect("create xdg root");
+        fs::set_permissions(&xdg_root, fs::Permissions::from_mode(0o755))
+            .expect("set 0755 on xdg root");
+
+        // Even when the dedicated riposte app directory already exists with 0755, default open
+        // tightens `.../riposte` to 0700 while leaving `$XDG_DATA_HOME` itself at 0755.
+        let app_dir = xdg_root.join("riposte");
+        fs::create_dir(&app_dir).expect("precreate riposte dir");
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755))
+            .expect("set loose mode on riposte dir");
+
+        let store = SqliteStore::open_with_env(None, Some(xdg_root.as_os_str()), None)
+            .await
+            .expect("open default xdg store");
+        let db_path = app_dir.join("riposte.db");
+        assert_eq!(store.path(), db_path.as_path());
+
+        let now = ts(1_766_300_000);
+        store
+            .upsert_alert(StoredAlert {
+                dedup_key: "acme/api#121:xdg-perm".to_owned(),
+                active_since: now,
+            })
+            .await
+            .expect("write alert");
+
+        assert_eq!(
+            fs::metadata(&xdg_root)
+                .expect("xdg root meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "XDG_DATA_HOME root itself must not have its permissions altered"
+        );
+        assert_strict_unix_permissions(&app_dir, &db_path);
     }
 }

@@ -3,7 +3,7 @@
 //! Riposte contains zero GitHub write/mutation code. Every GraphQL document passes through
 //! [`ReadOnlyQuery::parse`] before invoking `gh api graphql` via [`crate::program::ProgramRunner`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
     PullRequest, Review, ReviewRequest, ReviewTarget, ReviewVerdict, Viewer, is_update_bot,
+    is_valid_github_login, is_valid_github_owner,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -429,6 +430,9 @@ pub enum GitHubError {
     /// Read-only GraphQL guard rejected a query.
     #[error(transparent)]
     QueryRejected(#[from] ReadOnlyQueryError),
+    /// Caller supplied an invalid owner or bot login before building a GitHub query.
+    #[error("invalid GitHub query input: {0}")]
+    InvalidInput(String),
     /// Subprocess runner error.
     #[error(transparent)]
     Program(#[from] ProgramError),
@@ -454,6 +458,7 @@ impl GitHubError {
             Self::AuthRequired(_)
                 | Self::Offline(_)
                 | Self::QueryRejected(_)
+                | Self::InvalidInput(_)
                 | Self::Program(
                     ProgramError::BinaryNotFound { .. }
                         | ProgramError::TimedOut { .. }
@@ -521,21 +526,21 @@ impl OverviewItem {
     }
 
     /// Converts this overview row into an overview-only sanitized [`PullRequest`] used when a
-    /// brand-new PR's detail fetch is deferred by budget.
+    /// new or changed PR's detail fetch is deferred by budget.
     pub fn to_overview_pull_request(&self) -> PullRequest {
-        PullRequest {
+        sanitize_pull_request(PullRequest {
             key: self.key.clone(),
-            title: clean_single_line(&self.title),
-            author: clean_single_line(&self.author),
+            title: self.title.clone(),
+            author: self.author.clone(),
             author_is_bot: self.author_is_bot,
             state: self.state,
             created_at: self.created_at,
             updated_at: self.updated_at,
             ready_at: (self.state != PrLifecycleState::Draft).then_some(self.created_at),
             merged_at: self.merged_at,
-            base_branch: clean_single_line(&self.base_branch),
-            default_branch: clean_single_line(&self.default_branch),
-            head_sha: clean_single_line(&self.head_sha),
+            base_branch: self.base_branch.clone(),
+            default_branch: self.default_branch.clone(),
+            head_sha: self.head_sha.clone(),
             head_pushed_at: None,
             checks: None,
             mergeability: Mergeability::Unknown,
@@ -545,7 +550,7 @@ impl OverviewItem {
             resolved_threads: 0,
             total_threads: self.thread_count,
             timeline: Vec::new(),
-        }
+        })
     }
 }
 
@@ -602,14 +607,17 @@ pub fn sanitize_pull_request(mut pr: PullRequest) -> PullRequest {
     pr.author = clean_single_line(&pr.author);
     pr.base_branch = clean_single_line(&pr.base_branch);
     pr.default_branch = clean_single_line(&pr.default_branch);
-    // Preserve stacked-base distinction if invisible characters made a non-default branch collapse
-    // to the default branch name after sanitization.
-    if !raw_base.is_empty()
-        && !raw_default.is_empty()
-        && raw_base != raw_default
-        && pr.base_branch == pr.default_branch
-    {
-        pr.base_branch = format!("{} [non-default]", pr.base_branch);
+    // Preserve stacked-base distinction if invisible characters or escapes made distinct raw
+    // branch refs collapse identically or become empty after display sanitization.
+    if !raw_base.is_empty() && !raw_default.is_empty() && raw_base != raw_default {
+        if pr.default_branch.is_empty() {
+            "[default]".clone_into(&mut pr.default_branch);
+        }
+        if pr.base_branch.is_empty() {
+            "[non-default]".clone_into(&mut pr.base_branch);
+        } else if pr.base_branch == pr.default_branch {
+            pr.base_branch = format!("{} [non-default]", pr.base_branch);
+        }
     }
     pr.head_sha = clean_single_line(&pr.head_sha);
 
@@ -747,14 +755,15 @@ impl GitHubReader for GhCliReader {
         update_bots: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
         Box::pin(async move {
+            validate_refresh_inputs(owners, update_bots)?;
             let doc = build_overview_query()?;
-            let owner_qualifier = build_owner_search_qualifier(owners);
+            let owner_qualifier = build_owner_search_qualifier(owners)?;
             let authored_q = format!("is:pr author:@me {owner_qualifier} sort:updated-desc");
             let review_req_q =
                 format!("is:pr is:open review-requested:@me {owner_qualifier} sort:updated-desc");
             let reviewed_q =
                 format!("is:pr is:open reviewed-by:@me {owner_qualifier} sort:updated-desc");
-            let bot_q = build_bot_search_query(&owner_qualifier, update_bots);
+            let bot_q = build_bot_search_query(&owner_qualifier, update_bots)?;
 
             let payload = self
                 .execute_read_only_graphql(
@@ -815,29 +824,75 @@ impl GitHubReader for GhCliReader {
     }
 }
 
-fn build_owner_search_qualifier(owners: &[String]) -> String {
-    owners
-        .iter()
-        .map(|o| format!("user:{o}"))
-        .collect::<Vec<_>>()
-        .join(" ")
+fn validate_refresh_inputs(owners: &[String], update_bots: &[String]) -> Result<(), GitHubError> {
+    if owners.is_empty() {
+        return Err(GitHubError::InvalidInput(
+            "at least one GitHub owner is required".to_owned(),
+        ));
+    }
+    for owner in owners {
+        if !is_valid_github_owner(owner) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub owner {:?}",
+                clean_single_line(owner)
+            )));
+        }
+    }
+    for bot in update_bots {
+        if !is_valid_github_login(bot) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub bot login {:?}",
+                clean_single_line(bot)
+            )));
+        }
+    }
+    Ok(())
 }
 
-fn build_bot_search_query(owner_qualifier: &str, update_bots: &[String]) -> String {
+fn build_owner_search_qualifier(owners: &[String]) -> Result<String, GitHubError> {
+    if owners.is_empty() {
+        return Err(GitHubError::InvalidInput(
+            "at least one GitHub owner is required".to_owned(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(owners.len());
+    for owner in owners {
+        if !is_valid_github_owner(owner) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub owner {:?}",
+                clean_single_line(owner)
+            )));
+        }
+        parts.push(format!("user:{owner}"));
+    }
+    Ok(parts.join(" "))
+}
+
+fn build_bot_search_query(
+    owner_qualifier: &str,
+    update_bots: &[String],
+) -> Result<String, GitHubError> {
     let mut authors = vec![
         "author:app/renovate".to_owned(),
         "author:app/dependabot".to_owned(),
     ];
     for bot in update_bots {
-        let trimmed = bot.trim().trim_end_matches("[bot]");
-        if !trimmed.is_empty() {
-            authors.push(format!("author:{trimmed}"));
+        if !is_valid_github_login(bot) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub bot login {:?}",
+                clean_single_line(bot)
+            )));
+        }
+        if let Some(app_name) = bot.strip_suffix("[bot]") {
+            authors.push(format!("author:app/{app_name}"));
+        } else {
+            authors.push(format!("author:{bot}"));
         }
     }
-    format!(
+    Ok(format!(
         "is:pr is:open {owner_qualifier} {} sort:updated-desc",
         authors.join(" ")
-    )
+    ))
 }
 
 /// Builds the strictly read-only 4-bucket aliased GraphQL overview query (zero comment bodies).
@@ -921,14 +976,25 @@ fragment DetailPrFields on PullRequest {
   updatedAt
   mergedAt
   baseRefName
+  baseRef {
+    branchProtectionRule {
+      requiredApprovingReviewCount
+      requiresApprovingReviews
+      requiresStatusChecks
+    }
+  }
   headRefOid
   mergeable
   mergeStateStatus
+  reviewDecision
   author {
     __typename
     login
   }
   reviews(last: 30) {
+    pageInfo {
+      hasPreviousPage
+    }
     nodes {
       state
       submittedAt
@@ -950,6 +1016,9 @@ fragment DetailPrFields on PullRequest {
   }
   reviewThreads(first: 50) {
     totalCount
+    pageInfo {
+      hasNextPage
+    }
     nodes {
       isResolved
     }
@@ -1038,7 +1107,12 @@ pub fn build_batched_detail_query(keys: &[PrKey]) -> Result<ReadOnlyQuery, ReadO
           commit {{
             committedDate
             statusCheckRollup {{
+              state
               contexts(first: 50) {{
+                totalCount
+                pageInfo {{
+                  hasNextPage
+                }}
                 nodes {{
                   __typename
                   ... on CheckRun {{
@@ -1267,15 +1341,18 @@ fn parse_overview_node(
     let created_at = parse_timestamp_field(node, "createdAt")?;
     let updated_at = parse_timestamp_field(node, "updatedAt")?;
     let merged_at = parse_opt_timestamp_field(node, "mergedAt");
+    // Keep raw branch names until `sanitize_pull_request` compares them for stacked-base protection.
     let base_branch = node
         .get("baseRefName")
         .and_then(Value::as_str)
-        .map_or_else(|| "main".to_owned(), clean_single_line);
+        .unwrap_or("main")
+        .to_owned();
     let default_branch = repo_obj
         .get("defaultBranchRef")
         .and_then(|r| r.get("name"))
         .and_then(Value::as_str)
-        .map_or_else(|| "main".to_owned(), clean_single_line);
+        .unwrap_or("main")
+        .to_owned();
     let head_sha = node
         .get("headRefOid")
         .and_then(Value::as_str)
@@ -1393,13 +1470,14 @@ pub fn parse_details_payload(
             continue;
         };
 
+        // Keep raw default branch name so `sanitize_pull_request` compares raw branch identity.
         let default_branch = repo_obj
             .get("defaultBranchRef")
             .and_then(|r| r.get("name"))
             .and_then(Value::as_str)
-            .map_or_else(|| "main".to_owned(), clean_single_line);
+            .unwrap_or("main");
 
-        let pr = parse_detail_pr_node(key.clone(), &default_branch, pr_node)?;
+        let pr = parse_detail_pr_node(key.clone(), default_branch, pr_node)?;
         pull_requests.push(sanitize_pull_request(pr));
     }
 
@@ -1407,6 +1485,128 @@ pub fn parse_details_payload(
         pull_requests,
         rate_limit,
     })
+}
+
+fn count_active_approvals(pr_author: &str, reviews: &[Review]) -> u32 {
+    let mut latest: BTreeMap<String, (ReviewVerdict, Timestamp)> = BTreeMap::new();
+    for review in reviews {
+        if review.author.eq_ignore_ascii_case(pr_author)
+            || review.verdict == ReviewVerdict::Commented
+        {
+            continue;
+        }
+        let key = review.author.to_ascii_lowercase();
+        let replace = latest
+            .get(&key)
+            .is_none_or(|(_, prev_at)| review.submitted_at >= *prev_at);
+        if replace {
+            latest.insert(key, (review.verdict, review.submitted_at));
+        }
+    }
+    let count = latest
+        .into_values()
+        .filter(|(verdict, _)| *verdict == ReviewVerdict::Approved)
+        .count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+fn parse_detail_checks(
+    head_commit: Option<&Value>,
+    requires_status_checks: Option<bool>,
+) -> Option<Vec<CheckStatus>> {
+    let rollup = head_commit
+        .and_then(|c| c.get("statusCheckRollup"))
+        .filter(|v| !v.is_null());
+    let rollup_state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
+    let contexts = rollup
+        .and_then(|r| r.get("contexts"))
+        .filter(|v| !v.is_null());
+    let contexts_has_next_page = contexts
+        .and_then(|c| c.get("pageInfo"))
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let contexts_total_count = contexts
+        .and_then(|c| c.get("totalCount"))
+        .and_then(Value::as_u64);
+    let context_nodes = contexts
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array);
+    let contexts_truncated = contexts_has_next_page
+        || match (contexts_total_count, context_nodes) {
+            (Some(total), Some(nodes)) => {
+                u64::try_from(nodes.len()).is_ok_and(|loaded| total > loaded)
+            }
+            _ => false,
+        };
+    if contexts_truncated {
+        // Truncated check contexts cannot establish that every required check passed; fail closed.
+        return None;
+    }
+    let nodes = context_nodes?;
+    let parsed = parse_check_nodes(nodes);
+    if requires_status_checks == Some(true)
+        && !parsed.iter().any(|c| c.required)
+        && rollup_state != Some("SUCCESS")
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn resolve_detail_approval_policy(
+    node: &Value,
+    author: &str,
+    reviews: &[Review],
+    mergeability: &mut Mergeability,
+) -> (u32, Option<bool>) {
+    let protection_rule = node
+        .get("baseRef")
+        .and_then(|b| b.get("branchProtectionRule"))
+        .filter(|v| !v.is_null());
+    let requires_approving_reviews = protection_rule
+        .and_then(|r| r.get("requiresApprovingReviews"))
+        .and_then(Value::as_bool);
+    let required_approving_review_count = protection_rule
+        .and_then(|r| r.get("requiredApprovingReviewCount"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let requires_status_checks = protection_rule
+        .and_then(|r| r.get("requiresStatusChecks"))
+        .and_then(Value::as_bool);
+
+    let reviews_truncated = node
+        .get("reviews")
+        .and_then(|r| r.get("pageInfo"))
+        .and_then(|p| p.get("hasPreviousPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let review_decision = node.get("reviewDecision").and_then(Value::as_str);
+    let active_approvals = count_active_approvals(author, reviews);
+
+    let mut required_approvals = match (requires_approving_reviews, required_approving_review_count)
+    {
+        (Some(true), Some(n)) => n.max(1),
+        (Some(true) | None, None) => 1,
+        (Some(false), _) => 0,
+        (None, Some(n)) => n,
+    };
+    if matches!(
+        review_decision,
+        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED")
+    ) {
+        required_approvals = required_approvals.max(active_approvals.saturating_add(1));
+        if review_decision == Some("CHANGES_REQUESTED") && *mergeability == Mergeability::Mergeable
+        {
+            *mergeability = Mergeability::Unknown;
+        }
+    }
+    if reviews_truncated && *mergeability == Mergeability::Mergeable {
+        // Truncated review history could hide an older change request or dismissal; fail closed.
+        *mergeability = Mergeability::Unknown;
+    }
+
+    (required_approvals, requires_status_checks)
 }
 
 fn parse_detail_pr_node(
@@ -1439,11 +1639,19 @@ fn parse_detail_pr_node(
         .get("headRefOid")
         .and_then(Value::as_str)
         .map_or_default(clean_single_line);
-    let mergeability = match node.get("mergeable").and_then(Value::as_str) {
-        Some("MERGEABLE") => Mergeability::Mergeable,
-        Some("CONFLICTING") => Mergeability::Conflicting,
+
+    let raw_mergeable = node.get("mergeable").and_then(Value::as_str);
+    let merge_state_status = node.get("mergeStateStatus").and_then(Value::as_str);
+    let mut mergeability = match (raw_mergeable, merge_state_status) {
+        (Some("CONFLICTING"), _) | (_, Some("DIRTY")) => Mergeability::Conflicting,
+        (Some("MERGEABLE"), Some("CLEAN" | "HAS_HOOKS")) => Mergeability::Mergeable,
+        // Fail closed on BLOCKED, BEHIND, UNSTABLE, UNKNOWN, DRAFT, or missing mergeStateStatus.
         _ => Mergeability::Unknown,
     };
+
+    let reviews = parse_review_nodes(node);
+    let (required_approvals, requires_status_checks) =
+        resolve_detail_approval_policy(node, &author, &reviews, &mut mergeability);
 
     let head_commit = node
         .get("commits")
@@ -1452,14 +1660,8 @@ fn parse_detail_pr_node(
         .and_then(|arr| arr.first())
         .and_then(|n| n.get("commit"));
     let head_pushed_at = head_commit.and_then(|c| parse_opt_timestamp_field(c, "committedDate"));
-    let checks = head_commit
-        .and_then(|c| c.get("statusCheckRollup"))
-        .and_then(|r| r.get("contexts"))
-        .and_then(|c| c.get("nodes"))
-        .and_then(Value::as_array)
-        .map(|nodes| parse_check_nodes(nodes));
+    let checks = parse_detail_checks(head_commit, requires_status_checks);
 
-    let reviews = parse_review_nodes(node);
     let review_requests = parse_review_request_nodes(node);
     let (resolved_threads, total_threads) = parse_thread_counts(node);
     let timeline = parse_timeline_nodes(node);
@@ -1487,7 +1689,7 @@ fn parse_detail_pr_node(
         head_pushed_at,
         checks,
         mergeability,
-        required_approvals: 1,
+        required_approvals,
         reviews,
         review_requests,
         resolved_threads,
@@ -1640,6 +1842,11 @@ fn parse_thread_counts(node: &Value) -> (u32, u32) {
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(0);
+    let has_next_page = threads
+        .get("pageInfo")
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let resolved = threads
         .get("nodes")
         .and_then(Value::as_array)
@@ -1654,6 +1861,11 @@ fn parse_thread_counts(node: &Value) -> (u32, u32) {
                 .count();
             u32::try_from(count).unwrap_or(u32::MAX)
         });
+    if has_next_page {
+        // Truncated review threads cannot claim all threads are resolved; fail closed.
+        let safe_total = total.max(resolved.saturating_add(1));
+        return (resolved.min(safe_total.saturating_sub(1)), safe_total);
+    }
     (resolved.min(total), total)
 }
 
@@ -1882,9 +2094,10 @@ impl GitHubReader for FixtureReader {
     fn fetch_overview<'a>(
         &'a self,
         owners: &'a [String],
-        _update_bots: &'a [String],
+        update_bots: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
         Box::pin(async move {
+            validate_refresh_inputs(owners, update_bots)?;
             let mut guard = self
                 .state
                 .lock()
@@ -1997,7 +2210,7 @@ pub struct CachedStartupSnapshot {
 /// Result of a [`RefreshEngine::refresh`] invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefreshOutcome {
-    /// Refresh cycle completed (or partially completed up to budget boundaries).
+    /// Refresh cycle completed with fresh details for every changed pull request.
     Completed {
         /// Current persisted sanitized snapshots after this cycle.
         snapshots: Vec<StoredSnapshot>,
@@ -2005,6 +2218,33 @@ pub enum RefreshOutcome {
         overview_count: usize,
         /// Number of PRs refreshed with full detail queries during this cycle.
         detailed_count: usize,
+        /// Subset of `detailed_count` that were stale (`>= 5 min`) re-reads.
+        stale_detailed_count: usize,
+        /// Number of GraphQL detail batch requests issued.
+        detail_batches: usize,
+        /// Latest rate-limit telemetry observed during this cycle.
+        rate_limit: Option<RateLimitInfo>,
+        /// `true` when remaining GitHub quota fell below `1,000` points.
+        backfill_deferred: bool,
+        /// `true` when stale re-reads were paused due to the `400`-point rolling threshold.
+        budget_paused_stale: bool,
+        /// `true` when non-essential reads deferred due to the `500`-point rolling cap.
+        budget_deferred: bool,
+        /// Recommended delay until the next scheduled refresh.
+        next_delay: Duration,
+    },
+    /// Overview succeeded, but one or more changed pull requests had their detail fetches
+    /// deferred; outdated readiness evidence for those PRs was invalidated and
+    /// `last_complete_refresh_at` was NOT advanced.
+    Partial {
+        /// Current persisted sanitized snapshots after this cycle.
+        snapshots: Vec<StoredSnapshot>,
+        /// Number of PRs observed in the overview stage.
+        overview_count: usize,
+        /// Number of PRs refreshed with full detail queries during this cycle.
+        detailed_count: usize,
+        /// Number of changed PRs whose detail fetches were deferred and invalidated.
+        deferred_changed_count: usize,
         /// Subset of `detailed_count` that were stale (`>= 5 min`) re-reads.
         stale_detailed_count: usize,
         /// Number of GraphQL detail batch requests issued.
@@ -2032,6 +2272,14 @@ pub enum RefreshOutcome {
         /// Recommended delay until next attempt.
         next_delay: Duration,
     },
+}
+
+const fn estimate_detail_batch_cost(batch_len: usize) -> u32 {
+    if batch_len <= 1 {
+        ESTIMATED_SINGLE_DETAIL_COST
+    } else {
+        ESTIMATED_BATCH_DETAIL_COST
+    }
 }
 
 /// Orchestrates two-step read-only GitHub refreshes with atomic SQLite budget reservations,
@@ -2161,6 +2409,9 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             RefreshTrigger::Scheduled => {}
         }
 
+        // Validate owners and update_bots before reserving budget or invoking GitHub.
+        validate_refresh_inputs(owners, update_bots)?;
+
         // Step 1: Reserve worst-case cost for 4-bucket overview query before calling GitHub.
         let overview_res = match self
             .store
@@ -2258,27 +2509,47 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             }
         };
 
-        let stale_set: std::collections::BTreeSet<PrKey> = stale_keys.iter().cloned().collect();
+        let changed_set: BTreeSet<PrKey> = changed_keys.iter().cloned().collect();
+        let stale_set: BTreeSet<PrKey> = stale_keys.iter().cloned().collect();
         let mut queue = changed_keys;
         queue.extend(stale_keys);
 
         for chunk in queue.chunks(DETAIL_BATCH_SIZE) {
-            let is_pure_stale = chunk.iter().all(|k| stale_set.contains(k));
-            let estimated = if chunk.len() <= 1 {
-                ESTIMATED_SINGLE_DETAIL_COST
-            } else {
-                ESTIMATED_BATCH_DETAIL_COST
-            };
+            let mut effective_chunk: Vec<PrKey> = chunk.to_vec();
+            if budget_paused_stale {
+                effective_chunk.retain(|k| !stale_set.contains(k));
+                if effective_chunk.is_empty() {
+                    continue;
+                }
+            }
+            let has_stale = effective_chunk.iter().any(|k| stale_set.contains(k));
+            let estimated = estimate_detail_batch_cost(effective_chunk.len());
 
             let batch_res = match self
                 .store
-                .reserve_graphql_points(now_wall, estimated, false, is_pure_stale)
+                .reserve_graphql_points(now_wall, estimated, false, has_stale)
                 .await?
             {
                 BudgetDecision::Reserved(res) => res,
                 BudgetDecision::PausedStale { .. } => {
                     budget_paused_stale = true;
-                    continue;
+                    // Mixed batch crossed 400 pts: drop stale PRs and retry with changed PRs only.
+                    effective_chunk.retain(|k| !stale_set.contains(k));
+                    if effective_chunk.is_empty() {
+                        continue;
+                    }
+                    let changed_cost = estimate_detail_batch_cost(effective_chunk.len());
+                    match self
+                        .store
+                        .reserve_graphql_points(now_wall, changed_cost, false, false)
+                        .await?
+                    {
+                        BudgetDecision::Reserved(res) => res,
+                        BudgetDecision::DeferredCap { .. } | BudgetDecision::PausedStale { .. } => {
+                            budget_deferred = true;
+                            break;
+                        }
+                    }
                 }
                 BudgetDecision::DeferredCap { .. } => {
                     budget_deferred = true;
@@ -2286,7 +2557,7 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                 }
             };
 
-            match self.reader.fetch_details_batch(chunk).await {
+            match self.reader.fetch_details_batch(&effective_chunk).await {
                 Ok(detail_resp) => {
                     let _ = self
                         .store
@@ -2322,7 +2593,8 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             }
         }
 
-        // Persist detailed snapshots and ensure brand-new deferred PRs have overview-only rows.
+        // Persist detailed snapshots and update overview metadata while invalidating outdated
+        // readiness evidence for any new or changed PR whose detail fetch was deferred.
         let active_keys: Vec<PrKey> = overview_by_key.keys().cloned().collect();
         for (key, (overview_item, fp)) in &overview_by_key {
             if let Some(detailed_pr) = detailed_keys.get(key) {
@@ -2334,7 +2606,7 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                         detail_refreshed_at: Some(now_wall),
                     })
                     .await?;
-            } else if !existing_map.contains_key(key) {
+            } else if changed_set.contains(key) {
                 self.store
                     .upsert_snapshot(StoredSnapshot {
                         pr: overview_item.to_overview_pull_request(),
@@ -2348,9 +2620,20 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
 
         let _ = self.store.delete_snapshots_except(active_keys).await?;
 
+        let deferred_changed_count = changed_set
+            .iter()
+            .filter(|key| !detailed_keys.contains_key(*key))
+            .count();
+        let prev_meta = self.store.load_refresh_metadata().await?;
+        let last_complete_refresh_at = if deferred_changed_count == 0 {
+            Some(now_wall)
+        } else {
+            prev_meta.last_complete_refresh_at
+        };
+
         self.store
             .save_refresh_metadata(RefreshMetadata {
-                last_complete_refresh_at: Some(now_wall),
+                last_complete_refresh_at,
                 rate_limit_remaining: Some(latest_rl.remaining),
                 rate_limit_reset_at: latest_rl.reset_at,
                 offline_since: None,
@@ -2363,11 +2646,28 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         debug!(
             overview_count = overview_by_key.len(),
             detailed_count = detailed_keys.len(),
+            deferred_changed_count,
             stale_detailed_count,
             detail_batches,
             remaining = latest_rl.remaining,
-            "completed two-step read-only GitHub refresh"
+            "finished two-step read-only GitHub refresh"
         );
+
+        if deferred_changed_count > 0 {
+            return Ok(RefreshOutcome::Partial {
+                snapshots,
+                overview_count: overview_by_key.len(),
+                detailed_count: detailed_keys.len(),
+                deferred_changed_count,
+                stale_detailed_count,
+                detail_batches,
+                rate_limit: Some(latest_rl),
+                backfill_deferred: Self::should_defer_backfill(Some(latest_rl.remaining)),
+                budget_paused_stale,
+                budget_deferred,
+                next_delay,
+            });
+        }
 
         Ok(RefreshOutcome::Completed {
             snapshots,
@@ -3207,5 +3507,545 @@ mod tests {
             .expect("cached survives offline");
         assert_eq!(cached.snapshots.len(), 6);
         assert!(cached.metadata.offline_since.is_some());
+    }
+
+    struct DetailFixtureOpts<'a> {
+        base_ref: &'a str,
+        default_branch: &'a str,
+        merge_state_status: Option<&'a str>,
+        review_decision: Option<&'a str>,
+        protection_rule: Value,
+        contexts_has_next_page: bool,
+        threads_has_next_page: bool,
+        reviews_has_previous_page: bool,
+    }
+
+    impl Default for DetailFixtureOpts<'_> {
+        fn default() -> Self {
+            Self {
+                base_ref: "main",
+                default_branch: "main",
+                merge_state_status: Some("CLEAN"),
+                review_decision: Some("APPROVED"),
+                protection_rule: Value::Null,
+                contexts_has_next_page: false,
+                threads_has_next_page: false,
+                reviews_has_previous_page: false,
+            }
+        }
+    }
+
+    fn decode_single_detail(opts: &DetailFixtureOpts<'_>) -> PullRequest {
+        let keys = vec![PrKey::parse("acme/web-app#95").expect("valid key")];
+        let payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": opts.default_branch },
+                    "pullRequest": {
+                        "number": 95,
+                        "title": "WEB-311 Mark months held",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-20T09:00:00Z",
+                        "updatedAt": "2026-12-21T10:00:00Z",
+                        "mergedAt": null,
+                        "baseRefName": opts.base_ref,
+                        "baseRef": {
+                            "branchProtectionRule": opts.protection_rule
+                        },
+                        "headRefOid": sha('3'),
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": opts.merge_state_status,
+                        "reviewDecision": opts.review_decision,
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "committedDate": "2026-12-21T09:30:00Z",
+                                    "statusCheckRollup": {
+                                        "state": "SUCCESS",
+                                        "contexts": {
+                                            "totalCount": if opts.contexts_has_next_page { 55 } else { 1 },
+                                            "pageInfo": { "hasNextPage": opts.contexts_has_next_page },
+                                            "nodes": [
+                                                { "__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": true }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }]
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasPreviousPage": opts.reviews_has_previous_page },
+                            "nodes": [
+                                { "state": "APPROVED", "submittedAt": "2026-12-21T09:45:00Z", "author": { "__typename": "User", "login": "Mina" }, "commit": { "oid": sha('3') } }
+                            ]
+                        },
+                        "reviewRequests": { "nodes": [] },
+                        "reviewThreads": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": opts.threads_has_next_page },
+                            "nodes": [{ "isResolved": true }]
+                        },
+                        "timelineItems": { "nodes": [] }
+                    }
+                }
+            }
+        });
+        parse_details_payload(&payload, &keys)
+            .expect("decode detail")
+            .pull_requests
+            .into_iter()
+            .next()
+            .expect("single decoded PR")
+    }
+
+    #[test]
+    fn detail_decoding_fails_closed_on_approvals_truncation_and_merge_state_status() {
+        let keys = vec![PrKey::parse("acme/web-app#95").expect("valid key")];
+        let query = build_batched_detail_query(&keys).expect("valid read-only detail query");
+        let q = query.as_str();
+        for required_field in [
+            "reviewDecision",
+            "mergeStateStatus",
+            "branchProtectionRule",
+            "requiredApprovingReviewCount",
+            "hasNextPage",
+            "hasPreviousPage",
+        ] {
+            assert!(q.contains(required_field), "missing {required_field}");
+        }
+        assert!(!q.contains("body"));
+
+        // Baseline CLEAN and HAS_HOOKS with complete passing evidence are merge-ready.
+        let ready_pr = decode_single_detail(&DetailFixtureOpts {
+            protection_rule: serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true
+            }),
+            ..DetailFixtureOpts::default()
+        });
+        assert!(riposte_core::pull::is_merge_ready(&ready_pr));
+        let hooks_pr = decode_single_detail(&DetailFixtureOpts {
+            merge_state_status: Some("HAS_HOOKS"),
+            ..DetailFixtureOpts::default()
+        });
+        assert!(riposte_core::pull::is_merge_ready(&hooks_pr));
+
+        // 2 required approvals (branchProtectionRule or reviewDecision=REVIEW_REQUIRED) -> not ready.
+        let pr_bp = decode_single_detail(&DetailFixtureOpts {
+            review_decision: Some("REVIEW_REQUIRED"),
+            protection_rule: serde_json::json!({
+                "requiredApprovingReviewCount": 2,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true
+            }),
+            ..DetailFixtureOpts::default()
+        });
+        assert_eq!(pr_bp.required_approvals, 2);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_bp));
+
+        let pr_rr = decode_single_detail(&DetailFixtureOpts {
+            review_decision: Some("REVIEW_REQUIRED"),
+            ..DetailFixtureOpts::default()
+        });
+        assert!(pr_rr.required_approvals >= 2);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_rr));
+
+        // Truncated checks, reviewThreads, or reviews MUST fail closed.
+        let pr_trunc_checks = decode_single_detail(&DetailFixtureOpts {
+            contexts_has_next_page: true,
+            ..DetailFixtureOpts::default()
+        });
+        assert!(pr_trunc_checks.checks.is_none());
+        assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_checks));
+
+        let pr_trunc_threads = decode_single_detail(&DetailFixtureOpts {
+            threads_has_next_page: true,
+            ..DetailFixtureOpts::default()
+        });
+        assert!(pr_trunc_threads.resolved_threads < pr_trunc_threads.total_threads);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_threads));
+
+        let pr_trunc_reviews = decode_single_detail(&DetailFixtureOpts {
+            reviews_has_previous_page: true,
+            ..DetailFixtureOpts::default()
+        });
+        assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_reviews));
+
+        // Non-CLEAN/non-HAS_HOOKS mergeStateStatus values MUST fail closed.
+        for status in [
+            Some("BLOCKED"),
+            Some("BEHIND"),
+            Some("UNKNOWN"),
+            Some("UNSTABLE"),
+            Some("DIRTY"),
+            Some("DRAFT"),
+            None,
+        ] {
+            let pr = decode_single_detail(&DetailFixtureOpts {
+                merge_state_status: status,
+                ..DetailFixtureOpts::default()
+            });
+            assert!(
+                !riposte_core::pull::is_merge_ready(&pr),
+                "mergeStateStatus {status:?} must never be reported merge-ready"
+            );
+        }
+    }
+
+    #[test]
+    fn stacked_base_protection_preserves_raw_branch_identity_in_overview_and_detail() {
+        // 1. Overview decoding: spoofed "ma\u{200B}in" vs default "main" -> stacked & not ready.
+        let overview_json = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": {
+                    "nodes": [{
+                        "number": 95,
+                        "title": "WEB-311 Stacked check",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-20T09:00:00Z",
+                        "updatedAt": "2026-12-21T10:00:00Z",
+                        "mergedAt": null,
+                        "baseRefName": "ma\u{200B}in",
+                        "headRefOid": sha('3'),
+                        "reviewDecision": "APPROVED",
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "repository": {
+                            "name": "web-app",
+                            "owner": { "login": "acme" },
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "reviews": { "totalCount": 1 },
+                        "reviewThreads": { "totalCount": 0 },
+                        "comments": { "totalCount": 0 }
+                    }]
+                },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "botPrs": { "nodes": [] }
+            }
+        });
+        let overview =
+            parse_overview_payload(&overview_json, &["acme".to_owned()], &[]).expect("overview");
+        let overview_pr = overview.items[0].to_overview_pull_request();
+        assert!(riposte_core::pull::is_stacked_base(&overview_pr));
+        assert!(!riposte_core::pull::is_merge_ready(&overview_pr));
+        assert!(!overview_pr.base_branch.contains('\u{200B}'));
+
+        // 2. Detail decoding: spoofed "ma\u{200B}in" vs default "main" -> stacked & not ready.
+        let detail_spoof_pr = decode_single_detail(&DetailFixtureOpts {
+            base_ref: "ma\u{200B}in",
+            default_branch: "main",
+            ..DetailFixtureOpts::default()
+        });
+        assert!(riposte_core::pull::is_stacked_base(&detail_spoof_pr));
+        assert!(!riposte_core::pull::is_merge_ready(&detail_spoof_pr));
+        assert!(!detail_spoof_pr.base_branch.contains('\u{200B}'));
+
+        // 3. Detail decoding: identical raw names (zero-width or non-ASCII) -> NOT stacked.
+        for identical_name in ["ma\u{200B}in", "release/日本語"] {
+            let same_pr = decode_single_detail(&DetailFixtureOpts {
+                base_ref: identical_name,
+                default_branch: identical_name,
+                ..DetailFixtureOpts::default()
+            });
+            assert!(
+                !riposte_core::pull::is_stacked_base(&same_pr),
+                "identical raw branch names {identical_name:?} must not trigger stacked-base guard"
+            );
+            assert!(riposte_core::pull::is_merge_ready(&same_pr));
+        }
+    }
+
+    #[tokio::test]
+    async fn mixed_detail_batch_strips_stale_prs_when_rolling_spend_crosses_400() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = build_six_pr_fixture(t0);
+        let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
+        let owners = vec!["acme".to_owned()];
+        let bots = vec!["acme-renovate".to_owned()];
+
+        let _ = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("initial populate");
+
+        // Advance 6 minutes so all 6 PRs are stale, then mutate 5 of them so queue is:
+        // [5 changed PRs, 1 stale PR] -> batch 1 = 4 changed, batch 2 = mixed [1 changed, 1 stale].
+        engine.clock().advance(Duration::from_secs(360));
+        let t1 = engine.clock().now();
+        let stale_key = PrKey::parse("acme/design-kit#72").expect("stale key");
+        let updated_slugs = [
+            ("acme/web-app#95", "WEB-311 v2", "jonas", true),
+            ("acme/web-app#98", "WEB-319 v2", "jonas", true),
+            ("acme/api#118", "API-402 v2", "Mina", true),
+            ("acme/api#121", "API-408 v2", "Mina", true),
+            (
+                "acme/design-kit#64",
+                "Update tokens 4.2.2",
+                "acme-renovate",
+                true,
+            ),
+            ("acme/design-kit#72", "KIT-90 Form labels", "Aiko", false),
+        ];
+        let mut next_items = Vec::new();
+        for (slug, title, author, changed) in updated_slugs {
+            let item = make_overview_item(slug, title, author, if changed { t1 } else { t0 });
+            reader.set_detail(make_detail_pr(&item));
+            next_items.push(item);
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: next_items,
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_750,
+                reset_at: Some(ts(t1.as_second() + 3_600)),
+            },
+        });
+
+        // Initial spend = 6 (overview 2 + batch1 2 + batch2 2). Add 390 -> 396.
+        // Next refresh: overview (+2 = 398 < 400 so stale candidate enters queue),
+        // batch 1 of 4 changed (+2 = 400!), batch 2 mixed [changed, stale] hits PausedStale ->
+        // strips stale PR and fetches ONLY the 1 remaining changed PR (+1 = 401)!
+        let _ = store
+            .reserve_graphql_points(t1, 390, false, false)
+            .await
+            .expect("push spend to 396");
+        reader.reset_call_log();
+
+        let out = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("refresh with mixed batch");
+        assert!(matches!(
+            out,
+            RefreshOutcome::Completed {
+                detailed_count: 5,
+                stale_detailed_count: 0,
+                detail_batches: 2,
+                budget_paused_stale: true,
+                budget_deferred: false,
+                ..
+            }
+        ));
+        let batches = reader.recorded_detail_batches();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 4);
+        assert_eq!(batches[1].len(), 1);
+        assert!(
+            batches.iter().flatten().all(|k| k != &stale_key),
+            "stale PR must be stripped when rolling spend reaches 400"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_reader_rejects_malicious_bot_and_owner_search_qualifiers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+
+        // Valid logins succeed cleanly.
+        let owner_q = build_owner_search_qualifier(&["acme".to_owned()]).expect("valid owner");
+        let bot_q = build_bot_search_query(
+            &owner_q,
+            &["acme-renovate".to_owned(), "custom[bot]".to_owned()],
+        )
+        .expect("valid bots");
+        assert!(bot_q.contains("author:acme-renovate"));
+        assert!(bot_q.contains("author:app/custom"));
+
+        // Malicious search qualifier payloads are rejected BEFORE invoking gh or consuming budget.
+        let runner = Arc::new(MockRunner {
+            response: Mutex::new(Err("gh must never be invoked for invalid input".to_owned())),
+        });
+        let cli_reader = GhCliReader::new(runner);
+        for bad_bot in ["bot is:private org:other", "bot\nauthor:evil"] {
+            assert!(matches!(
+                build_bot_search_query(&owner_q, &[bad_bot.to_owned()]),
+                Err(GitHubError::InvalidInput(_))
+            ));
+            let err = cli_reader
+                .fetch_overview(&["acme".to_owned()], &[bad_bot.to_owned()])
+                .await
+                .expect_err("malicious bot must fail before spawning gh");
+            assert!(matches!(err, GitHubError::InvalidInput(_)));
+        }
+
+        let mut engine = RefreshEngine::new(cli_reader, store.clone(), FakeClock::new(t0));
+        let err = engine
+            .refresh(
+                &["acme".to_owned()],
+                &["bot is:private org:other".to_owned()],
+                RefreshTrigger::Scheduled,
+                true,
+            )
+            .await
+            .expect_err("engine must reject malicious update_bots");
+        assert!(matches!(err, GitHubError::InvalidInput(_)));
+        assert_eq!(
+            store.graphql_budget_used(t0).await.expect("budget used"),
+            0,
+            "invalid inputs must fail before reserving GraphQL budget"
+        );
+    }
+
+    fn set_two_pr_overview(reader: &FixtureReader, items: Vec<OverviewItem>, at: Timestamp) {
+        for item in &items {
+            reader.set_detail(make_detail_pr(item));
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items,
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_800,
+                reset_at: Some(ts(at.as_second() + 3_600)),
+            },
+        });
+    }
+
+    fn assert_invalidated_snapshot(
+        snap: &StoredSnapshot,
+        expected_title: &str,
+        expected_sha: &str,
+    ) {
+        assert_eq!(snap.pr.title, expected_title);
+        assert_eq!(snap.pr.head_sha, expected_sha);
+        assert_eq!(snap.detail_refreshed_at, None);
+        assert!(snap.pr.checks.is_none());
+        assert_eq!(snap.pr.mergeability, Mergeability::Unknown);
+        assert_eq!(snap.pr.reviews.len(), 0);
+        assert!(!riposte_core::pull::is_merge_ready(&snap.pr));
+    }
+
+    async fn assert_last_complete(store: &SqliteStore, expected: Option<Timestamp>) {
+        let meta = store.load_refresh_metadata().await.expect("meta");
+        assert_eq!(meta.last_complete_refresh_at, expected);
+    }
+
+    fn find_snap<'a>(snaps: &'a [StoredSnapshot], slug: &str) -> &'a StoredSnapshot {
+        snaps
+            .iter()
+            .find(|s| s.pr.key.slug() == slug)
+            .expect("expected snapshot")
+    }
+
+    #[tokio::test]
+    async fn deferred_changed_pr_updates_overview_invalidates_readiness_and_preserves_complete_time()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        let owners = vec!["acme".to_owned()];
+        let bots: Vec<String> = Vec::new();
+
+        set_two_pr_overview(
+            &reader,
+            vec![
+                make_overview_item("acme/web-app#95", "WEB-311 Ready v1", "jonas", t0),
+                make_overview_item("acme/api#121", "API-408 Ready v1", "Aiko", t0),
+            ],
+            t0,
+        );
+
+        let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
+        let first = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("initial complete refresh");
+        assert!(matches!(
+            first,
+            RefreshOutcome::Completed {
+                detailed_count: 2,
+                ..
+            }
+        ));
+        assert_last_complete(&store, Some(t0)).await;
+        assert!(
+            store
+                .load_snapshots()
+                .await
+                .expect("snaps 1")
+                .iter()
+                .all(|s| riposte_core::pull::is_merge_ready(&s.pr)
+                    && s.detail_refreshed_at == Some(t0))
+        );
+
+        // Advance 1 min, update both PRs, and push rolling budget to 499/500 after overview
+        // (4 initial + 493 reserved + 2 overview = 499) so the 2-PR detail batch defers.
+        engine.clock().advance(Duration::from_mins(1));
+        let t1 = engine.clock().now();
+        let mut item1_v2 = make_overview_item("acme/web-app#95", "WEB-311 WIP v2", "jonas", t1);
+        item1_v2.head_sha = sha('b');
+        item1_v2.state = PrLifecycleState::Draft;
+        let mut item2_v2 = make_overview_item("acme/api#121", "API-408 Updated v2", "Aiko", t1);
+        item2_v2.head_sha = sha('c');
+
+        set_two_pr_overview(&reader, vec![item1_v2.clone(), item2_v2], t1);
+        let _ = store
+            .reserve_graphql_points(t1, 493, false, false)
+            .await
+            .expect("reserve 493");
+        reader.reset_call_log();
+
+        let partial = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("partial refresh at 499/500");
+        assert!(matches!(
+            partial,
+            RefreshOutcome::Partial {
+                detailed_count: 0,
+                deferred_changed_count: 2,
+                budget_deferred: true,
+                ..
+            }
+        ));
+        assert_eq!(store.graphql_budget_used(t1).await.expect("budget"), 499);
+
+        let stored = store.load_snapshots().await.expect("stored partial snaps");
+        let snap95 = find_snap(&stored, "acme/web-app#95");
+        assert_invalidated_snapshot(snap95, "WEB-311 WIP v2", &sha('b'));
+        assert_eq!(snap95.pr.state, PrLifecycleState::Draft);
+        assert_eq!(snap95.overview_fingerprint, item1_v2.fingerprint());
+        assert_invalidated_snapshot(
+            find_snap(&stored, "acme/api#121"),
+            "API-408 Updated v2",
+            &sha('c'),
+        );
+        assert_last_complete(&store, Some(t0)).await;
+
+        // Once the rolling budget window clears, both deferred PRs re-fetch and complete refresh.
+        engine.clock().advance(Duration::from_mins(61));
+        let t2 = engine.clock().now();
+        let recovered = engine
+            .refresh(&owners, &bots, RefreshTrigger::Scheduled, true)
+            .await
+            .expect("recovered complete refresh");
+        assert!(matches!(
+            recovered,
+            RefreshOutcome::Completed {
+                detailed_count: 2,
+                budget_deferred: false,
+                ..
+            }
+        ));
+        assert_last_complete(&store, Some(t2)).await;
     }
 }

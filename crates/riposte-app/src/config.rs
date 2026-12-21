@@ -14,10 +14,11 @@ use riposte_core::agent::{AgentProvider, FinishMode};
 use riposte_core::board::{DEFAULT_RESPOND_WITHIN_SECS, TeamRule, assign_team};
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::PrKey;
+pub use riposte_core::pull::{is_valid_github_login, is_valid_github_owner};
 use riposte_core::week::{Weekday, WorkHours, WorkingSchedule};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use toml_edit::{Document, Item, TableLike, Value};
 use tracing::debug;
@@ -25,8 +26,14 @@ use tracing::debug;
 /// Embedded copy of `docs/configuration.md` served by `riposte config docs`.
 pub const CONFIG_DOCS: &str = include_str!("../../../docs/configuration.md");
 
+/// Minimum live-reload poll interval preventing busy-spinning (`50 ms`).
+pub const MIN_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Default live-reload poll interval (`500 ms`, well within the 1-second reload guarantee).
 pub const DEFAULT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Maximum live-reload poll interval enforcing the 1-second reload guarantee (`docs/configuration.md`).
+pub const MAX_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Error returned when resolving configuration or home paths.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -51,10 +58,15 @@ pub struct ConfigDiagnostic {
 
 impl fmt::Display for ConfigDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "{} has a mistake:", self.file.display())?;
+        let clean_file = clean_single_line(&self.file.to_string_lossy());
+        let clean_message = clean_single_line(&self.message);
+        writeln!(f, "{clean_file} has a mistake:")?;
         match &self.suggestion {
-            Some(hint) => write!(f, "  line {}: {}. {hint}", self.line, self.message),
-            None => write!(f, "  line {}: {}", self.line, self.message),
+            Some(hint) => {
+                let clean_hint = clean_single_line(hint);
+                write!(f, "  line {}: {}. {clean_hint}", self.line, clean_message)
+            }
+            None => write!(f, "  line {}: {}", self.line, clean_message),
         }
     }
 }
@@ -66,7 +78,11 @@ pub enum ConfigError {
     #[error(transparent)]
     Path(#[from] ConfigPathError),
     /// Failed to read the configuration file from disk.
-    #[error("could not read configuration file {}: {source}", path.display())]
+    #[error(
+        "could not read configuration file {}: {}",
+        clean_single_line(&path.to_string_lossy()),
+        clean_single_line(&source.to_string())
+    )]
     Io {
         /// Path that failed to read.
         path: PathBuf,
@@ -97,8 +113,8 @@ impl ConfigError {
         Self::Invalid(Box::new(ConfigDiagnostic {
             file: file.to_path_buf(),
             line: line.max(1),
-            message: message.into(),
-            suggestion,
+            message: clean_single_line(&message.into()),
+            suggestion: suggestion.map(|hint| clean_single_line(&hint)),
         }))
     }
 }
@@ -1352,11 +1368,16 @@ impl ConfigReloader {
 
     /// Polls `config.toml` once and updates internal state if file contents changed.
     pub fn poll_reload(&mut self) -> ReloadOutcome {
-        let raw = match fs::read_to_string(&self.path) {
+        let read_res = fs::read_to_string(&self.path);
+        self.apply_read_result(read_res)
+    }
+
+    fn apply_read_result(&mut self, read_res: Result<String, std::io::Error>) -> ReloadOutcome {
+        let raw = match read_res {
             Ok(content) => content,
             Err(err) => {
                 debug!(path = %self.path.display(), error = %err, "config reload read failed");
-                return ReloadOutcome::IoError(err.to_string());
+                return ReloadOutcome::IoError(clean_single_line(&err.to_string()));
             }
         };
 
@@ -1436,21 +1457,27 @@ impl ConfigReloader {
                 self.reload_error = Some((*diag).clone());
                 ReloadOutcome::Error(*diag)
             }
-            Err(ConfigError::Io { source, .. }) => ReloadOutcome::IoError(source.to_string()),
-            Err(ConfigError::Path(err)) => ReloadOutcome::IoError(err.to_string()),
+            Err(ConfigError::Io { source, .. }) => {
+                ReloadOutcome::IoError(clean_single_line(&source.to_string()))
+            }
+            Err(ConfigError::Path(err)) => {
+                ReloadOutcome::IoError(clean_single_line(&err.to_string()))
+            }
         }
     }
 
-    /// Spawns a non-blocking background watcher polling every `interval` (clamped to at least
-    /// `50 ms`) and publishing updated [`ConfigState`] values on a Tokio `watch` channel until
-    /// `cancel` is triggered.
+    /// Spawns a non-blocking background watcher polling every `interval` (clamped to
+    /// `50 ms..=1 s`) using `tokio::task::spawn_blocking` for filesystem reads and returning a
+    /// [`ConfigWatcherHandle`] that exposes both live state updates and exposure acknowledgement.
     pub fn spawn_watcher(
         mut self,
         interval: Duration,
         cancel: CancellationToken,
-    ) -> watch::Receiver<ConfigState> {
-        let clamped = interval.max(Duration::from_millis(50));
-        let (tx, rx) = watch::channel(self.snapshot());
+    ) -> ConfigWatcherHandle {
+        let clamped = interval.clamp(MIN_RELOAD_POLL_INTERVAL, MAX_RELOAD_POLL_INTERVAL);
+        let (state_tx, state_rx) = watch::channel(self.snapshot());
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<WatcherCommand>(32);
+
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(clamped);
             // Skip immediate tick so first poll happens after `clamped`.
@@ -1458,10 +1485,30 @@ impl ConfigReloader {
             loop {
                 tokio::select! {
                     () = cancel.cancelled() => break,
+                    cmd = cmd_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            break;
+                        };
+                        match cmd {
+                            WatcherCommand::AcknowledgeAutoExposure { exposure_id, reply } => {
+                                let acked = self.acknowledge_auto_exposure(exposure_id);
+                                if acked {
+                                    // Publish cleared exposure before replying so callers see
+                                    // consistent state immediately once the await resolves.
+                                    let _ = state_tx.send(self.snapshot());
+                                }
+                                let _ = reply.send(acked);
+                            }
+                        }
+                    }
                     _ = ticker.tick() => {
-                        let outcome = self.poll_reload();
+                        let path = self.path.clone();
+                        let outcome = match tokio::task::spawn_blocking(move || fs::read_to_string(&path)).await {
+                            Ok(read_res) => self.apply_read_result(read_res),
+                            Err(join_err) => ReloadOutcome::IoError(clean_single_line(&join_err.to_string())),
+                        };
                         if !matches!(outcome, ReloadOutcome::Unchanged)
-                            && tx.send(self.snapshot()).is_err()
+                            && state_tx.send(self.snapshot()).is_err()
                         {
                             break;
                         }
@@ -1469,7 +1516,83 @@ impl ConfigReloader {
                 }
             }
         });
-        rx
+
+        ConfigWatcherHandle {
+            state_rx,
+            cmd_tx,
+            poll_interval: clamped,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum WatcherCommand {
+    AcknowledgeAutoExposure {
+        exposure_id: u64,
+        reply: oneshot::Sender<bool>,
+    },
+}
+
+/// Handle to a spawned background configuration watcher, exposing both state updates and
+/// monotonic `finish = "auto"` exposure acknowledgement.
+#[derive(Debug, Clone)]
+pub struct ConfigWatcherHandle {
+    state_rx: watch::Receiver<ConfigState>,
+    cmd_tx: mpsc::Sender<WatcherCommand>,
+    poll_interval: Duration,
+}
+
+impl ConfigWatcherHandle {
+    /// Effective polling interval enforced by this watcher (`50 ms..=1 s`).
+    pub const fn poll_interval(&self) -> Duration {
+        self.poll_interval
+    }
+
+    /// Returns a cloned Tokio `watch::Receiver<ConfigState>` subscribed to live updates.
+    pub fn subscribe(&self) -> watch::Receiver<ConfigState> {
+        self.state_rx.clone()
+    }
+
+    /// Borrows the underlying `watch::Receiver<ConfigState>`.
+    pub const fn receiver(&self) -> &watch::Receiver<ConfigState> {
+        &self.state_rx
+    }
+
+    /// Mutably borrows the underlying `watch::Receiver<ConfigState>`.
+    pub const fn receiver_mut(&mut self) -> &mut watch::Receiver<ConfigState> {
+        &mut self.state_rx
+    }
+
+    /// Returns a cloned snapshot of the latest published [`ConfigState`].
+    pub fn state(&self) -> ConfigState {
+        self.state_rx.borrow().clone()
+    }
+
+    /// Waits for the next published [`ConfigState`] update from the watcher task.
+    ///
+    /// # Errors
+    /// Returns [`watch::error::RecvError`] if the watcher task has terminated.
+    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.state_rx.changed().await
+    }
+
+    /// Acknowledges the currently pending `finish = "auto"` warning strictly when `exposure_id`
+    /// matches the watcher's current pending exposure, publishing the updated [`ConfigState`]
+    /// before returning `true`.
+    pub async fn acknowledge_auto_exposure(&self, exposure_id: u64) -> bool {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(WatcherCommand::AcknowledgeAutoExposure {
+                exposure_id,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.await.unwrap_or(false)
     }
 }
 
@@ -1840,11 +1963,14 @@ fn parse_owners(raw: &str, file: &Path, root: &dyn TableLike) -> Result<Vec<Stri
     }
     let mut owners = Vec::with_capacity(entries.len());
     for (owner, elem_line) in entries {
-        if PrKey::new(&owner, "repo", 1).is_err() {
+        if !is_valid_github_owner(&owner) {
             return Err(ConfigError::invalid(
                 file,
                 elem_line,
-                format!("invalid GitHub owner \"{owner}\" in \"owners\""),
+                format!(
+                    "invalid GitHub owner \"{}\" in \"owners\"",
+                    clean_single_line(&owner)
+                ),
                 None,
             ));
         }
@@ -1864,12 +1990,14 @@ fn parse_update_bots(
     let entries = parse_string_array_item(raw, file, "update_bots", item)?;
     let mut bots = Vec::with_capacity(entries.len());
     for (bot, elem_line) in entries {
-        let cleaned = clean_single_line(&bot);
-        if cleaned.is_empty() || cleaned != bot {
+        if !is_valid_github_login(&bot) {
             return Err(ConfigError::invalid(
                 file,
                 elem_line,
-                format!("invalid bot login {bot:?} in \"update_bots\""),
+                format!(
+                    "invalid bot login \"{}\" in \"update_bots\"; expected a valid GitHub login (optional [bot] suffix)",
+                    clean_single_line(&bot)
+                ),
                 None,
             ));
         }
@@ -3004,14 +3132,162 @@ find = "o"
 
         let reloader = ConfigReloader::load(&path).expect("load initial");
         let cancel = CancellationToken::new();
-        let mut rx = reloader.spawn_watcher(Duration::from_millis(50), cancel.clone());
+        let mut handle = reloader.spawn_watcher(Duration::from_millis(50), cancel.clone());
+        assert_eq!(handle.poll_interval(), Duration::from_millis(50));
 
         fs::write(&path, "owners = [\"acme\"]\n[look]\nemoji = false\n").expect("update file");
-        tokio::time::timeout(Duration::from_secs(1), rx.changed())
+        tokio::time::timeout(Duration::from_secs(1), handle.changed())
             .await
             .expect("watcher must notify within 1 second")
             .expect("watch channel open");
-        assert!(!rx.borrow().active.look.emoji);
+        assert!(!handle.state().active.look.emoji);
         cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn watcher_handle_clamps_interval_and_acknowledges_auto_exposures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        let v1 = "owners = [\"acme\"]\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\nfinish = \"hold\"\n[[team]]\nkey = \"API\"\nrepos = [\"acme/api\"]\nfinish = \"hold\"\n";
+        fs::write(&path, v1).expect("write v1");
+
+        // Passing an interval larger than 1 s MUST be clamped to <= 1 s.
+        let reloader_clamped = ConfigReloader::load(&path).expect("load clamped");
+        let cancel_clamped = CancellationToken::new();
+        let clamped_handle =
+            reloader_clamped.spawn_watcher(Duration::from_secs(60), cancel_clamped.clone());
+        assert!(clamped_handle.poll_interval() <= MAX_RELOAD_POLL_INTERVAL);
+        cancel_clamped.cancel();
+
+        let reloader = ConfigReloader::load(&path).expect("load initial");
+        let cancel = CancellationToken::new();
+        let mut handle = reloader.spawn_watcher(Duration::from_millis(50), cancel.clone());
+        let mut subscriber = handle.subscribe();
+        assert!(handle.state().pending_auto_exposure.is_none());
+
+        // Reload 1: expose API as auto.
+        let v2 = v1.replace(
+            "repos = [\"acme/api\"]\nfinish = \"hold\"",
+            "repos = [\"acme/api\"]\nfinish = \"auto\"",
+        );
+        fs::write(&path, &v2).expect("write v2");
+        tokio::time::timeout(Duration::from_secs(1), handle.changed())
+            .await
+            .expect("detect auto exposure within 1 s")
+            .expect("channel open");
+        let exp1 = handle
+            .state()
+            .pending_auto_exposure
+            .expect("pending exposure after API -> auto");
+        assert_eq!(exp1.exposure_id, 1);
+        assert_eq!(exp1.teams, vec!["API"]);
+
+        // Wrong exposure_id is rejected; matching exposure_id clears pending warning and notifies
+        // watch subscribers cleanly.
+        assert!(
+            !handle
+                .acknowledge_auto_exposure(exp1.exposure_id + 99)
+                .await
+        );
+        assert!(handle.state().pending_auto_exposure.is_some());
+        assert!(handle.acknowledge_auto_exposure(exp1.exposure_id).await);
+        tokio::time::timeout(Duration::from_secs(1), handle.changed())
+            .await
+            .expect("ack publishes cleared state")
+            .expect("channel open");
+        assert!(handle.state().pending_auto_exposure.is_none());
+        assert!(
+            subscriber
+                .borrow_and_update()
+                .pending_auto_exposure
+                .is_none()
+        );
+
+        // Reload 2: expose WEB as auto -> surfaces a fresh unacknowledged exposure_id.
+        let v3 = v2.replace(
+            "repos = [\"acme/web-app\"]\nfinish = \"hold\"",
+            "repos = [\"acme/web-app\"]\nfinish = \"auto\"",
+        );
+        fs::write(&path, &v3).expect("write v3");
+        tokio::time::timeout(Duration::from_secs(1), handle.changed())
+            .await
+            .expect("detect second auto exposure within 1 s")
+            .expect("channel open");
+        let exp2 = handle
+            .state()
+            .pending_auto_exposure
+            .expect("second pending exposure");
+        assert!(exp2.exposure_id > exp1.exposure_id);
+        assert_eq!(exp2.teams, vec!["WEB"]);
+        assert!(!handle.acknowledge_auto_exposure(exp1.exposure_id).await);
+        assert!(handle.acknowledge_auto_exposure(exp2.exposure_id).await);
+        tokio::time::timeout(Duration::from_secs(1), handle.changed())
+            .await
+            .expect("second ack publishes cleared state")
+            .expect("channel open");
+        assert!(handle.state().pending_auto_exposure.is_none());
+        cancel.cancel();
+    }
+
+    #[test]
+    fn config_diagnostics_strip_terminal_escape_sequences() {
+        let hostile_toml = "owners = [\"acme\\u001b[31m\"]\n";
+        let hostile_path = Path::new("/tmp/cfg\x1b]0;spoof\x07/config.toml");
+        let err = Config::parse_str(hostile_toml, hostile_path)
+            .expect_err("owner with ESC must fail validation");
+        let diag = err.diagnostic().expect("structured diagnostic");
+        let rendered = diag.to_string();
+        assert!(
+            !rendered.contains('\x1b'),
+            "ConfigDiagnostic::to_string() must emit zero ESC bytes: {rendered:?}"
+        );
+        assert!(
+            !diag.message.contains('\x1b'),
+            "ConfigDiagnostic::message must contain zero ESC bytes: {:?}",
+            diag.message
+        );
+        assert!(
+            !err.to_string().contains('\x1b'),
+            "ConfigError::to_string() must emit zero ESC bytes"
+        );
+    }
+
+    #[test]
+    fn update_bots_rejects_search_qualifier_injection_and_accepts_valid_logins() {
+        let valid = "owners = [\"acme\"]\nupdate_bots = [\"acme-renovate\", \"renovate[bot]\", \"dependabot[bot]\"]\n";
+        let cfg = Config::parse_str(valid, Path::new("config.toml")).expect("valid bot logins");
+        assert_eq!(
+            cfg.update_bots,
+            vec!["acme-renovate", "renovate[bot]", "dependabot[bot]"]
+        );
+
+        for malicious in [
+            "bot is:private org:other",
+            "bot\nauthor:evil",
+            "bot\" OR is:private",
+            "bot(evil)",
+            "[bot]",
+            "renovate[bot][bot]",
+            "renovate[BOT]",
+            "app/renovate",
+            "-leading",
+            "trailing-",
+            "double--hyphen",
+            "bot\x1b[31m",
+        ] {
+            let escaped = malicious
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\x1b', "\\u001b");
+            let src = format!("owners = [\"acme\"]\nupdate_bots = [\"{escaped}\"]\n");
+            let err = Config::parse_str(&src, Path::new("config.toml"))
+                .expect_err("malicious update_bot must be rejected");
+            assert!(
+                !err.to_string().contains('\x1b'),
+                "diagnostic for {malicious:?} must never contain ESC"
+            );
+        }
     }
 }
