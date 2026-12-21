@@ -16,7 +16,8 @@ use riposte_app::agent::{
     stop_session_by_id,
 };
 use riposte_app::backend::{
-    DashboardSnapshot, LiveBackend, LiveBackendConfig, UiBackend, UserAction,
+    DashboardSnapshot, LiveBackend, LiveBackendOptions, UiBackend, UserAction,
+    restore_viewer_from_metadata,
 };
 use riposte_app::config::{
     AlertsConfig, CONFIG_DOCS, Config, ConfigEnvProbe, ConfigReloader, SystemConfigEnvProbe,
@@ -33,7 +34,7 @@ use riposte_app::flows::{
     run_doctor, run_done, run_history, run_hold, run_state, run_watch,
 };
 use riposte_app::github::{GhCliReader, GitHubReader};
-use riposte_app::host::{SystemTerminalHost, TerminalHost, TerminalProbe, TtyProbe};
+use riposte_app::host::{NoopHost, SystemTerminalHost, TerminalHost, TerminalProbe, TtyProbe};
 use riposte_app::program::{Clock, ProgramRunner, SystemClock, SystemProgramRunner};
 use riposte_app::skills::{
     SkillAsset, SkillEnv, SkillInstallState, format_skills_install_report, format_skills_status,
@@ -999,19 +1000,23 @@ async fn run_list_command(
         }
     }
 
-    let mut cfg = LiveBackendConfig::new(
+    // One-shot CLI board reads MUST never emit OSC 0 / OSC 7577 escapes to stdout and MUST never
+    // claim, prune, or dispatch dashboard alerts.
+    let mut cfg = LiveBackendOptions::new(
         deps.store.clone(),
         reloader,
         deps.reader.clone(),
         deps.runner.clone(),
         deps.agent_env.clone(),
-        deps.host.clone(),
+        Arc::new(NoopHost::default()),
         deps.clock.clone(),
         deps.calendar.time_zone().clone(),
     );
     cfg.initial_viewer = deps.viewer.clone();
     cfg.initial_focused = true;
     cfg.auto_start_network_refresh = false;
+    cfg.alerts_enabled = false;
+    cfg.emit_terminal_escapes = false;
 
     let backend = match LiveBackend::start(cfg).await {
         Ok(b) => b,
@@ -1085,8 +1090,9 @@ async fn load_cached_board_for_cli(
     let respond_within_secs =
         config.map_or(DEFAULT_RESPOND_WITHIN_SECS, |c| c.me.respond_within_secs);
 
+    let effective_viewer = restore_viewer_from_metadata(&deps.viewer, &meta);
     let ctx = BoardContext {
-        viewer: &deps.viewer,
+        viewer: &effective_viewer,
         teams: &team_rules,
         update_bots: &update_bots,
         calendar: &deps.calendar,
@@ -2574,12 +2580,22 @@ fn main() -> ExitCode {
                 spawn_signal_watcher(cancel.clone());
                 let runner: Arc<dyn ProgramRunner> = Arc::new(SystemProgramRunner);
                 let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-                let host_caps = TtyProbe::system().probe().capabilities;
-                let host: Arc<dyn TerminalHost> = Arc::new(SystemTerminalHost::stdout(
-                    host_caps,
-                    runner.clone(),
-                    clock.clone(),
-                ));
+                let host: Arc<dyn TerminalHost> = if matches!(
+                    store_cmd,
+                    Command::List { .. }
+                        | Command::Palette {
+                            action: PaletteAction::List { .. }
+                        }
+                ) {
+                    Arc::new(NoopHost::default())
+                } else {
+                    let host_caps = TtyProbe::system().probe().capabilities;
+                    Arc::new(SystemTerminalHost::stdout(
+                        host_caps,
+                        runner.clone(),
+                        clock.clone(),
+                    ))
+                };
 
                 let deps = SkillRuntimeDeps {
                     store,
@@ -4702,5 +4718,299 @@ summary = "Squash WEB-311 into main."
             1,
             "must focus session instead of opening browser again"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_list_live_json_produces_clean_json_without_terminal_escapes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('f');
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\n",
+        )
+        .expect("write cfg");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path);
+        deps.viewer = Viewer::new("jonas");
+
+        // Even if deps.host were a live RecordingHost advertising OSC 7501/7577, `riposte list`
+        // must use NoopHost with emit_terminal_escapes = false so ZERO escapes leak to stdout.
+        let sentinel_host = Arc::new(RecordingHost::new(HostCapabilities {
+            osc7501_supported: true,
+            osc7577_enabled: true,
+            ..HostCapabilities::default()
+        }));
+        deps.host = sentinel_host.clone();
+
+        let pr = sample_ready_pr("acme/web-app#95", &head, now);
+        reader.set_overview(riposte_app::github::OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![riposte_app::github::OverviewItem {
+                key: pr.key.clone(),
+                title: pr.title.clone(),
+                author: pr.author.clone(),
+                author_is_bot: false,
+                state: PrLifecycleState::Open,
+                created_at: pr.created_at,
+                updated_at: pr.updated_at,
+                merged_at: None,
+                base_branch: pr.base_branch.clone(),
+                default_branch: pr.default_branch.clone(),
+                head_sha: pr.head_sha.clone(),
+                check_rollup_state: Some("SUCCESS".to_owned()),
+                review_decision: None,
+                review_count: 0,
+                thread_count: 0,
+                comment_count: 0,
+            }],
+            rate_limit: riposte_app::github::RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+        reader.set_detail(pr);
+
+        let out = run_cli_async(&["riposte", "list", "--json"], &CliEnv::default(), &deps).await;
+        assert_eq!(out.exit, CliExit::Ok);
+        assert!(
+            out.stdout.starts_with('{'),
+            "live list --json stdout must start directly with '{{', got: {:?}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains('\x1b') && !out.stdout.contains('\x07'),
+            "live list --json stdout must contain zero escape bytes"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.stdout).expect("live list --json must parse as valid JSON");
+        assert_eq!(parsed["demo"], json!(false));
+        assert_eq!(parsed["items"].as_array().expect("items").len(), 1);
+        assert_eq!(sentinel_host.recorded_tab_titles(), Vec::new());
+        assert_eq!(sentinel_host.recorded_resumes(), Vec::new());
+        assert_eq!(sentinel_host.clear_resume_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cli_list_live_does_not_consume_dashboard_alerts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('9');
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write cfg");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path.clone());
+        deps.viewer = Viewer::new("jonas");
+
+        let mut teammate_pr = sample_ready_pr("acme/api#121", &head, now);
+        teammate_pr.author = "mina".to_owned();
+        teammate_pr.reviews.clear();
+        reader.set_overview(riposte_app::github::OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![riposte_app::github::OverviewItem {
+                key: teammate_pr.key.clone(),
+                title: teammate_pr.title.clone(),
+                author: teammate_pr.author.clone(),
+                author_is_bot: false,
+                state: PrLifecycleState::Open,
+                created_at: teammate_pr.created_at,
+                updated_at: teammate_pr.updated_at,
+                merged_at: None,
+                base_branch: "main".to_owned(),
+                default_branch: "main".to_owned(),
+                head_sha: teammate_pr.head_sha.clone(),
+                check_rollup_state: Some("SUCCESS".to_owned()),
+                review_decision: None,
+                review_count: 0,
+                thread_count: 0,
+                comment_count: 0,
+            }],
+            rate_limit: riposte_app::github::RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+        reader.set_detail(teammate_pr);
+
+        // 1. Running `riposte list` MUST leave SQLite `alerted` completely empty!
+        let list_out = run_cli_async(&["riposte", "list"], &CliEnv::default(), &deps).await;
+        assert_eq!(list_out.exit, CliExit::Ok);
+        assert!(
+            deps.store
+                .load_alerts()
+                .await
+                .expect("load alerts")
+                .is_empty(),
+            "riposte list must never claim or consume dashboard alerts"
+        );
+
+        // 2. Starting an unfocused dashboard against the SAME store MUST still fire the alert!
+        let dash_host = Arc::new(RecordingHost::new(HostCapabilities {
+            osc7501_supported: true,
+            ..HostCapabilities::default()
+        }));
+        let mut dash_cfg = LiveBackendOptions::new(
+            deps.store.clone(),
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(reader),
+            deps.runner.clone(),
+            deps.agent_env.clone(),
+            dash_host.clone(),
+            deps.clock.clone(),
+            TimeZone::UTC,
+        );
+        dash_cfg.initial_viewer = Viewer::new("jonas");
+        dash_cfg.initial_focused = false;
+        dash_cfg.auto_start_network_refresh = false;
+
+        let dash = LiveBackend::start(dash_cfg).await.expect("start dashboard");
+        let fired = dash_host.recorded_alerts();
+        assert_eq!(
+            fired.len(),
+            1,
+            "unfocused dashboard must still fire unseen alert after riposte list ran"
+        );
+        assert_eq!(
+            fired[0].alert.pr_keys,
+            vec![PrKey::parse("acme/api#121").expect("k")]
+        );
+        assert_eq!(deps.store.load_alerts().await.expect("claimed").len(), 1);
+        dash.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cli_list_known_and_palette_restore_cached_viewer_and_teams() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('7');
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\n[[team]]\nkey = \"API\"\nrepos = [\"acme/api\"]\n",
+        )
+        .expect("write cfg");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path.clone());
+        // Simulate default CLI invocation with no RIPOSTE_VIEWER env var set.
+        deps.viewer = Viewer::new("");
+
+        // Persist cached viewer "Mina" with team "acme/web".
+        deps.store
+            .save_refresh_metadata(riposte_app::store::RefreshMetadata {
+                last_complete_refresh_at: Some(now),
+                rate_limit_remaining: Some(4_900),
+                rate_limit_reset_at: None,
+                offline_since: None,
+                viewer_login: Some("Mina".to_owned()),
+                viewer_teams: vec!["acme/web".to_owned()],
+            })
+            .await
+            .expect("save cached viewer");
+
+        // PR 1: Authored by Mina with failing CI -> Author + Needs you.
+        let mut authored_pr = sample_ready_pr("acme/web-app#95", &head, now);
+        authored_pr.author = "Mina".to_owned();
+        authored_pr.checks = Some(vec![CheckStatus::required(
+            "ci/unit",
+            CheckConclusion::Failing,
+        )]);
+        authored_pr.reviews.clear();
+
+        // PR 2: Authored by Jonas, requesting review from team "acme/web" -> Reviewer + Needs you.
+        let mut team_review_pr = sample_ready_pr("acme/api#121", &head, now);
+        team_review_pr.author = "jonas".to_owned();
+        team_review_pr.reviews.clear();
+        team_review_pr.review_requests = vec![riposte_core::pull::ReviewRequest::Team {
+            team_slug: "acme/web".to_owned(),
+            requested_at: Some(Timestamp::from_second(now.as_second() - 1_800).expect("ts")),
+        }];
+
+        for pr in [authored_pr, team_review_pr] {
+            deps.store
+                .upsert_snapshot(riposte_app::store::StoredSnapshot {
+                    pr,
+                    overview_fingerprint: "fp-cached-viewer".to_owned(),
+                    updated_at: now,
+                    detail_refreshed_at: Some(now),
+                })
+                .await
+                .expect("seed snapshot");
+        }
+
+        // Compare `riposte list --known --json` against a LiveBackend configured with Mina + acme/web.
+        let known_out = run_cli_async(
+            &["riposte", "list", "--known", "--json"],
+            &CliEnv::default(),
+            &deps,
+        )
+        .await;
+        assert_eq!(known_out.exit, CliExit::Ok);
+        let known_json: serde_json::Value =
+            serde_json::from_str(&known_out.stdout).expect("valid known json");
+
+        let mut dash_cfg = LiveBackendOptions::new(
+            deps.store.clone(),
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(reader),
+            deps.runner.clone(),
+            deps.agent_env.clone(),
+            Arc::new(NoopHost::default()),
+            deps.clock.clone(),
+            TimeZone::UTC,
+        );
+        dash_cfg.initial_viewer = Viewer::new("");
+        dash_cfg.auto_start_network_refresh = false;
+        dash_cfg.alerts_enabled = false;
+        dash_cfg.emit_terminal_escapes = false;
+        let dash = LiveBackend::start(dash_cfg).await.expect("start dash");
+        let dash_snap = dash.subscribe().borrow().clone();
+        dash.shutdown().await;
+
+        assert_eq!(dash_snap.refresh.viewer_login.as_deref(), Some("Mina"));
+
+        let known_items = known_json["items"].as_array().expect("known items");
+        assert_eq!(known_items.len(), dash_snap.board.items.len());
+        for (cli_item, dash_item) in known_items.iter().zip(dash_snap.board.items.iter()) {
+            assert_eq!(cli_item["pr"], json!(dash_item.key.slug()));
+            assert_eq!(cli_item["role"], json!(dash_item.role.as_str()));
+            assert_eq!(cli_item["group"], json!(dash_item.group.label()));
+            assert_eq!(cli_item["status"], json!(dash_item.status_sentence));
+        }
+
+        // Verify explicit role classification: #95 is author, #121 is reviewer (both Needs you).
+        let pr95 = known_items
+            .iter()
+            .find(|i| i["pr"] == json!("acme/web-app#95"))
+            .expect("#95 present");
+        assert_eq!(pr95["role"], json!("author"));
+        assert_eq!(pr95["group"], json!("Needs you"));
+
+        let pr121 = known_items
+            .iter()
+            .find(|i| i["pr"] == json!("acme/api#121"))
+            .expect("#121 present");
+        assert_eq!(pr121["role"], json!("reviewer"));
+        assert_eq!(pr121["group"], json!("Needs you"));
+
+        // `palette list --json` also restores cached viewer classification cleanly.
+        let pal_out = run_cli_async(
+            &["riposte", "palette", "list", "--json"],
+            &CliEnv::default(),
+            &deps,
+        )
+        .await;
+        assert_eq!(pal_out.exit, CliExit::Ok);
+        let pal_json: serde_json::Value =
+            serde_json::from_str(&pal_out.stdout).expect("valid palette json");
+        assert_eq!(pal_json.as_array().expect("palette rows").len(), 2);
+        assert_eq!(pal_json[0]["group"], json!("Needs you"));
+        assert_eq!(pal_json[1]["group"], json!("Needs you"));
     }
 }

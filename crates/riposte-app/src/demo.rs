@@ -14,7 +14,8 @@ use jiff::tz::TimeZone;
 use riposte_core::agent::{
     AgentActivity, AgentProvider, FinishMode, HoldActionKind, HoldReadinessEvidence, HoldRecord,
     HoldState, HoldVerification, MergeMethod, MergePlan, QuestionAnswer, QuestionOption,
-    QuestionRecord, QuestionState, Role, WorkflowKind, resolve_session_signal,
+    QuestionRecord, QuestionState, Role, StaleReason, WorkflowKind, is_valid_full_sha,
+    resolve_session_signal,
 };
 use riposte_core::alert::format_tab_title;
 use riposte_core::board::{BoardContext, DEFAULT_RESPOND_WITHIN_SECS, assign_team, classify_board};
@@ -529,6 +530,20 @@ impl DemoState {
                 if !hold.is_open() || hold.session_id != request.session_id {
                     return ActionOutcome::Stale {
                         message: "Plan changed. Nothing sent.".to_owned(),
+                    };
+                }
+                if !is_valid_full_sha(&hold.head_sha) || !is_valid_full_sha(&request.head_sha) {
+                    return ActionOutcome::Stale {
+                        message: "Commit SHA is invalid. Nothing sent.".to_owned(),
+                    };
+                }
+                if hold.head_sha != request.head_sha {
+                    return ActionOutcome::Stale {
+                        message: StaleReason::NewCommit {
+                            latest_head_sha: None,
+                        }
+                        .sentence()
+                        .to_owned(),
                     };
                 }
                 let cleaned_note = note
@@ -1883,6 +1898,82 @@ mod tests {
         assert!(matches!(wrote, ActionOutcome::Accepted { .. }));
         assert_eq!(rx.borrow().report.status, ReportStatus::Draft);
         assert!(rx.borrow().report.can_open);
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn demo_decide_hold_not_yet_rejects_stale_and_invalid_sha() {
+        let backend = DemoBackend::new();
+        let pr_key = PrKey::parse("acme/web-app#95").expect("k");
+        let rx = backend.subscribe();
+
+        // 1. Wrong valid 40-char lowercase hex SHA MUST return Stale and leave hold open.
+        let wrong_sha = "0".repeat(40);
+        let stale = backend
+            .dispatch(UserAction::DecideHold {
+                request: HoldDecisionRequest {
+                    hold_id: "demo-hold-95".to_owned(),
+                    revision: 1,
+                    session_id: "demo-sess-claude".to_owned(),
+                    pr_key: pr_key.clone(),
+                    head_sha: wrong_sha,
+                    decision: HoldDecision::NotYet {
+                        note: Some("wait for design".to_owned()),
+                    },
+                },
+            })
+            .await
+            .expect("dispatch stale not_yet");
+        assert!(matches!(stale, ActionOutcome::Stale { .. }));
+        let hold_after_wrong = rx.borrow().pr_details[&pr_key]
+            .open_hold
+            .clone()
+            .expect("hold must remain open");
+        assert_eq!(hold_after_wrong.state, HoldState::Open);
+        assert_eq!(hold_after_wrong.head_sha, DEMO_HOLD_SHA);
+
+        // 2. Invalid short SHA MUST also return Stale and leave hold open.
+        let invalid = backend
+            .dispatch(UserAction::DecideHold {
+                request: HoldDecisionRequest {
+                    hold_id: "demo-hold-95".to_owned(),
+                    revision: 1,
+                    session_id: "demo-sess-claude".to_owned(),
+                    pr_key: pr_key.clone(),
+                    head_sha: "3f9c2ab".to_owned(),
+                    decision: HoldDecision::NotYet { note: None },
+                },
+            })
+            .await
+            .expect("dispatch invalid sha not_yet");
+        assert!(matches!(invalid, ActionOutcome::Stale { .. }));
+        assert_eq!(
+            rx.borrow().pr_details[&pr_key]
+                .open_hold
+                .as_ref()
+                .map(|h| &h.state),
+            Some(&HoldState::Open)
+        );
+
+        // 3. Matching full 40-char lowercase SHA succeeds.
+        let ok = backend
+            .dispatch(UserAction::DecideHold {
+                request: HoldDecisionRequest {
+                    hold_id: "demo-hold-95".to_owned(),
+                    revision: 1,
+                    session_id: "demo-sess-claude".to_owned(),
+                    pr_key: pr_key.clone(),
+                    head_sha: DEMO_HOLD_SHA.to_owned(),
+                    decision: HoldDecision::NotYet {
+                        note: Some("wait for design".to_owned()),
+                    },
+                },
+            })
+            .await
+            .expect("dispatch valid not_yet");
+        assert!(matches!(ok, ActionOutcome::Accepted { .. }));
+        assert!(rx.borrow().pr_details[&pr_key].open_hold.is_none());
 
         backend.shutdown().await;
     }

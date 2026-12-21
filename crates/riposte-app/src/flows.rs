@@ -808,20 +808,30 @@ async fn resolve_viewer_via_reader(
             store
                 .reconcile_graphql_points(reservation.reservation_id, resp.cost.max(1))
                 .await?;
-            if let Some(rl) = resp.rate_limit
-                && let Ok(mut meta) = store.load_refresh_metadata().await
-            {
-                meta.rate_limit_remaining = Some(rl.remaining);
-                meta.rate_limit_reset_at = rl.reset_at;
-                meta.offline_since = None;
-                let _ = store.save_refresh_metadata(meta).await;
-            }
             let mut fetched = resp.viewer;
             for team in &requested.teams {
                 let cleaned_team = clean_single_line(team);
                 if !cleaned_team.is_empty() && !fetched.is_in_team(&cleaned_team) {
                     fetched.teams.push(cleaned_team);
                 }
+            }
+            if let Ok(mut meta) = store.load_refresh_metadata().await {
+                if let Some(rl) = resp.rate_limit {
+                    meta.rate_limit_remaining = Some(rl.remaining);
+                    meta.rate_limit_reset_at = rl.reset_at;
+                }
+                meta.offline_since = None;
+                let cleaned_login = clean_single_line(&fetched.login);
+                if !cleaned_login.is_empty() {
+                    meta.viewer_login = Some(cleaned_login);
+                    meta.viewer_teams = fetched
+                        .teams
+                        .iter()
+                        .map(|t| clean_single_line(t))
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                }
+                let _ = store.save_refresh_metadata(meta).await;
             }
             Ok(ViewerResolve::Resolved(fetched))
         }

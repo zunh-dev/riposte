@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -59,8 +60,8 @@ use crate::host::{HostCapabilities, HostError, TerminalHost};
 use crate::program::{BoxFuture, Clock, ProgramRunner, ProgramSpec};
 use crate::store::{
     HoldDecision, HoldDecisionOutcome, HoldDecisionRejection, HoldDecisionRequest,
-    QuestionAnswerOutcome, QuestionAnswerRejection, QuestionAnswerRequest, StoreError, StoreHandle,
-    StoredSession,
+    QuestionAnswerOutcome, QuestionAnswerRejection, QuestionAnswerRequest, RefreshMetadata,
+    StoreError, StoreHandle, StoredSession,
 };
 
 /// Default cross-process SQLite `PRAGMA data_version` polling interval (`500 ms`).
@@ -76,6 +77,9 @@ const BACKEND_COMMAND_CHANNEL_CAPACITY: usize = 64;
 
 /// Type alias matching the `docs/design.md#backend-handoff` inventory name.
 pub type NextLaunchResolution = LaunchResolution;
+
+/// Type alias for [`LiveBackendConfig`] options controlling live actor behavior.
+pub type LiveBackendOptions = LiveBackendConfig;
 
 // ---------------------------------------------------------------------------
 // DashboardSnapshot & nested frontend-agnostic view models
@@ -754,6 +758,12 @@ pub struct LiveBackendConfig {
     pub config_poll_interval: Duration,
     /// Whether to run periodic and initial background GitHub refreshes automatically.
     pub auto_start_network_refresh: bool,
+    /// Whether this backend evaluates, claims, prunes, and dispatches alerts (`true` for
+    /// interactive dashboard sessions, `false` for one-shot CLI reads like `riposte list`).
+    pub alerts_enabled: bool,
+    /// Whether this backend emits terminal escape sequences (`OSC 0` tab titles and `OSC 7577`
+    /// resume/clear) (`true` for interactive dashboard sessions, `false` for one-shot CLI reads).
+    pub emit_terminal_escapes: bool,
     /// Maximum drain wait during [`UiBackend::shutdown`] (defaults to `2 s`).
     pub shutdown_flush_timeout: Duration,
 }
@@ -772,6 +782,8 @@ impl fmt::Debug for LiveBackendConfig {
                 "auto_start_network_refresh",
                 &self.auto_start_network_refresh,
             )
+            .field("alerts_enabled", &self.alerts_enabled)
+            .field("emit_terminal_escapes", &self.emit_terminal_escapes)
             .field("shutdown_flush_timeout", &self.shutdown_flush_timeout)
             .finish_non_exhaustive()
     }
@@ -779,7 +791,8 @@ impl fmt::Debug for LiveBackendConfig {
 
 impl LiveBackendConfig {
     /// Constructs a [`LiveBackendConfig`] with standard production defaults (`500 ms` SQLite
-    /// change polling, `500 ms` config reload polling, `2 s` shutdown drain, focused startup).
+    /// change polling, `500 ms` config reload polling, `2 s` shutdown drain, focused startup,
+    /// alerts and terminal escapes enabled).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: StoreHandle,
@@ -805,9 +818,59 @@ impl LiveBackendConfig {
             data_version_poll_interval: DEFAULT_DATA_VERSION_POLL_INTERVAL,
             config_poll_interval: DEFAULT_RELOAD_POLL_INTERVAL,
             auto_start_network_refresh: true,
+            alerts_enabled: true,
+            emit_terminal_escapes: true,
             shutdown_flush_timeout: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT,
         }
     }
+}
+
+/// Restores a persisted [`Viewer`] from cached [`RefreshMetadata`] whenever the explicit initial
+/// viewer login is empty, while preserving any explicitly provided viewer login or team overrides.
+pub fn restore_viewer_from_metadata(explicit: &Viewer, meta: &RefreshMetadata) -> Viewer {
+    let explicit_login = clean_single_line(&explicit.login);
+    if !explicit_login.is_empty() {
+        let mut teams: Vec<String> = Vec::new();
+        for team in &explicit.teams {
+            let cleaned = clean_single_line(team);
+            if !cleaned.is_empty()
+                && !teams
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&cleaned))
+            {
+                teams.push(cleaned);
+            }
+        }
+        if teams.is_empty()
+            && meta.viewer_login.as_deref().is_some_and(|cached| {
+                clean_single_line(cached).eq_ignore_ascii_case(&explicit_login)
+            })
+        {
+            for team in &meta.viewer_teams {
+                let cleaned = clean_single_line(team);
+                if !cleaned.is_empty()
+                    && !teams
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&cleaned))
+                {
+                    teams.push(cleaned);
+                }
+            }
+        }
+        return Viewer::with_teams(explicit_login, teams);
+    }
+
+    if let Some(mut cached) = meta.cached_viewer() {
+        for team in &explicit.teams {
+            let cleaned = clean_single_line(team);
+            if !cleaned.is_empty() && !cached.is_in_team(&cleaned) {
+                cached.teams.push(cleaned);
+            }
+        }
+        return cached;
+    }
+
+    explicit.clone()
 }
 
 /// Live actor-backed [`UiBackend`] integrating SQLite WAL, read-only GitHub refresh, automatic
@@ -816,7 +879,13 @@ impl LiveBackendConfig {
 pub struct LiveBackend {
     snapshot_rx: watch::Receiver<Arc<DashboardSnapshot>>,
     cmd_tx: mpsc::Sender<ActorCommand>,
-    cancel: CancellationToken,
+    shutting_down: Arc<AtomicBool>,
+    network_cancel: CancellationToken,
+    actor_cancel: CancellationToken,
+    actor_join: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    host: Arc<dyn TerminalHost>,
+    emit_terminal_escapes: bool,
+    resume_cleared: Arc<AtomicBool>,
     shutdown_flush_timeout: Duration,
 }
 
@@ -824,6 +893,7 @@ impl fmt::Debug for LiveBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveBackend")
             .field("generation", &self.snapshot_rx.borrow().generation)
+            .field("emit_terminal_escapes", &self.emit_terminal_escapes)
             .field("shutdown_flush_timeout", &self.shutdown_flush_timeout)
             .finish_non_exhaustive()
     }
@@ -840,6 +910,42 @@ enum ActorCommand {
     },
     Shutdown {
         reply: oneshot::Sender<()>,
+    },
+}
+
+struct RefreshWaiter {
+    action_id: u64,
+    reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
+}
+
+struct ForcePrWaiter {
+    action_id: u64,
+    reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
+}
+
+enum ActorEvent {
+    Readiness {
+        readiness: Box<[ProviderReadiness; 4]>,
+    },
+    Refresh {
+        engine: Box<RefreshEngine<DynReader, DynClock>>,
+        resolved_viewer: Option<Viewer>,
+        signed_out_from_viewer: bool,
+        result: Result<RefreshOutcome, GitHubError>,
+        probed_readiness: Option<Box<[ProviderReadiness; 4]>>,
+        next_delay_override: Option<Duration>,
+    },
+    ForcePr {
+        request_id: u64,
+        verified_hold_key: Option<(String, u64)>,
+        verified_hold_terminal: bool,
+        signed_out: bool,
+        result: Result<ActionOutcome, BackendError>,
+    },
+    HoldVerification {
+        hold_id: String,
+        revision: u64,
+        result: Box<Result<crate::flows::HoldVerificationOutcome, FlowError>>,
     },
 }
 
@@ -899,6 +1005,7 @@ impl LiveBackend {
     ///
     /// # Errors
     /// Returns [`BackendError::Store`] if initial SQLite cache reads fail.
+    #[allow(clippy::too_many_lines)]
     pub async fn start(cfg: LiveBackendConfig) -> Result<Self, BackendError> {
         let data_poll = cfg
             .data_version_poll_interval
@@ -907,6 +1014,8 @@ impl LiveBackend {
             .config_poll_interval
             .clamp(Duration::from_millis(50), Duration::from_secs(1));
         let shutdown_flush_timeout = cfg.shutdown_flush_timeout;
+        let emit_terminal_escapes = cfg.emit_terminal_escapes;
+        let host_handle = cfg.host.clone();
 
         let refresh_engine = RefreshEngine::new(
             DynReader(cfg.reader.clone()),
@@ -915,9 +1024,28 @@ impl LiveBackend {
         );
 
         let initial_data_version = cfg.store.data_version().await?;
+        let initial_meta = cfg.store.load_refresh_metadata().await?;
+        let initial_viewer = restore_viewer_from_metadata(&cfg.initial_viewer, &initial_meta);
         let now = cfg.clock.now();
         let initial_iso_week = current_iso_week(now, &cfg.time_zone);
         let initial_readiness = baseline_provider_readiness(cfg.agent_env.as_ref());
+
+        // Emit signed OSC 7577 resume metadata on interactive dashboard startup when enabled.
+        if emit_terminal_escapes {
+            let argv: Vec<String> = {
+                let raw: Vec<String> = std::env::args().collect();
+                if raw.is_empty() {
+                    vec!["riposte".to_owned()]
+                } else {
+                    raw
+                }
+            };
+            let cwd = std::env::current_dir().ok();
+            let _ = host_handle.emit_resume(std::process::id(), &argv, cwd.as_deref());
+        }
+
+        let network_cancel = CancellationToken::new();
+        let actor_cancel = CancellationToken::new();
 
         let mut actor = LiveActor {
             store: cfg.store,
@@ -928,9 +1056,9 @@ impl LiveBackend {
             host: cfg.host,
             clock: cfg.clock,
             time_zone: cfg.time_zone,
-            refresh_engine,
-            hold_tracker: HoldVerificationTracker::new(),
-            viewer: cfg.initial_viewer,
+            refresh_engine: Some(refresh_engine),
+            hold_tracker: Arc::new(HoldVerificationTracker::new()),
+            viewer: initial_viewer,
             focused: cfg.initial_focused,
             generation: 0,
             next_action_id: 1,
@@ -947,27 +1075,47 @@ impl LiveBackend {
             selected_iso_week: initial_iso_week,
             last_data_version: initial_data_version,
             verified_hold_revisions: BTreeSet::new(),
+            in_flight_hold_verifications: BTreeMap::new(),
+            hold_retry_after: BTreeMap::new(),
+            pending_refresh_waiters: Vec::new(),
+            next_force_pr_request_id: 1,
+            pending_force_pr_waiters: BTreeMap::new(),
+            network_cancel: network_cancel.clone(),
+            alerts_enabled: cfg.alerts_enabled,
+            emit_terminal_escapes,
             auto_start_network_refresh: cfg.auto_start_network_refresh,
             next_scheduled_delay: crate::github::FOCUSED_CADENCE,
+            scheduled_deadline: None,
         };
 
         // Immediately build generation 1 from SQLite cache with ZERO network calls.
-        let initial_snapshot = actor.rebuild_and_evaluate_alerts(false).await?;
+        let initial_snapshot = actor.rebuild_and_evaluate_alerts(false, None).await?;
         let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(initial_snapshot));
         let (cmd_tx, cmd_rx) = mpsc::channel(BACKEND_COMMAND_CHANNEL_CAPACITY);
-        let cancel = CancellationToken::new();
 
-        let actor_cancel = cancel.clone();
-        tokio::spawn(async move {
+        let actor_cancel_clone = actor_cancel.clone();
+        let actor_join = tokio::spawn(async move {
             actor
-                .run(snapshot_tx, cmd_rx, actor_cancel, data_poll, config_poll)
+                .run(
+                    snapshot_tx,
+                    cmd_rx,
+                    actor_cancel_clone,
+                    data_poll,
+                    config_poll,
+                )
                 .await;
         });
 
         Ok(Self {
             snapshot_rx,
             cmd_tx,
-            cancel,
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            network_cancel,
+            actor_cancel,
+            actor_join: Arc::new(tokio::sync::Mutex::new(Some(actor_join))),
+            host: host_handle,
+            emit_terminal_escapes,
+            resume_cleared: Arc::new(AtomicBool::new(false)),
             shutdown_flush_timeout,
         })
     }
@@ -980,7 +1128,7 @@ impl UiBackend for LiveBackend {
 
     fn dispatch(&self, action: UserAction) -> BoxFuture<'_, Result<ActionOutcome, BackendError>> {
         Box::pin(async move {
-            if self.cancel.is_cancelled() {
+            if self.shutting_down.load(Ordering::Acquire) || self.actor_cancel.is_cancelled() {
                 return Err(BackendError::ShuttingDown);
             }
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -1001,7 +1149,7 @@ impl UiBackend for LiveBackend {
     ) -> BoxFuture<'a, Result<AttachOutcome, BackendError>> {
         let target = target.clone();
         Box::pin(async move {
-            if self.cancel.is_cancelled() {
+            if self.shutting_down.load(Ordering::Acquire) || self.actor_cancel.is_cancelled() {
                 return Err(BackendError::ShuttingDown);
             }
             let (reply_tx, reply_rx) = oneshot::channel();
@@ -1018,16 +1166,33 @@ impl UiBackend for LiveBackend {
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if self
-                .cmd_tx
-                .send(ActorCommand::Shutdown { reply: reply_tx })
-                .await
-                .is_ok()
-            {
-                let _ = tokio::time::timeout(self.shutdown_flush_timeout, reply_rx).await;
+            self.shutting_down.store(true, Ordering::Release);
+            // Cancel all background network tasks immediately so stalled GitHub reads never
+            // delay local SQLite command draining or actor exit.
+            self.network_cancel.cancel();
+
+            let shutdown_seq = async {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if self
+                    .cmd_tx
+                    .send(ActorCommand::Shutdown { reply: reply_tx })
+                    .await
+                    .is_ok()
+                {
+                    let _ = reply_rx.await;
+                }
+                let handle = self.actor_join.lock().await.take();
+                if let Some(join_handle) = handle {
+                    let _ = join_handle.await;
+                }
+            };
+
+            let _ = tokio::time::timeout(self.shutdown_flush_timeout, shutdown_seq).await;
+            self.actor_cancel.cancel();
+
+            if self.emit_terminal_escapes && !self.resume_cleared.swap(true, Ordering::AcqRel) {
+                let _ = self.host.clear_resume();
             }
-            self.cancel.cancel();
         })
     }
 }
@@ -1042,8 +1207,8 @@ struct LiveActor {
     host: Arc<dyn TerminalHost>,
     clock: Arc<dyn Clock>,
     time_zone: TimeZone,
-    refresh_engine: RefreshEngine<DynReader, DynClock>,
-    hold_tracker: HoldVerificationTracker,
+    refresh_engine: Option<RefreshEngine<DynReader, DynClock>>,
+    hold_tracker: Arc<HoldVerificationTracker>,
     viewer: Viewer,
     focused: bool,
     generation: u64,
@@ -1061,11 +1226,61 @@ struct LiveActor {
     selected_iso_week: String,
     last_data_version: u64,
     verified_hold_revisions: BTreeSet<(String, u64)>,
+    in_flight_hold_verifications: BTreeMap<String, (u64, CancellationToken)>,
+    hold_retry_after: BTreeMap<(String, u64), tokio::time::Instant>,
+    pending_refresh_waiters: Vec<RefreshWaiter>,
+    next_force_pr_request_id: u64,
+    pending_force_pr_waiters: BTreeMap<u64, ForcePrWaiter>,
+    network_cancel: CancellationToken,
+    alerts_enabled: bool,
+    emit_terminal_escapes: bool,
     auto_start_network_refresh: bool,
     next_scheduled_delay: Duration,
+    scheduled_deadline: Option<tokio::time::Instant>,
 }
 
 impl LiveActor {
+    fn is_refreshing(&self) -> bool {
+        self.refresh_engine.is_none() || !self.pending_force_pr_waiters.is_empty()
+    }
+
+    fn update_pending_action_id(&mut self) {
+        self.pending_action_id = self
+            .pending_refresh_waiters
+            .last()
+            .map(|w| w.action_id)
+            .or_else(|| {
+                self.pending_force_pr_waiters
+                    .values()
+                    .last()
+                    .map(|w| w.action_id)
+            });
+    }
+
+    fn spawn_readiness_probe_bg(&self, bg_tx: &mpsc::Sender<ActorEvent>) {
+        if self.network_cancel.is_cancelled() {
+            return;
+        }
+        let runner = self.runner.clone();
+        let agent_env = self.agent_env.clone();
+        let cancel = self.network_cancel.child_token();
+        let tx = bg_tx.clone();
+        tokio::spawn(async move {
+            let readiness = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = probe_all_providers(runner.as_ref(), agent_env.as_ref(), None) => res,
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = tx.send(ActorEvent::Readiness {
+                    readiness: Box::new(readiness),
+                }) => {}
+            }
+        });
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run(
         mut self,
@@ -1075,6 +1290,8 @@ impl LiveActor {
         data_poll: Duration,
         config_poll: Duration,
     ) {
+        let (bg_tx, mut bg_rx) = mpsc::channel::<ActorEvent>(BACKEND_COMMAND_CHANNEL_CAPACITY);
+
         let mut data_ticker = tokio::time::interval(data_poll);
         data_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         data_ticker.tick().await;
@@ -1083,33 +1300,25 @@ impl LiveActor {
         config_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         config_ticker.tick().await;
 
-        let mut scheduled_deadline = if self.auto_start_network_refresh {
+        self.scheduled_deadline = if self.auto_start_network_refresh {
             Some(tokio::time::Instant::now())
         } else {
             None
         };
 
         // Run initial asynchronous provider readiness check without blocking cached startup.
-        let mut readiness_handle = Some(spawn_readiness_probe(
-            self.runner.clone(),
-            self.agent_env.clone(),
-        ));
+        self.spawn_readiness_probe_bg(&bg_tx);
 
-        // Verify any open CacheLag holds already present at startup if network refresh is active.
+        // Scan any open CacheLag holds already present at startup on non-blocking child tasks
+        // when background network refreshes are active.
         if self.auto_start_network_refresh
-            && self.verify_pending_holds().await
-            && let Ok(snap) = self.rebuild_and_evaluate_alerts(true).await
+            && let Ok(open_holds) = self.store.load_open_holds().await
         {
-            let _ = snapshot_tx.send(Arc::new(snap));
+            self.schedule_pending_hold_verifications(&open_holds, &bg_tx);
         }
 
         loop {
-            let readiness_fut = async {
-                match readiness_handle.as_mut() {
-                    Some(handle) => handle.await.ok(),
-                    None => std::future::pending().await,
-                }
-            };
+            let scheduled_deadline = self.scheduled_deadline;
             let scheduled_fut = async {
                 match scheduled_deadline {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -1123,20 +1332,31 @@ impl LiveActor {
                 cmd = cmd_rx.recv() => {
                     match cmd {
                         Some(ActorCommand::Dispatch { action, reply }) => {
-                            let res = self.handle_dispatch(action, &snapshot_tx).await;
-                            let _ = reply.send(res);
+                            self.handle_dispatch(action, reply, &snapshot_tx, Some(&bg_tx))
+                                .await;
                         }
                         Some(ActorCommand::AttachHandoff { target, reply }) => {
                             let res = self.handle_attach_handoff(&target).await;
                             let _ = reply.send(res);
                         }
                         Some(ActorCommand::Shutdown { reply }) => {
-                            // Drain any commands already buffered before acknowledging shutdown.
+                            self.network_cancel.cancel();
+                            for waiter in self.pending_refresh_waiters.drain(..) {
+                                let _ = waiter.reply.send(Err(BackendError::ShuttingDown));
+                            }
+                            for (_, waiter) in std::mem::take(&mut self.pending_force_pr_waiters) {
+                                let _ = waiter.reply.send(Err(BackendError::ShuttingDown));
+                            }
+                            // Drain any local commands already buffered before acknowledging shutdown.
                             while let Ok(buffered) = cmd_rx.try_recv() {
                                 match buffered {
                                     ActorCommand::Dispatch { action, reply: r } => {
-                                        let res = self.handle_dispatch(action, &snapshot_tx).await;
-                                        let _ = r.send(res);
+                                        if matches!(action, UserAction::Refresh { .. }) {
+                                            let _ = r.send(Err(BackendError::ShuttingDown));
+                                        } else {
+                                            self.handle_dispatch(action, r, &snapshot_tx, None)
+                                                .await;
+                                        }
                                     }
                                     ActorCommand::AttachHandoff { target, reply: r } => {
                                         let res = self.handle_attach_handoff(&target).await;
@@ -1155,16 +1375,13 @@ impl LiveActor {
                 }
 
                 () = cancel.cancelled() => {
+                    self.network_cancel.cancel();
                     break;
                 }
 
-                probed = readiness_fut => {
-                    readiness_handle = None;
-                    if let Some(readiness) = probed {
-                        self.provider_readiness = readiness.to_vec();
-                        if let Ok(snap) = self.rebuild_and_evaluate_alerts(false).await {
-                            let _ = snapshot_tx.send(Arc::new(snap));
-                        }
+                bg_event = bg_rx.recv() => {
+                    if let Some(event) = bg_event {
+                        self.handle_bg_event(event, &snapshot_tx, &bg_tx).await;
                     }
                 }
 
@@ -1183,15 +1400,22 @@ impl LiveActor {
                         .alerts
                         .quiet
                         .is_some_and(|w| w.is_quiet_at(self.clock.now(), &self.time_zone));
-                    let quiet_ended = self.last_quiet_active && !quiet_now;
+                    let quiet_ended =
+                        self.alerts_enabled && self.last_quiet_active && !quiet_now;
 
                     if data_changed {
-                        let _ = self.verify_pending_holds().await;
-                        if let Ok(snap) = self.rebuild_and_evaluate_alerts(true).await {
+                        self.hold_retry_after.clear();
+                        if let Ok(snap) = self
+                            .rebuild_and_evaluate_alerts(true, Some(&bg_tx))
+                            .await
+                        {
                             let _ = snapshot_tx.send(Arc::new(snap));
                         }
                     } else if quiet_ended && !self.deferred_alerts.is_empty() {
-                        if let Ok(snap) = self.rebuild_and_evaluate_alerts(true).await {
+                        if let Ok(snap) = self
+                            .rebuild_and_evaluate_alerts(true, Some(&bg_tx))
+                            .await
+                        {
                             let _ = snapshot_tx.send(Arc::new(snap));
                         }
                     } else {
@@ -1203,21 +1427,27 @@ impl LiveActor {
                     let outcome = self.config_reloader.poll_reload();
                     if !matches!(outcome, ReloadOutcome::Unchanged) {
                         if matches!(outcome, ReloadOutcome::Reloaded { .. }) {
-                            readiness_handle = Some(spawn_readiness_probe(
-                                self.runner.clone(),
-                                self.agent_env.clone(),
-                            ));
+                            self.spawn_readiness_probe_bg(&bg_tx);
                         }
-                        if let Ok(snap) = self.rebuild_and_evaluate_alerts(true).await {
+                        if let Ok(snap) = self
+                            .rebuild_and_evaluate_alerts(true, Some(&bg_tx))
+                            .await
+                        {
                             let _ = snapshot_tx.send(Arc::new(snap));
                         }
                     }
                 }
 
                 () = scheduled_fut => {
-                    self.run_refresh_cycle(RefreshTrigger::Scheduled, &snapshot_tx)
-                        .await;
-                    scheduled_deadline = Some(tokio::time::Instant::now() + self.next_scheduled_delay);
+                    self.scheduled_deadline = None;
+                    self.spawn_background_refresh(
+                        RefreshTrigger::Scheduled,
+                        false,
+                        None,
+                        &snapshot_tx,
+                        &bg_tx,
+                    )
+                    .await;
                 }
             }
         }
@@ -1243,20 +1473,62 @@ impl LiveActor {
     async fn handle_dispatch(
         &mut self,
         action: UserAction,
+        reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
         snapshot_tx: &watch::Sender<Arc<DashboardSnapshot>>,
-    ) -> Result<ActionOutcome, BackendError> {
+        bg_tx: Option<&mpsc::Sender<ActorEvent>>,
+    ) {
         let action_id = self.next_action_id;
         self.next_action_id = self.next_action_id.saturating_add(1);
+
+        // Network-bound Refresh actions spawn onto child tasks and reply on completion via bg_rx
+        // so the actor event loop NEVER blocks polling, local actions, or shutdown.
+        if let UserAction::Refresh { force_pr } = action {
+            let Some(tx) = bg_tx else {
+                let _ = reply.send(Err(BackendError::ShuttingDown));
+                return;
+            };
+            self.hold_retry_after.clear();
+            match force_pr {
+                Some(pr_key) => {
+                    self.spawn_force_pr_refresh(action_id, pr_key, reply, snapshot_tx, tx)
+                        .await;
+                }
+                None => {
+                    self.spawn_background_refresh(
+                        RefreshTrigger::Immediate,
+                        true,
+                        Some(RefreshWaiter { action_id, reply }),
+                        snapshot_tx,
+                        tx,
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
+
         self.pending_action_id = Some(action_id);
 
         let result = match action {
-            UserAction::Refresh { force_pr } => self.dispatch_refresh(force_pr, snapshot_tx).await,
+            UserAction::Refresh { .. } => {
+                // Handled above without blocking the actor loop.
+                Err(BackendError::ShuttingDown)
+            }
             UserAction::SetFocused { focused } => {
                 let became_focused = !self.focused && focused;
                 self.focused = focused;
-                if became_focused && self.auto_start_network_refresh {
-                    self.run_refresh_cycle(RefreshTrigger::Immediate, snapshot_tx)
-                        .await;
+                if became_focused
+                    && self.auto_start_network_refresh
+                    && let Some(tx) = bg_tx
+                {
+                    self.spawn_background_refresh(
+                        RefreshTrigger::Immediate,
+                        false,
+                        None,
+                        snapshot_tx,
+                        tx,
+                    )
+                    .await;
                 }
                 Ok(ActionOutcome::Accepted {
                     message: if focused {
@@ -1323,7 +1595,7 @@ impl LiveActor {
             }),
         };
 
-        self.pending_action_id = None;
+        self.update_pending_action_id();
         let completed_at = self.clock.now();
         match &result {
             Ok(outcome) => {
@@ -1348,93 +1620,592 @@ impl LiveActor {
         if let Ok(ver) = self.store.data_version().await {
             self.last_data_version = ver;
         }
-        if let Ok(snap) = self.rebuild_and_evaluate_alerts(true).await {
+        if let Ok(snap) = self.rebuild_and_evaluate_alerts(true, bg_tx).await {
             let _ = snapshot_tx.send(Arc::new(snap));
         }
-        result
+        let _ = reply.send(result);
     }
 
-    async fn dispatch_refresh(
+    #[allow(clippy::too_many_lines)]
+    async fn spawn_background_refresh(
         &mut self,
-        force_pr: Option<PrKey>,
+        trigger: RefreshTrigger,
+        probe_readiness: bool,
+        waiter: Option<RefreshWaiter>,
         snapshot_tx: &watch::Sender<Arc<DashboardSnapshot>>,
-    ) -> Result<ActionOutcome, BackendError> {
-        if let Some(pr_key) = force_pr {
-            self.refreshing = true;
-            if let Ok(snap) = self.rebuild_and_evaluate_alerts(false).await {
-                let _ = snapshot_tx.send(Arc::new(snap));
+        bg_tx: &mpsc::Sender<ActorEvent>,
+    ) {
+        if self.network_cancel.is_cancelled() {
+            if let Some(w) = waiter {
+                let _ = w.reply.send(Err(BackendError::ShuttingDown));
             }
-            let open_holds = self.store.load_open_holds().await?;
-            let matching_hold = open_holds.into_iter().find(|h| h.pr_key == pr_key);
-            if let Some(hold) = matching_hold {
-                let res = fetch_and_verify_hold_revision(
-                    self.reader.as_ref(),
-                    &self.store,
-                    self.clock.as_ref(),
-                    &hold,
-                    &self.hold_tracker,
-                )
-                .await;
-                self.refreshing = false;
-                match res {
-                    Ok(_) => {
-                        self.signed_out = false;
-                        return Ok(ActionOutcome::Accepted {
-                            message: format!("Refreshed {}.", pr_key.slug()),
-                        });
-                    }
-                    Err(FlowError::AuthRequired(msg)) => {
-                        self.signed_out = true;
-                        return Ok(ActionOutcome::Refused {
-                            message: format!(
-                                "Signed out. Run `gh auth login`. ({})",
-                                clean_single_line(&msg)
-                            ),
-                        });
-                    }
-                    Err(err) => return Err(BackendError::Flow(err)),
-                }
-            }
-
-            let fetch_res = fetch_pr_detail_for_workflow(
-                self.reader.as_ref(),
-                &self.store,
-                self.clock.as_ref(),
-                &pr_key,
-            )
-            .await;
-            self.refreshing = false;
-            return match fetch_res {
-                Ok(_) => {
-                    self.signed_out = false;
-                    Ok(ActionOutcome::Accepted {
-                        message: format!("Refreshed {}.", pr_key.slug()),
-                    })
-                }
-                Err(FlowError::AuthRequired(_)) => {
-                    self.signed_out = true;
-                    Ok(ActionOutcome::Refused {
-                        message: "Signed out. Run `gh auth login`.".to_owned(),
-                    })
-                }
-                Err(err) => Err(BackendError::Flow(err)),
-            };
+            return;
         }
 
-        self.run_refresh_cycle(RefreshTrigger::Immediate, snapshot_tx)
-            .await;
-        let readiness =
-            probe_all_providers(self.runner.as_ref(), self.agent_env.as_ref(), None).await;
-        self.provider_readiness = readiness.to_vec();
+        if let Some(w) = waiter {
+            self.pending_refresh_waiters.push(w);
+            self.update_pending_action_id();
+        }
 
-        if self.signed_out {
-            Ok(ActionOutcome::Refused {
-                message: "Signed out. Run `gh auth login`.".to_owned(),
+        // Deduplicate concurrent full refreshes: if one is already running, reuse it.
+        let Some(mut engine) = self.refresh_engine.take() else {
+            return;
+        };
+
+        self.refreshing = self.is_refreshing();
+        self.scheduled_deadline = None;
+        if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await {
+            let _ = snapshot_tx.send(Arc::new(snap));
+        }
+
+        let config = self.config_reloader.active_config().clone();
+        let reader = self.reader.clone();
+        let store = self.store.clone();
+        let clock = self.clock.clone();
+        let runner = self.runner.clone();
+        let agent_env = self.agent_env.clone();
+        let viewer = self.viewer.clone();
+        let focused = self.focused;
+        let cancel = self.network_cancel.child_token();
+        let tx = bg_tx.clone();
+
+        tokio::spawn(async move {
+            let work = async move {
+                let mut resolved_viewer = None;
+                let mut signed_out_from_viewer = false;
+                if clean_single_line(&viewer.login).is_empty() {
+                    match resolve_viewer_budgeted(reader.as_ref(), &store, clock.as_ref(), &viewer)
+                        .await
+                    {
+                        Ok(crate::flows::BudgetedViewerResolve::Resolved(resolved)) => {
+                            resolved_viewer = Some(resolved);
+                        }
+                        Ok(crate::flows::BudgetedViewerResolve::BudgetDeferred) => {}
+                        Err(FlowError::AuthRequired(_)) => {
+                            signed_out_from_viewer = true;
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "viewer lookup failed before refresh");
+                        }
+                    }
+                }
+
+                let result = engine
+                    .refresh(&config.owners, &config.update_bots, trigger, focused)
+                    .await;
+
+                let next_delay_override = match &result {
+                    Err(GitHubError::RateLimited {
+                        remaining,
+                        reset_at,
+                        ..
+                    }) => {
+                        let mut meta = store.load_refresh_metadata().await.unwrap_or_default();
+                        meta.rate_limit_remaining = Some(*remaining);
+                        meta.rate_limit_reset_at = *reset_at;
+                        let _ = store.save_refresh_metadata(meta).await;
+                        Some(engine.next_refresh_delay(focused, Some(*remaining)))
+                    }
+                    _ => None,
+                };
+
+                if resolved_viewer.is_none()
+                    && clean_single_line(&viewer.login).is_empty()
+                    && let Ok(meta) = store.load_refresh_metadata().await
+                {
+                    resolved_viewer = meta.cached_viewer();
+                }
+
+                let readiness_snapshot = if probe_readiness {
+                    Some(Box::new(
+                        probe_all_providers(runner.as_ref(), agent_env.as_ref(), None).await,
+                    ))
+                } else {
+                    None
+                };
+
+                ActorEvent::Refresh {
+                    engine: Box::new(engine),
+                    resolved_viewer,
+                    signed_out_from_viewer,
+                    result,
+                    probed_readiness: readiness_snapshot,
+                    next_delay_override,
+                }
+            };
+
+            let event = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                ev = work => ev,
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = tx.send(event) => {}
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn spawn_force_pr_refresh(
+        &mut self,
+        action_id: u64,
+        pr_key: PrKey,
+        reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
+        snapshot_tx: &watch::Sender<Arc<DashboardSnapshot>>,
+        bg_tx: &mpsc::Sender<ActorEvent>,
+    ) {
+        if self.network_cancel.is_cancelled() {
+            let _ = reply.send(Err(BackendError::ShuttingDown));
+            return;
+        }
+
+        let open_holds = match self.store.load_open_holds().await {
+            Ok(holds) => holds,
+            Err(err) => {
+                let _ = reply.send(Err(BackendError::Store(err)));
+                return;
+            }
+        };
+        let matching_hold = open_holds.into_iter().find(|h| h.pr_key == pr_key);
+
+        let request_id = self.next_force_pr_request_id;
+        self.next_force_pr_request_id = self.next_force_pr_request_id.saturating_add(1);
+        self.pending_force_pr_waiters
+            .insert(request_id, ForcePrWaiter { action_id, reply });
+        self.update_pending_action_id();
+        self.refreshing = self.is_refreshing();
+        if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await {
+            let _ = snapshot_tx.send(Arc::new(snap));
+        }
+
+        let reader = self.reader.clone();
+        let store = self.store.clone();
+        let clock = self.clock.clone();
+        let tracker = self.hold_tracker.clone();
+        let cancel = self.network_cancel.child_token();
+        let tx = bg_tx.clone();
+
+        tokio::spawn(async move {
+            let work = async move {
+                if let Some(hold) = matching_hold {
+                    let hold_key = (hold.id.clone(), hold.revision);
+                    match fetch_and_verify_hold_revision(
+                        reader.as_ref(),
+                        &store,
+                        clock.as_ref(),
+                        &hold,
+                        tracker.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => ActorEvent::ForcePr {
+                            request_id,
+                            verified_hold_key: Some(hold_key),
+                            verified_hold_terminal: outcome.verification.can_confirm()
+                                || outcome.verification.is_superseded(),
+                            signed_out: false,
+                            result: Ok(ActionOutcome::Accepted {
+                                message: format!("Refreshed {}.", pr_key.slug()),
+                            }),
+                        },
+                        Err(FlowError::AuthRequired(msg)) => ActorEvent::ForcePr {
+                            request_id,
+                            verified_hold_key: None,
+                            verified_hold_terminal: false,
+                            signed_out: true,
+                            result: Ok(ActionOutcome::Refused {
+                                message: format!(
+                                    "Signed out. Run `gh auth login`. ({})",
+                                    clean_single_line(&msg)
+                                ),
+                            }),
+                        },
+                        Err(err) => ActorEvent::ForcePr {
+                            request_id,
+                            verified_hold_key: None,
+                            verified_hold_terminal: false,
+                            signed_out: false,
+                            result: Err(BackendError::Flow(err)),
+                        },
+                    }
+                } else {
+                    match fetch_pr_detail_for_workflow(
+                        reader.as_ref(),
+                        &store,
+                        clock.as_ref(),
+                        &pr_key,
+                    )
+                    .await
+                    {
+                        Ok(_) => ActorEvent::ForcePr {
+                            request_id,
+                            verified_hold_key: None,
+                            verified_hold_terminal: false,
+                            signed_out: false,
+                            result: Ok(ActionOutcome::Accepted {
+                                message: format!("Refreshed {}.", pr_key.slug()),
+                            }),
+                        },
+                        Err(FlowError::AuthRequired(_)) => ActorEvent::ForcePr {
+                            request_id,
+                            verified_hold_key: None,
+                            verified_hold_terminal: false,
+                            signed_out: true,
+                            result: Ok(ActionOutcome::Refused {
+                                message: "Signed out. Run `gh auth login`.".to_owned(),
+                            }),
+                        },
+                        Err(err) => ActorEvent::ForcePr {
+                            request_id,
+                            verified_hold_key: None,
+                            verified_hold_terminal: false,
+                            signed_out: false,
+                            result: Err(BackendError::Flow(err)),
+                        },
+                    }
+                }
+            };
+
+            let event = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                ev = work => ev,
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = tx.send(event) => {}
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_bg_event(
+        &mut self,
+        event: ActorEvent,
+        snapshot_tx: &watch::Sender<Arc<DashboardSnapshot>>,
+        bg_tx: &mpsc::Sender<ActorEvent>,
+    ) {
+        match event {
+            ActorEvent::Readiness { readiness } => {
+                self.provider_readiness = readiness.to_vec();
+                if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await {
+                    let _ = snapshot_tx.send(Arc::new(snap));
+                }
+            }
+            ActorEvent::Refresh {
+                engine,
+                resolved_viewer,
+                signed_out_from_viewer,
+                result,
+                probed_readiness,
+                next_delay_override,
+            } => {
+                self.refresh_engine = Some(*engine);
+                if let Some(viewer) = resolved_viewer {
+                    self.viewer = viewer;
+                }
+                if signed_out_from_viewer {
+                    self.signed_out = true;
+                }
+
+                match result {
+                    Ok(
+                        RefreshOutcome::Completed { next_delay, .. }
+                        | RefreshOutcome::Partial { next_delay, .. },
+                    ) => {
+                        self.signed_out = false;
+                        self.rate_limited = false;
+                        self.next_scheduled_delay = next_delay;
+                    }
+                    Ok(RefreshOutcome::Coalesced { .. }) => {}
+                    Ok(RefreshOutcome::DeferredByBudget { next_delay, .. }) => {
+                        self.rate_limited = true;
+                        self.next_scheduled_delay = next_delay;
+                    }
+                    Err(GitHubError::AuthRequired(_)) => {
+                        self.signed_out = true;
+                    }
+                    Err(GitHubError::RateLimited { .. }) => {
+                        self.rate_limited = true;
+                        if let Some(delay) = next_delay_override {
+                            self.next_scheduled_delay = delay;
+                        }
+                    }
+                    Err(err) => {
+                        debug!(error = %err, "refresh cycle failed; keeping cached snapshots");
+                    }
+                }
+
+                if let Some(readiness) = probed_readiness {
+                    self.provider_readiness = readiness.to_vec();
+                }
+
+                self.refreshing = self.is_refreshing();
+                if self.auto_start_network_refresh {
+                    self.scheduled_deadline =
+                        Some(tokio::time::Instant::now() + self.next_scheduled_delay);
+                }
+
+                let waiters = std::mem::take(&mut self.pending_refresh_waiters);
+                let waiter_outcome = if waiters.is_empty() {
+                    None
+                } else {
+                    let outcome = if self.signed_out {
+                        ActionOutcome::Refused {
+                            message: "Signed out. Run `gh auth login`.".to_owned(),
+                        }
+                    } else {
+                        ActionOutcome::Accepted {
+                            message: "Refreshed pull requests.".to_owned(),
+                        }
+                    };
+                    if let Some(last) = waiters.last() {
+                        let (kind, message) = outcome.record_kind_and_message();
+                        self.last_outcome = Some(ActionOutcomeRecord {
+                            action_id: last.action_id,
+                            kind,
+                            message,
+                            completed_at: self.clock.now(),
+                        });
+                    }
+                    Some(outcome)
+                };
+                self.update_pending_action_id();
+                self.hold_retry_after.clear();
+
+                if let Ok(ver) = self.store.data_version().await {
+                    self.last_data_version = ver;
+                }
+                if let Ok(snap) = self.rebuild_and_evaluate_alerts(true, Some(bg_tx)).await {
+                    let _ = snapshot_tx.send(Arc::new(snap));
+                }
+
+                if let Some(outcome) = waiter_outcome {
+                    for waiter in waiters {
+                        let _ = waiter.reply.send(Ok(outcome.clone()));
+                    }
+                }
+            }
+            ActorEvent::ForcePr {
+                request_id,
+                verified_hold_key,
+                verified_hold_terminal,
+                signed_out,
+                result,
+            } => {
+                let waiter = self.pending_force_pr_waiters.remove(&request_id);
+                self.refreshing = self.is_refreshing();
+                self.update_pending_action_id();
+
+                if signed_out {
+                    self.signed_out = true;
+                } else if result.is_ok() {
+                    self.signed_out = false;
+                }
+
+                if let Some(hold_key) = verified_hold_key
+                    && verified_hold_terminal
+                {
+                    self.verified_hold_revisions.insert(hold_key.clone());
+                    self.hold_retry_after.remove(&hold_key);
+                }
+
+                if let Some(w) = waiter {
+                    let completed_at = self.clock.now();
+                    match &result {
+                        Ok(outcome) => {
+                            let (kind, message) = outcome.record_kind_and_message();
+                            self.last_outcome = Some(ActionOutcomeRecord {
+                                action_id: w.action_id,
+                                kind,
+                                message,
+                                completed_at,
+                            });
+                        }
+                        Err(err) => {
+                            self.last_outcome = Some(ActionOutcomeRecord {
+                                action_id: w.action_id,
+                                kind: ActionOutcomeKind::Failed,
+                                message: clean_single_line(&err.to_string()),
+                                completed_at,
+                            });
+                        }
+                    }
+
+                    if let Ok(ver) = self.store.data_version().await {
+                        self.last_data_version = ver;
+                    }
+                    if let Ok(snap) = self.rebuild_and_evaluate_alerts(true, Some(bg_tx)).await {
+                        let _ = snapshot_tx.send(Arc::new(snap));
+                    }
+                    let _ = w.reply.send(result);
+                }
+            }
+            ActorEvent::HoldVerification {
+                hold_id,
+                revision,
+                result,
+            } => {
+                // Ignore stale completion if a newer revision already superseded this hold.
+                let is_current = self
+                    .in_flight_hold_verifications
+                    .get(&hold_id)
+                    .is_some_and(|(rev, _)| *rev == revision);
+                if !is_current {
+                    return;
+                }
+                self.in_flight_hold_verifications.remove(&hold_id);
+
+                let key = (hold_id.clone(), revision);
+                let mut should_rebuild = false;
+                match *result {
+                    Ok(outcome) => {
+                        if outcome.verification.can_confirm()
+                            || outcome.verification.is_superseded()
+                        {
+                            self.verified_hold_revisions.insert(key.clone());
+                            self.hold_retry_after.remove(&key);
+                        } else {
+                            self.hold_retry_after
+                                .insert(key, tokio::time::Instant::now() + Duration::from_secs(5));
+                        }
+                        if outcome.persisted {
+                            should_rebuild = true;
+                        }
+                    }
+                    Err(FlowError::AuthRequired(_)) => {
+                        self.signed_out = true;
+                        self.hold_retry_after
+                            .insert(key, tokio::time::Instant::now() + Duration::from_secs(5));
+                        should_rebuild = true;
+                    }
+                    Err(err) => {
+                        debug!(
+                            error = %err,
+                            hold_id = %hold_id,
+                            revision,
+                            "automatic hold verification failed"
+                        );
+                        self.hold_retry_after
+                            .insert(key, tokio::time::Instant::now() + Duration::from_secs(5));
+                    }
+                }
+
+                if should_rebuild {
+                    if let Ok(ver) = self.store.data_version().await {
+                        self.last_data_version = ver;
+                    }
+                    if let Ok(snap) = self.rebuild_and_evaluate_alerts(true, Some(bg_tx)).await {
+                        let _ = snapshot_tx.send(Arc::new(snap));
+                    }
+                }
+            }
+        }
+    }
+
+    fn schedule_pending_hold_verifications(
+        &mut self,
+        open_holds: &[HoldRecord],
+        bg_tx: &mpsc::Sender<ActorEvent>,
+    ) {
+        if self.network_cancel.is_cancelled() {
+            return;
+        }
+
+        let active_revisions: BTreeMap<&str, u64> = open_holds
+            .iter()
+            .map(|h| (h.id.as_str(), h.revision))
+            .collect();
+
+        // Cancel any in-flight verification whose hold closed or moved to a newer revision.
+        let stale_ids: Vec<String> = self
+            .in_flight_hold_verifications
+            .iter()
+            .filter_map(|(id, (rev, _))| {
+                if active_revisions.get(id.as_str()) == Some(rev) {
+                    None
+                } else {
+                    Some(id.clone())
+                }
             })
-        } else {
-            Ok(ActionOutcome::Accepted {
-                message: "Refreshed pull requests.".to_owned(),
-            })
+            .collect();
+        for id in stale_ids {
+            if let Some((_, token)) = self.in_flight_hold_verifications.remove(&id) {
+                token.cancel();
+            }
+        }
+
+        self.hold_retry_after
+            .retain(|(id, rev), _| active_revisions.get(id.as_str()) == Some(rev));
+
+        let now_instant = tokio::time::Instant::now();
+        for hold in open_holds {
+            let key = (hold.id.clone(), hold.revision);
+            if hold.verification.can_confirm() || hold.verification.is_superseded() {
+                self.verified_hold_revisions.insert(key);
+                continue;
+            }
+            if !matches!(
+                hold.verification,
+                HoldVerification::CacheLag | HoldVerification::Offline
+            ) {
+                continue;
+            }
+            if self.verified_hold_revisions.contains(&key) {
+                continue;
+            }
+            if self
+                .in_flight_hold_verifications
+                .get(&hold.id)
+                .is_some_and(|(rev, _)| *rev == hold.revision)
+            {
+                continue;
+            }
+            if self
+                .hold_retry_after
+                .get(&key)
+                .is_some_and(|until| now_instant < *until)
+            {
+                continue;
+            }
+
+            let child_cancel = self.network_cancel.child_token();
+            self.in_flight_hold_verifications
+                .insert(hold.id.clone(), (hold.revision, child_cancel.clone()));
+
+            let hold_clone = hold.clone();
+            let reader = self.reader.clone();
+            let store = self.store.clone();
+            let clock = self.clock.clone();
+            let tracker = self.hold_tracker.clone();
+            let tx = bg_tx.clone();
+
+            tokio::spawn(async move {
+                let res = tokio::select! {
+                    biased;
+                    () = child_cancel.cancelled() => return,
+                    outcome = fetch_and_verify_hold_revision(
+                        reader.as_ref(),
+                        &store,
+                        clock.as_ref(),
+                        &hold_clone,
+                        tracker.as_ref(),
+                    ) => outcome,
+                };
+                let event = ActorEvent::HoldVerification {
+                    hold_id: hold_clone.id,
+                    revision: hold_clone.revision,
+                    result: Box::new(res),
+                };
+                tokio::select! {
+                    biased;
+                    () = child_cancel.cancelled() => {}
+                    _ = tx.send(event) => {}
+                }
+            });
         }
     }
 
@@ -1658,153 +2429,41 @@ impl LiveActor {
         }
     }
 
-    async fn run_refresh_cycle(
-        &mut self,
-        trigger: RefreshTrigger,
-        snapshot_tx: &watch::Sender<Arc<DashboardSnapshot>>,
-    ) {
-        let config = self.config_reloader.active_config().clone();
-        self.refreshing = true;
-        if let Ok(snap) = self.rebuild_and_evaluate_alerts(false).await {
-            let _ = snapshot_tx.send(Arc::new(snap));
-        }
-
-        // Resolve viewer identity once if still empty.
-        if clean_single_line(&self.viewer.login).is_empty() {
-            match resolve_viewer_budgeted(
-                self.reader.as_ref(),
-                &self.store,
-                self.clock.as_ref(),
-                &self.viewer,
-            )
-            .await
-            {
-                Ok(crate::flows::BudgetedViewerResolve::Resolved(resolved)) => {
-                    self.viewer = resolved;
-                    self.signed_out = false;
-                }
-                Ok(crate::flows::BudgetedViewerResolve::BudgetDeferred) => {}
-                Err(FlowError::AuthRequired(_)) => {
-                    self.signed_out = true;
-                }
-                Err(err) => {
-                    debug!(error = %err, "viewer lookup failed before refresh");
-                }
-            }
-        }
-
-        match self
-            .refresh_engine
-            .refresh(&config.owners, &config.update_bots, trigger, self.focused)
-            .await
-        {
-            Ok(
-                RefreshOutcome::Completed { next_delay, .. }
-                | RefreshOutcome::Partial { next_delay, .. },
-            ) => {
-                self.signed_out = false;
-                self.rate_limited = false;
-                self.next_scheduled_delay = next_delay;
-            }
-            Ok(RefreshOutcome::Coalesced { .. }) => {}
-            Ok(RefreshOutcome::DeferredByBudget { next_delay, .. }) => {
-                self.rate_limited = true;
-                self.next_scheduled_delay = next_delay;
-            }
-            Err(GitHubError::AuthRequired(_)) => {
-                self.signed_out = true;
-            }
-            Err(GitHubError::RateLimited {
-                remaining,
-                reset_at,
-                ..
-            }) => {
-                self.rate_limited = true;
-                let mut meta = self.store.load_refresh_metadata().await.unwrap_or_default();
-                meta.rate_limit_remaining = Some(remaining);
-                meta.rate_limit_reset_at = reset_at;
-                let _ = self.store.save_refresh_metadata(meta).await;
-                self.next_scheduled_delay = self
-                    .refresh_engine
-                    .next_refresh_delay(self.focused, Some(remaining));
-            }
-            Err(err) => {
-                debug!(error = %err, "refresh cycle failed; keeping cached snapshots");
-            }
-        }
-
-        self.refreshing = false;
-        let _ = self.verify_pending_holds().await;
-        if let Ok(ver) = self.store.data_version().await {
-            self.last_data_version = ver;
-        }
-        if let Ok(snap) = self.rebuild_and_evaluate_alerts(true).await {
-            let _ = snapshot_tx.send(Arc::new(snap));
-        }
-    }
-
-    async fn verify_pending_holds(&mut self) -> bool {
-        let Ok(open_holds) = self.store.load_open_holds().await else {
-            return false;
-        };
-        let mut changed = false;
-
-        for hold in open_holds {
-            let key = (hold.id.clone(), hold.revision);
-            let needs_verify = matches!(
-                hold.verification,
-                HoldVerification::CacheLag | HoldVerification::Offline
-            ) || !self.verified_hold_revisions.contains(&key);
-            if !needs_verify || hold.verification.is_superseded() {
-                continue;
-            }
-            match fetch_and_verify_hold_revision(
-                self.reader.as_ref(),
-                &self.store,
-                self.clock.as_ref(),
-                &hold,
-                &self.hold_tracker,
-            )
-            .await
-            {
-                Ok(outcome) => {
-                    if outcome.verification.can_confirm() || outcome.verification.is_superseded() {
-                        self.verified_hold_revisions.insert(key);
-                    }
-                    if outcome.persisted {
-                        changed = true;
-                    }
-                }
-                Err(FlowError::AuthRequired(_)) => {
-                    self.signed_out = true;
-                    changed = true;
-                }
-                Err(err) => {
-                    debug!(error = %err, hold_id = %hold.id, "automatic hold verification failed");
-                }
-            }
-        }
-
-        if changed && let Ok(ver) = self.store.data_version().await {
-            self.last_data_version = ver;
-        }
-        changed
-    }
-
     #[allow(clippy::too_many_lines)]
     async fn rebuild_and_evaluate_alerts(
         &mut self,
         allow_prune_alerts: bool,
+        bg_tx: Option<&mpsc::Sender<ActorEvent>>,
     ) -> Result<DashboardSnapshot, BackendError> {
         let now = self.clock.now();
         let config_state = self.config_reloader.snapshot();
         let config = &config_state.active;
+
+        // Capture alert sequence watermark BEFORE reading snapshots/sessions/holds/questions so
+        // cross-window pruning never deletes alerts claimed concurrently after this snapshot view.
+        let alert_watermark = if self.alerts_enabled {
+            Some(self.store.load_alert_watermark().await?)
+        } else {
+            None
+        };
 
         let stored_snapshots = self.store.load_snapshots().await?;
         let refresh_meta = self.store.load_refresh_metadata().await?;
         let stored_sessions = self.store.load_sessions().await?;
         let open_holds = self.store.load_open_holds().await?;
         let open_questions = self.store.load_open_questions().await?;
+
+        if clean_single_line(&self.viewer.login).is_empty()
+            && refresh_meta.cached_viewer().is_some()
+        {
+            self.viewer = restore_viewer_from_metadata(&self.viewer, &refresh_meta);
+        }
+
+        // Scan every open hold on EVERY snapshot rebuild (including after unrelated UserActions)
+        // and schedule prioritized non-blocking background verification when still unverified.
+        if let Some(tx) = bg_tx {
+            self.schedule_pending_hold_verifications(&open_holds, tx);
+        }
 
         let mut open_hold_by_session: BTreeMap<String, HoldRecord> = BTreeMap::new();
         let mut open_hold_by_pr: BTreeMap<PrKey, HoldRecord> = BTreeMap::new();
@@ -1906,63 +2565,81 @@ impl LiveActor {
             );
         }
 
-        // Evaluate alerts against SQLite `alerted` table, quiet hours, and focus state.
+        // Evaluate alerts ONLY when alerts are enabled AND viewer identity is resolved; deferring
+        // evaluation/claiming/pruning when viewer is unresolved prevents alerting on the user's
+        // own cached PRs before first viewer lookup.
         let alert_cfg = config.alerts.to_core_alert_config();
-        let active_events = extract_active_alerts(&board, &prs, &agent_states, &self.viewer, now);
-        let stored_alerts = self.store.load_alerts().await?;
-        let already_alerted: BTreeSet<String> =
-            stored_alerts.into_iter().map(|a| a.dedup_key).collect();
+        let viewer_resolved = !clean_single_line(&self.viewer.login).is_empty();
+        let quiet_now = alert_cfg
+            .quiet
+            .is_some_and(|w| w.is_quiet_at(now, &self.time_zone));
 
-        let eval = evaluate_alerts(
-            &active_events,
-            &already_alerted,
-            &self.deferred_alerts,
-            &alert_cfg,
-            self.focused,
-            now,
-            &self.time_zone,
-        );
-        self.deferred_alerts = eval.deferred_events;
-        self.last_quiet_active = eval.quiet_active;
+        if self.alerts_enabled && viewer_resolved {
+            let active_events =
+                extract_active_alerts(&board, &prs, &agent_states, &self.viewer, now);
+            let stored_alerts = self.store.load_alerts().await?;
+            let already_alerted: BTreeSet<String> =
+                stored_alerts.into_iter().map(|a| a.dedup_key).collect();
 
-        if let Some(coalesced) = eval.emit {
-            let claimed = self
-                .store
-                .claim_alerts(coalesced.dedup_keys.clone(), now)
-                .await?;
-            if !claimed.is_empty() {
-                let claimed_set: BTreeSet<&str> = claimed.iter().map(String::as_str).collect();
-                let to_send = if claimed.len() == coalesced.dedup_keys.len() {
-                    Some(coalesced)
-                } else {
-                    let filtered: Vec<AlertEvent> = coalesced
-                        .events
-                        .into_iter()
-                        .filter(|ev| claimed_set.contains(ev.dedup_key.as_str()))
-                        .collect();
-                    riposte_core::alert::coalesce_alerts(&filtered, coalesced.from_quiet_summary)
-                };
-                if let Some(final_alert) = to_send {
-                    if let Err(err) = self.host.dispatch_alert(&final_alert, alert_cfg).await {
-                        debug!(error = %err, "alert host dispatch failed");
+            let eval = evaluate_alerts(
+                &active_events,
+                &already_alerted,
+                &self.deferred_alerts,
+                &alert_cfg,
+                self.focused,
+                now,
+                &self.time_zone,
+            );
+            self.deferred_alerts = eval.deferred_events;
+            self.last_quiet_active = eval.quiet_active;
+
+            if let Some(coalesced) = eval.emit {
+                let claimed = self
+                    .store
+                    .claim_alerts(coalesced.dedup_keys.clone(), now)
+                    .await?;
+                if !claimed.is_empty() {
+                    let claimed_set: BTreeSet<&str> = claimed.iter().map(String::as_str).collect();
+                    let to_send = if claimed.len() == coalesced.dedup_keys.len() {
+                        Some(coalesced)
+                    } else {
+                        let filtered: Vec<AlertEvent> = coalesced
+                            .events
+                            .into_iter()
+                            .filter(|ev| claimed_set.contains(ev.dedup_key.as_str()))
+                            .collect();
+                        riposte_core::alert::coalesce_alerts(
+                            &filtered,
+                            coalesced.from_quiet_summary,
+                        )
+                    };
+                    if let Some(final_alert) = to_send {
+                        if let Err(err) = self.host.dispatch_alert(&final_alert, alert_cfg).await {
+                            debug!(error = %err, "alert host dispatch failed");
+                        }
+                        self.last_alert = Some(final_alert);
                     }
-                    self.last_alert = Some(final_alert);
                 }
+            } else if !eval.mark_seen_keys.is_empty() {
+                let _ = self.store.claim_alerts(eval.mark_seen_keys, now).await?;
             }
-        } else if !eval.mark_seen_keys.is_empty() {
-            let _ = self.store.claim_alerts(eval.mark_seen_keys, now).await?;
-        }
 
-        if allow_prune_alerts
-            && (!stored_snapshots.is_empty() || refresh_meta.last_complete_refresh_at.is_some())
-        {
-            let keep: Vec<String> = eval.active_keys.into_iter().collect();
-            let _ = self.store.prune_alerts_except(keep).await?;
+            if allow_prune_alerts
+                && let Some(watermark) = alert_watermark
+                && (!stored_snapshots.is_empty() || refresh_meta.last_complete_refresh_at.is_some())
+            {
+                let keep: Vec<String> = eval.active_keys.into_iter().collect();
+                let _ = self.store.prune_alerts_except(keep, watermark).await?;
+            }
+        } else {
+            self.last_quiet_active = quiet_now;
         }
 
         let needs_you_count = board.all_needs_you_count;
         let tab_title = format_tab_title(needs_you_count, config.look.emoji);
-        if self.last_tab_title != Some((needs_you_count, config.look.emoji)) {
+        if self.emit_terminal_escapes
+            && self.last_tab_title != Some((needs_you_count, config.look.emoji))
+        {
             let _ = self.host.set_tab_title(needs_you_count, config.look.emoji);
             self.last_tab_title = Some((needs_you_count, config.look.emoji));
         }
@@ -2032,15 +2709,6 @@ impl LiveActor {
             is_demo: false,
         })
     }
-}
-
-fn spawn_readiness_probe(
-    runner: Arc<dyn ProgramRunner>,
-    agent_env: Arc<dyn AgentEnvProbe>,
-) -> tokio::task::JoinHandle<[ProviderReadiness; 4]> {
-    tokio::spawn(
-        async move { probe_all_providers(runner.as_ref(), agent_env.as_ref(), None).await },
-    )
 }
 
 /// Fast synchronous baseline readiness array (always 4 providers in canonical picker order)
@@ -3001,5 +3669,414 @@ quiet = "18:00-08:30"
             .expect("reload")
             .expect("exists");
         assert_eq!(persisted.state, QuestionState::Answered);
+    }
+
+    #[tokio::test]
+    async fn unresolved_viewer_on_unfocused_cached_startup_defers_alerts_for_own_pr() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let store = SqliteStore::open(dir.path().join("unresolved-viewer.db"))
+            .await
+            .expect("store");
+        let now = ts("2026-03-18T14:30:00Z");
+
+        // Cached PR authored by "jonas", with NO persisted viewer_login in RefreshMetadata.
+        let own_pr = sample_pr("acme/web-app#95", "WEB-311 Mark months held", "jonas", now);
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: own_pr,
+                overview_fingerprint: "fp-own".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed own pr");
+
+        let host = Arc::new(RecordingHost::new(HostCapabilities {
+            osc7501_supported: true,
+            ..HostCapabilities::default()
+        }));
+
+        let mut cfg = LiveBackendConfig::new(
+            store.clone(),
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(FixtureReader::new(Viewer::new("jonas"))),
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            host.clone(),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        // Unresolved viewer + unfocused startup MUST emit zero alerts and write zero alerted rows.
+        cfg.initial_viewer = Viewer::new("");
+        cfg.initial_focused = false;
+        cfg.auto_start_network_refresh = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        assert!(
+            host.recorded_alerts().is_empty(),
+            "unresolved viewer must not alert on user's own cached PR"
+        );
+        assert!(
+            store.load_alerts().await.expect("alerts").is_empty(),
+            "unresolved viewer must not write rows into alerted"
+        );
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn external_hold_written_before_unrelated_action_still_verifies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(
+            dir.path(),
+            r#"
+owners = ["acme"]
+
+[[team]]
+key = "WEB"
+repos = ["acme/web-app"]
+finish = "hold"
+"#,
+        );
+        let db_path = dir.path().join("hold-after-action.db");
+        let store = SqliteStore::open(&db_path).await.expect("store");
+        let now = ts("2026-03-18T14:30:00Z");
+
+        let pr = sample_pr("acme/web-app#95", "WEB-311 Mark months held", "jonas", now);
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: pr.clone(),
+                overview_fingerprint: "fp-1".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed pr");
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_detail(pr);
+        let clock = Arc::new(FakeClock::new(now));
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader,
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::default()),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+        // Use maximum data_version poll interval so we prove the unrelated UserAction itself
+        // triggers hold scanning/verification even after advancing last_data_version.
+        cfg.data_version_poll_interval = MAX_DATA_VERSION_POLL_INTERVAL;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+
+        // External process writes session + CacheLag hold right BEFORE an unrelated UserAction.
+        let external_store = SqliteStore::open(&db_path).await.expect("external");
+        external_store
+            .upsert_session(StoredSession {
+                session_id: "sess-ext-95".to_owned(),
+                pr_key: key("acme/web-app#95"),
+                provider: AgentProvider::Claude,
+                role: Role::Author,
+                finish_mode: FinishMode::Hold,
+                external_session_id: None,
+                rex_block_id: None,
+                activity: None,
+                watching: false,
+                terminal_prompt: None,
+                stopped: false,
+                launch_state: SessionLaunchState::Active,
+                heartbeat_at: Some(now),
+                state_changed_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("external session");
+        external_store
+            .upsert_hold_replacing_open(
+                HoldRecord {
+                    id: "hold-ext-95".to_owned(),
+                    revision: 1,
+                    session_id: "sess-ext-95".to_owned(),
+                    pr_key: key("acme/web-app#95"),
+                    head_sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned(),
+                    action_kind: HoldActionKind::Merge,
+                    review_lines: Vec::new(),
+                    merge_plan: Some(MergePlan {
+                        method: MergeMethod::Squash,
+                        base_branch: "main".to_owned(),
+                        summary: Some("Squash into main".to_owned()),
+                    }),
+                    impact: Some("Deploys web-app".to_owned()),
+                    readiness_evidence: None,
+                    state: HoldState::Open,
+                    verification: HoldVerification::CacheLag,
+                    created_at: now,
+                    heartbeat_at: Some(now),
+                },
+                now,
+            )
+            .await
+            .expect("external hold");
+
+        clock.advance(Duration::from_secs(2));
+        // Dispatch an unrelated UserAction (SetFocused) before data_ticker fires.
+        let res = backend
+            .dispatch(UserAction::SetFocused { focused: false })
+            .await
+            .expect("set focused");
+        assert!(matches!(res, ActionOutcome::Accepted { .. }));
+
+        // Hold MUST still transition from CacheLag to Verified via background scan!
+        let verified_snap = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_snapshot(&mut rx, |s| {
+                s.pr_details
+                    .get(&key("acme/web-app#95"))
+                    .and_then(|d| d.hold_verification.as_ref())
+                    .is_some_and(HoldVerification::can_confirm)
+            }),
+        )
+        .await
+        .expect("hold must verify promptly after unrelated UserAction");
+        assert!(
+            verified_snap
+                .pr_details
+                .get(&key("acme/web-app#95"))
+                .and_then(|d| d.hold_verification.as_ref())
+                .is_some_and(HoldVerification::can_confirm)
+        );
+
+        backend.shutdown().await;
+    }
+
+    #[derive(Debug)]
+    struct GatedStalledReader {
+        overview_entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        viewer: Viewer,
+    }
+
+    impl GitHubReader for GatedStalledReader {
+        fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>> {
+            let viewer = self.viewer.clone();
+            Box::pin(async move {
+                Ok(ViewerResponse {
+                    viewer,
+                    cost: 1,
+                    rate_limit: None,
+                })
+            })
+        }
+
+        fn fetch_overview<'a>(
+            &'a self,
+            _owners: &'a [String],
+            _update_bots: &'a [String],
+        ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
+            let entered = self.overview_entered.clone();
+            let release = self.release.clone();
+            let viewer = self.viewer.clone();
+            Box::pin(async move {
+                entered.notify_waiters();
+                release.notified().await;
+                Ok(OverviewResponse {
+                    viewer,
+                    items: Vec::new(),
+                    rate_limit: RateLimitInfo {
+                        cost: 1,
+                        remaining: 4_900,
+                        reset_at: None,
+                    },
+                })
+            })
+        }
+
+        fn fetch_details_batch<'a>(
+            &'a self,
+            _keys: &'a [PrKey],
+        ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>> {
+            Box::pin(async {
+                Ok(DetailResponse {
+                    pull_requests: Vec::new(),
+                    rate_limit: RateLimitInfo {
+                        cost: 1,
+                        remaining: 4_900,
+                        reset_at: None,
+                    },
+                })
+            })
+        }
+
+        fn fetch_recent_prs_90d<'a>(
+            &'a self,
+            _since_date: &'a str,
+        ) -> BoxFuture<'a, Result<RecentPrsResponse, GitHubError>> {
+            let viewer = self.viewer.clone();
+            Box::pin(async move {
+                Ok(RecentPrsResponse {
+                    viewer,
+                    items: Vec::new(),
+                    rate_limit: RateLimitInfo {
+                        cost: 1,
+                        remaining: 4_900,
+                        reset_at: None,
+                    },
+                })
+            })
+        }
+
+        fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
+            Box::pin(async {
+                EventStreamSupport::PollingFallback {
+                    interval: Duration::from_secs(90),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_network_refresh_does_not_block_polling_or_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let db_path = dir.path().join("stalled-net.db");
+        let store = SqliteStore::open(&db_path).await.expect("store");
+        let now = ts("2026-03-18T14:30:00Z");
+
+        let overview_entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_wait = overview_entered.notified();
+        let reader = Arc::new(GatedStalledReader {
+            overview_entered: overview_entered.clone(),
+            release,
+            viewer: Viewer::new("jonas"),
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader,
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::default()),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = true;
+        cfg.data_version_poll_interval = Duration::from_millis(50);
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+
+        // Wait until the background network refresh is actively stalled inside fetch_overview.
+        tokio::time::timeout(Duration::from_secs(2), entered_wait)
+            .await
+            .expect("refresh must enter stalled fetch_overview");
+
+        // While the network refresh is permanently stalled, write a new PR via external handle:
+        // subscribe() MUST observe the SQLite change within <= 500 ms!
+        let external_store = SqliteStore::open(&db_path).await.expect("external");
+        let write_started = Instant::now();
+        external_store
+            .upsert_snapshot(StoredSnapshot {
+                pr: sample_pr("acme/api#121", "API-408 Export history", "mina", now),
+                overview_fingerprint: "fp-ext".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("external snapshot write");
+
+        let updated = tokio::time::timeout(
+            Duration::from_millis(500),
+            wait_for_snapshot(&mut rx, |s| s.pr_details.contains_key(&key("acme/api#121"))),
+        )
+        .await
+        .expect("PRAGMA data_version polling must update subscribe() within <= 500 ms while network is stalled");
+        assert!(updated.pr_details.contains_key(&key("acme/api#121")));
+        assert!(write_started.elapsed() <= Duration::from_millis(500));
+
+        // Shutdown MUST complete well within 2 s even while fetch_overview remains permanently stalled!
+        let shutdown_started = Instant::now();
+        backend.shutdown().await;
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(1),
+            "shutdown must abort stalled network tasks promptly (took {:?})",
+            shutdown_started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn live_backend_emits_and_clears_osc7577_resume_only_when_escapes_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let now = ts("2026-03-18T14:30:00Z");
+
+        // 1. Interactive backend (emit_terminal_escapes = true) emits resume on start and clears on shutdown.
+        let host_interactive = Arc::new(RecordingHost::new(HostCapabilities {
+            osc7577_enabled: true,
+            ..HostCapabilities::default()
+        }));
+        let store1 = SqliteStore::open(dir.path().join("resume1.db"))
+            .await
+            .expect("store 1");
+        let mut cfg1 = LiveBackendConfig::new(
+            store1,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(FixtureReader::new(Viewer::new("jonas"))),
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            host_interactive.clone(),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg1.auto_start_network_refresh = false;
+        cfg1.emit_terminal_escapes = true;
+
+        let backend1 = LiveBackend::start(cfg1).await.expect("start 1");
+        assert_eq!(host_interactive.recorded_resumes().len(), 1);
+        assert_eq!(host_interactive.clear_resume_count(), 0);
+        backend1.shutdown().await;
+        assert_eq!(host_interactive.clear_resume_count(), 1);
+        // Second shutdown is idempotent and does not emit duplicate clear=1.
+        backend1.shutdown().await;
+        assert_eq!(host_interactive.clear_resume_count(), 1);
+
+        // 2. Non-escape backend (emit_terminal_escapes = false) emits neither resume nor tab title.
+        let host_silent = Arc::new(RecordingHost::new(HostCapabilities {
+            osc7577_enabled: true,
+            ..HostCapabilities::default()
+        }));
+        let store2 = SqliteStore::open(dir.path().join("resume2.db"))
+            .await
+            .expect("store 2");
+        let mut cfg2 = LiveBackendConfig::new(
+            store2,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(FixtureReader::new(Viewer::new("jonas"))),
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            host_silent.clone(),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg2.auto_start_network_refresh = false;
+        cfg2.emit_terminal_escapes = false;
+        cfg2.alerts_enabled = false;
+
+        let backend2 = LiveBackend::start(cfg2).await.expect("start 2");
+        backend2.shutdown().await;
+        assert_eq!(host_silent.recorded_resumes(), Vec::new());
+        assert_eq!(host_silent.clear_resume_count(), 0);
+        assert_eq!(host_silent.recorded_tab_titles(), Vec::new());
     }
 }

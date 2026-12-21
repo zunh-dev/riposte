@@ -255,6 +255,12 @@ pub trait HostEnv: fmt::Debug + Send + Sync {
     /// Returns `true` when both stdin and stdout are interactive terminals.
     fn is_stdio_tty(&self) -> bool;
 
+    /// Returns `true` when stdout is an interactive terminal (used to guard escape writes on the
+    /// default stdout sink so piped/redirected JSON output is never corrupted).
+    fn is_stdout_tty(&self) -> bool {
+        self.is_stdio_tty()
+    }
+
     /// Returns the host operating system family.
     fn platform(&self) -> HostPlatform;
 
@@ -276,6 +282,10 @@ impl HostEnv for SystemHostEnv {
 
     fn is_stdio_tty(&self) -> bool {
         io::stdin().is_terminal() && io::stdout().is_terminal()
+    }
+
+    fn is_stdout_tty(&self) -> bool {
+        io::stdout().is_terminal()
     }
 
     fn platform(&self) -> HostPlatform {
@@ -722,17 +732,108 @@ impl Drop for TermiosGuard<'_> {
 }
 
 #[cfg(unix)]
-#[allow(clippy::too_many_lines)]
-fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeResult {
-    use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    use rustix::fs::{Mode, OFlags, open};
+fn duration_to_timespec(duration: Duration) -> rustix::event::Timespec {
+    rustix::event::Timespec {
+        tv_sec: i64::try_from(duration.as_secs()).unwrap_or(0),
+        tv_nsec: i64::from(duration.subsec_nanos()),
+    }
+}
+
+#[cfg(unix)]
+fn is_retryable_nonblocking_err(err: rustix::io::Errno) -> bool {
+    err == rustix::io::Errno::INTR
+        || err == rustix::io::Errno::AGAIN
+        || err == rustix::io::Errno::WOULDBLOCK
+}
+
+#[cfg(unix)]
+fn probe_nonblocking_rw(
+    write_fd: rustix::fd::BorrowedFd<'_>,
+    read_fd: rustix::fd::BorrowedFd<'_>,
+    deadline: Instant,
+) -> (Vec<u8>, bool) {
+    use rustix::event::{PollFd, PollFlags, poll};
     use rustix::io::{Errno, read, write};
-    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+
+    let query = build_terminal_probe_query();
+    let mut written = 0usize;
+    let mut timed_out = false;
+
+    while written < query.len() {
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let ts = duration_to_timespec(remaining);
+        let mut fds = [PollFd::new(&write_fd, PollFlags::OUT)];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => {
+                timed_out = true;
+                break;
+            }
+            Ok(_) => match write(write_fd, &query[written..]) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(err) if is_retryable_nonblocking_err(err) => {}
+                Err(_) => break,
+            },
+            Err(Errno::INTR) => {}
+            Err(_) => break,
+        }
+    }
+
+    let mut response = Vec::with_capacity(256);
+    while !timed_out && written == query.len() && response.len() < MAX_TTY_PROBE_BYTES {
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let ts = duration_to_timespec(remaining);
+        let mut fds = [PollFd::new(&read_fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => {
+                timed_out = true;
+                break;
+            }
+            Ok(_) => {
+                let mut chunk = [0u8; 256];
+                match read(read_fd, &mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let space = MAX_TTY_PROBE_BYTES.saturating_sub(response.len());
+                        response.extend_from_slice(&chunk[..n.min(space)]);
+                        if has_csi_da1_response(&response) {
+                            break;
+                        }
+                    }
+                    Err(err) if is_retryable_nonblocking_err(err) => {}
+                    Err(_) => break,
+                }
+            }
+            Err(Errno::INTR) => {}
+            Err(_) => break,
+        }
+    }
+
+    (response, timed_out)
+}
+
+#[cfg(unix)]
+fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeResult {
+    use rustix::fd::AsFd;
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
 
     let started = Instant::now();
+    let deadline = started + max_deadline.min(TTY_PROBE_DEADLINE);
+
     let Ok(fd) = open(
         "/dev/tty",
-        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {
         return ProbeResult {
@@ -755,6 +856,8 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
     let mut raw = original.clone();
     raw.local_modes
         .remove(LocalModes::ICANON | LocalModes::ECHO);
+    raw.special_codes[SpecialCodeIndex::VMIN] = 0;
+    raw.special_codes[SpecialCodeIndex::VTIME] = 0;
     if tcsetattr(&fd, OptionalActions::Now, &raw).is_err() {
         return ProbeResult {
             capabilities: caps.clone(),
@@ -766,59 +869,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
 
     // RAII guard guarantees original termios is restored on any return path or unwind.
     let termios_guard = TermiosGuard { fd: &fd, original };
-
-    let query = build_terminal_probe_query();
-    let mut written = 0usize;
-    while written < query.len() {
-        match write(&fd, &query[written..]) {
-            Ok(0) => break,
-            Ok(n) => written += n,
-            Err(Errno::INTR) => {}
-            Err(_) => break,
-        }
-    }
-
-    let deadline = started + max_deadline.min(TTY_PROBE_DEADLINE);
-    let mut response = Vec::with_capacity(256);
-    let mut timed_out = false;
-
-    while response.len() < MAX_TTY_PROBE_BYTES {
-        let now = Instant::now();
-        if now >= deadline {
-            timed_out = true;
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        let ts = Timespec {
-            tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(0),
-            tv_nsec: i64::from(remaining.subsec_nanos()),
-        };
-        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-        match poll(&mut fds, Some(&ts)) {
-            Ok(0) => {
-                timed_out = true;
-                break;
-            }
-            Ok(_) => {
-                let mut chunk = [0u8; 256];
-                match read(&fd, &mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let space = MAX_TTY_PROBE_BYTES.saturating_sub(response.len());
-                        response.extend_from_slice(&chunk[..n.min(space)]);
-                        if has_csi_da1_response(&response) {
-                            break;
-                        }
-                    }
-                    Err(Errno::INTR) => {}
-                    Err(_) => break,
-                }
-            }
-            Err(Errno::INTR) => {}
-            Err(_) => break,
-        }
-    }
-
+    let (response, timed_out) = probe_nonblocking_rw(fd.as_fd(), fd.as_fd(), deadline);
     drop(termios_guard);
 
     if let Some(rgb) = parse_osc11_rgb(&response) {
@@ -932,11 +983,15 @@ pub fn format_osc7577_resume(
 
     let argv_b64: Vec<String> = argv
         .iter()
-        .map(|arg| encode_base64(arg.as_bytes()))
+        .map(|arg| {
+            let sanitized = clean_single_line(arg);
+            encode_base64(sanitized.as_bytes())
+        })
         .collect();
     let mut body = format!("pid={pid}:time={unix_secs}:argv={}", argv_b64.join(","));
     if let Some(dir) = cwd {
-        let cwd_b64 = encode_base64(dir.to_string_lossy().as_bytes());
+        let sanitized_cwd = clean_single_line(&dir.to_string_lossy());
+        let cwd_b64 = encode_base64(sanitized_cwd.as_bytes());
         body.push_str(":cwd=");
         body.push_str(&cwd_b64);
     }
@@ -1107,6 +1162,7 @@ pub struct SystemTerminalHost {
     runner: Arc<dyn ProgramRunner>,
     clock: Arc<dyn Clock>,
     sink: Arc<Mutex<Box<dyn Write + Send>>>,
+    require_stdout_tty: bool,
     osc7577_token: Option<String>,
     alert_seq: AtomicU64,
 }
@@ -1141,12 +1197,23 @@ impl SystemTerminalHost {
             runner,
             clock,
             sink: Arc::new(Mutex::new(sink)),
+            require_stdout_tty: false,
             osc7577_token,
             alert_seq: AtomicU64::new(1),
         }
     }
 
+    /// Enables or disables guarding escape/BEL writes behind `env.is_stdout_tty()`.
+    #[must_use]
+    pub const fn with_stdout_tty_guard(mut self, require_stdout_tty: bool) -> Self {
+        self.require_stdout_tty = require_stdout_tty;
+        self
+    }
+
     /// Creates a [`SystemTerminalHost`] backed by real stdout and [`SystemHostEnv`].
+    ///
+    /// Escape and BEL writes are automatically guarded by `stdout.is_terminal()` so redirected
+    /// non-TTY stdout is never corrupted with terminal control sequences.
     pub fn stdout(
         capabilities: HostCapabilities,
         runner: Arc<dyn ProgramRunner>,
@@ -1159,9 +1226,17 @@ impl SystemTerminalHost {
             clock,
             Box::new(io::stdout()),
         )
+        .with_stdout_tty_guard(true)
     }
 
-    fn write_escape(&self, bytes: &[u8]) -> Result<(), HostError> {
+    fn can_emit_escapes(&self) -> bool {
+        !self.require_stdout_tty || self.env.is_stdout_tty()
+    }
+
+    fn write_escape(&self, bytes: &[u8]) -> Result<bool, HostError> {
+        if !self.can_emit_escapes() {
+            return Ok(false);
+        }
         let mut guard = self
             .sink
             .lock()
@@ -1169,7 +1244,7 @@ impl SystemTerminalHost {
         guard.write_all(bytes)?;
         guard.flush()?;
         drop(guard);
-        Ok(())
+        Ok(true)
     }
 
     async fn dispatch_macos_native(
@@ -1184,7 +1259,10 @@ impl SystemTerminalHost {
         let spec = ProgramSpec::new("osascript")
             .args(["-e", MACOS_NOTIFY_APPLESCRIPT, "--", title, message])
             .timeout(Some(HOST_COMMAND_TIMEOUT));
-        let _ = self.runner.run(&spec).await;
+        let succeeded = matches!(self.runner.run(&spec).await, Ok(out) if out.success());
+        if !succeeded {
+            return Ok(None);
+        }
 
         let mut with_sound = false;
         if sound && self.env.has_binary_on_path("afplay") {
@@ -1212,7 +1290,10 @@ impl SystemTerminalHost {
         let spec = ProgramSpec::new("notify-send")
             .args(["--", title, message])
             .timeout(Some(HOST_COMMAND_TIMEOUT));
-        let _ = self.runner.run(&spec).await;
+        let succeeded = matches!(self.runner.run(&spec).await, Ok(out) if out.success());
+        if !succeeded {
+            return Ok(None);
+        }
 
         let mut with_sound = false;
         if sound
@@ -1261,9 +1342,16 @@ impl TempWavFile {
             .write(true)
             .open(&path)?;
 
-        file.write_all(bytes)?;
-        file.flush()?;
-        Ok(Self { path })
+        // Construct the RAII cleanup guard immediately after exclusive creation succeeds so any
+        // write_all or flush error still unlinks the temporary file on drop.
+        let guard = Self { path };
+        Self::write_guarded(guard, &mut file, bytes)
+    }
+
+    fn write_guarded(guard: Self, writer: &mut dyn Write, bytes: &[u8]) -> io::Result<Self> {
+        writer.write_all(bytes)?;
+        writer.flush()?;
+        Ok(guard)
     }
 
     fn path(&self) -> &Path {
@@ -1295,12 +1383,13 @@ impl TerminalHost for SystemTerminalHost {
             }
 
             // Priority 1: Rex / OSC 7501 status protocol (NEVER also play OS sound).
-            if self.capabilities.osc7501_supported {
+            if self.capabilities.osc7501_supported && self.can_emit_escapes() {
                 let seq = self.alert_seq.fetch_add(1, Ordering::Relaxed);
                 let id = format!("riposte-{seq}");
                 let osc = format_osc7501_alert(alert, &id);
-                self.write_escape(osc.as_bytes())?;
-                return Ok(AlertDeliveryChannel::Osc7501);
+                if self.write_escape(osc.as_bytes())? {
+                    return Ok(AlertDeliveryChannel::Osc7501);
+                }
             }
 
             // Priority 2: OS native desktop notifications (local non-SSH hosts only).
@@ -1323,10 +1412,15 @@ impl TerminalHost for SystemTerminalHost {
                 }
             }
 
-            // Priority 3: Terminal BEL fallback over SSH or headless hosts (only when sound enabled).
+            // Priority 3: Terminal BEL fallback over SSH or headless hosts (only when sound
+            // enabled and stdout permits control sequences).
             if config.sound {
-                self.write_escape(b"\x07")?;
-                return Ok(AlertDeliveryChannel::TerminalBel);
+                if self.write_escape(b"\x07")? {
+                    return Ok(AlertDeliveryChannel::TerminalBel);
+                }
+                return Ok(AlertDeliveryChannel::Suppressed {
+                    reason: "stdout is not a TTY for terminal BEL fallback".to_owned(),
+                });
             }
 
             Ok(AlertDeliveryChannel::Suppressed {
@@ -1337,7 +1431,8 @@ impl TerminalHost for SystemTerminalHost {
 
     fn set_tab_title(&self, needs_you_count: usize, emoji: bool) -> Result<(), HostError> {
         let osc = format_osc0_tab_title(needs_you_count, emoji);
-        self.write_escape(osc.as_bytes())
+        let _ = self.write_escape(osc.as_bytes())?;
+        Ok(())
     }
 
     fn emit_resume(
@@ -1353,16 +1448,14 @@ impl TerminalHost for SystemTerminalHost {
         let Some(seq) = format_osc7577_resume(pid, unix_secs, argv, cwd, token) else {
             return Ok(false);
         };
-        self.write_escape(seq.as_bytes())?;
-        Ok(true)
+        self.write_escape(seq.as_bytes())
     }
 
     fn clear_resume(&self) -> Result<bool, HostError> {
         if self.osc7577_token.is_none() {
             return Ok(false);
         }
-        self.write_escape(format_osc7577_clear().as_bytes())?;
-        Ok(true)
+        self.write_escape(format_osc7577_clear().as_bytes())
     }
 
     fn open_pr_url<'a>(&'a self, pr_key: &'a PrKey) -> BoxFuture<'a, Result<String, HostError>> {
@@ -1644,6 +1737,7 @@ mod tests {
     struct FakeRunner {
         calls: Arc<Mutex<Vec<ProgramSpec>>>,
         fail_programs: Vec<String>,
+        spawn_error_programs: Vec<String>,
     }
 
     impl FakeRunner {
@@ -1655,6 +1749,15 @@ mod tests {
             Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 fail_programs: programs.iter().map(|s| (*s).to_owned()).collect(),
+                spawn_error_programs: Vec::new(),
+            }
+        }
+
+        fn spawn_failing(programs: &[&str]) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                fail_programs: Vec::new(),
+                spawn_error_programs: programs.iter().map(|s| (*s).to_owned()).collect(),
             }
         }
 
@@ -1671,6 +1774,11 @@ mod tests {
             Box::pin(async move {
                 if let Ok(mut guard) = self.calls.lock() {
                     guard.push(spec.clone());
+                }
+                if self.spawn_error_programs.iter().any(|p| p == &spec.program) {
+                    return Err(ProgramError::BinaryNotFound {
+                        program: spec.program.clone(),
+                    });
                 }
                 let should_fail = self.fail_programs.iter().any(|p| p == &spec.program);
                 Ok(ProgramOutput {
@@ -2146,5 +2254,283 @@ mod tests {
         host.set_tab_title(3, true).expect("title 3");
         host.set_tab_title(0, false).expect("title 0");
         assert_eq!(sink.text(), "\x1b]0;🤺 (3) Riposte\x07\x1b]0;Riposte\x07");
+    }
+
+    #[tokio::test]
+    async fn stdout_tty_guard_blocks_osc_and_bel_when_stdout_is_not_a_tty() {
+        let env = Arc::new(
+            StubHostEnv::default()
+                .with_tty(false)
+                .with_platform(HostPlatform::MacOs)
+                .with_var("REX_BLOCK", "blk-1")
+                .with_var("OSC7577_TOKEN", "secret-token")
+                .with_var("SSH_CONNECTION", "10.0.0.1 1 10.0.0.2 22"),
+        );
+        let caps = detect_env_capabilities(env.as_ref());
+        let sink = SharedSink::default();
+        let host = SystemTerminalHost::new(
+            caps,
+            env,
+            Arc::new(FakeRunner::new()),
+            Arc::new(FakeClock::new(
+                Timestamp::from_second(1_774_000_000).expect("ts"),
+            )),
+            Box::new(sink.clone()),
+        )
+        .with_stdout_tty_guard(true);
+
+        host.set_tab_title(4, true).expect("guarded tab title");
+        assert!(
+            !host
+                .emit_resume(123, &["riposte".to_owned()], None)
+                .expect("guarded resume")
+        );
+        assert!(!host.clear_resume().expect("guarded clear"));
+        let ch = host
+            .dispatch_alert(&sample_alert(), AlertConfig::default())
+            .await
+            .expect("guarded alert");
+        assert!(matches!(ch, AlertDeliveryChannel::Suppressed { .. }));
+        assert!(
+            sink.bytes().is_empty(),
+            "non-TTY guarded stdout must never receive OSC or BEL bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_native_notifications_fall_back_without_reporting_os_native_or_playing_audio() {
+        let alert = sample_alert();
+        let clock = Arc::new(FakeClock::new(
+            Timestamp::from_second(1_774_000_000).expect("ts"),
+        ));
+
+        // 1. Failing macOS `osascript` (exit 1) with sound enabled -> falls back to BEL, NEVER calls afplay.
+        let mac_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::MacOs)
+                .with_binaries(["osascript", "afplay"]),
+        );
+        let mac_runner = Arc::new(FakeRunner::failing(&["osascript"]));
+        let mac_sink = SharedSink::default();
+        let mac_host = SystemTerminalHost::new(
+            detect_env_capabilities(mac_env.as_ref()),
+            mac_env.clone(),
+            mac_runner.clone(),
+            clock.clone(),
+            Box::new(mac_sink.clone()),
+        );
+        let ch = mac_host
+            .dispatch_alert(&alert, AlertConfig::default())
+            .await
+            .expect("macos fallback");
+        assert_eq!(ch, AlertDeliveryChannel::TerminalBel);
+        assert_eq!(mac_sink.bytes(), b"\x07");
+        let mac_calls = mac_runner.recorded();
+        assert_eq!(mac_calls.len(), 1);
+        assert_eq!(mac_calls[0].program, "osascript");
+
+        // 2. Failing macOS `osascript` with sound disabled -> Suppressed, no BEL, no afplay.
+        let ch_muted = mac_host
+            .dispatch_alert(
+                &alert,
+                AlertConfig {
+                    sound: false,
+                    ..AlertConfig::default()
+                },
+            )
+            .await
+            .expect("macos muted fallback");
+        assert!(matches!(ch_muted, AlertDeliveryChannel::Suppressed { .. }));
+        assert_eq!(mac_sink.bytes(), b"\x07");
+
+        // 3. Spawn error on `osascript` -> falls back to BEL, never reports OsNative or calls afplay.
+        let spawn_err_runner = Arc::new(FakeRunner::spawn_failing(&["osascript"]));
+        let spawn_err_sink = SharedSink::default();
+        let spawn_err_host = SystemTerminalHost::new(
+            detect_env_capabilities(mac_env.as_ref()),
+            mac_env,
+            spawn_err_runner.clone(),
+            clock.clone(),
+            Box::new(spawn_err_sink.clone()),
+        );
+        let ch_spawn = spawn_err_host
+            .dispatch_alert(&alert, AlertConfig::default())
+            .await
+            .expect("spawn error fallback");
+        assert_eq!(ch_spawn, AlertDeliveryChannel::TerminalBel);
+        assert_eq!(spawn_err_sink.bytes(), b"\x07");
+        assert_eq!(spawn_err_runner.recorded().len(), 1);
+
+        // 4. Failing Linux `notify-send` (exit 1) with sound enabled -> falls back to BEL, NEVER calls pw-play.
+        let linux_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::Linux)
+                .with_binaries(["notify-send", "pw-play"]),
+        );
+        let linux_runner = Arc::new(FakeRunner::failing(&["notify-send"]));
+        let linux_sink = SharedSink::default();
+        let linux_host = SystemTerminalHost::new(
+            detect_env_capabilities(linux_env.as_ref()),
+            linux_env,
+            linux_runner.clone(),
+            clock,
+            Box::new(linux_sink.clone()),
+        );
+        let ch_linux = linux_host
+            .dispatch_alert(&alert, AlertConfig::default())
+            .await
+            .expect("linux fallback");
+        assert_eq!(ch_linux, AlertDeliveryChannel::TerminalBel);
+        assert_eq!(linux_sink.bytes(), b"\x07");
+        let linux_calls = linux_runner.recorded();
+        assert_eq!(linux_calls.len(), 1);
+        assert_eq!(linux_calls[0].program, "notify-send");
+    }
+
+    #[test]
+    fn osc7577_resume_sanitizes_ansi_bidi_and_control_bytes_before_base64() {
+        let token = "resume-signing-secret";
+        let hostile_argv = vec![
+            "\x1b[31mriposte\x1b[0m".to_owned(),
+            "--flag\u{202E}spoof\n\x07".to_owned(),
+        ];
+        let hostile_cwd = Path::new("/tmp/\x1b]0;evil\x07dir\u{202E}name\r\n");
+
+        let seq =
+            format_osc7577_resume(999, 1_774_000_000, &hostile_argv, Some(hostile_cwd), token)
+                .expect("osc7577 sequence");
+
+        let clean_arg0 = clean_single_line(&hostile_argv[0]);
+        let clean_arg1 = clean_single_line(&hostile_argv[1]);
+        let clean_cwd = clean_single_line(&hostile_cwd.to_string_lossy());
+        assert_eq!(clean_arg0, "riposte");
+        assert!(!clean_arg1.contains('\u{202E}'));
+        assert!(!clean_arg1.contains('\x07'));
+        assert!(!clean_cwd.contains('\x1b'));
+        assert!(!clean_cwd.contains('\u{202E}'));
+
+        let expected_body = format!(
+            "pid=999:time=1774000000:argv={},{} :cwd={}",
+            encode_base64(clean_arg0.as_bytes()),
+            encode_base64(clean_arg1.as_bytes()),
+            encode_base64(clean_cwd.as_bytes()),
+        )
+        .replace(" :cwd=", ":cwd=");
+        let expected_mac = sha256_hex(format!("{expected_body}:{token}").as_bytes());
+        assert_eq!(
+            seq,
+            format!("\x1b]7577;{expected_body}:mac={expected_mac}\x1b\\")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_tty_probe_enforces_hard_deadline_on_stalled_read_and_write() {
+        use std::io::{Read as _, Write as _};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        // 1. Silent peer (never sends a reply): read loop times out cleanly within hard deadline.
+        let (local, _silent_peer) = UnixStream::pair().expect("socket pair");
+        local.set_nonblocking(true).expect("nonblocking");
+        let started = Instant::now();
+        let (bytes, timed_out) = probe_nonblocking_rw(
+            local.as_fd(),
+            local.as_fd(),
+            started + Duration::from_millis(30),
+        );
+        assert!(timed_out);
+        assert_eq!(bytes, Vec::<u8>::new());
+        assert!(started.elapsed() < Duration::from_millis(250));
+
+        // 2. Responsive peer replies with OSC 11 + OSC 7501 + DA1 -> returns immediately without timeout.
+        let (local2, mut peer2) = UnixStream::pair().expect("socket pair 2");
+        local2.set_nonblocking(true).expect("nonblocking 2");
+        let responder = std::thread::spawn(move || {
+            let mut q = [0u8; 64];
+            let _ = peer2.read(&mut q);
+            let _ = peer2.write_all(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b]7501;ok\x1b\\\x1b[?62c");
+        });
+        let (reply, timed_out2) = probe_nonblocking_rw(
+            local2.as_fd(),
+            local2.as_fd(),
+            Instant::now() + TTY_PROBE_DEADLINE,
+        );
+        responder.join().expect("join responder");
+        assert!(!timed_out2);
+        assert_eq!(
+            parse_osc11_rgb(&reply),
+            Some(RgbColor::new(0x1E, 0x1E, 0x2E))
+        );
+        assert!(parse_osc7501_response(&reply));
+
+        // 3. Saturated send buffer: write loop hits PollFlags::OUT timeout without blocking.
+        let (mut local3, _stalled_peer3) = UnixStream::pair().expect("socket pair 3");
+        local3.set_nonblocking(true).expect("nonblocking 3");
+        let filler = [0u8; 4096];
+        loop {
+            match local3.write(&filler) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    assert_eq!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock,
+                        "unexpected fill error: {err}"
+                    );
+                    break;
+                }
+            }
+        }
+        let started3 = Instant::now();
+        let (_bytes3, timed_out3) = probe_nonblocking_rw(
+            local3.as_fd(),
+            local3.as_fd(),
+            started3 + Duration::from_millis(30),
+        );
+        assert!(
+            timed_out3,
+            "stalled write must terminate cleanly at deadline"
+        );
+        assert!(started3.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn temp_wav_file_unlinks_path_when_write_or_flush_fails() {
+        struct FailOnWrite;
+        impl Write for FailOnWrite {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("simulated disk full"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct FailOnFlush;
+        impl Write for FailOnFlush {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("simulated flush failure"))
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let p1 = dir.path().join("fail-write.wav");
+        fs::write(&p1, b"").expect("create placeholder 1");
+        let res1 =
+            TempWavFile::write_guarded(TempWavFile { path: p1.clone() }, &mut FailOnWrite, b"RIFF");
+        assert!(res1.is_err());
+        assert!(!p1.exists(), "temp WAV must be unlinked when write fails");
+
+        let p2 = dir.path().join("fail-flush.wav");
+        fs::write(&p2, b"").expect("create placeholder 2");
+        let res2 =
+            TempWavFile::write_guarded(TempWavFile { path: p2.clone() }, &mut FailOnFlush, b"RIFF");
+        assert!(res2.is_err());
+        assert!(!p2.exists(), "temp WAV must be unlinked when flush fails");
     }
 }
