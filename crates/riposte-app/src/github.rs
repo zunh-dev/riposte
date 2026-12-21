@@ -485,6 +485,10 @@ pub struct OverviewItem {
     pub author: String,
     /// Whether GitHub flagged the author as a bot account.
     pub author_is_bot: bool,
+    /// Whether this PR appeared in a viewer-involved overview bucket (`authored`,
+    /// `reviewRequested`, or `reviewed`) rather than only `botPrs`.
+    #[serde(default)]
+    pub viewer_involved: bool,
     /// Pull request lifecycle state.
     pub state: PrLifecycleState,
     /// Creation timestamp.
@@ -515,7 +519,7 @@ impl OverviewItem {
     /// Computes a deterministic canonical fingerprint detecting any overview-visible change.
     pub fn fingerprint(&self) -> String {
         format!(
-            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|dec={}|rev={}|thr={}|cmt={}",
+            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|dec={}|rev={}|thr={}|cmt={}|inv={}",
             self.state,
             self.updated_at,
             self.merged_at.map_or_else(String::new, |t| t.to_string()),
@@ -528,6 +532,7 @@ impl OverviewItem {
             self.review_count,
             self.thread_count,
             self.comment_count,
+            u8::from(self.viewer_involved),
         )
     }
 
@@ -539,6 +544,7 @@ impl OverviewItem {
             title: self.title.clone(),
             author: self.author.clone(),
             author_is_bot: self.author_is_bot,
+            overview_viewer_involved: self.viewer_involved,
             state: self.state,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -3224,6 +3230,7 @@ fn parse_overview_node(
         title,
         author,
         author_is_bot,
+        viewer_involved: matches!(bucket, "authored" | "reviewRequested" | "reviewed"),
         state,
         created_at,
         updated_at,
@@ -3279,7 +3286,12 @@ pub fn parse_overview_payload(
             if let Some(item) =
                 parse_overview_node(node, bucket, owners, update_bots, &eligible_repos)?
             {
-                by_key.entry(item.key.clone()).or_insert(item);
+                by_key
+                    .entry(item.key.clone())
+                    .and_modify(|existing| {
+                        existing.viewer_involved |= item.viewer_involved;
+                    })
+                    .or_insert(item);
             }
         }
     }
@@ -3538,6 +3550,7 @@ fn parse_detail_pr_node(
         title,
         author,
         author_is_bot,
+        overview_viewer_involved: false,
         state,
         created_at,
         updated_at,
@@ -4877,23 +4890,25 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
 
         // Persist detailed snapshots and update overview metadata while invalidating outdated
         // readiness evidence for any new or changed PR whose detail fetch was deferred.
-        let active_keys: Vec<PrKey> = overview_by_key.keys().cloned().collect();
+        let mut active_key_set: BTreeSet<PrKey> = overview_by_key.keys().cloned().collect();
         let mut archive_prs: Vec<(PullRequest, Timestamp)> = Vec::new();
         let mut archive_stories: Vec<StoredStoryEvent> = Vec::new();
         for (key, (overview_item, fp)) in &overview_by_key {
             if let Some(detailed_pr) = detailed_keys.get(key) {
+                let mut pr = detailed_pr.clone();
+                pr.overview_viewer_involved = overview_item.viewer_involved;
                 self.store
                     .upsert_snapshot(StoredSnapshot {
-                        pr: detailed_pr.clone(),
+                        pr: pr.clone(),
                         overview_fingerprint: fp.clone(),
                         updated_at: now_wall,
                         detail_refreshed_at: Some(now_wall),
                     })
                     .await?;
-                archive_prs.push((detailed_pr.clone(), now_wall));
-                for ev in &detailed_pr.timeline {
+                archive_prs.push((pr.clone(), now_wall));
+                for ev in &pr.timeline {
                     archive_stories.push(StoredStoryEvent {
-                        pr_key: detailed_pr.key.clone(),
+                        pr_key: pr.key.clone(),
                         event: ev.clone(),
                     });
                 }
@@ -4918,6 +4933,14 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                 .await?;
         }
 
+        // Preserve cached snapshots for pull requests that still have an active (non-stopped)
+        // linked agent session even if their repository was removed from configuration.
+        for session in self.store.load_sessions().await? {
+            if !session.stopped {
+                active_key_set.insert(session.pr_key);
+            }
+        }
+        let active_keys: Vec<PrKey> = active_key_set.into_iter().collect();
         let _ = self.store.delete_snapshots_except(active_keys).await?;
 
         let deferred_changed_count = changed_set
@@ -5077,16 +5100,18 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         self.last_rate_limit = Some(latest_rl);
 
         let existing_list = self.store.load_snapshots().await?;
-        let existing_fp = existing_list
-            .iter()
-            .find(|s| s.pr.key == pr_key)
-            .map_or_default(|s| s.overview_fingerprint.clone());
+        let existing_snap = existing_list.iter().find(|s| s.pr.key == pr_key);
+        let existing_fp = existing_snap.map_or_default(|s| s.overview_fingerprint.clone());
+        let existing_overview_involved =
+            existing_snap.is_some_and(|s| s.pr.overview_viewer_involved);
 
         let detailed_count = detail_resp.pull_requests.len();
         for pr in detail_resp.pull_requests {
+            let mut clean_pr = sanitize_pull_request(pr);
+            clean_pr.overview_viewer_involved = existing_overview_involved;
             self.store
                 .upsert_snapshot(StoredSnapshot {
-                    pr: sanitize_pull_request(pr),
+                    pr: clean_pr,
                     overview_fingerprint: existing_fp.clone(),
                     updated_at: now_wall,
                     detail_refreshed_at: Some(now_wall),
@@ -5149,6 +5174,7 @@ mod tests {
             title: title.to_owned(),
             author: author.to_owned(),
             author_is_bot: author.contains("renovate"),
+            viewer_involved: !author.contains("renovate"),
             state: PrLifecycleState::Open,
             created_at: ts(updated_at.as_second() - 3_600),
             updated_at,
@@ -5170,6 +5196,7 @@ mod tests {
             title: item.title.clone(),
             author: item.author.clone(),
             author_is_bot: item.author_is_bot,
+            overview_viewer_involved: item.viewer_involved,
             state: item.state,
             created_at: item.created_at,
             updated_at: item.updated_at,
@@ -6953,6 +6980,7 @@ mod tests {
             title: "WEB-311 Backfill sample".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: now,
             updated_at: now,
@@ -8450,5 +8478,194 @@ mod tests {
                 .expect("fallback parse");
         let slugs3: Vec<String> = resp3.items.iter().map(|i| i.key.slug()).collect();
         assert_eq!(slugs3, vec!["acme/configured-service-repository-01#3"]);
+    }
+
+    #[tokio::test]
+    async fn refresh_preserves_active_session_bot_pr_when_repo_removed_and_prunes_after_stop() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+
+        let mut bot_item =
+            make_overview_item("acme/other-tool#16", "ci: bump dep", "dependabot[bot]", t0);
+        bot_item.author_is_bot = true;
+        bot_item.viewer_involved = false;
+        let mut bot_detail = make_detail_pr(&bot_item);
+        bot_detail.reviews.clear();
+        bot_detail.review_requests.clear();
+        reader.set_detail(bot_detail);
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![bot_item],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+        });
+
+        let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
+        let owners = vec!["acme".to_owned()];
+        let _ = engine
+            .refresh(
+                &owners,
+                &[],
+                &["acme/other-tool".to_owned()],
+                RefreshTrigger::Scheduled,
+                true,
+            )
+            .await
+            .expect("initial refresh");
+
+        // Link an active session to acme/other-tool#16.
+        let pr_key = PrKey::parse("acme/other-tool#16").expect("key");
+        let mut session = crate::store::StoredSession {
+            session_id: "sess-16".to_owned(),
+            pr_key: pr_key.clone(),
+            provider: riposte_core::agent::AgentProvider::Claude,
+            role: riposte_core::agent::Role::Lander,
+            finish_mode: riposte_core::agent::FinishMode::Hold,
+            external_session_id: None,
+            rex_block_id: None,
+            activity: None,
+            watching: false,
+            terminal_prompt: None,
+            stopped: false,
+            launch_state: crate::store::SessionLaunchState::Active,
+            heartbeat_at: Some(t0),
+            state_changed_at: t0,
+            created_at: t0,
+            updated_at: t0,
+        };
+        store.upsert_session(session.clone()).await.expect("upsert");
+
+        // Remove acme/other-tool from config; overview no longer returns #16.
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: Vec::new(),
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_899,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+        });
+        let _ = engine
+            .refresh(&owners, &[], &[], RefreshTrigger::Scheduled, true)
+            .await
+            .expect("refresh after removing repo");
+
+        // Active session keeps snapshot alive in SQLite and visible on board.
+        let snaps = store.load_snapshots().await.expect("load snaps");
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].pr.key, pr_key);
+        let viewer = Viewer::new("jonas");
+        let cal = riposte_core::week::WorkingCalendar::default_in(TimeZone::UTC);
+        let ctx = riposte_core::board::BoardContext {
+            viewer: &viewer,
+            teams: &[],
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
+            now: t0,
+        };
+        let prs: Vec<PullRequest> = snaps.into_iter().map(|s| s.pr).collect();
+        let board = riposte_core::board::classify_board(
+            &prs,
+            &[session.clone().into_agent_state(None, None)],
+            &ctx,
+        );
+        assert_eq!(board.items.len(), 1);
+        assert_eq!(board.items[0].key, pr_key);
+
+        // Once the session is stopped, the next refresh prunes the unconfigured bot snapshot.
+        session.stopped = true;
+        store.upsert_session(session).await.expect("stop session");
+        let _ = engine
+            .refresh(&owners, &[], &[], RefreshTrigger::Scheduled, true)
+            .await
+            .expect("refresh after stopping session");
+        assert_eq!(store.load_snapshots().await.expect("pruned").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn budget_deferred_overview_preserves_viewer_involvement_for_unconfigured_bot_prs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+
+        let payload = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": {
+                    "nodes": [sample_overview_bot_node("other-tool", 7, "ci: requested bump")]
+                },
+                "reviewed": {
+                    "nodes": [sample_overview_bot_node("other-tool", 8, "ci: reviewed bump")]
+                }
+            }
+        });
+        let runner = Arc::new(RecordingScriptedRunner::new(vec![Ok(ProgramOutput {
+            status_code: 0,
+            stdout: serde_json::to_vec(&payload).expect("json"),
+            stderr: Vec::new(),
+        })]));
+        let reader = GhCliReader::new(runner);
+
+        // Push rolling budget to 498 so overview (+1 -> 499) succeeds while the 2-PR detail batch
+        // (+2 -> 501 > 500) defers by budget, leaving overview-only snapshots in SQLite.
+        let _ = store
+            .reserve_graphql_points(t0, 498, false, false)
+            .await
+            .expect("reserve 498");
+
+        let mut engine = RefreshEngine::new(reader, store.clone(), FakeClock::new(t0));
+        let out = engine
+            .refresh(
+                &["acme".to_owned()],
+                &[],
+                &[],
+                RefreshTrigger::Scheduled,
+                true,
+            )
+            .await
+            .expect("partial refresh");
+        assert!(matches!(
+            out,
+            RefreshOutcome::Partial {
+                detailed_count: 0,
+                deferred_changed_count: 2,
+                budget_deferred: true,
+                ..
+            }
+        ));
+
+        let snaps = store.load_snapshots().await.expect("snaps");
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps.iter().all(|s| s.detail_refreshed_at.is_none()));
+        assert!(snaps.iter().all(|s| s.pr.overview_viewer_involved));
+
+        let viewer = Viewer::new("jonas");
+        let cal = riposte_core::week::WorkingCalendar::default_in(TimeZone::UTC);
+        let ctx = riposte_core::board::BoardContext {
+            viewer: &viewer,
+            teams: &[],
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
+            now: t0,
+        };
+        let prs: Vec<PullRequest> = snaps.into_iter().map(|s| s.pr).collect();
+        let board = riposte_core::board::classify_board(&prs, &[], &ctx);
+        let slugs: Vec<String> = board.items.into_iter().map(|i| i.key.slug()).collect();
+        assert_eq!(slugs, vec!["acme/other-tool#7", "acme/other-tool#8"]);
     }
 }

@@ -443,6 +443,7 @@ fn classify_single_pr(
     } else {
         if is_bot && !is_configured_repo(&pr.key, ctx.teams, ctx.configured_repos) {
             let viewer_involved = ctx.viewer.is_login(&pr.author)
+                || pr.overview_viewer_involved
                 || direct_request_for_viewer(pr, ctx.viewer).is_some()
                 || team_request_for_viewer(pr, ctx.viewer).is_some()
                 || latest_review_by_viewer(pr, ctx.viewer).is_some();
@@ -1019,6 +1020,7 @@ mod tests {
             title: title.to_owned(),
             author: author.to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at,
             updated_at: created_at,

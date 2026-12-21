@@ -912,6 +912,7 @@ mod tests {
             title: title.to_owned(),
             author: author.to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state,
             created_at: Timestamp::from_second(now.as_second() - 7_200).expect("valid ts"),
             updated_at: Timestamp::from_second(now.as_second() - 1_800).expect("valid ts"),

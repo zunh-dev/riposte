@@ -88,6 +88,7 @@ mod tests {
             title: "WEB-311 Mark months held".to_owned(),
             author: author.to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: ts(now.as_second() - 3_600),
             updated_at: now,

@@ -11,6 +11,7 @@ use riposte_app::store::{RefreshMetadata, SqliteStore, StoredSnapshot};
 use riposte_core::pull::{Mergeability, PrKey, PrLifecycleState, PullRequest};
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn binary_list_known_formats_merged_time_in_non_utc_tz() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");
@@ -70,6 +71,7 @@ async fn binary_list_known_formats_merged_time_in_non_utc_tz() {
         title: "WEB-311 Time zone formatting".to_owned(),
         author: "mina".to_owned(),
         author_is_bot: false,
+        overview_viewer_involved: false,
         state: PrLifecycleState::Merged,
         created_at,
         updated_at: merged_at,

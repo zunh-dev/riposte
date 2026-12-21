@@ -564,6 +564,11 @@ pub struct PullRequest {
     pub author: String,
     /// Whether GitHub flagged the author as a bot account.
     pub author_is_bot: bool,
+    /// Whether the latest overview search returned this PR in a viewer-involved bucket
+    /// (`authored`, `reviewRequested`, or `reviewed`), preserving inclusion when details are
+    /// deferred by budget.
+    #[serde(default)]
+    pub overview_viewer_involved: bool,
     /// Lifecycle state (`Open`, `Draft`, `Closed`, `Merged`).
     pub state: PrLifecycleState,
     /// Creation timestamp.
@@ -864,7 +869,7 @@ pub fn is_relevant_pr(
         PrLifecycleState::Closed => false,
         PrLifecycleState::Merged => authored || reviewed,
         PrLifecycleState::Open | PrLifecycleState::Draft => {
-            if authored || reviewed {
+            if authored || reviewed || pr.overview_viewer_involved {
                 return true;
             }
             let repo_slug = pr.key.repo_slug();
@@ -1532,6 +1537,7 @@ mod tests {
             title: "WEB-311 Mark months held".to_owned(),
             author: "jonas".to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at: ts(1_766_300_000),
             updated_at: ts(1_766_300_600),

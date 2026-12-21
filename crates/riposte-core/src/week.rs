@@ -1811,6 +1811,7 @@ mod tests {
             title: title.to_owned(),
             author: author.to_owned(),
             author_is_bot: false,
+            overview_viewer_involved: false,
             state: PrLifecycleState::Open,
             created_at,
             updated_at: created_at,

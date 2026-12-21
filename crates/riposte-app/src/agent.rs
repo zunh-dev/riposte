@@ -3136,6 +3136,7 @@ folder = "~/code/web-app"
             title: "API-402 Retry webhook".to_owned(),
             author: author.to_owned(),
             author_is_bot: is_bot,
+            overview_viewer_involved: false,
             state,
             created_at: now,
             updated_at: now,
