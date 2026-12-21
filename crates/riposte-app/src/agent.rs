@@ -1983,11 +1983,14 @@ pub async fn start_workflow_session(
             }
         };
 
+        // Only persist `external_session_id` alongside a verified `block_id` on Rex launches so
+        // an unidentified Rex pane (`block_id == None`) can never be misrouted to `claude stop`.
+        let rex_external_id = block_id.as_ref().and(generated_uuid);
         let finalize_res = store
             .finalize_session_launch(
                 reserved.session_id.clone(),
                 reserved.pr_key.clone(),
-                generated_uuid,
+                rex_external_id,
                 block_id.clone(),
                 clock.now(),
             )
@@ -2118,24 +2121,29 @@ async fn cleanup_cancelled_rex_launch(
     runner: &dyn ProgramRunner,
     clock: &dyn Clock,
 ) -> AgentError {
-    let cleanup_err = if let Some(blk) = block_id {
-        let close_spec = ProgramSpec::new(rex_bin)
-            .args(["block", "close", blk])
-            .timeout(Some(PROBE_COMMAND_TIMEOUT));
-        let mut ignored_note = None;
-        run_external_stop(
-            runner,
-            &close_spec,
-            &format!("Rex block {}", clean_single_line(blk)),
-            &mut ignored_note,
-        )
-        .await
-        .err()
-    } else {
-        None
+    // A successful `rex run` with empty or unparsable stdout still may have spawned a Rex pane.
+    // Never mark the session stopped without a verified block ID to close, so duplicate launches
+    // remain blocked until cleanup or stale reaping resolves it.
+    let Some(blk) = block_id else {
+        return AgentError::LaunchFailed(format!(
+            "Launch of {} on {} was cancelled while starting, but `rex run` returned no block ID so the spawned pane could not be stopped automatically. Session left active to prevent duplicate launches.",
+            reserved.provider.display_name(),
+            reserved.pr_key.slug(),
+        ));
     };
 
-    if let Some(stop_err) = cleanup_err {
+    let close_spec = ProgramSpec::new(rex_bin)
+        .args(["block", "close", blk])
+        .timeout(Some(PROBE_COMMAND_TIMEOUT));
+    let mut ignored_note = None;
+    if let Err(stop_err) = run_external_stop(
+        runner,
+        &close_spec,
+        &format!("Rex block {}", clean_single_line(blk)),
+        &mut ignored_note,
+    )
+    .await
+    {
         return AgentError::LaunchFailed(format!(
             "Launch of {} on {} was cancelled while starting, and cleanup failed: {stop_err}",
             reserved.provider.display_name(),
@@ -2170,25 +2178,28 @@ async fn cleanup_cancelled_bg_launch(
     env: &dyn AgentEnvProbe,
     clock: &dyn Clock,
 ) -> AgentError {
-    let cleanup_err = if let Some(stop_spec) = adapter.build_stop_spec(env, returned_id) {
-        let mut ignored_note = None;
-        run_external_stop(
-            runner,
-            &stop_spec,
-            &format!(
-                "{} session {}",
-                reserved.provider.display_name(),
-                clean_single_line(returned_id)
-            ),
-            &mut ignored_note,
-        )
-        .await
-        .err()
-    } else {
-        None
+    let Some(stop_spec) = adapter.build_stop_spec(env, returned_id) else {
+        return AgentError::LaunchFailed(format!(
+            "Launch of {} on {} was cancelled while starting, and no stop command is available for {}. Session left active to prevent duplicate launches.",
+            reserved.provider.display_name(),
+            reserved.pr_key.slug(),
+            reserved.provider.display_name(),
+        ));
     };
 
-    if let Some(stop_err) = cleanup_err {
+    let mut ignored_note = None;
+    if let Err(stop_err) = run_external_stop(
+        runner,
+        &stop_spec,
+        &format!(
+            "{} session {}",
+            reserved.provider.display_name(),
+            clean_single_line(returned_id)
+        ),
+        &mut ignored_note,
+    )
+    .await
+    {
         return AgentError::LaunchFailed(format!(
             "Launch of {} on {} was cancelled while starting, and cleanup failed: {stop_err}",
             reserved.provider.display_name(),
@@ -2587,22 +2598,50 @@ async fn run_external_stop(
 }
 
 fn is_already_gone_stop_output(stdout: &str, stderr: &str) -> bool {
-    let combined = format!("{stdout} {stderr}").to_ascii_lowercase();
-    [
-        "not found",
-        "no such",
-        "does not exist",
-        "doesn't exist",
-        "already stopped",
+    // Never mistake transport, IPC, daemon, binary, or filesystem errors (for example
+    // "Rex IPC socket not found" or "no such file or directory") for an already-stopped target.
+    const INFRA_ERROR_MARKERS: [&str; 12] = [
+        "socket",
+        "ipc",
+        "daemon",
+        "server",
+        "connection",
+        "refused",
+        "command not found",
+        "executable",
+        "no such file",
+        "permission denied",
+        "timed out",
+        "timeout",
+    ];
+    const TARGET_GONE_MARKERS: [&str; 14] = [
+        "session not found",
+        "block not found",
+        "no such session",
+        "no such block",
+        "session does not exist",
+        "block does not exist",
+        "session doesn't exist",
+        "block doesn't exist",
+        "session already stopped",
+        "block already closed",
         "already exited",
-        "already closed",
-        "not running",
-        "no session",
+        "session not running",
         "unknown block",
         "unknown session",
-    ]
-    .iter()
-    .any(|needle| combined.contains(needle))
+    ];
+
+    let combined = format!("{stdout} {stderr}").to_ascii_lowercase();
+    if INFRA_ERROR_MARKERS
+        .iter()
+        .any(|marker| combined.contains(marker))
+    {
+        return false;
+    }
+
+    TARGET_GONE_MARKERS
+        .iter()
+        .any(|needle| combined.contains(needle))
 }
 
 /// Finds the active (non-stopped) session linked to `pr_key`, if any.
@@ -4721,5 +4760,256 @@ folder = "~/code/missing-web-app"
             .await
             .expect("retry stop closes persisted block");
         assert!(retried.session.stopped);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cancelled_rex_launch_without_block_id_or_with_ipc_socket_not_found_keeps_reservation()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let api_dir = home.join("code/api");
+        fs::create_dir_all(&api_dir).expect("mkdir");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let clock = FakeClock::new(now);
+
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        let assets = load_embedded_skills();
+        crate::skills::install_skills(
+            &skill_env,
+            &[AgentProvider::Codex],
+            &assets,
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install codex skills");
+
+        let cfg = sample_config();
+        let env = std::sync::Arc::new(StubEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([api_dir]),
+            binaries: BTreeSet::from(["codex".to_owned(), "rex".to_owned()]),
+            vars: BTreeMap::from([("REX_BLOCK".to_owned(), "blk-parent".to_owned())]),
+            ..StubEnv::default()
+        });
+        let viewer = Viewer {
+            login: "Mina".to_owned(),
+            teams: Vec::new(),
+        };
+
+        // Case A: `rex run` exits 0 with empty stdout (no block_id). Cancelled launch MUST keep
+        // `stopped = false` in `Cancelling` state and block duplicate starts.
+        {
+            let store = SqliteStore::open(dir.path().join("empty-stdout.db"))
+                .await
+                .expect("store");
+            let inner = FakeRunner::default();
+            inner.set_response("codex", &["login", "status"], 0, "Logged in", "");
+            inner.set_response(
+                "rex",
+                &["ls", "--json"],
+                0,
+                "[{\"id\":\"r-1\",\"name\":\"backend\"}]",
+                "",
+            );
+            inner.set_prefix_response("rex", &["run"], 0, "", "");
+
+            let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let runner = std::sync::Arc::new(GatedLaunchRunner {
+                inner,
+                gate_program: "rex".to_owned(),
+                gate_subcmd: "run".to_owned(),
+                entered: entered.clone(),
+                release: release.clone(),
+                gated_once: std::sync::atomic::AtomicBool::new(false),
+            });
+
+            let pr = sample_pr("acme/api#118", "Jonas", false, PrLifecycleState::Open);
+            let make_req = || StartSessionRequest {
+                pr_key: pr.key.clone(),
+                workflow: WorkflowKind::Attack,
+                picker_override: None,
+                finish_override: None,
+                team_key: Some("API".to_owned()),
+                pull_request: Some(pr.clone()),
+                viewer: Some(viewer.clone()),
+                skills_override: None,
+            };
+
+            let entered_wait = entered.notified();
+            let (s_store, s_cfg, s_runner, s_env, s_req) = (
+                store.clone(),
+                cfg.clone(),
+                runner.clone(),
+                env.clone(),
+                make_req(),
+            );
+            let start_task = tokio::spawn(async move {
+                let clk = FakeClock::new(now);
+                start_workflow_session(
+                    s_req,
+                    &s_cfg,
+                    &s_store,
+                    s_runner.as_ref(),
+                    s_env.as_ref(),
+                    &clk,
+                )
+                .await
+            });
+            entered_wait.await;
+
+            let pending = &store.load_sessions().await.expect("sessions")[0];
+            let target = SessionTarget {
+                session_id: pending.session_id.clone(),
+                pr_key: pr.key.clone(),
+            };
+            stop_session_by_id(&store, &target, runner.as_ref(), env.as_ref(), &clock)
+                .await
+                .expect("cancel requested");
+
+            release.notify_waiters();
+            let err = start_task
+                .await
+                .expect("join")
+                .expect_err("missing block id must fail cleanup");
+            assert!(matches!(err, AgentError::LaunchFailed(_)));
+
+            let kept = store
+                .load_session(target.session_id)
+                .await
+                .expect("load")
+                .expect("row exists");
+            assert!(
+                !kept.stopped,
+                "missing Rex block ID must NOT mark session stopped"
+            );
+            assert_eq!(kept.launch_state, SessionLaunchState::Cancelling);
+
+            // Duplicate start MUST stay blocked.
+            let dup = start_workflow_session(
+                make_req(),
+                &cfg,
+                &store,
+                runner.as_ref(),
+                env.as_ref(),
+                &clock,
+            )
+            .await
+            .expect_err("duplicate launch must stay blocked");
+            assert!(matches!(dup, AgentError::LaunchFailed(_)));
+        }
+
+        // Case B: `rex block close` fails with "Rex IPC socket not found". Must NOT be mistaken
+        // for an already-stopped target; reservation stays active and blocks duplicates.
+        {
+            let store = SqliteStore::open(dir.path().join("ipc-not-found.db"))
+                .await
+                .expect("store");
+            let inner = FakeRunner::default();
+            inner.set_response("codex", &["login", "status"], 0, "Logged in", "");
+            inner.set_response(
+                "rex",
+                &["ls", "--json"],
+                0,
+                "[{\"id\":\"r-1\",\"name\":\"backend\"}]",
+                "",
+            );
+            inner.set_prefix_response("rex", &["run"], 0, "{\"block_id\":\"blk-ipc-missing\"}", "");
+            inner.set_response(
+                "rex",
+                &["block", "close", "blk-ipc-missing"],
+                1,
+                "",
+                "Rex IPC socket not found",
+            );
+
+            let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let runner = std::sync::Arc::new(GatedLaunchRunner {
+                inner,
+                gate_program: "rex".to_owned(),
+                gate_subcmd: "run".to_owned(),
+                entered: entered.clone(),
+                release: release.clone(),
+                gated_once: std::sync::atomic::AtomicBool::new(false),
+            });
+
+            let pr = sample_pr("acme/api#119", "Jonas", false, PrLifecycleState::Open);
+            let make_req = || StartSessionRequest {
+                pr_key: pr.key.clone(),
+                workflow: WorkflowKind::Attack,
+                picker_override: None,
+                finish_override: None,
+                team_key: Some("API".to_owned()),
+                pull_request: Some(pr.clone()),
+                viewer: Some(viewer.clone()),
+                skills_override: None,
+            };
+
+            let entered_wait = entered.notified();
+            let (s_store, s_cfg, s_runner, s_env, s_req) = (
+                store.clone(),
+                cfg.clone(),
+                runner.clone(),
+                env.clone(),
+                make_req(),
+            );
+            let start_task = tokio::spawn(async move {
+                let clk = FakeClock::new(now);
+                start_workflow_session(
+                    s_req,
+                    &s_cfg,
+                    &s_store,
+                    s_runner.as_ref(),
+                    s_env.as_ref(),
+                    &clk,
+                )
+                .await
+            });
+            entered_wait.await;
+
+            let pending = &store.load_sessions().await.expect("sessions")[0];
+            let target = SessionTarget {
+                session_id: pending.session_id.clone(),
+                pr_key: pr.key.clone(),
+            };
+            stop_session_by_id(&store, &target, runner.as_ref(), env.as_ref(), &clock)
+                .await
+                .expect("cancel requested");
+
+            release.notify_waiters();
+            let err = start_task
+                .await
+                .expect("join")
+                .expect_err("IPC socket error must fail cleanup");
+            assert!(matches!(err, AgentError::LaunchFailed(_)));
+
+            let kept = store
+                .load_session(target.session_id.clone())
+                .await
+                .expect("load")
+                .expect("row exists");
+            assert!(
+                !kept.stopped,
+                "Rex IPC socket not found must NOT release reservation"
+            );
+            assert_eq!(kept.launch_state, SessionLaunchState::Cancelling);
+            assert_eq!(kept.rex_block_id.as_deref(), Some("blk-ipc-missing"));
+
+            // Also verify direct infrastructure error phrases never match `is_already_gone_stop_output`.
+            assert!(!is_already_gone_stop_output("", "Rex IPC socket not found"));
+            assert!(!is_already_gone_stop_output("", "rex: command not found"));
+            assert!(!is_already_gone_stop_output(
+                "",
+                "no such file or directory: /tmp/rex.sock"
+            ));
+            assert!(!is_already_gone_stop_output("", "rex server not running"));
+            assert!(is_already_gone_stop_output("", "session not found"));
+            assert!(is_already_gone_stop_output("", "unknown block blk-1"));
+        }
     }
 }
