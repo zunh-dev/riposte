@@ -24,9 +24,15 @@ concurrency:
 
 jobs:
   try:
-    name: Try
+    name: Try (${{ matrix.os }})
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-15-intel
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -38,7 +44,8 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
-      - run: mise run release-try
+          install_args: rust
+      - run: cargo build --release --locked --bin riposte
       - name: Smoke-test release binary (no-write)
         run: |
           ./target/release/riposte --version
@@ -130,6 +137,7 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
+          install_args: rust
       - run: cargo build --release --locked --bin riposte
       - name: Verify binary version and no-write demo smoke tests
         env:
@@ -183,7 +191,7 @@ jobs:
             exit 1
           fi
 
-          args=(--generate-notes)
+          args=()
           case "$TAG" in
             *-*) args+=(--prerelease) ;;
           esac
@@ -203,6 +211,8 @@ jobs:
               { seen = 1; print }
             ' "$notes_src" > "$notes_body"
             args+=(--notes-file "$notes_body")
+          else
+            args+=(--generate-notes)
           fi
 
           gh release create "$TAG" dist/* --title "$title" "${args[@]}"
