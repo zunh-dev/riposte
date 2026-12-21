@@ -154,21 +154,11 @@ Required only for repositories where you want Riposte to launch coding agent ses
 
 ### `[keys]`: custom keybindings
 
-Map any action name to a single character or named key (`enter`, `space`, `tab`, `up`, `down`, `left`, `right`). Uppercase and lowercase are distinct; binding an action replaces all default keys for that action, and duplicate bindings are rejected.
+Use the action names and defaults in the [keymap](design.md#default-keymap). Bind an action to a single character (case sensitive) or a named key (`enter`, `space`, `tab`, `backtab`, `up`, `down`, `left`, `right`, `pageup`, `pagedown`, `esc`). Each override replaces that action's defaults. For example, `browser = "b"` frees `o` on the board.
 
-| Action | Default | Action | Default |
-|---|---|---|---|
-| `up` | `↑`, `k` | `browser` | `o` |
-| `down` | `↓`, `j` | `stop` | `x` |
-| `previous_team` | `←`, `Shift+Tab` | `find` | `/` |
-| `next_team` | `→`, `Tab` | `more` | `m` |
-| `main` | `Enter` | `week` | `w` |
-| `go_ahead` | `g` | `refresh` | `r` |
-| `not_yet` | `n` | `help` | `?` |
-| `start` | `a`, `d` | `quit` | `q` |
-| `start_auto` | `A`, `D` | `agent` | `t` |
-| `fleche` | `f` | `pick_agent` | `p` |
-| `fleche_auto` | `F` | | |
+Reject duplicate bindings within a focus context, including collisions with retained defaults. A shared key across mutually exclusive contexts is valid. Reserve physical Enter for `main`, `send`, `apply_filter` and `write_report`. In particular, reject it for `go_ahead`, `confirm`, `confirm_stop`, `start_auto` and `fleche_auto`.
+
+Printable characters, including space, must always reach the text field. Require named non-printable keys for every action active in Editor or Search, including shared actions (`back`, `send`, `apply_filter`, `previous_result`, `next_result`, `page_up`, `page_down`). For example, reject `back = "z"` and `send = "space"`. Keep the last valid map on reload errors.
 
 ## Diagnostics and common fixes
 
