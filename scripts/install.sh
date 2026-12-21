@@ -5,7 +5,7 @@
 #   RIPOSTE_VERSION           Release version to install (default: 0.4.0)
 #   RIPOSTE_INSTALL_DIR       Target directory (default: $HOME/.local/bin)
 #   RIPOSTE_REPO              GitHub repository slug (default: zunhdev/riposte)
-#   RIPOSTE_DOWNLOAD_BASE_URL Optional base URL override for local testing
+#   RIPOSTE_DOWNLOAD_BASE_URL Optional https:// or file:// base URL override
 set -eu
 
 RIPOSTE_VERSION="${RIPOSTE_VERSION:-0.4.0}"
@@ -19,20 +19,43 @@ warn() {
   printf 'warning: %s\n' "$*" >&2
 }
 
+nl='
+'
+cr=$(printf '\r')
+
+reject_multiline() {
+  label="$1"
+  value="$2"
+  case "$value" in
+    *"$nl"*|*"$cr"*)
+      stop "invalid $label (must be a single line)"
+      ;;
+  esac
+}
+
 tmp=""
+staged_path=""
 cleanup() {
+  if [ -n "$staged_path" ]; then
+    rm -f -- "$staged_path"
+  fi
   if [ -n "$tmp" ]; then
     rm -rf -- "$tmp"
   fi
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
+reject_multiline "RIPOSTE_VERSION" "$RIPOSTE_VERSION"
 version="${RIPOSTE_VERSION#v}"
-printf '%s' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?' ||
+printf '%s\n' "$version" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.((0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?' ||
   stop "invalid RIPOSTE_VERSION '$RIPOSTE_VERSION' (expected SemVer such as 0.4.0)"
 
 repo="${RIPOSTE_REPO:-zunhdev/riposte}"
-printf '%s' "$repo" | grep -Eqx '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' ||
+reject_multiline "RIPOSTE_REPO" "$repo"
+printf '%s\n' "$repo" | grep -Eqx '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' ||
   stop "invalid RIPOSTE_REPO '$repo' (expected owner/repo)"
 
 if [ -n "${RIPOSTE_INSTALL_DIR:-}" ]; then
@@ -42,6 +65,7 @@ elif [ -n "${HOME:-}" ]; then
 else
   stop "cannot determine install directory; set HOME or RIPOSTE_INSTALL_DIR"
 fi
+reject_multiline "RIPOSTE_INSTALL_DIR" "$install_dir"
 
 raw_os=$(uname -s)
 case "$raw_os" in
@@ -68,16 +92,44 @@ if [ "$os" = "linux" ] && command -v ldd >/dev/null 2>&1; then
 fi
 
 archive="riposte-${os}-${arch}.tar.gz"
-base_url="${RIPOSTE_DOWNLOAD_BASE_URL:-https://github.com/${repo}/releases/download/v${version}}"
-base_url="${base_url%/}"
+allow_local_file=0
+if [ -n "${RIPOSTE_DOWNLOAD_BASE_URL:-}" ]; then
+  reject_multiline "RIPOSTE_DOWNLOAD_BASE_URL" "$RIPOSTE_DOWNLOAD_BASE_URL"
+  base_url="${RIPOSTE_DOWNLOAD_BASE_URL%/}"
+  case "$base_url" in
+    https://*) ;;
+    file:///*) allow_local_file=1 ;;
+    *)
+      stop "refusing insecure RIPOSTE_DOWNLOAD_BASE_URL '$base_url' (only https:// or local file:/// overrides are allowed)"
+      ;;
+  esac
+else
+  base_url="https://github.com/${repo}/releases/download/v${version}"
+fi
 
 fetch() {
   url="$1"
   dest="$2"
+  case "$url" in
+    file:///*)
+      [ "$allow_local_file" -eq 1 ] || stop "refusing file:// URL without explicit RIPOSTE_DOWNLOAD_BASE_URL"
+      local_src="${url#file://}"
+      [ -f "$local_src" ] || stop "local fixture not found: $local_src"
+      cp -- "$local_src" "$dest" || stop "failed to copy $local_src"
+      return 0
+      ;;
+    https://*) ;;
+    *)
+      stop "refusing non-HTTPS download URL: $url"
+      ;;
+  esac
+
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -o "$dest" "$url" || stop "failed to download $url"
+    curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$dest" "$url" ||
+      stop "failed to download $url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url" || stop "failed to download $url"
+    wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" "$url" ||
+      stop "failed to download $url"
   else
     stop "neither curl nor wget is available to download $url"
   fi
@@ -113,11 +165,11 @@ match_count=$(printf '%s\n' "$matches" | awk 'NF > 0 { n++ } END { print n + 0 }
   stop "checksums.txt must contain exactly one entry for $archive (found $match_count)"
 
 expected_sha=$(printf '%s' "$matches" | tr -d '\r\n')
-printf '%s' "$expected_sha" | grep -Eqx '[0-9a-f]{64}' ||
+printf '%s\n' "$expected_sha" | grep -Eqx '[0-9a-f]{64}' ||
   stop "malformed SHA-256 digest for $archive in checksums.txt"
 
 actual_sha=$(sha256_file "$archive_path" | tr -d '\r\n')
-printf '%s' "$actual_sha" | grep -Eqx '[0-9a-f]{64}' ||
+printf '%s\n' "$actual_sha" | grep -Eqx '[0-9a-f]{64}' ||
   stop "failed to compute SHA-256 digest for $archive"
 
 [ "$actual_sha" = "$expected_sha" ] ||
@@ -144,14 +196,22 @@ extract_dir="$tmp/extract"
 mkdir -p "$extract_dir"
 tar -xzf "$archive_path" -C "$extract_dir" || stop "failed to extract $archive"
 
-[ -f "$extract_dir/riposte" ] && [ ! -L "$extract_dir/riposte" ] ||
+candidate="$extract_dir/riposte"
+[ -f "$candidate" ] && [ ! -L "$candidate" ] ||
   stop "extracted riposte is missing or not a regular file"
+chmod 755 "$candidate"
+
+expected_version="riposte $version"
+installed_version=$("$candidate" --version) ||
+  stop "downloaded binary failed verification (--version exited non-zero); existing installation unchanged"
+[ "$installed_version" = "$expected_version" ] ||
+  stop "downloaded binary reported '$installed_version', expected '$expected_version'; existing installation unchanged"
 
 mkdir -p "$install_dir"
-install -m 755 "$extract_dir/riposte" "$install_dir/riposte"
-
-installed_version=$("$install_dir/riposte" --version) ||
-  stop "installed binary failed verification ($install_dir/riposte --version)"
+staged_path=$(mktemp "${install_dir}/riposte.install.XXXXXX")
+install -m 755 "$candidate" "$staged_path"
+mv -f -- "$staged_path" "$install_dir/riposte"
+staged_path=""
 
 printf 'Installed %s at %s/riposte\n' "$installed_version" "$install_dir"
 
