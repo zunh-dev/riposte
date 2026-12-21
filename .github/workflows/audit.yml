@@ -6,7 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths: [Cargo.toml, Cargo.lock, deny.toml, mise.toml, mise.lock, rust-toolchain.toml, ".github/**"]
+    paths: [Cargo.toml, Cargo.lock, deny.toml, mise.toml, mise.lock, rust-toolchain.toml, ".github/**", "scripts/**"]
   workflow_dispatch:
 
 permissions: {}
