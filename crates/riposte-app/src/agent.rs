@@ -1487,13 +1487,17 @@ fn parse_rex_sessions_text(stdout: &str) -> Vec<RexSessionInfo> {
 }
 
 fn parse_rex_id_field(stdout: &str, keys: &[&str]) -> Option<String> {
-    if let Ok(val) = serde_json::from_str::<Value>(stdout) {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
         for key in keys {
             if let Some(found) = val
                 .get(*key)
                 .and_then(Value::as_str)
                 .map(clean_single_line)
-                .filter(|s| !s.is_empty())
+                .filter(|s| is_valid_rex_id_token(s))
             {
                 return Some(found);
             }
@@ -1504,17 +1508,28 @@ fn parse_rex_id_field(stdout: &str, keys: &[&str]) -> Option<String> {
                     .get(*key)
                     .and_then(Value::as_str)
                     .map(clean_single_line)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| is_valid_rex_id_token(s))
                 {
                     return Some(found);
                 }
             }
         }
+        // Valid JSON without any populated target ID field MUST return None rather than falling
+        // through to literal line matching (which would treat `{}` or `{"block_id":null}` as an ID).
+        return None;
     }
-    stdout
+    trimmed
         .lines()
         .map(clean_single_line)
-        .find(|line| !line.is_empty() && !line.contains(' '))
+        .find(|line| is_valid_rex_id_token(line))
+}
+
+fn is_valid_rex_id_token(token: &str) -> bool {
+    !token.is_empty()
+        && !matches!(token, "null" | "true" | "false")
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 // ---------------------------------------------------------------------------
@@ -2614,7 +2629,7 @@ fn is_already_gone_stop_output(stdout: &str, stderr: &str) -> bool {
         "timed out",
         "timeout",
     ];
-    const TARGET_GONE_MARKERS: [&str; 14] = [
+    const TARGET_GONE_MARKERS: [&str; 15] = [
         "session not found",
         "block not found",
         "no such session",
@@ -2624,8 +2639,9 @@ fn is_already_gone_stop_output(stdout: &str, stderr: &str) -> bool {
         "session doesn't exist",
         "block doesn't exist",
         "session already stopped",
+        "session already exited",
         "block already closed",
-        "already exited",
+        "block already exited",
         "session not running",
         "unknown block",
         "unknown session",
@@ -5000,8 +5016,26 @@ folder = "~/code/missing-web-app"
             assert_eq!(kept.launch_state, SessionLaunchState::Cancelling);
             assert_eq!(kept.rex_block_id.as_deref(), Some("blk-ipc-missing"));
 
-            // Also verify direct infrastructure error phrases never match `is_already_gone_stop_output`.
+            // Also verify direct infrastructure/unrelated error phrases and JSON null/empty outputs.
+            assert_eq!(parse_rex_id_field("{}", &["block_id", "id"]), None);
+            assert_eq!(
+                parse_rex_id_field("{\"block_id\":null}", &["block_id", "id"]),
+                None
+            );
+            assert_eq!(
+                parse_rex_id_field("{\"block\":{}}", &["block_id", "id"]),
+                None
+            );
+            assert_eq!(parse_rex_id_field("null", &["block_id", "id"]), None);
+            assert_eq!(
+                parse_rex_id_field("{\"block_id\":\"blk-ok-1\"}", &["block_id", "id"]).as_deref(),
+                Some("blk-ok-1")
+            );
             assert!(!is_already_gone_stop_output("", "Rex IPC socket not found"));
+            assert!(!is_already_gone_stop_output(
+                "",
+                "helper process already exited"
+            ));
             assert!(!is_already_gone_stop_output("", "rex: command not found"));
             assert!(!is_already_gone_stop_output(
                 "",
@@ -5010,6 +5044,8 @@ folder = "~/code/missing-web-app"
             assert!(!is_already_gone_stop_output("", "rex server not running"));
             assert!(is_already_gone_stop_output("", "session not found"));
             assert!(is_already_gone_stop_output("", "unknown block blk-1"));
+            assert!(is_already_gone_stop_output("", "session already exited"));
+            assert!(is_already_gone_stop_output("", "block already exited"));
         }
     }
 }
