@@ -911,6 +911,7 @@ mod tests {
                 kind: PrEventKind::ReviewDismissed {
                     reviewer: Some("Mina".to_owned()),
                     dismissed_by: Some("jonas".to_owned()),
+                    previous_verdict: Some(ReviewVerdict::Approved),
                 },
             },
             PrEvent {
@@ -1723,7 +1724,9 @@ mod tests {
     }
 
     impl GitHubReader for GatedGitHubReader {
-        fn fetch_viewer(&self) -> BoxFuture<'_, Result<Viewer, GitHubError>> {
+        fn fetch_viewer(
+            &self,
+        ) -> BoxFuture<'_, Result<riposte_app::github::ViewerResponse, GitHubError>> {
             self.inner.fetch_viewer()
         }
 
@@ -2770,6 +2773,7 @@ mod tests {
                     kind: PrEventKind::ReviewDismissed {
                         reviewer: Some("Mina".to_owned()),
                         dismissed_by: Some("jonas".to_owned()),
+                        previous_verdict: Some(ReviewVerdict::Approved),
                     },
                 },
                 review_event(
@@ -2798,6 +2802,71 @@ mod tests {
         assert!(
             format_history_report(&rep_dismissed).contains("Review by Mina dismissed by jonas")
         );
+    }
+
+    #[tokio::test]
+    async fn history_ignores_dismissed_change_requests_and_unknown_dismissals() {
+        let (_dir, store) = open_temp_store().await;
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        let fri_16: Timestamp = "2026-12-18T16:00:00Z".parse().expect("ts");
+        let mon_10: Timestamp = "2026-12-21T10:00:00Z".parse().expect("ts");
+        let clock = TokioSyncedClock::new(mon_10);
+
+        // Dismissed CHANGES_REQUESTED review (and DISMISSED review state without an observed
+        // prior APPROVED state) must NEVER be counted as an approval reset.
+        let dismissed_changes_pr = merged_pr_with_timeline(
+            "acme/web-app#103",
+            &sha('3'),
+            fri_16,
+            mon_10,
+            vec![
+                review_event(
+                    "dc-1",
+                    "2026-12-18T16:40:00Z",
+                    "Mina",
+                    ReviewVerdict::Dismissed,
+                ),
+                PrEvent {
+                    id: "dc-2".to_owned(),
+                    at: "2026-12-21T09:16:00Z".parse().expect("ts"),
+                    kind: PrEventKind::ReviewDismissed {
+                        reviewer: Some("Mina".to_owned()),
+                        dismissed_by: Some("jonas".to_owned()),
+                        previous_verdict: Some(ReviewVerdict::ChangesRequested),
+                    },
+                },
+                PrEvent {
+                    id: "dc-3".to_owned(),
+                    at: "2026-12-21T09:17:00Z".parse().expect("ts"),
+                    kind: PrEventKind::ReviewDismissed {
+                        reviewer: Some("Aiko".to_owned()),
+                        dismissed_by: Some("jonas".to_owned()),
+                        previous_verdict: None,
+                    },
+                },
+                review_event(
+                    "dc-4",
+                    "2026-12-21T09:30:00Z",
+                    "Mina",
+                    ReviewVerdict::Approved,
+                ),
+            ],
+        );
+        reader.set_detail(dismissed_changes_pr.clone());
+        let rep_dismissed_changes = run_history(
+            &reader,
+            &store,
+            &clock,
+            HistoryRequest {
+                pr_key: dismissed_changes_pr.key,
+                role: Some(Role::Author),
+                calendar: WorkingCalendar::default_in(TimeZone::UTC),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("history with dismissed changes requested");
+        assert_eq!(rep_dismissed_changes.summary.approval_resets, 0);
     }
 
     /// Finding #7 (part 2): Closed PRs without an observed closing timestamp report unknown
@@ -3149,5 +3218,217 @@ mod tests {
         .expect_err("watch auth required");
         assert_eq!(watch_auth.exit_code(), 3);
         assert!(matches!(watch_auth, FlowError::AuthRequired(_)));
+    }
+
+    fn spawn_sqlite_write_lock_blocker(
+        db_path: std::path::PathBuf,
+    ) -> (
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let acquired = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (acq_bg, rel_bg) = (Arc::clone(&acquired), Arc::clone(&release));
+        let handle = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path).expect("open blocker conn");
+            conn.execute_batch("BEGIN IMMEDIATE;").expect("write lock");
+            acq_bg.notify_one();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("mini rt");
+            rt.block_on(async {
+                let _ = tokio::time::timeout(Duration::from_millis(500), rel_bg.notified()).await;
+            });
+            conn.execute_batch("ROLLBACK;").expect("release write lock");
+        });
+        (acquired, release, handle)
+    }
+
+    #[tokio::test]
+    async fn hold_cancellation_during_sqlite_write_contention_never_emits_go() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("contended.db");
+        let store = SqliteStore::open(&db_path).await.expect("open store");
+        let start = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(start));
+        let head = sha('f');
+        let pr = make_pr("acme/web-app#195", "jonas", &head, start);
+
+        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
+        reader.inner().set_detail(pr.clone());
+
+        let plan = parse_hold_plan_input(
+            "impact = \"Deploys web-app after merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash into main\"\n",
+            Role::Author,
+        )
+        .expect("valid plan");
+
+        let cancel = CancellationToken::new();
+        let hold_req = HoldRequest {
+            pr_key: pr.key.clone(),
+            role: Role::Author,
+            head_sha: head.clone(),
+            plan,
+            session_ctx: SessionContext {
+                provider: Some(AgentProvider::Claude),
+                session_id: Some("sess-sqlite-cancel".to_owned()),
+                ..SessionContext::default()
+            },
+        };
+        let (store_task, clock_task, reader_task, cancel_task) = (
+            store.clone(),
+            Arc::clone(&clock),
+            Arc::clone(&reader),
+            cancel.clone(),
+        );
+        let hold_handle = tokio::spawn(async move {
+            run_hold(
+                reader_task.as_ref(),
+                &store_task,
+                clock_task.as_ref(),
+                &cancel_task,
+                hold_req,
+            )
+            .await
+        });
+
+        let registered = loop {
+            if let Some(h) = store
+                .load_open_holds()
+                .await
+                .expect("load open holds")
+                .into_iter()
+                .find(|h| h.session_id == "sess-sqlite-cancel")
+                && h.verification == HoldVerification::Verified
+            {
+                break h;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let (entered, release) = reader.arm_next_detail_gate();
+        let decision = store
+            .decide_hold(
+                HoldDecisionRequest {
+                    hold_id: registered.id.clone(),
+                    revision: registered.revision,
+                    session_id: registered.session_id.clone(),
+                    pr_key: pr.key.clone(),
+                    head_sha: head.clone(),
+                    decision: HoldDecision::Go,
+                },
+                ts(start.as_second() + 1),
+            )
+            .await
+            .expect("approve hold");
+        assert!(matches!(decision, HoldDecisionOutcome::Accepted(_)));
+        entered.notified().await;
+
+        let (lock_acquired, lock_release, blocker) = spawn_sqlite_write_lock_blocker(db_path);
+        lock_acquired.notified().await;
+
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel.cancel();
+        lock_release.notify_one();
+        blocker.join().expect("join blocker");
+
+        let outcome = hold_handle.await.expect("join hold");
+        assert!(matches!(outcome, Err(FlowError::Interrupted)));
+
+        let stored = store
+            .load_hold_with_meta(registered.id)
+            .await
+            .expect("load hold meta")
+            .expect("hold exists");
+        assert!(matches!(stored.record.state, HoldState::Gone { .. }));
+        assert!(stored.dispatched_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn viewer_queries_respect_rolling_graphql_budget_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("budget.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_320_000);
+        let clock = TokioSyncedClock::new(now);
+        let reader = FixtureReader::new(Viewer::with_teams("aiko", vec!["platform".to_owned()]));
+        let pr = make_pr("acme/web-app#95", "jonas", &sha('b'), now);
+        reader.set_detail(pr.clone());
+
+        // Exhaust the 500-point rolling hourly budget completely.
+        let decision = store
+            .reserve_graphql_points(now, 500, true, false)
+            .await
+            .expect("exhaust budget");
+        let riposte_app::store::BudgetDecision::Reserved(reservation) = decision else {
+            assert!(matches!(
+                decision,
+                riposte_app::store::BudgetDecision::Reserved(_)
+            ));
+            return;
+        };
+        store
+            .reconcile_graphql_points(reservation.reservation_id, 500)
+            .await
+            .expect("reconcile 500");
+
+        // `run_state` with unset viewer must NOT call `reader.fetch_viewer()` once capped.
+        let state_err = run_state(
+            &reader,
+            &store,
+            &clock,
+            StateRequest {
+                pr_key: pr.key.clone(),
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect_err("budget capped with no cache");
+        assert!(state_err.to_string().contains("budget"));
+        assert_eq!(
+            reader.viewer_calls(),
+            0,
+            "fetch_viewer must not run when GraphQL budget is exhausted"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_rejects_unrepresentable_max_hours_without_panicking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("maxhours.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_320_000);
+        let clock = TokioSyncedClock::new(now);
+        let reader = FixtureReader::new(Viewer::new("aiko"));
+        let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+
+        let err = run_watch(
+            &reader,
+            &store,
+            &clock,
+            &CancellationToken::new(),
+            WatchRequest {
+                pr_key,
+                role: Role::Reviewer,
+                watch_checks: false,
+                max_hours: Some(u64::MAX),
+                viewer: Viewer::new("aiko"),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect_err("overflowing max_hours must return InvalidInput");
+        assert_eq!(err.exit_code(), 2);
+        assert!(matches!(err, FlowError::InvalidInput(_)));
+        // Ensure no session row was created before validation failed.
+        assert_eq!(store.load_sessions().await.expect("load sessions").len(), 0);
     }
 }

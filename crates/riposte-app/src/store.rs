@@ -25,6 +25,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 /// Rolling window length (60 minutes) for the shared GraphQL cost ledger.
@@ -563,6 +564,9 @@ pub enum HoldDispatchOutcome {
         /// Optional reason.
         reason: Option<String>,
     },
+    /// Cancellation arrived before the atomic dispatch commit completed; hold was transitioned to
+    /// `Gone` with `dispatched_at = NULL`.
+    Cancelled,
     /// Hold failed a final dispatch invariant (not approved, already dispatched, identity mismatch).
     Rejected {
         /// Plain-English explanation.
@@ -1112,6 +1116,7 @@ impl SqliteStore {
         pr_key: PrKey,
         head_sha: String,
         expected_readiness_fingerprint: Option<String>,
+        cancel: Option<CancellationToken>,
         now: Timestamp,
     ) -> Result<HoldDispatchOutcome, StoreError> {
         self.call(|reply| StoreRequest::ConfirmHoldDispatchable {
@@ -1121,6 +1126,7 @@ impl SqliteStore {
             pr_key,
             head_sha,
             expected_readiness_fingerprint,
+            cancel,
             now,
             reply,
         })
@@ -1523,6 +1529,7 @@ enum StoreRequest {
         pr_key: PrKey,
         head_sha: String,
         expected_readiness_fingerprint: Option<String>,
+        cancel: Option<CancellationToken>,
         now: Timestamp,
         reply: oneshot::Sender<Result<HoldDispatchOutcome, StoreError>>,
     },
@@ -2201,6 +2208,7 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 pr_key,
                 head_sha,
                 expected_readiness_fingerprint,
+                cancel,
                 now,
                 reply,
             } => {
@@ -2212,6 +2220,7 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                     &pr_key,
                     &head_sha,
                     expected_readiness_fingerprint.as_deref(),
+                    cancel.as_ref(),
                     now,
                 );
                 let ok = res.is_ok();
@@ -2894,14 +2903,13 @@ fn handle_mark_hold_stale(
     Ok(updated == 1)
 }
 
-fn handle_mark_hold_gone(
-    conn: &mut Connection,
+fn mark_hold_gone_in_tx(
+    tx: &rusqlite::Transaction<'_>,
     hold_id: &str,
     revision: u64,
     reason: Option<&str>,
     now: Timestamp,
 ) -> Result<bool, StoreError> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now_nanos = ts_to_nanos(now)?;
     let rev_i64 = i64::try_from(revision)
         .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
@@ -2918,8 +2926,20 @@ fn handle_mark_hold_gone(
                AND dispatched_at IS NULL",
         params![gone_state, now_nanos, hold_id, rev_i64],
     )?;
-    tx.commit()?;
     Ok(updated == 1)
+}
+
+fn handle_mark_hold_gone(
+    conn: &mut Connection,
+    hold_id: &str,
+    revision: u64,
+    reason: Option<&str>,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let updated = mark_hold_gone_in_tx(&tx, hold_id, revision, reason, now)?;
+    tx.commit()?;
+    Ok(updated)
 }
 
 fn parse_role_str(s: &str) -> Result<Role, StoreError> {
@@ -3267,9 +3287,16 @@ fn handle_confirm_hold_dispatchable(
     pr_key: &PrKey,
     head_sha: &str,
     expected_readiness_fingerprint: Option<&str>,
+    cancel: Option<&CancellationToken>,
     now: Timestamp,
 ) -> Result<HoldDispatchOutcome, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        let _ = mark_hold_gone_in_tx(&tx, hold_id, revision, Some("Interrupted"), now)?;
+        tx.commit()?;
+        return Ok(HoldDispatchOutcome::Cancelled);
+    }
+
     let Some(stored) = load_hold_with_meta_tx(&tx, hold_id)? else {
         return Ok(HoldDispatchOutcome::Gone {
             reason: Some("Hold record removed".to_owned()),
@@ -5370,6 +5397,7 @@ mod tests {
                     pr_key.clone(),
                     full_sha(),
                     None,
+                    None,
                     ts(now.as_second() + 3),
                 )
                 .await
@@ -5399,6 +5427,7 @@ mod tests {
                     pr_key.clone(),
                     full_sha(),
                     None,
+                    None,
                     ts(now.as_second() + 5),
                 )
                 .await
@@ -5413,6 +5442,7 @@ mod tests {
                     h2.session_id,
                     pr_key,
                     full_sha(),
+                    None,
                     None,
                     ts(now.as_second() + 6),
                 )

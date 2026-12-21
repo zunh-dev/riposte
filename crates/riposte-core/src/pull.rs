@@ -506,6 +506,9 @@ pub enum PrEventKind {
         reviewer: Option<String>,
         /// Actor who dismissed the review, if observed.
         dismissed_by: Option<String>,
+        /// Previous review state before dismissal, when observed from GitHub (`previousReviewState`).
+        #[serde(default)]
+        previous_verdict: Option<ReviewVerdict>,
     },
     /// Standalone comment or new review thread added.
     CommentAdded {

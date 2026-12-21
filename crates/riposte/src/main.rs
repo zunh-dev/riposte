@@ -295,7 +295,7 @@ fn load_optional_config(config_override: Option<&Path>, env: &CliEnv) -> Option<
     Config::load_from_path(&path).ok()
 }
 
-fn build_initial_viewer(env: &CliEnv, config: Option<&Config>) -> Viewer {
+fn build_initial_viewer(env: &CliEnv) -> Viewer {
     let login = env
         .get_var("RIPOSTE_VIEWER")
         .map(|raw| clean_single_line(&raw))
@@ -303,21 +303,12 @@ fn build_initial_viewer(env: &CliEnv, config: Option<&Config>) -> Viewer {
         .unwrap_or_default();
 
     let mut teams: Vec<String> = Vec::new();
-    let mut push_unique = |candidate: &str| {
-        let cleaned = clean_single_line(candidate);
-        if !cleaned.is_empty() && !teams.iter().any(|t| t.eq_ignore_ascii_case(&cleaned)) {
-            teams.push(cleaned);
-        }
-    };
-
     if let Some(raw_teams) = env.get_var("RIPOSTE_VIEWER_TEAMS") {
         for part in raw_teams.split(',') {
-            push_unique(part);
-        }
-    }
-    if let Some(cfg) = config {
-        for key in cfg.team_keys() {
-            push_unique(&key);
+            let cleaned = clean_single_line(part);
+            if !cleaned.is_empty() && !teams.iter().any(|t| t.eq_ignore_ascii_case(&cleaned)) {
+                teams.push(cleaned);
+            }
         }
     }
 
@@ -831,7 +822,7 @@ fn main() -> ExitCode {
                     .as_ref()
                     .map_or_else(WorkingSchedule::default, |c| c.me.working_schedule());
                 let calendar = WorkingCalendar::new(schedule, TimeZone::system());
-                let viewer = build_initial_viewer(&env, loaded_cfg.as_ref());
+                let viewer = build_initial_viewer(&env);
                 let cancel = CancellationToken::new();
                 spawn_signal_watcher(cancel.clone());
 
@@ -1540,7 +1531,7 @@ summary = "Squash WEB-311 into main."
         let (mut deps, reader) = test_deps(dir.path(), now).await;
 
         let env = CliEnv::default(); // RIPOSTE_VIEWER unset
-        deps.viewer = build_initial_viewer(&env, None);
+        deps.viewer = build_initial_viewer(&env);
         assert_eq!(deps.viewer.login, "");
 
         reader.set_viewer(Viewer::with_teams("aiko", vec!["platform".to_owned()]));
@@ -1572,5 +1563,36 @@ summary = "Squash WEB-311 into main."
         )
         .await;
         assert_eq!(auth_res.exit, CliExit::AuthRequired);
+    }
+
+    #[tokio::test]
+    async fn cli_watch_rejects_overflowing_max_hours_with_exit_2_and_viewer_ignores_issue_prefixes()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_766_320_000);
+        let (deps, _reader) = test_deps(dir.path(), now).await;
+
+        // Configured issue prefixes (like `WEB`) must NOT become GitHub team memberships.
+        let env = CliEnv::default();
+        let initial_viewer = build_initial_viewer(&env);
+        assert_eq!(initial_viewer.teams, Vec::<String>::new());
+
+        // Extreme `--max-hours u64::MAX` must return exit code 2 without panicking.
+        let res = run_cli_async(
+            &[
+                "riposte",
+                "watch",
+                "acme/web-app#95",
+                "--role",
+                "reviewer",
+                "--max-hours",
+                "18446744073709551615",
+            ],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(res.exit, CliExit::Usage);
+        assert!(res.stderr.contains("--max-hours"));
     }
 }

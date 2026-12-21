@@ -580,9 +580,21 @@ pub async fn run_state(
     )
     .await?;
 
-    let effective_viewer = resolve_viewer_via_reader(reader, &request.viewer).await?;
+    let (effective_viewer, viewer_budget_deferred) =
+        match resolve_viewer_via_reader(reader, store, clock, &request.viewer).await? {
+            ViewerResolve::Resolved(viewer) => (viewer, false),
+            ViewerResolve::BudgetDeferred => (request.viewer.clone(), true),
+        };
 
-    let (pr, from_cache) =
+    let (pr, from_cache) = if viewer_budget_deferred {
+        let Some(cached) = store.load_snapshot(request.pr_key.clone()).await? else {
+            return Err(FlowError::Runtime(format!(
+                "GitHub hourly budget cap reached and no cached snapshot exists for {}",
+                request.pr_key.slug()
+            )));
+        };
+        (sanitize_pull_request(cached.pr), true)
+    } else {
         match fetch_pr_detail_budgeted(reader, store, clock, &request.pr_key, false).await? {
             PrDetailFetch::Fetched(Some(pr)) => (*pr, false),
             PrDetailFetch::Fetched(None) => {
@@ -600,7 +612,8 @@ pub async fn run_state(
                 };
                 (sanitize_pull_request(cached.pr), true)
             }
-        };
+        }
+    };
 
     let prev_seen = store
         .load_seen(request.pr_key.clone(), request.role)
@@ -640,10 +653,17 @@ pub async fn run_state(
     })
 }
 
+enum ViewerResolve {
+    Resolved(Viewer),
+    BudgetDeferred,
+}
+
 async fn resolve_viewer_via_reader(
     reader: &dyn GitHubReader,
+    store: &StoreHandle,
+    clock: &dyn Clock,
     requested: &Viewer,
-) -> Result<Viewer, FlowError> {
+) -> Result<ViewerResolve, FlowError> {
     let cleaned_login = clean_single_line(&requested.login);
     if !cleaned_login.is_empty() {
         let cleaned_teams: Vec<String> = requested
@@ -652,16 +672,45 @@ async fn resolve_viewer_via_reader(
             .map(|t| clean_single_line(t))
             .filter(|t| !t.is_empty())
             .collect();
-        return Ok(Viewer::with_teams(cleaned_login, cleaned_teams));
+        return Ok(ViewerResolve::Resolved(Viewer::with_teams(
+            cleaned_login,
+            cleaned_teams,
+        )));
     }
-    let mut fetched = reader.fetch_viewer().await?;
-    for team in &requested.teams {
-        let cleaned_team = clean_single_line(team);
-        if !cleaned_team.is_empty() && !fetched.is_in_team(&cleaned_team) {
-            fetched.teams.push(cleaned_team);
+
+    // Reserve worst-case cost (login + optional teams query = 2 pts) against the shared rolling
+    // 60-minute SQLite GraphQL ledger BEFORE calling GitHub.
+    let reservation = match store
+        .reserve_graphql_points(clock.now(), 2, false, false)
+        .await?
+    {
+        BudgetDecision::Reserved(reservation) => reservation,
+        BudgetDecision::PausedStale { .. } | BudgetDecision::DeferredCap { .. } => {
+            return Ok(ViewerResolve::BudgetDeferred);
+        }
+    };
+
+    match reader.fetch_viewer().await {
+        Ok(resp) => {
+            store
+                .reconcile_graphql_points(reservation.reservation_id, resp.cost.max(1))
+                .await?;
+            let mut fetched = resp.viewer;
+            for team in &requested.teams {
+                let cleaned_team = clean_single_line(team);
+                if !cleaned_team.is_empty() && !fetched.is_in_team(&cleaned_team) {
+                    fetched.teams.push(cleaned_team);
+                }
+            }
+            Ok(ViewerResolve::Resolved(fetched))
+        }
+        Err(err) => {
+            let _ = store
+                .reconcile_graphql_points(reservation.reservation_id, 0)
+                .await;
+            Err(FlowError::from(err))
         }
     }
-    Ok(fetched)
 }
 
 async fn poll_optional_future<F>(opt: &mut Option<Pin<Box<F>>>) -> F::Output
@@ -840,11 +889,27 @@ pub async fn run_watch(
     cancel: &CancellationToken,
     request: WatchRequest,
 ) -> Result<WatchOutcome, FlowError> {
-    if request.max_hours == Some(0) {
-        return Err(FlowError::InvalidInput(
-            "--max-hours must be at least 1".to_owned(),
-        ));
-    }
+    let max_deadline = match request.max_hours {
+        Some(0) => {
+            return Err(FlowError::InvalidInput(
+                "--max-hours must be at least 1".to_owned(),
+            ));
+        }
+        Some(hours) => {
+            let secs = hours.checked_mul(3_600).ok_or_else(|| {
+                FlowError::InvalidInput(format!("--max-hours value {hours} is too large"))
+            })?;
+            let deadline = TokioInstant::now()
+                .checked_add(Duration::from_secs(secs))
+                .ok_or_else(|| {
+                    FlowError::InvalidInput(format!(
+                        "--max-hours value {hours} exceeds representable deadline"
+                    ))
+                })?;
+            Some(deadline)
+        }
+        None => None,
+    };
 
     let start_wall = clock.now();
     let session = link_or_update_session(
@@ -857,7 +922,16 @@ pub async fn run_watch(
     )
     .await?;
 
-    let result = run_watch_inner(reader, store, clock, cancel, &request, &session).await;
+    let result = run_watch_inner(
+        reader,
+        store,
+        clock,
+        cancel,
+        &request,
+        &session,
+        max_deadline,
+    )
+    .await;
 
     // Always clear `watching` on exit so dashboards never mistake an exited command for a live waiter.
     let _ = store
@@ -890,6 +964,7 @@ async fn run_watch_inner(
     cancel: &CancellationToken,
     request: &WatchRequest,
     session: &StoredSession,
+    max_deadline: Option<TokioInstant>,
 ) -> Result<WatchOutcome, FlowError> {
     if cancel.is_cancelled() {
         return Err(FlowError::Interrupted);
@@ -917,9 +992,6 @@ async fn run_watch_inner(
     };
 
     let start_tokio = TokioInstant::now();
-    let max_deadline = request
-        .max_hours
-        .map(|h| start_tokio + Duration::from_secs(h.saturating_mul(3_600)));
 
     let mut resolved_viewer: Option<Viewer> = {
         let cleaned_login = clean_single_line(&request.viewer.login);
@@ -1256,8 +1328,14 @@ async fn poll_watch_github(
     let effective_viewer = if let Some(viewer) = cached_viewer {
         viewer
     } else {
-        match resolve_viewer_via_reader(reader, &request.viewer).await {
-            Ok(viewer) => viewer,
+        match resolve_viewer_via_reader(reader, store, clock, &request.viewer).await {
+            Ok(ViewerResolve::Resolved(viewer)) => viewer,
+            Ok(ViewerResolve::BudgetDeferred) => {
+                return Ok(WatchPollOutput {
+                    eval: WatchPollEval::Quiet,
+                    resolved_viewer: None,
+                });
+            }
             Err(FlowError::AuthRequired(msg)) => return Err(FlowError::AuthRequired(msg)),
             Err(FlowError::GitHub(err)) => {
                 debug!(error = %err, pr = %request.pr_key, "transient viewer lookup error during watch; will retry");
@@ -1734,34 +1812,25 @@ fn count_rounds_from_events_only(timeline: &[PrEvent]) -> u32 {
 
 fn count_approvals_and_resets(timeline: &[PrEvent]) -> (u32, u32) {
     let mut approvals = 0u32;
-    let mut explicit_dismissals = 0u32;
-    let mut dismissed_review_states = 0u32;
+    let mut resets = 0u32;
 
     for ev in timeline {
         match &ev.kind {
-            PrEventKind::ReviewSubmitted { verdict, .. } => match verdict {
-                ReviewVerdict::Approved => {
-                    approvals = approvals.saturating_add(1);
-                }
-                ReviewVerdict::Dismissed => {
-                    dismissed_review_states = dismissed_review_states.saturating_add(1);
-                }
-                ReviewVerdict::ChangesRequested | ReviewVerdict::Commented => {}
-            },
-            PrEventKind::ReviewDismissed { .. } => {
-                explicit_dismissals = explicit_dismissals.saturating_add(1);
+            PrEventKind::ReviewSubmitted {
+                verdict: ReviewVerdict::Approved,
+                ..
+            } => {
+                approvals = approvals.saturating_add(1);
+            }
+            PrEventKind::ReviewDismissed {
+                previous_verdict: Some(ReviewVerdict::Approved),
+                ..
+            } => {
+                resets = resets.saturating_add(1);
             }
             _ => {}
         }
     }
-
-    // Prefer explicit ReviewDismissedEvent entries to avoid double-counting when GitHub also
-    // marks the original PullRequestReview node as DISMISSED.
-    let resets = if explicit_dismissals > 0 {
-        explicit_dismissals
-    } else {
-        dismissed_review_states
-    };
 
     (approvals, resets)
 }
@@ -1850,6 +1919,7 @@ fn format_timeline_event_kind(kind: &PrEventKind) -> String {
         PrEventKind::ReviewDismissed {
             reviewer,
             dismissed_by,
+            ..
         } => {
             let clean_rev = reviewer
                 .as_deref()
@@ -3987,22 +4057,51 @@ async fn perform_final_go_recheck(
             return Err(FlowError::Interrupted);
         }
 
-        match store
-            .confirm_hold_dispatchable(
+        let confirm_outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let _ = store
+                    .mark_hold_gone(
+                        saved.id.clone(),
+                        saved.revision,
+                        Some("Interrupted".to_owned()),
+                        clock.now(),
+                    )
+                    .await;
+                return Err(FlowError::Interrupted);
+            }
+            res = store.confirm_hold_dispatchable(
                 saved.id.clone(),
                 saved.revision,
                 saved.session_id.clone(),
                 saved.pr_key.clone(),
                 saved.head_sha.clone(),
                 final_ver.readiness_fingerprint.clone(),
+                Some(cancel.clone()),
                 clock.now(),
-            )
-            .await?
-        {
+            ) => res?,
+        };
+
+        if cancel.is_cancelled() {
+            let _ = store
+                .mark_hold_gone(
+                    saved.id.clone(),
+                    saved.revision,
+                    Some("Interrupted".to_owned()),
+                    clock.now(),
+                )
+                .await;
+            return Err(FlowError::Interrupted);
+        }
+
+        match confirm_outcome {
             HoldDispatchOutcome::Confirmed => {
                 return Ok(HoldOutcome::Go {
                     head_sha: saved.head_sha.clone(),
                 });
+            }
+            HoldDispatchOutcome::Cancelled => {
+                return Err(FlowError::Interrupted);
             }
             HoldDispatchOutcome::Stale { reason } => {
                 let _ = store

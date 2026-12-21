@@ -575,10 +575,21 @@ pub struct DetailResponse {
     pub rate_limit: RateLimitInfo,
 }
 
+/// Result of a strictly read-only authenticated viewer query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewerResponse {
+    /// Authenticated GitHub viewer login and accessible team slugs.
+    pub viewer: Viewer,
+    /// Latest reported GitHub GraphQL rate limit, if present in the payload.
+    pub rate_limit: Option<RateLimitInfo>,
+    /// Total GraphQL points consumed across the viewer lookup queries.
+    pub cost: u32,
+}
+
 /// Strictly read-only GitHub data source trait.
 pub trait GitHubReader: fmt::Debug + Send + Sync {
     /// Resolves the authenticated GitHub viewer identity (login and optional team slugs).
-    fn fetch_viewer(&self) -> BoxFuture<'_, Result<Viewer, GitHubError>>;
+    fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>>;
 
     /// Step 1: 4-bucket overview query (authored, review-requested, reviewed, bot PRs).
     fn fetch_overview<'a>(
@@ -659,6 +670,7 @@ pub fn sanitize_pull_request(mut pr: PullRequest) -> PullRequest {
             PrEventKind::ReviewDismissed {
                 reviewer,
                 dismissed_by,
+                ..
             } => {
                 if let Some(rev) = reviewer {
                     *rev = clean_single_line(rev);
@@ -764,10 +776,12 @@ impl GhCliReader {
 }
 
 impl GitHubReader for GhCliReader {
-    fn fetch_viewer(&self) -> BoxFuture<'_, Result<Viewer, GitHubError>> {
+    fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>> {
         Box::pin(async move {
             let doc = build_viewer_query()?;
             let payload = self.execute_read_only_graphql(&doc, &[]).await?;
+            let mut rate_limit = parse_rate_limit(&payload);
+            let mut cost = rate_limit.cost.max(1);
             let mut viewer = parse_viewer_payload(&payload)?;
             if viewer.teams.is_empty() && is_valid_github_login(&viewer.login) {
                 let teams_doc = build_viewer_teams_query()?;
@@ -776,12 +790,16 @@ impl GitHubReader for GhCliReader {
                     .await
                 {
                     Ok(teams_payload) => {
+                        let teams_rl = parse_rate_limit(&teams_payload);
+                        cost = cost.saturating_add(teams_rl.cost.max(1));
+                        rate_limit = teams_rl;
                         viewer.teams = parse_viewer_teams_payload(&teams_payload);
                     }
                     Err(GitHubError::AuthRequired(msg)) => {
                         return Err(GitHubError::AuthRequired(msg));
                     }
                     Err(err) => {
+                        cost = cost.saturating_add(1);
                         debug!(
                             error = %err,
                             "optional viewer team membership query unavailable; continuing with login only"
@@ -789,7 +807,11 @@ impl GitHubReader for GhCliReader {
                     }
                 }
             }
-            Ok(viewer)
+            Ok(ViewerResponse {
+                viewer,
+                rate_limit: Some(rate_limit),
+                cost,
+            })
         })
     }
 
@@ -947,6 +969,11 @@ pub fn build_viewer_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
     ReadOnlyQuery::parse(
         r"
 query RiposteViewer {
+  rateLimit {
+    cost
+    remaining
+    resetAt
+  }
   viewer {
     login
   }
@@ -964,6 +991,11 @@ pub fn build_viewer_teams_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
     ReadOnlyQuery::parse(
         r"
 query RiposteViewerTeams($login: String!) {
+  rateLimit {
+    cost
+    remaining
+    resetAt
+  }
   viewer {
     organizations(first: 20) {
       nodes {
@@ -1187,6 +1219,7 @@ fragment DetailPrFields on PullRequest {
       ... on ReviewDismissedEvent {
         id
         createdAt
+        previousReviewState
         actor { login }
         review {
           author {
@@ -2039,12 +2072,17 @@ fn parse_review_dismissed_node(id: String, item: &Value) -> Option<PrEvent> {
         .and_then(Value::as_str)
         .map(clean_single_line)
         .filter(|s| !s.is_empty());
+    let previous_verdict = item
+        .get("previousReviewState")
+        .and_then(Value::as_str)
+        .map(parse_review_verdict);
     Some(PrEvent {
         id,
         at,
         kind: PrEventKind::ReviewDismissed {
             reviewer,
             dismissed_by,
+            previous_verdict,
         },
     })
 }
@@ -2309,7 +2347,7 @@ impl FixtureReader {
 }
 
 impl GitHubReader for FixtureReader {
-    fn fetch_viewer(&self) -> BoxFuture<'_, Result<Viewer, GitHubError>> {
+    fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>> {
         Box::pin(async move {
             let mut guard = self
                 .state
@@ -2326,7 +2364,15 @@ impl GitHubReader for FixtureReader {
                     "error connecting to api.github.com".to_owned(),
                 ));
             }
-            Ok(guard.viewer.clone())
+            Ok(ViewerResponse {
+                viewer: guard.viewer.clone(),
+                rate_limit: Some(RateLimitInfo {
+                    cost: 1,
+                    remaining: guard.detail_rate_limit.remaining,
+                    reset_at: guard.detail_rate_limit.reset_at,
+                }),
+                cost: 1,
+            })
         })
     }
 
@@ -4420,6 +4466,7 @@ mod tests {
         let keys = vec![PrKey::parse("acme/web-app#95").expect("key")];
         let query = build_batched_detail_query(&keys).expect("read-only detail query");
         assert!(query.as_str().contains("ReviewDismissedEvent"));
+        assert!(query.as_str().contains("previousReviewState"));
         assert!(!query.as_str().contains("dismissalMessage"));
         assert!(!query.as_str().contains("body"));
 
@@ -4451,8 +4498,17 @@ mod tests {
                                     "__typename": "ReviewDismissedEvent",
                                     "id": "ev-dis-1",
                                     "createdAt": "2026-12-21T09:50:00Z",
+                                    "previousReviewState": "APPROVED",
                                     "actor": { "login": "jonas\x1b[31m" },
                                     "review": { "author": { "__typename": "User", "login": "Mina\u{202E}" } }
+                                },
+                                {
+                                    "__typename": "ReviewDismissedEvent",
+                                    "id": "ev-dis-2",
+                                    "createdAt": "2026-12-21T09:55:00Z",
+                                    "previousReviewState": "CHANGES_REQUESTED",
+                                    "actor": { "login": "jonas" },
+                                    "review": { "author": { "__typename": "User", "login": "Aiko" } }
                                 }
                             ]
                         }
@@ -4464,12 +4520,21 @@ mod tests {
         let detail = parse_details_payload(&detail_json, &keys).expect("decode");
         assert_eq!(detail.pull_requests.len(), 1);
         let timeline = &detail.pull_requests[0].timeline;
-        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline.len(), 2);
         assert_eq!(
             timeline[0].kind,
             PrEventKind::ReviewDismissed {
                 reviewer: Some("Mina".to_owned()),
                 dismissed_by: Some("jonas".to_owned()),
+                previous_verdict: Some(ReviewVerdict::Approved),
+            }
+        );
+        assert_eq!(
+            timeline[1].kind,
+            PrEventKind::ReviewDismissed {
+                reviewer: Some("Aiko".to_owned()),
+                dismissed_by: Some("jonas".to_owned()),
+                previous_verdict: Some(ReviewVerdict::ChangesRequested),
             }
         );
     }
@@ -4546,9 +4611,13 @@ mod tests {
             }),
         ]));
         let reader = GhCliReader::new(ok_runner);
-        let viewer = reader.fetch_viewer().await.expect("fetch viewer");
-        assert_eq!(viewer.login, "aiko");
-        assert_eq!(viewer.teams, vec!["platform".to_owned(), "web".to_owned()]);
+        let resp = reader.fetch_viewer().await.expect("fetch viewer");
+        assert_eq!(resp.viewer.login, "aiko");
+        assert_eq!(
+            resp.viewer.teams,
+            vec!["platform".to_owned(), "web".to_owned()]
+        );
+        assert_eq!(resp.cost, 2);
 
         // Missing read:org scope on teams query falls back gracefully to login-only viewer.
         let fallback_runner = Arc::new(ScriptedRunner::new(vec![
@@ -4564,12 +4633,12 @@ mod tests {
             }),
         ]));
         let reader_fallback = GhCliReader::new(fallback_runner);
-        let viewer_fallback = reader_fallback
+        let fallback_resp = reader_fallback
             .fetch_viewer()
             .await
             .expect("fallback viewer");
-        assert_eq!(viewer_fallback.login, "mina");
-        assert_eq!(viewer_fallback.teams, Vec::<String>::new());
+        assert_eq!(fallback_resp.viewer.login, "mina");
+        assert_eq!(fallback_resp.viewer.teams, Vec::<String>::new());
 
         // Unauthenticated gh preserves AuthRequired (exit code 3).
         let auth_runner = Arc::new(ScriptedRunner::new(vec![Ok(ProgramOutput {
