@@ -2049,14 +2049,16 @@ impl FixtureReader {
         }
     }
 
-    /// Configures `fetch_overview` to simulate an authentication error (`gh auth login`).
+    /// Configures `fetch_overview` and `fetch_details_batch` to simulate an authentication error
+    /// (`gh auth login`).
     pub fn set_auth_error(&self, enabled: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.fail_overview_with_auth = enabled;
         }
     }
 
-    /// Configures `fetch_overview` to simulate an offline network failure.
+    /// Configures `fetch_overview` and `fetch_details_batch` to simulate an offline network
+    /// failure.
     pub fn set_offline_error(&self, enabled: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.fail_overview_with_offline = enabled;
@@ -2067,6 +2069,20 @@ impl FixtureReader {
     pub fn set_detail(&self, pr: PullRequest) {
         if let Ok(mut guard) = self.state.lock() {
             guard.details.insert(pr.key.clone(), pr);
+        }
+    }
+
+    /// Removes a detailed fixture pull request.
+    pub fn remove_detail(&self, key: &PrKey) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.details.remove(key);
+        }
+    }
+
+    /// Configures the event-stream detection result returned by `detect_event_stream_support`.
+    pub fn set_event_stream_support(&self, support: EventStreamSupport) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.event_stream = support;
         }
     }
 
@@ -2154,6 +2170,16 @@ impl GitHubReader for FixtureReader {
                 .lock()
                 .map_err(|_| GitHubError::Decode("fixture lock poisoned".to_owned()))?;
             guard.detail_batches.push(keys.to_vec());
+            if guard.fail_overview_with_auth {
+                return Err(GitHubError::AuthRequired(
+                    "To get started with GitHub CLI, please run: gh auth login".to_owned(),
+                ));
+            }
+            if guard.fail_overview_with_offline {
+                return Err(GitHubError::Offline(
+                    "error connecting to api.github.com".to_owned(),
+                ));
+            }
             let mut prs = Vec::with_capacity(keys.len());
             for key in keys {
                 if let Some(pr) = guard.details.get(key) {

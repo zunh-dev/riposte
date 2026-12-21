@@ -487,10 +487,13 @@ name = "riposte"
 version = "0.1.0-dev"
 dependencies = [
  "clap",
+ "jiff",
  "riposte-app",
  "riposte-core",
  "riposte-tui",
  "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

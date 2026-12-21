@@ -1,0 +1,124 @@
+# skill-workflow-cli Specification
+
+## Purpose
+
+Provides the strictly read-only multi-agent skill CLI commands (`state`, `watch`, `history`, `hold`, `ask`, `done`), automatic session linking with 30-second heartbeats, burst-settling watch loops, non-blocking agent questions, and backend-verified commit-pinned go-ahead holds.
+
+## Requirements
+
+### Requirement: Session auto-linking and heartbeats
+
+Every skill workflow command (`state`, `watch`, `hold`, `ask`, `history`, `done`) MUST accept a validated pull request slug or canonical GitHub pull request URL, link or update a local agent session from explicit flags or agent environment variables, and reject malformed pull request inputs with exit code 2. Waiting commands (`watch` and `hold`) MUST emit fresh heartbeats every 30 seconds and clear active waiting state cleanly on exit.
+
+#### Scenario: Skill commands accept slugs and canonical URLs and emit 30-second heartbeats
+
+- **WHEN** an agent invokes `state`, `watch`, or `hold` with `acme/web-app#95` or `https://github.com/acme/web-app/pull/95` and provider environment metadata
+- **THEN** Riposte links or updates the local session for that pull request and waiting commands refresh heartbeats every 30 seconds until exit
+
+### Requirement: Pull request state inspection and seen markers
+
+`riposte state <pr> --role <author|reviewer|lander> [--all]` MUST fetch fresh read-only pull request details within the rolling hourly budget, evaluate role-specific news (or full state with `--all`), blockers, readiness, review progress, and open or answered questions, record per-role seen markers including merge readiness, and print sanitized plain-English output without storing comment bodies.
+
+#### Scenario: State prints sanitized news and marks items seen for the role
+
+- **WHEN** `riposte state acme/web-app#95 --role author` runs against a pull request containing escape sequences in its title and new review feedback
+- **THEN** Riposte outputs sanitized plain-English status and readiness lines, records seen markers for `(acme/web-app#95, author)`, and a subsequent `state` call without `--all` reports no new updates
+
+### Requirement: Watching pull requests with settling windows and answer polling
+
+`riposte watch <pr> --role <author|reviewer|lander> [--checks] [--max-hours N]` MUST poll GitHub read-only every 90 seconds (or every 5 minutes as a safety poll when a verified event stream is active) and check local state every 2 seconds so user replies wake immediately. Newly arrived pull request activity MUST settle for 60 seconds for author and lander roles and 150 seconds for reviewer roles, resetting on further bursts.
+
+#### Scenario: Comment and push bursts coalesce across role-specific settling windows
+
+- **WHEN** a review comment arrives while `watch` runs for `author` (or a push arrives for `reviewer`) and additional activity lands before 60 seconds (or 150 seconds for `reviewer`) elapse
+- **THEN** the settling timer resets until a full quiet window passes, after which `watch` updates seen markers and prints the coalesced news
+
+#### Scenario: User answer wakes watch within 2 seconds without waiting for GitHub polling
+
+- **WHEN** a user answers an open question while `riposte watch` is waiting between 90-second GitHub polls
+- **THEN** `watch` detects the answer on its 2-second local check, clears active watching state, and prints the sanitized answer immediately
+
+### Requirement: Immediate watch wakeups, timeout, and cancellation
+
+`riposte watch` MUST wake without burst-settling delay when a user answers a question, when the pull request merges or closes, or when required checks finish passing or failing while `--checks` is set. It MUST honor `--max-hours N` (rejecting 0 with exit code 2), clear active watching state on `SIGINT` or `SIGTERM` with exit code 130, and update seen markers before returning news.
+
+#### Scenario: Check completion, timeout, and interruption end watch cleanly
+
+- **WHEN** required checks pass while `watch --checks` is running, or `--max-hours` expires, or `SIGINT` interrupts `watch`
+- **THEN** `--checks` returns immediately without burst delay, `--max-hours` stops at the deadline, and `SIGINT` clears active watching state and exits with code 130
+
+### Requirement: Condensed local-time pull request history
+
+`riposte history <pr>` MUST combine stored and freshly fetched read-only timeline events and print a condensed, sanitized local-time (`HH:MM` and date) timeline alongside strictly observed counts for review rounds, review points, approvals, approval resets, and elapsed working time without ever guessing unobserved values.
+
+#### Scenario: History prints local-time timeline and observed completion counts
+
+- **WHEN** `riposte history acme/web-app#95` runs on a pull request with recorded reviews, pushes, approval reset, and re-approval
+- **THEN** Riposte outputs local-time entries and exact observed counts for rounds, points, approvals, resets, and elapsed working time
+
+### Requirement: Non-blocking agent questions and settlement
+
+`riposte ask <pr> --role <author|reviewer|lander> --text-file <path>` MUST parse a structured UTF-8 prompt, optional multiline context, optional independent-work note, and 2 to 4 ordered options with stable IDs and labels (rejecting empty prompts or option counts outside 2 to 4 with exit code 2), sanitize all text, replace any prior open question for that session with a higher revision, print the question ID, and exit immediately with code 0.
+
+#### Scenario: Asking records a versioned question and exits immediately
+
+- **WHEN** an agent invokes `riposte ask acme/api#121 --role reviewer --text-file question.toml` with a prompt and 2 to 4 options
+- **THEN** Riposte sanitizes all text, replaces any earlier open question for that session with a bumped revision, prints the question ID, and exits with code 0
+
+#### Scenario: Invalid option counts or empty prompts fail with exit code 2
+
+- **WHEN** `riposte ask` receives a file with an empty prompt, 1 option, or 5 options
+- **THEN** Riposte rejects the input with exit code 2 without replacing any existing open question
+
+### Requirement: Settling open or answered questions
+
+`riposte ask <pr> --settled <id>` MUST mark the matching open or answered question settled for that pull request and exit with code 0, rejecting unknown identifiers, questions belonging to a different pull request, or conflicting `--text-file` and `--settled` flags cleanly.
+
+#### Scenario: Settling validates question ownership before closing it
+
+- **WHEN** `riposte ask acme/api#121 --settled <id>` runs for a valid question on `acme/api#121`
+- **THEN** the question transitions to settled and the command exits with code 0
+- **AND** passing an unknown ID or an ID belonging to `acme/web-app#95` returns a non-zero error
+
+### Requirement: Commit-pinned hold registration and safe preview validation
+
+`riposte hold <pr> --role <author|reviewer|lander> --head <sha> --text-file <path>` MUST require a full 40-character lowercase hexadecimal commit SHA and a structured plan keeping proposed review lines and merge details distinct, rejecting malformed SHAs, missing required action fields, or plan text containing escape, control, or bidirectional characters that differ from the safe preview with exit code 2, and replacing any prior open hold for that session with a higher revision.
+
+#### Scenario: Hostile escape or bidirectional characters in proposed review text are rejected
+
+- **WHEN** `riposte hold` receives a short SHA or a plan whose proposed review text contains ANSI escape or bidirectional override characters
+- **THEN** Riposte rejects the hold with exit code 2 rather than silently altering the text that would be posted
+
+#### Scenario: Replacing an open hold at the same commit SHA bumps revision
+
+- **WHEN** an agent registers a second hold for the same session and identical 40-character commit SHA
+- **THEN** the prior open hold becomes superseded and decisions targeting the earlier revision are rejected
+
+### Requirement: Backend hold revision verification state machine
+
+Hold verification MUST treat cached snapshots and reads started before hold registration as lagging cache, discard out-of-order refresh results, report offline on connectivity loss and missing evidence on incomplete readiness data, mark fresh mismatched heads, failing or changed checks, changed reviews, conflicts, stacked bases, or closed pull requests permanently superseded, and report verified only on matching post-hold evidence.
+
+#### Scenario: Pre-hold reads stay in lagging cache and superseded revisions stay terminal
+
+- **WHEN** a cached snapshot or in-flight read started before hold registration completes, or an older refresh result arrives out of order
+- **THEN** the hold remains in lagging cache or retains its newer verification result
+- **AND** once fresh post-hold evidence observes a different commit SHA, failing check, or changed review, the revision stays permanently superseded
+
+### Requirement: Hold decision polling, final GitHub re-check, and cancellation
+
+`riposte hold` MUST emit 30-second hold heartbeats, poll local decisions every 2 seconds, print `NOT YET` with any cleaned note on deferral, `STALE` with reason and updated state on invalidation, and `GONE` if ended, and on `SIGINT` or `SIGTERM` mark the hold gone and exit 130. Before printing `GO <40-char-sha>`, it MUST run a fresh prioritized read-only GitHub re-check and print `STALE` instead if the pull request changed.
+
+#### Scenario: New commit between user confirmation and hold exit turns GO into STALE
+
+- **WHEN** a user approves a verified hold and a new commit lands on GitHub before `riposte hold` emits `GO`
+- **THEN** the final read-only GitHub re-check detects the new commit, marks the hold stale and superseded, prints `STALE` with the reason and updated state, and never prints `GO`
+
+### Requirement: Workflow completion cleanup and deterministic exit codes
+
+`riposte done <pr>` MUST clear per-role seen markers for the pull request, mark open holds gone, settle open or answered questions, clear active watching state on the linked session, and exit with code 0. Across all skill commands, Riposte MUST never mutate GitHub and MUST return exit code 0 on success, 1 on runtime error, 2 on invalid usage, 3 when GitHub sign-in is required, and 130 on interruption.
+
+#### Scenario: Done clears workflow state and auth failures return exit code 3
+
+- **WHEN** `riposte done acme/web-app#95` runs after an active workflow
+- **THEN** seen markers, open holds, open questions, and active watching flags are cleared and the command exits with code 0
+- **AND** any GitHub authentication failure during a skill command exits with code 3

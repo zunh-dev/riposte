@@ -308,6 +308,32 @@ pub enum QuestionAnswerOutcome {
     Rejected(QuestionAnswerRejection),
 }
 
+/// Result of settling an open or answered question (`riposte ask --settled <id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettleQuestionOutcome {
+    /// Question transitioned cleanly to `Settled`.
+    Settled(Box<QuestionRecord>),
+    /// Question was already settled for this pull request.
+    AlreadySettled(Box<QuestionRecord>),
+    /// Question identifier does not exist.
+    NotFound,
+    /// Question belongs to a different pull request.
+    PrMismatch,
+}
+
+/// Counts of local workflow records cleaned up by [`SqliteStore::finish_workflow_for_pr`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DoneCleanupSummary {
+    /// Number of per-role seen markers cleared.
+    pub cleared_seen: usize,
+    /// Number of open or approved holds marked gone.
+    pub closed_holds: usize,
+    /// Number of open or answered questions marked settled.
+    pub settled_questions: usize,
+    /// Number of linked sessions marked stopped and non-watching.
+    pub stopped_sessions: usize,
+}
+
 /// Historical raw timeline event persisted in `stories` (never comment bodies).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredStoryEvent {
@@ -505,6 +531,15 @@ impl SqliteStore {
             .await
     }
 
+    /// Loads a single persisted pull request snapshot by [`PrKey`], if cached.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_snapshot(&self, pr_key: PrKey) -> Result<Option<StoredSnapshot>, StoreError> {
+        self.call(|reply| StoreRequest::LoadSnapshot { pr_key, reply })
+            .await
+    }
+
     /// Deletes snapshots for pull requests no longer tracked by the active overview.
     ///
     /// # Errors
@@ -596,6 +631,90 @@ impl SqliteStore {
     pub async fn load_sessions(&self) -> Result<Vec<StoredSession>, StoreError> {
         self.call(|reply| StoreRequest::LoadSessions { reply })
             .await
+    }
+
+    /// Refreshes a session's process heartbeat timestamp (and optionally updates its `watching`
+    /// flag) inside a short immediate transaction without clobbering unrelated fields.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn update_session_heartbeat(
+        &self,
+        session_id: String,
+        watching: Option<bool>,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::UpdateSessionHeartbeat {
+            session_id,
+            watching,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Refreshes the hold-specific heartbeat timestamp for an open `(hold_id, revision)` row so
+    /// dashboards observe fresh liveness on `riposte hold`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn update_hold_heartbeat(
+        &self,
+        hold_id: String,
+        revision: u64,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::UpdateHoldHeartbeat {
+            hold_id,
+            revision,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Atomically marks an open or approved hold revision `Stale` and permanently `Superseded`
+    /// (used both during hold polling and when final pre-`GO` GitHub verification fails).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn mark_hold_stale(
+        &self,
+        hold_id: String,
+        revision: u64,
+        reason: StaleReason,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::MarkHoldStale {
+            hold_id,
+            revision,
+            reason,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Atomically marks an open or approved hold revision `Gone` (for example on `SIGINT`/`SIGTERM`
+    /// cancellation or workflow completion).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn mark_hold_gone(
+        &self,
+        hold_id: String,
+        revision: u64,
+        reason: Option<String>,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::MarkHoldGone {
+            hold_id,
+            revision,
+            reason,
+            now,
+            reply,
+        })
+        .await
     }
 
     /// Atomically replaces any prior open hold for `hold.session_id` (marking prior open holds
@@ -704,6 +823,58 @@ impl SqliteStore {
     ) -> Result<Option<QuestionRecord>, StoreError> {
         self.call(|reply| StoreRequest::LoadQuestion { question_id, reply })
             .await
+    }
+
+    /// Loads all questions recorded for `pr_key` ordered oldest to newest.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_questions_for_pr(
+        &self,
+        pr_key: PrKey,
+    ) -> Result<Vec<QuestionRecord>, StoreError> {
+        self.call(|reply| StoreRequest::LoadQuestionsForPr { pr_key, reply })
+            .await
+    }
+
+    /// Atomically marks an open or answered question settled for `pr_key` (`riposte ask --settled`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn settle_question(
+        &self,
+        question_id: String,
+        pr_key: PrKey,
+        now: Timestamp,
+    ) -> Result<SettleQuestionOutcome, StoreError> {
+        self.call(|reply| StoreRequest::SettleQuestion {
+            question_id,
+            pr_key,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Atomically completes a workflow for `pr_key` (`riposte done`): clears per-role seen markers,
+    /// closes open/approved holds as `Gone`, settles open/answered questions, and clears active
+    /// watching state on the linked session(s).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn finish_workflow_for_pr(
+        &self,
+        pr_key: PrKey,
+        session_id: Option<String>,
+        now: Timestamp,
+    ) -> Result<DoneCleanupSummary, StoreError> {
+        self.call(|reply| StoreRequest::FinishWorkflowForPr {
+            pr_key,
+            session_id,
+            now,
+            reply,
+        })
+        .await
     }
 
     /// Atomically accepts an answer for an open question strictly once, validating identifier,
@@ -881,6 +1052,10 @@ enum StoreRequest {
     LoadSnapshots {
         reply: oneshot::Sender<Result<Vec<StoredSnapshot>, StoreError>>,
     },
+    LoadSnapshot {
+        pr_key: PrKey,
+        reply: oneshot::Sender<Result<Option<StoredSnapshot>, StoreError>>,
+    },
     DeleteSnapshotsExcept {
         keep: Vec<PrKey>,
         reply: oneshot::Sender<Result<usize, StoreError>>,
@@ -913,6 +1088,32 @@ enum StoreRequest {
     },
     LoadSessions {
         reply: oneshot::Sender<Result<Vec<StoredSession>, StoreError>>,
+    },
+    UpdateSessionHeartbeat {
+        session_id: String,
+        watching: Option<bool>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    UpdateHoldHeartbeat {
+        hold_id: String,
+        revision: u64,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    MarkHoldStale {
+        hold_id: String,
+        revision: u64,
+        reason: StaleReason,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    MarkHoldGone {
+        hold_id: String,
+        revision: u64,
+        reason: Option<String>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
     },
     UpsertHoldReplacingOpen {
         hold: Box<HoldRecord>,
@@ -947,6 +1148,22 @@ enum StoreRequest {
     LoadQuestion {
         question_id: String,
         reply: oneshot::Sender<Result<Option<QuestionRecord>, StoreError>>,
+    },
+    LoadQuestionsForPr {
+        pr_key: PrKey,
+        reply: oneshot::Sender<Result<Vec<QuestionRecord>, StoreError>>,
+    },
+    SettleQuestion {
+        question_id: String,
+        pr_key: PrKey,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<SettleQuestionOutcome, StoreError>>,
+    },
+    FinishWorkflowForPr {
+        pr_key: PrKey,
+        session_id: Option<String>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<DoneCleanupSummary, StoreError>>,
     },
     AnswerQuestion {
         request: Box<QuestionAnswerRequest>,
@@ -1417,6 +1634,10 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 let _ = reply.send(handle_load_snapshots(&conn));
                 false
             }
+            StoreRequest::LoadSnapshot { pr_key, reply } => {
+                let _ = reply.send(handle_load_snapshot(&conn, &pr_key));
+                false
+            }
             StoreRequest::DeleteSnapshotsExcept { keep, reply } => {
                 let res = handle_delete_snapshots_except(&mut conn, &keep);
                 let ok = res.is_ok();
@@ -1467,6 +1688,53 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
             StoreRequest::LoadSessions { reply } => {
                 let _ = reply.send(handle_load_sessions(&conn));
                 false
+            }
+            StoreRequest::UpdateSessionHeartbeat {
+                session_id,
+                watching,
+                now,
+                reply,
+            } => {
+                let res = handle_update_session_heartbeat(&mut conn, &session_id, watching, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::UpdateHoldHeartbeat {
+                hold_id,
+                revision,
+                now,
+                reply,
+            } => {
+                let res = handle_update_hold_heartbeat(&mut conn, &hold_id, revision, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::MarkHoldStale {
+                hold_id,
+                revision,
+                reason,
+                now,
+                reply,
+            } => {
+                let res = handle_mark_hold_stale(&mut conn, &hold_id, revision, &reason, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::MarkHoldGone {
+                hold_id,
+                revision,
+                reason,
+                now,
+                reply,
+            } => {
+                let res =
+                    handle_mark_hold_gone(&mut conn, &hold_id, revision, reason.as_deref(), now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
             }
             StoreRequest::UpsertHoldReplacingOpen { hold, now, reply } => {
                 let res = handle_upsert_hold_replacing_open(&mut conn, *hold, now);
@@ -1525,6 +1793,33 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
             StoreRequest::LoadQuestion { question_id, reply } => {
                 let _ = reply.send(handle_load_question(&conn, &question_id));
                 false
+            }
+            StoreRequest::LoadQuestionsForPr { pr_key, reply } => {
+                let _ = reply.send(handle_load_questions_for_pr(&conn, &pr_key));
+                false
+            }
+            StoreRequest::SettleQuestion {
+                question_id,
+                pr_key,
+                now,
+                reply,
+            } => {
+                let res = handle_settle_question(&mut conn, &question_id, &pr_key, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::FinishWorkflowForPr {
+                pr_key,
+                session_id,
+                now,
+                reply,
+            } => {
+                let res =
+                    handle_finish_workflow_for_pr(&mut conn, &pr_key, session_id.as_deref(), now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
             }
             StoreRequest::AnswerQuestion {
                 request,
@@ -1684,6 +1979,37 @@ fn handle_load_snapshots(conn: &Connection) -> Result<Vec<StoredSnapshot>, Store
         });
     }
     Ok(out)
+}
+
+fn handle_load_snapshot(
+    conn: &Connection,
+    pr_key: &PrKey,
+) -> Result<Option<StoredSnapshot>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT pr_json, overview_fingerprint, updated_at, detail_refreshed_at
+             FROM snapshots WHERE pr_key = ?1",
+            params![pr_key.slug()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((pr_json, overview_fingerprint, updated_nanos, detail_nanos)) = row else {
+        return Ok(None);
+    };
+    let pr: PullRequest = serde_json::from_str(&pr_json)?;
+    Ok(Some(StoredSnapshot {
+        pr,
+        overview_fingerprint,
+        updated_at: nanos_to_ts(updated_nanos)?,
+        detail_refreshed_at: opt_nanos_to_ts(detail_nanos)?,
+    }))
 }
 
 fn handle_delete_snapshots_except(
@@ -2009,6 +2335,112 @@ fn handle_load_sessions(conn: &Connection) -> Result<Vec<StoredSession>, StoreEr
         });
     }
     Ok(out)
+}
+
+fn handle_update_session_heartbeat(
+    conn: &mut Connection,
+    session_id: &str,
+    watching: Option<bool>,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+    let updated = match watching {
+        Some(true) => tx.execute(
+            "UPDATE sessions
+             SET heartbeat_at = ?1, watching = 1, stopped = 0, activity_json = NULL, updated_at = ?1
+             WHERE session_id = ?2",
+            params![now_nanos, session_id],
+        )?,
+        Some(false) => tx.execute(
+            "UPDATE sessions
+             SET heartbeat_at = ?1, watching = 0, updated_at = ?1
+             WHERE session_id = ?2",
+            params![now_nanos, session_id],
+        )?,
+        None => tx.execute(
+            "UPDATE sessions
+             SET heartbeat_at = ?1, updated_at = ?1
+             WHERE session_id = ?2",
+            params![now_nanos, session_id],
+        )?,
+    };
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+fn handle_update_hold_heartbeat(
+    conn: &mut Connection,
+    hold_id: &str,
+    revision: u64,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+    let rev_i64 = i64::try_from(revision)
+        .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
+    let updated = tx.execute(
+        "UPDATE holds
+         SET heartbeat_at = ?1, updated_at = ?1
+         WHERE id = ?2 AND revision = ?3 AND state_kind = 'open'",
+        params![now_nanos, hold_id, rev_i64],
+    )?;
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+fn handle_mark_hold_stale(
+    conn: &mut Connection,
+    hold_id: &str,
+    revision: u64,
+    reason: &StaleReason,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+    let rev_i64 = i64::try_from(revision)
+        .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
+    let stale_state = serde_json::to_string(&HoldState::Stale {
+        reason: reason.clone(),
+    })?;
+    let superseded_ver = serde_json::to_string(&HoldVerification::Superseded {
+        reason: reason.clone(),
+    })?;
+    let updated = tx.execute(
+        "UPDATE holds
+         SET state_kind = 'stale', state_json = ?1, verification_json = ?2, updated_at = ?3
+         WHERE id = ?4 AND revision = ?5 AND state_kind IN ('open', 'approved')",
+        params![stale_state, superseded_ver, now_nanos, hold_id, rev_i64],
+    )?;
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+fn handle_mark_hold_gone(
+    conn: &mut Connection,
+    hold_id: &str,
+    revision: u64,
+    reason: Option<&str>,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+    let rev_i64 = i64::try_from(revision)
+        .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
+    let cleaned_reason = reason
+        .map(clean_single_line)
+        .filter(|text| !text.is_empty());
+    let gone_state = serde_json::to_string(&HoldState::Gone {
+        reason: cleaned_reason,
+    })?;
+    let updated = tx.execute(
+        "UPDATE holds
+         SET state_kind = 'gone', state_json = ?1, updated_at = ?2
+         WHERE id = ?3 AND revision = ?4 AND state_kind IN ('open', 'approved')",
+        params![gone_state, now_nanos, hold_id, rev_i64],
+    )?;
+    tx.commit()?;
+    Ok(updated == 1)
 }
 
 fn parse_role_str(s: &str) -> Result<Role, StoreError> {
@@ -2497,6 +2929,123 @@ fn handle_load_question(
     question_id: &str,
 ) -> Result<Option<QuestionRecord>, StoreError> {
     load_question_tx(conn, question_id)
+}
+
+fn handle_load_questions_for_pr(
+    conn: &Connection,
+    pr_key: &PrKey,
+) -> Result<Vec<QuestionRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, revision, session_id, pr_key, state_json, prompt, context, options_json,
+                independent_work, answer_json, created_at
+         FROM questions
+         WHERE pr_key = ?1
+         ORDER BY created_at ASC, revision ASC, id ASC",
+    )?;
+    let mut rows = stmt.query(params![pr_key.slug()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(decode_question_row(row)?);
+    }
+    Ok(out)
+}
+
+fn handle_settle_question(
+    conn: &mut Connection,
+    question_id: &str,
+    pr_key: &PrKey,
+    now: Timestamp,
+) -> Result<SettleQuestionOutcome, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut record) = load_question_tx(&tx, question_id)? else {
+        return Ok(SettleQuestionOutcome::NotFound);
+    };
+    if &record.pr_key != pr_key {
+        return Ok(SettleQuestionOutcome::PrMismatch);
+    }
+    if record.state == QuestionState::Settled {
+        return Ok(SettleQuestionOutcome::AlreadySettled(Box::new(record)));
+    }
+    let settled_json = serde_json::to_string(&QuestionState::Settled)?;
+    tx.execute(
+        "UPDATE questions
+         SET state_kind = 'settled', state_json = ?1, updated_at = ?2
+         WHERE id = ?3 AND pr_key = ?4 AND state_kind IN ('open', 'answered')",
+        params![settled_json, ts_to_nanos(now)?, question_id, pr_key.slug()],
+    )?;
+    tx.commit()?;
+    record.state = QuestionState::Settled;
+    Ok(SettleQuestionOutcome::Settled(Box::new(record)))
+}
+
+fn handle_finish_workflow_for_pr(
+    conn: &mut Connection,
+    pr_key: &PrKey,
+    session_id: Option<&str>,
+    now: Timestamp,
+) -> Result<DoneCleanupSummary, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let slug = pr_key.slug();
+    let now_nanos = ts_to_nanos(now)?;
+
+    let cleared_seen = tx.execute("DELETE FROM seen WHERE pr_key = ?1", params![slug])?;
+
+    let gone_state = serde_json::to_string(&HoldState::Gone {
+        reason: Some("Workflow completed".to_owned()),
+    })?;
+    let settled_state = serde_json::to_string(&QuestionState::Settled)?;
+
+    let (closed_holds, settled_questions, stopped_sessions) = if let Some(sid) = session_id {
+        let holds = tx.execute(
+            "UPDATE holds
+             SET state_kind = 'gone', state_json = ?1, updated_at = ?2
+             WHERE pr_key = ?3 AND session_id = ?4 AND state_kind IN ('open', 'approved')",
+            params![gone_state, now_nanos, slug, sid],
+        )?;
+        let questions = tx.execute(
+            "UPDATE questions
+             SET state_kind = 'settled', state_json = ?1, updated_at = ?2
+             WHERE pr_key = ?3 AND session_id = ?4 AND state_kind IN ('open', 'answered')",
+            params![settled_state, now_nanos, slug, sid],
+        )?;
+        let sessions = tx.execute(
+            "UPDATE sessions
+             SET watching = 0, stopped = 1, activity_json = NULL,
+                 state_changed_at = ?1, updated_at = ?1
+             WHERE session_id = ?2",
+            params![now_nanos, sid],
+        )?;
+        (holds, questions, sessions)
+    } else {
+        let holds = tx.execute(
+            "UPDATE holds
+             SET state_kind = 'gone', state_json = ?1, updated_at = ?2
+             WHERE pr_key = ?3 AND state_kind IN ('open', 'approved')",
+            params![gone_state, now_nanos, slug],
+        )?;
+        let questions = tx.execute(
+            "UPDATE questions
+             SET state_kind = 'settled', state_json = ?1, updated_at = ?2
+             WHERE pr_key = ?3 AND state_kind IN ('open', 'answered')",
+            params![settled_state, now_nanos, slug],
+        )?;
+        let sessions = tx.execute(
+            "UPDATE sessions
+             SET watching = 0, stopped = 1, activity_json = NULL,
+                 state_changed_at = ?1, updated_at = ?1
+             WHERE pr_key = ?2 AND (watching = 1 OR stopped = 0)",
+            params![now_nanos, slug],
+        )?;
+        (holds, questions, sessions)
+    };
+
+    tx.commit()?;
+    Ok(DoneCleanupSummary {
+        cleared_seen,
+        closed_holds,
+        settled_questions,
+        stopped_sessions,
+    })
 }
 
 fn handle_answer_question(
@@ -3631,5 +4180,230 @@ mod tests {
             "XDG_DATA_HOME root itself must not have its permissions altered"
         );
         assert_strict_unix_permissions(&app_dir, &db_path);
+    }
+
+    fn sample_session(session_id: &str, pr_key: PrKey, now: Timestamp) -> StoredSession {
+        StoredSession {
+            session_id: session_id.to_owned(),
+            pr_key,
+            provider: AgentProvider::Claude,
+            role: Role::Author,
+            finish_mode: FinishMode::Hold,
+            external_session_id: Some("claude-1".to_owned()),
+            rex_block_id: None,
+            activity: None,
+            watching: true,
+            terminal_prompt: None,
+            stopped: false,
+            heartbeat_at: Some(now),
+            state_changed_at: now,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn hold_heartbeats_and_post_approval_stale_work_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let t30 = ts(now.as_second() + 30);
+        let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: sample_pr("acme/web-app#95"),
+                overview_fingerprint: "fp-95".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("upsert snapshot");
+        assert!(
+            store
+                .load_snapshot(pr_key.clone())
+                .await
+                .expect("load")
+                .is_some()
+        );
+        assert!(
+            store
+                .load_snapshot(PrKey::parse("acme/api#121").expect("key"))
+                .await
+                .expect("absent")
+                .is_none()
+        );
+
+        store
+            .upsert_session(sample_session("sess-1", pr_key.clone(), now))
+            .await
+            .expect("upsert session");
+        assert!(
+            store
+                .update_session_heartbeat("sess-1".to_owned(), Some(true), t30)
+                .await
+                .expect("session heartbeat")
+        );
+        assert_eq!(
+            store.load_sessions().await.expect("sessions")[0].heartbeat_at,
+            Some(t30)
+        );
+
+        let hold = store
+            .upsert_hold_replacing_open(sample_hold("hold-1", "sess-1", pr_key.clone(), now), now)
+            .await
+            .expect("insert hold");
+        assert!(
+            store
+                .update_hold_heartbeat("hold-1".to_owned(), hold.revision, t30)
+                .await
+                .expect("update hold heartbeat")
+        );
+        assert_eq!(
+            store
+                .load_hold("hold-1".to_owned())
+                .await
+                .expect("load")
+                .expect("exists")
+                .heartbeat_at,
+            Some(t30)
+        );
+
+        let approved = store
+            .decide_hold(
+                HoldDecisionRequest {
+                    hold_id: "hold-1".to_owned(),
+                    revision: hold.revision,
+                    session_id: "sess-1".to_owned(),
+                    pr_key,
+                    head_sha: full_sha(),
+                    decision: HoldDecision::Go,
+                },
+                ts(now.as_second() + 35),
+            )
+            .await
+            .expect("approve hold");
+        assert!(matches!(approved, HoldDecisionOutcome::Accepted(_)));
+
+        let new_sha: String = std::iter::repeat_n('b', 40).collect();
+        assert!(
+            store
+                .mark_hold_stale(
+                    "hold-1".to_owned(),
+                    hold.revision,
+                    StaleReason::NewCommit {
+                        latest_head_sha: Some(new_sha),
+                    },
+                    ts(now.as_second() + 40),
+                )
+                .await
+                .expect("mark approved hold stale")
+        );
+        let stale_hold = store
+            .load_hold("hold-1".to_owned())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert!(matches!(stale_hold.state, HoldState::Stale { .. }));
+        assert!(stale_hold.verification.is_superseded());
+    }
+
+    #[tokio::test]
+    async fn question_settlement_ownership_and_done_cleanup_work_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let t30 = ts(now.as_second() + 30);
+        let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+        let other_key = PrKey::parse("acme/api#121").expect("valid key");
+
+        store
+            .upsert_session(sample_session("sess-1", pr_key.clone(), now))
+            .await
+            .expect("upsert session");
+
+        let q = store
+            .upsert_question_replacing_open(
+                sample_question("q-1", "sess-1", pr_key.clone(), now),
+                now,
+            )
+            .await
+            .expect("insert question");
+        assert_eq!(
+            store
+                .settle_question("unknown".to_owned(), pr_key.clone(), t30)
+                .await
+                .expect("unknown"),
+            SettleQuestionOutcome::NotFound
+        );
+        assert_eq!(
+            store
+                .settle_question(q.id.clone(), other_key, t30)
+                .await
+                .expect("wrong pr"),
+            SettleQuestionOutcome::PrMismatch
+        );
+        assert!(matches!(
+            store
+                .settle_question(q.id.clone(), pr_key.clone(), t30)
+                .await
+                .expect("settle"),
+            SettleQuestionOutcome::Settled(_)
+        ));
+        assert!(matches!(
+            store
+                .settle_question(q.id, pr_key.clone(), t30)
+                .await
+                .expect("idempotent"),
+            SettleQuestionOutcome::AlreadySettled(_)
+        ));
+
+        store
+            .upsert_seen(
+                pr_key.clone(),
+                Role::Author,
+                SeenMarker::from_pr(&sample_pr("acme/web-app#95"), now),
+            )
+            .await
+            .expect("upsert seen");
+        let _ = store
+            .upsert_hold_replacing_open(sample_hold("hold-2", "sess-1", pr_key.clone(), t30), t30)
+            .await
+            .expect("open hold 2");
+        let _ = store
+            .upsert_question_replacing_open(
+                sample_question("q-2", "sess-1", pr_key.clone(), t30),
+                t30,
+            )
+            .await
+            .expect("open q 2");
+
+        let summary = store
+            .finish_workflow_for_pr(
+                pr_key.clone(),
+                Some("sess-1".to_owned()),
+                ts(now.as_second() + 50),
+            )
+            .await
+            .expect("finish workflow");
+        assert_eq!(summary.cleared_seen, 1);
+        assert_eq!(summary.closed_holds, 1);
+        assert_eq!(summary.settled_questions, 1);
+        assert_eq!(summary.stopped_sessions, 1);
+        assert!(
+            store
+                .load_seen(pr_key, Role::Author)
+                .await
+                .expect("seen")
+                .is_none()
+        );
+        assert_eq!(store.load_open_holds().await.expect("open holds").len(), 0);
+        let final_sessions = store.load_sessions().await.expect("sessions");
+        assert!(!final_sessions[0].watching);
+        assert!(final_sessions[0].stopped);
     }
 }
