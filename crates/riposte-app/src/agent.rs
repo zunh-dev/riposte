@@ -20,7 +20,7 @@ use riposte_core::agent::{
     WorkflowKind, resolve_session_signal,
 };
 use riposte_core::clean::clean_single_line;
-use riposte_core::pull::{PrKey, PullRequest, Viewer, eligible_workflows};
+use riposte_core::pull::{PrKey, PullRequest, Viewer, eligible_workflows, is_update_bot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -30,7 +30,9 @@ use crate::program::{BoxFuture, Clock, ProgramError, ProgramRunner, ProgramSpec}
 use crate::skills::{
     ProviderSkillSummary, SkillEnv, inspect_provider_skills, load_embedded_skills,
 };
-use crate::store::{StopSessionStoreOutcome, StoreError, StoreHandle, StoredSession};
+use crate::store::{
+    SessionReservation, StopSessionStoreOutcome, StoreError, StoreHandle, StoredSession,
+};
 
 /// Bundled macOS Rex CLI path probed when `rex` is not symlinked onto `PATH` (spike `#12`).
 pub const REX_BUNDLED_MACOS_PATH: &str =
@@ -1103,6 +1105,11 @@ pub enum ProviderReadinessState {
     MissingBinary,
     /// Binary present but CLI reports user is not signed in.
     NotSignedIn,
+    /// Authentication status probe failed or returned an inconclusive error.
+    AuthCheckFailed {
+        /// Sanitized diagnostic from the auth probe.
+        detail: String,
+    },
     /// One or more installed Riposte skills have a different version from the running binary.
     SkillsMismatch {
         /// Installed skill version detected on disk.
@@ -1112,6 +1119,21 @@ pub enum ProviderReadinessState {
     },
     /// Required Riposte workflow skills are not yet installed for this provider.
     SkillsMissing,
+    /// Skill status inspection failed (for example corrupted manifest, missing HOME, or unsafe symlink).
+    SkillsCheckFailed {
+        /// Sanitized diagnostic from skill inspection.
+        detail: String,
+    },
+}
+
+/// Returns the interactive sign-in command recommended for `provider`.
+pub const fn provider_login_command(provider: AgentProvider) -> &'static str {
+    match provider {
+        AgentProvider::Claude => "claude login",
+        AgentProvider::Antigravity => "agy login",
+        AgentProvider::Codex => "codex login",
+        AgentProvider::Grok => "grok login",
+    }
 }
 
 /// Readiness diagnostic for one provider surfaced in the Agent Picker, `start`, and `doctor`.
@@ -1161,22 +1183,55 @@ pub async fn probe_provider(
         };
     }
 
-    if let AuthCheckResult::NotSignedIn { .. } = adapter.check_auth(runner).await {
-        return ProviderReadiness {
-            provider,
-            binary,
-            capabilities,
-            state: ProviderReadinessState::NotSignedIn,
-            reason: "Sign in".to_owned(),
-            remedy: format!("Sign in to {name}, then retry"),
-        };
+    let login_cmd = provider_login_command(provider);
+    match adapter.check_auth(runner).await {
+        AuthCheckResult::SignedIn { .. } => {}
+        AuthCheckResult::NotSignedIn { .. } => {
+            return ProviderReadiness {
+                provider,
+                binary,
+                capabilities,
+                state: ProviderReadinessState::NotSignedIn,
+                reason: "Sign in".to_owned(),
+                remedy: format!("Run `{login_cmd}` to sign in to {name}, then retry"),
+            };
+        }
+        AuthCheckResult::Unknown { reason } => {
+            let clean_reason = clean_single_line(&reason);
+            return ProviderReadiness {
+                provider,
+                binary,
+                capabilities,
+                state: ProviderReadinessState::AuthCheckFailed {
+                    detail: clean_reason.clone(),
+                },
+                reason: format!("Auth check failed ({clean_reason})"),
+                remedy: format!("Verify {name} sign-in with `{login_cmd}`, then retry"),
+            };
+        }
     }
 
     let owned_summary = if installed_skills_status.is_some() {
         None
     } else {
         let assets = load_embedded_skills();
-        inspect_provider_skills(&env.skill_env(), provider, &assets).ok()
+        match inspect_provider_skills(&env.skill_env(), provider, &assets) {
+            Ok(summary) => Some(summary),
+            Err(err) => {
+                let detail = clean_single_line(&err.to_string());
+                return ProviderReadiness {
+                    provider,
+                    binary,
+                    capabilities,
+                    state: ProviderReadinessState::SkillsCheckFailed { detail },
+                    reason: "Skills check failed".to_owned(),
+                    remedy: format!(
+                        "Run `riposte skills status --agent {}` to inspect skill errors",
+                        provider.id()
+                    ),
+                };
+            }
+        }
     };
     let skill_summary = installed_skills_status.or(owned_summary.as_ref());
 
@@ -1191,7 +1246,7 @@ pub async fn probe_provider(
                     expected_version: expected_version.clone(),
                 },
                 reason: format!("Skills {installed_version} != {expected_version}"),
-                remedy: format!("Run riposte skills install for {name}"),
+                remedy: format!("Run `riposte skills install --agent {}`", provider.id()),
             };
         }
         if summary.has_missing_skills() {
@@ -1201,7 +1256,7 @@ pub async fn probe_provider(
                 capabilities,
                 state: ProviderReadinessState::SkillsMissing,
                 reason: "Missing skills".to_owned(),
-                remedy: format!("Run riposte skills install for {name}"),
+                remedy: format!("Run `riposte skills install --agent {}`", provider.id()),
             };
         }
     }
@@ -1503,6 +1558,9 @@ pub enum AgentError {
     /// Rex or provider launch command exited non-zero.
     #[error("{0}")]
     LaunchFailed(String),
+    /// External provider or Rex stop command failed; SQLite session remains active for retry.
+    #[error("{0}")]
+    StopFailed(String),
 }
 
 /// Stable identity targeting a specific linked session for attach or stop (`#19` invariant).
@@ -1585,7 +1643,11 @@ pub enum StartSessionOutcome {
         /// Newly persisted session record.
         session: Box<StoredSession>,
     },
-    /// Persisted a new session and returned a shell-free interactive [`ProgramSpec`] for handoff.
+    /// Reserved a new active session and returned a shell-free interactive [`ProgramSpec`] for
+    /// handoff.
+    ///
+    /// Callers MUST invoke [`StoreHandle::release_session_reservation`] if spawning `spec` fails
+    /// so no phantom active session blocks retrying `start`.
     InteractiveHandoff {
         /// Newly persisted session record.
         session: Box<StoredSession>,
@@ -1694,7 +1756,7 @@ pub async fn start_workflow_session(
         });
     }
 
-    // 2. Enforce contextual workflow eligibility when PR metadata and viewer are known.
+    // 2. Enforce contextual workflow eligibility (fail closed — never skip!).
     let pr_meta = match req.pull_request {
         Some(pr) => Some(pr),
         None => store
@@ -1702,10 +1764,42 @@ pub async fn start_workflow_session(
             .await?
             .map(|snap| snap.pr),
     };
-    if let (Some(pr), Some(viewer)) = (pr_meta.as_ref(), req.viewer.as_ref())
-        && !clean_single_line(&viewer.login).is_empty()
-    {
-        check_workflow_eligibility(req.workflow, pr, viewer, &config.update_bots)?;
+    let Some(pr) = pr_meta.as_ref() else {
+        return Err(AgentError::IneligibleWorkflow(format!(
+            "Cannot verify eligibility for {}: pull request metadata is unavailable.",
+            req.pr_key.slug()
+        )));
+    };
+    if !pr.state.is_active() {
+        return Err(AgentError::IneligibleWorkflow(format!(
+            "Pull request {} is no longer open.",
+            pr.key.slug()
+        )));
+    }
+    let clean_viewer = req
+        .viewer
+        .as_ref()
+        .filter(|v| !clean_single_line(&v.login).is_empty());
+    match req.workflow {
+        WorkflowKind::Attack | WorkflowKind::Defend => {
+            let Some(viewer) = clean_viewer else {
+                return Err(AgentError::IneligibleWorkflow(format!(
+                    "Cannot verify {} eligibility for {}: GitHub viewer identity is unavailable.",
+                    req.workflow.id(),
+                    pr.key.slug()
+                )));
+            };
+            check_workflow_eligibility(req.workflow, pr, viewer, &config.update_bots)?;
+        }
+        WorkflowKind::Fleche => {
+            if let Some(viewer) = clean_viewer {
+                check_workflow_eligibility(req.workflow, pr, viewer, &config.update_bots)?;
+            } else if !is_update_bot(&pr.author, &config.update_bots) {
+                return Err(AgentError::IneligibleWorkflow(
+                    "Fl\u{00E8}che is for bot-authored package updates.".to_owned(),
+                ));
+            }
+        }
     }
 
     // 3. Resolve provider and effective finish mode (never silently skip unavailable winner).
@@ -1748,7 +1842,8 @@ pub async fn start_workflow_session(
         });
     }
 
-    // 6. Construct IDs, prompt, and launch through Rex or non-Rex boundary.
+    // 6. Atomically reserve the single active session slot for `req.pr_key` BEFORE spawning any
+    //    external process so concurrent starts can never launch duplicate agents.
     let now = clock.now();
     let adapter = adapter_for(resolution.provider);
     let caps = adapter.capabilities(env);
@@ -1756,70 +1851,115 @@ pub async fn start_workflow_session(
     let generated_uuid = caps.supports_session_id_flag.then(|| generate_uuid_v4(now));
     let prompt = build_workflow_prompt(req.workflow, &req.pr_key, resolution.effective_finish);
 
+    let reservation_candidate = StoredSession {
+        session_id: local_session_id.clone(),
+        pr_key: req.pr_key.clone(),
+        provider: resolution.provider,
+        role: req.workflow.role(),
+        finish_mode: resolution.effective_finish,
+        external_session_id: generated_uuid.clone(),
+        rex_block_id: None,
+        activity: Some(initial_activity_for_workflow(req.workflow)),
+        watching: false,
+        terminal_prompt: None,
+        stopped: false,
+        heartbeat_at: Some(now),
+        state_changed_at: now,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let reserved = match store.reserve_active_session(reservation_candidate).await? {
+        SessionReservation::Reserved(session) => session,
+        SessionReservation::AlreadyActive(active) => {
+            let target = SessionTarget {
+                session_id: active.session_id.clone(),
+                pr_key: active.pr_key.clone(),
+            };
+            let attach =
+                focus_or_attach_session_by_id(store, Some(config), &target, runner, env).await?;
+            return Ok(StartSessionOutcome::FocusedExisting {
+                session: Box::new(active),
+                attach,
+            });
+        }
+    };
+
+    // 7. Launch through Rex, native background, or interactive handoff. On any spawn/launch
+    //    failure, ALWAYS release the SQLite reservation so retries are never blocked.
     if env.in_rex()
         && let Some(rex_bin) = env.resolve_rex_binary()
     {
-        ensure_rex_session_exists(runner, &rex_bin, &rex_session, &repo_dir).await?;
-        let agent_spec = adapter.build_interactive_launch_spec(
-            &repo_dir,
-            &local_session_id,
-            generated_uuid.as_deref(),
-            &prompt,
-        );
-        let mut rex_args = vec![
-            "run".to_owned(),
-            "-s".to_owned(),
-            rex_session.clone(),
-            "-c".to_owned(),
-            repo_dir.to_string_lossy().into_owned(),
-            "--env".to_owned(),
-            format!("RIPOSTE_AGENT={}", resolution.provider.id()),
-            "--env".to_owned(),
-            format!("RIPOSTE_SESSION_ID={local_session_id}"),
-            "--json".to_owned(),
-            "--".to_owned(),
-            agent_spec.program,
-        ];
-        rex_args.extend(agent_spec.args);
-
-        let rex_run_spec = ProgramSpec::new(&rex_bin)
-            .args(rex_args)
-            .timeout(Some(Duration::from_secs(15)));
-        let run_out = runner.run(&rex_run_spec).await?;
-        if !run_out.success() {
-            let err_msg = first_non_empty(
-                &clean_single_line(&run_out.stderr_lossy()),
-                &clean_single_line(&run_out.stdout_lossy()),
-                "rex run failed",
+        let rex_launch: Result<Option<String>, AgentError> = async {
+            ensure_rex_session_exists(runner, &rex_bin, &rex_session, &repo_dir).await?;
+            let agent_spec = adapter.build_interactive_launch_spec(
+                &repo_dir,
+                &local_session_id,
+                generated_uuid.as_deref(),
+                &prompt,
             );
-            return Err(AgentError::LaunchFailed(format!(
-                "Failed to launch {} in Rex session {}: {err_msg}",
-                resolution.provider.display_name(),
-                clean_single_line(&rex_session)
-            )));
-        }
+            let mut rex_args = vec![
+                "run".to_owned(),
+                "--shell=none".to_owned(),
+                "-s".to_owned(),
+                rex_session.clone(),
+                "-c".to_owned(),
+                repo_dir.to_string_lossy().into_owned(),
+                "--env".to_owned(),
+                format!("RIPOSTE_AGENT={}", resolution.provider.id()),
+                "--env".to_owned(),
+                format!("RIPOSTE_SESSION_ID={local_session_id}"),
+                "--json".to_owned(),
+                "--".to_owned(),
+                agent_spec.program,
+            ];
+            rex_args.extend(agent_spec.args);
 
-        let block_id = parse_rex_id_field(&run_out.stdout_lossy(), &["block_id", "blockId", "id"]);
-        let session = StoredSession {
-            session_id: local_session_id,
-            pr_key: req.pr_key,
-            provider: resolution.provider,
-            role: req.workflow.role(),
-            finish_mode: resolution.effective_finish,
-            external_session_id: generated_uuid,
-            rex_block_id: block_id.clone(),
-            activity: Some(initial_activity_for_workflow(req.workflow)),
-            watching: false,
-            terminal_prompt: None,
-            stopped: false,
-            heartbeat_at: Some(now),
-            state_changed_at: now,
-            created_at: now,
-            updated_at: now,
+            let rex_run_spec = ProgramSpec::new(&rex_bin)
+                .args(rex_args)
+                .timeout(Some(Duration::from_secs(15)));
+            let run_out = runner.run(&rex_run_spec).await?;
+            if !run_out.success() {
+                let err_msg = first_non_empty(
+                    &clean_single_line(&run_out.stderr_lossy()),
+                    &clean_single_line(&run_out.stdout_lossy()),
+                    "rex run failed",
+                );
+                return Err(AgentError::LaunchFailed(format!(
+                    "Failed to launch {} in Rex session {}: {err_msg}",
+                    resolution.provider.display_name(),
+                    clean_single_line(&rex_session)
+                )));
+            }
+            Ok(parse_rex_id_field(
+                &run_out.stdout_lossy(),
+                &["block_id", "blockId", "id"],
+            ))
+        }
+        .await;
+
+        let block_id = match rex_launch {
+            Ok(block_id) => block_id,
+            Err(err) => {
+                let _ = store
+                    .release_session_reservation(reserved.session_id, reserved.pr_key)
+                    .await;
+                return Err(err);
+            }
         };
-        store.upsert_session(session.clone()).await?;
+
+        let finalized = store
+            .finalize_session_launch(
+                reserved.session_id.clone(),
+                reserved.pr_key.clone(),
+                generated_uuid,
+                block_id.clone(),
+                clock.now(),
+            )
+            .await?
+            .unwrap_or(reserved);
         return Ok(StartSessionOutcome::StartedInRex {
-            session: Box::new(session),
+            session: Box::new(finalized),
             rex_session,
             block_id,
         });
@@ -1831,45 +1971,51 @@ pub async fn start_workflow_session(
         && let Some(bg_spec) =
             adapter.build_background_launch_spec(env, &repo_dir, &local_session_id, ext_id, &prompt)
     {
-        let out = runner.run(&bg_spec).await?;
-        if !out.success() {
-            let err_msg = first_non_empty(
-                &clean_single_line(&out.stderr_lossy()),
-                &clean_single_line(&out.stdout_lossy()),
-                "background launch failed",
-            );
-            return Err(AgentError::LaunchFailed(format!(
-                "Failed to start {} in background: {err_msg}",
-                resolution.provider.display_name()
-            )));
+        let bg_launch: Result<String, AgentError> = async {
+            let out = runner.run(&bg_spec).await?;
+            if !out.success() {
+                let err_msg = first_non_empty(
+                    &clean_single_line(&out.stderr_lossy()),
+                    &clean_single_line(&out.stdout_lossy()),
+                    "background launch failed",
+                );
+                return Err(AgentError::LaunchFailed(format!(
+                    "Failed to start {} in background: {err_msg}",
+                    resolution.provider.display_name()
+                )));
+            }
+            let returned_id = out
+                .stdout_lossy()
+                .lines()
+                .map(clean_single_line)
+                .find(|line| !line.is_empty() && !line.contains(' '))
+                .unwrap_or_else(|| ext_id.to_owned());
+            Ok(returned_id)
         }
-        let returned_id = out
-            .stdout_lossy()
-            .lines()
-            .map(clean_single_line)
-            .find(|line| !line.is_empty() && !line.contains(' '))
-            .unwrap_or_else(|| ext_id.to_owned());
+        .await;
 
-        let session = StoredSession {
-            session_id: local_session_id,
-            pr_key: req.pr_key,
-            provider: resolution.provider,
-            role: req.workflow.role(),
-            finish_mode: resolution.effective_finish,
-            external_session_id: Some(returned_id),
-            rex_block_id: None,
-            activity: Some(initial_activity_for_workflow(req.workflow)),
-            watching: false,
-            terminal_prompt: None,
-            stopped: false,
-            heartbeat_at: Some(now),
-            state_changed_at: now,
-            created_at: now,
-            updated_at: now,
+        let returned_id = match bg_launch {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = store
+                    .release_session_reservation(reserved.session_id, reserved.pr_key)
+                    .await;
+                return Err(err);
+            }
         };
-        store.upsert_session(session.clone()).await?;
+
+        let finalized = store
+            .finalize_session_launch(
+                reserved.session_id.clone(),
+                reserved.pr_key.clone(),
+                Some(returned_id),
+                None,
+                clock.now(),
+            )
+            .await?
+            .unwrap_or(reserved);
         return Ok(StartSessionOutcome::StartedBackground {
-            session: Box::new(session),
+            session: Box::new(finalized),
         });
     }
 
@@ -1879,26 +2025,8 @@ pub async fn start_workflow_session(
         generated_uuid.as_deref(),
         &prompt,
     );
-    let session = StoredSession {
-        session_id: local_session_id,
-        pr_key: req.pr_key,
-        provider: resolution.provider,
-        role: req.workflow.role(),
-        finish_mode: resolution.effective_finish,
-        external_session_id: generated_uuid,
-        rex_block_id: None,
-        activity: Some(initial_activity_for_workflow(req.workflow)),
-        watching: false,
-        terminal_prompt: None,
-        stopped: false,
-        heartbeat_at: Some(now),
-        state_changed_at: now,
-        created_at: now,
-        updated_at: now,
-    };
-    store.upsert_session(session.clone()).await?;
     Ok(StartSessionOutcome::InteractiveHandoff {
-        session: Box::new(session),
+        session: Box::new(reserved),
         spec: interactive_spec,
     })
 }
@@ -2107,41 +2235,39 @@ pub async fn stop_session_by_id(
 
     let mut provider_note: Option<String> = None;
     let adapter = adapter_for(session.provider);
-    if let Some(ext_id) = session.external_session_id.as_deref()
-        && let Some(stop_spec) = adapter.build_stop_spec(env, ext_id)
-    {
-        match runner.run(&stop_spec).await {
-            Ok(out) if !out.success() => {
-                provider_note = Some(first_non_empty(
-                    &clean_single_line(&out.stderr_lossy()),
-                    &clean_single_line(&out.stdout_lossy()),
-                    "provider stop returned non-zero status",
-                ));
-            }
-            Err(err) => {
-                provider_note = Some(clean_single_line(&err.to_string()));
-            }
-            Ok(_) => {}
-        }
-    } else if let Some(block_id) = session.rex_block_id.as_deref()
-        && let Some(rex_bin) = env.resolve_rex_binary()
-    {
+    if let Some(block_id) = session.rex_block_id.as_deref() {
+        // Sessions launched inside a Rex pane/tab are interactive panes and MUST be closed via
+        // `rex block close <block_id>`, NEVER `claude stop` or `grok persist stop`.
+        let Some(rex_bin) = env.resolve_rex_binary() else {
+            return Err(AgentError::StopFailed(format!(
+                "Failed to close Rex block {}: rex binary not found. Session left active so you can retry.",
+                clean_single_line(block_id)
+            )));
+        };
         let close_spec = ProgramSpec::new(&rex_bin)
             .args(["block", "close", block_id])
             .timeout(Some(PROBE_COMMAND_TIMEOUT));
-        match runner.run(&close_spec).await {
-            Ok(out) if !out.success() => {
-                provider_note = Some(first_non_empty(
-                    &clean_single_line(&out.stderr_lossy()),
-                    &clean_single_line(&out.stdout_lossy()),
-                    "rex block close returned non-zero status",
-                ));
-            }
-            Err(err) => {
-                provider_note = Some(clean_single_line(&err.to_string()));
-            }
-            Ok(_) => {}
-        }
+        run_external_stop(
+            runner,
+            &close_spec,
+            &format!("Rex block {}", clean_single_line(block_id)),
+            &mut provider_note,
+        )
+        .await?;
+    } else if let Some(ext_id) = session.external_session_id.as_deref()
+        && let Some(stop_spec) = adapter.build_stop_spec(env, ext_id)
+    {
+        run_external_stop(
+            runner,
+            &stop_spec,
+            &format!(
+                "{} session {}",
+                session.provider.display_name(),
+                clean_single_line(ext_id)
+            ),
+            &mut provider_note,
+        )
+        .await?;
     }
 
     let outcome = store
@@ -2174,6 +2300,53 @@ pub async fn stop_session_by_id(
             "Session ended. Nothing stopped.".to_owned(),
         )),
     }
+}
+
+async fn run_external_stop(
+    runner: &dyn ProgramRunner,
+    spec: &ProgramSpec,
+    target_label: &str,
+    provider_note: &mut Option<String>,
+) -> Result<(), AgentError> {
+    match runner.run(spec).await {
+        Ok(out) if out.success() => Ok(()),
+        Ok(out) => {
+            let stdout = clean_single_line(&out.stdout_lossy());
+            let stderr = clean_single_line(&out.stderr_lossy());
+            let detail = first_non_empty(&stderr, &stdout, "stop command returned non-zero status");
+            if is_already_gone_stop_output(&stdout, &stderr) {
+                *provider_note = Some(detail);
+                Ok(())
+            } else {
+                Err(AgentError::StopFailed(format!(
+                    "Failed to stop {target_label}: {detail}. Session left active so you can retry."
+                )))
+            }
+        }
+        Err(err) => Err(AgentError::StopFailed(format!(
+            "Failed to stop {target_label}: {}. Session left active so you can retry.",
+            clean_single_line(&err.to_string())
+        ))),
+    }
+}
+
+fn is_already_gone_stop_output(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout} {stderr}").to_ascii_lowercase();
+    [
+        "not found",
+        "no such",
+        "does not exist",
+        "doesn't exist",
+        "already stopped",
+        "already exited",
+        "already closed",
+        "not running",
+        "no session",
+        "unknown block",
+        "unknown session",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
 }
 
 /// Finds the active (non-stopped) session linked to `pr_key`, if any.
@@ -2460,9 +2633,19 @@ mod tests {
         recorded: Mutex<Vec<ProgramSpec>>,
         responses: Mutex<BTreeMap<(String, Vec<String>), ProgramOutput>>,
         prefix_responses: Mutex<Vec<(String, Vec<String>, ProgramOutput)>>,
+        timeouts: Mutex<BTreeSet<(String, Vec<String>)>>,
     }
 
     impl FakeRunner {
+        fn set_timeout(&self, program: &str, args: &[&str]) {
+            if let Ok(mut set) = self.timeouts.lock() {
+                set.insert((
+                    program.to_owned(),
+                    args.iter().map(|a| (*a).to_owned()).collect(),
+                ));
+            }
+        }
+
         fn set_response(
             &self,
             program: &str,
@@ -2523,6 +2706,14 @@ mod tests {
                 if let Ok(mut rec) = self.recorded.lock() {
                     rec.push(spec.clone());
                 }
+                if let Ok(set) = self.timeouts.lock()
+                    && set.contains(&(spec.program.clone(), spec.args.clone()))
+                {
+                    return Err(ProgramError::TimedOut {
+                        program: spec.program.clone(),
+                        timeout: PROBE_COMMAND_TIMEOUT,
+                    });
+                }
                 if let Ok(map) = self.responses.lock()
                     && let Some(out) = map.get(&(spec.program.clone(), spec.args.clone()))
                 {
@@ -2564,6 +2755,14 @@ mod tests {
             Box::pin(async move {
                 if let Ok(mut rec) = self.recorded.lock() {
                     rec.push(spec.clone());
+                }
+                if let Ok(set) = self.timeouts.lock()
+                    && set.contains(&(spec.program.clone(), spec.args.clone()))
+                {
+                    return Err(ProgramError::TimedOut {
+                        program: spec.program.clone(),
+                        timeout: PROBE_COMMAND_TIMEOUT,
+                    });
                 }
                 Ok(0)
             })
@@ -3038,7 +3237,22 @@ folder = "~/code/web-app"
             .expect("load replacement")
             .expect("exists");
         assert!(!live.stopped);
-        assert_ne!(runner.recorded().len(), 0);
+        let rex_runs: Vec<ProgramSpec> = runner
+            .recorded()
+            .into_iter()
+            .filter(|spec| {
+                spec.program == "rex" && spec.args.first().map(String::as_str) == Some("run")
+            })
+            .collect();
+        assert_ne!(rex_runs.len(), 0);
+        for run_spec in rex_runs {
+            assert_eq!(
+                run_spec.args.get(1).map(String::as_str),
+                Some("--shell=none"),
+                "rex run must disable intermediate shell via --shell=none: {:?}",
+                run_spec.args
+            );
+        }
     }
 
     #[tokio::test]
@@ -3198,8 +3412,13 @@ folder = "~/code/missing-web-app"
                 picker_override: None,
                 finish_override: None,
                 team_key: None,
-                pull_request: None,
-                viewer: None,
+                pull_request: Some(sample_pr(
+                    "acme/api#118",
+                    "Jonas",
+                    false,
+                    PrLifecycleState::Open,
+                )),
+                viewer: Some(Viewer::new("Mina")),
                 skills_override: None,
             },
             &cfg,
@@ -3226,8 +3445,13 @@ folder = "~/code/missing-web-app"
                 picker_override: None,
                 finish_override: None,
                 team_key: None,
-                pull_request: None,
-                viewer: None,
+                pull_request: Some(sample_pr(
+                    "acme/web-app#95",
+                    "Mina",
+                    false,
+                    PrLifecycleState::Open,
+                )),
+                viewer: Some(Viewer::new("Mina")),
                 skills_override: None,
             },
             &cfg,
@@ -3333,5 +3557,533 @@ folder = "~/code/missing-web-app"
             grok.check_auth(&runner).await,
             AuthCheckResult::NotSignedIn { .. }
         ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn concurrent_start_workflow_launches_strictly_one_agent_and_releases_on_launch_failure()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("concurrent-start.db");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let repo_dir = home.join("code/api");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+        let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        let _ = install_skills(
+            &skill_env,
+            &AgentProvider::ALL,
+            &load_embedded_skills(),
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install skills");
+
+        let env = std::sync::Arc::new(StubEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([repo_dir]),
+            binaries: BTreeSet::from(["codex".to_owned(), "rex".to_owned()]),
+            vars: BTreeMap::from([("REX_BLOCK".to_owned(), "blk-main".to_owned())]),
+            ..StubEnv::default()
+        });
+        let runner = std::sync::Arc::new(FakeRunner::default());
+        runner.set_response("codex", &["login", "status"], 0, "Logged in", "");
+        runner.set_response(
+            "rex",
+            &["ls", "--json"],
+            0,
+            "[{\"id\":\"r-1\",\"name\":\"backend\"}]",
+            "",
+        );
+        runner.set_prefix_response("rex", &["run"], 0, "{\"block_id\":\"blk-race\"}", "");
+        runner.set_prefix_response("rex", &["focus"], 0, "", "");
+        runner.set_prefix_response("rex", &["do", "session.select"], 0, "", "");
+
+        let store1 = SqliteStore::open(&db_path).await.expect("store1");
+        let store2 = SqliteStore::open(&db_path).await.expect("store2");
+        let cfg = std::sync::Arc::new(sample_config());
+        let pr_key = PrKey::parse("acme/api#118").expect("key");
+        let pr = sample_pr("acme/api#118", "Jonas", false, PrLifecycleState::Open);
+        let viewer = Viewer::new("Mina");
+
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let make_req = || StartSessionRequest {
+            pr_key: pr_key.clone(),
+            workflow: WorkflowKind::Attack,
+            picker_override: None,
+            finish_override: None,
+            team_key: Some("API".to_owned()),
+            pull_request: Some(pr.clone()),
+            viewer: Some(viewer.clone()),
+            skills_override: None,
+        };
+
+        let (b1, s1, c1, r1, e1, req1) = (
+            barrier.clone(),
+            store1.clone(),
+            cfg.clone(),
+            runner.clone(),
+            env.clone(),
+            make_req(),
+        );
+        let task1 = tokio::spawn(async move {
+            let clk = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+            b1.wait().await;
+            start_workflow_session(req1, &c1, &s1, r1.as_ref(), e1.as_ref(), &clk).await
+        });
+        let (b2, s2, c2, r2, e2, req2) = (
+            barrier,
+            store2.clone(),
+            cfg.clone(),
+            runner.clone(),
+            env.clone(),
+            make_req(),
+        );
+        let task2 = tokio::spawn(async move {
+            let clk = FakeClock::new(Timestamp::from_second(1_766_320_001).expect("ts"));
+            b2.wait().await;
+            start_workflow_session(req2, &c2, &s2, r2.as_ref(), e2.as_ref(), &clk).await
+        });
+
+        let out1 = task1.await.expect("join 1").expect("start 1");
+        let out2 = task2.await.expect("join 2").expect("start 2");
+        let started_count = usize::from(matches!(out1, StartSessionOutcome::StartedInRex { .. }))
+            + usize::from(matches!(out2, StartSessionOutcome::StartedInRex { .. }));
+        let focused_count =
+            usize::from(matches!(out1, StartSessionOutcome::FocusedExisting { .. }))
+                + usize::from(matches!(out2, StartSessionOutcome::FocusedExisting { .. }));
+        assert_eq!(started_count, 1, "strictly one racing start may launch");
+        assert_eq!(focused_count, 1, "second racing start must attach/focus");
+
+        let rex_run_calls = runner
+            .recorded()
+            .into_iter()
+            .filter(|spec| {
+                spec.program == "rex" && spec.args.first().map(String::as_str) == Some("run")
+            })
+            .count();
+        assert_eq!(rex_run_calls, 1, "only one external rex run may be spawned");
+
+        // Launch failure on a new PR MUST release the reservation so retrying succeeds!
+        let fail_runner = FakeRunner::default();
+        fail_runner.set_response("codex", &["login", "status"], 0, "Logged in", "");
+        fail_runner.set_response(
+            "rex",
+            &["ls", "--json"],
+            0,
+            "[{\"id\":\"r-1\",\"name\":\"backend\"}]",
+            "",
+        );
+        fail_runner.set_prefix_response("rex", &["run"], 1, "", "rex server busy");
+        let pr2 = sample_pr("acme/api#119", "Jonas", false, PrLifecycleState::Open);
+        let fail_req = StartSessionRequest {
+            pr_key: pr2.key.clone(),
+            workflow: WorkflowKind::Attack,
+            picker_override: None,
+            finish_override: None,
+            team_key: Some("API".to_owned()),
+            pull_request: Some(pr2),
+            viewer: Some(viewer),
+            skills_override: None,
+        };
+        let err = start_workflow_session(
+            fail_req.clone(),
+            &cfg,
+            &store1,
+            &fail_runner,
+            env.as_ref(),
+            &clock,
+        )
+        .await
+        .expect_err("failed rex run must error");
+        assert!(matches!(err, AgentError::LaunchFailed(_)));
+        assert!(
+            store1
+                .load_sessions()
+                .await
+                .expect("sessions")
+                .iter()
+                .all(|s| s.pr_key != fail_req.pr_key),
+            "failed launch must release its SQLite reservation"
+        );
+        // Retry succeeds cleanly with healthy runner.
+        let retry = start_workflow_session(
+            fail_req,
+            &cfg,
+            &store1,
+            runner.as_ref(),
+            env.as_ref(),
+            &clock,
+        )
+        .await
+        .expect("retry after released reservation");
+        assert!(matches!(retry, StartSessionOutcome::StartedInRex { .. }));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stop_routes_rex_hosted_claude_and_grok_to_rex_block_close_and_keeps_active_on_failure()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("stop-routing.db"))
+            .await
+            .expect("store");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let clock = FakeClock::new(now);
+
+        // 1. Rex-hosted Claude session (has BOTH rex_block_id AND external_session_id).
+        let pr_claude = PrKey::parse("acme/web-app#95").expect("key");
+        let claude_rex_sess = StoredSession {
+            session_id: "claude:acme/web-app#95:rex-1".to_owned(),
+            pr_key: pr_claude.clone(),
+            provider: AgentProvider::Claude,
+            role: Role::Author,
+            finish_mode: FinishMode::Hold,
+            external_session_id: Some("11111111-1111-4111-8111-111111111111".to_owned()),
+            rex_block_id: Some("blk-claude-1".to_owned()),
+            activity: Some(AgentActivity::Working),
+            watching: false,
+            terminal_prompt: None,
+            stopped: false,
+            heartbeat_at: Some(now),
+            state_changed_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .upsert_session(claude_rex_sess.clone())
+            .await
+            .expect("upsert claude rex");
+
+        let env = StubEnv {
+            binaries: BTreeSet::from([
+                "claude".to_owned(),
+                "grok".to_owned(),
+                "tmux".to_owned(),
+                "rex".to_owned(),
+            ]),
+            ..StubEnv::default()
+        };
+        let runner = FakeRunner::default();
+        runner.set_response("rex", &["block", "close", "blk-claude-1"], 0, "", "");
+
+        let stopped_claude = stop_session_by_id(
+            &store,
+            &SessionTarget {
+                session_id: claude_rex_sess.session_id.clone(),
+                pr_key: pr_claude,
+            },
+            &runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect("stop Rex-hosted Claude");
+        assert!(stopped_claude.session.stopped);
+        let calls = runner.recorded();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, "rex");
+        assert_eq!(calls[0].args, vec!["block", "close", "blk-claude-1"]);
+
+        // 2. Rex-hosted Grok session WITH tmux on PATH -> MUST invoke `rex block close`, NEVER `grok persist stop`.
+        let pr_grok = PrKey::parse("acme/api#118").expect("key");
+        let grok_rex_sess = StoredSession {
+            session_id: "grok:acme/api#118:rex-2".to_owned(),
+            pr_key: pr_grok.clone(),
+            provider: AgentProvider::Grok,
+            role: Role::Reviewer,
+            finish_mode: FinishMode::Hold,
+            external_session_id: Some("22222222-2222-4222-8222-222222222222".to_owned()),
+            rex_block_id: Some("blk-grok-2".to_owned()),
+            activity: Some(AgentActivity::Reviewing),
+            watching: false,
+            terminal_prompt: None,
+            stopped: false,
+            heartbeat_at: Some(now),
+            state_changed_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .upsert_session(grok_rex_sess.clone())
+            .await
+            .expect("upsert grok rex");
+
+        let grok_runner = FakeRunner::default();
+        // First simulate external termination failure -> SQLite session MUST remain active!
+        grok_runner.set_response(
+            "rex",
+            &["block", "close", "blk-grok-2"],
+            1,
+            "",
+            "IPC connection refused",
+        );
+        let grok_target = SessionTarget {
+            session_id: grok_rex_sess.session_id.clone(),
+            pr_key: pr_grok.clone(),
+        };
+        let fail_err = stop_session_by_id(&store, &grok_target, &grok_runner, &env, &clock)
+            .await
+            .expect_err("failed external stop must return retryable error");
+        assert!(matches!(fail_err, AgentError::StopFailed(_)));
+        let still_active = store
+            .load_session(grok_rex_sess.session_id.clone())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert!(
+            !still_active.stopped,
+            "SQLite session must remain active when external termination fails"
+        );
+        assert!(
+            grok_runner.recorded().iter().all(|c| c.program == "rex"),
+            "must never invoke grok persist stop for Rex-hosted Grok"
+        );
+
+        // Retry after Rex recovers -> succeeds and marks SQLite stopped.
+        grok_runner.set_response("rex", &["block", "close", "blk-grok-2"], 0, "", "");
+        let retried = stop_session_by_id(&store, &grok_target, &grok_runner, &env, &clock)
+            .await
+            .expect("retry stop succeeds");
+        assert!(retried.session.stopped);
+
+        // 3. Non-Rex background Claude session whose external session is already gone -> marks stopped with note.
+        let pr_bg = PrKey::parse("acme/design-kit#64").expect("key");
+        let bg_sess = StoredSession {
+            session_id: "claude:acme/design-kit#64:bg-1".to_owned(),
+            pr_key: pr_bg.clone(),
+            provider: AgentProvider::Claude,
+            role: Role::Lander,
+            finish_mode: FinishMode::Hold,
+            external_session_id: Some("bg-gone-99".to_owned()),
+            rex_block_id: None,
+            activity: None,
+            watching: false,
+            terminal_prompt: None,
+            stopped: false,
+            heartbeat_at: Some(now),
+            state_changed_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_session(bg_sess.clone()).await.expect("upsert");
+        let bg_runner = FakeRunner::default();
+        bg_runner.set_response(
+            "claude",
+            &["stop", "bg-gone-99"],
+            1,
+            "",
+            "session not found",
+        );
+        let bg_stopped = stop_session_by_id(
+            &store,
+            &SessionTarget {
+                session_id: bg_sess.session_id,
+                pr_key: pr_bg,
+            },
+            &bg_runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect("already-gone external session cleanly marks stopped");
+        assert!(bg_stopped.session.stopped);
+        assert!(bg_stopped.provider_note.is_some());
+    }
+
+    #[tokio::test]
+    async fn start_workflow_fails_closed_on_missing_pr_inactive_pr_or_missing_viewer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("eligibility.db"))
+            .await
+            .expect("store");
+        let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+        let cfg = sample_config();
+        let env = StubEnv::default();
+        let runner = FakeRunner::default();
+
+        // 1. Missing PR metadata fails closed (never skips eligibility).
+        let err_missing = start_workflow_session(
+            StartSessionRequest {
+                pr_key: PrKey::parse("acme/api#118").expect("key"),
+                workflow: WorkflowKind::Attack,
+                picker_override: None,
+                finish_override: None,
+                team_key: None,
+                pull_request: None,
+                viewer: Some(Viewer::new("Mina")),
+                skills_override: None,
+            },
+            &cfg,
+            &store,
+            &runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect_err("missing PR metadata must fail closed");
+        assert!(matches!(err_missing, AgentError::IneligibleWorkflow(_)));
+
+        // 2. Merged PR fails unconditionally even when viewer is None!
+        let merged_pr = sample_pr("acme/api#118", "Jonas", false, PrLifecycleState::Merged);
+        let err_merged = start_workflow_session(
+            StartSessionRequest {
+                pr_key: merged_pr.key.clone(),
+                workflow: WorkflowKind::Attack,
+                picker_override: None,
+                finish_override: None,
+                team_key: None,
+                pull_request: Some(merged_pr),
+                viewer: None,
+                skills_override: None,
+            },
+            &cfg,
+            &store,
+            &runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect_err("merged PR must be rejected even without viewer");
+        assert!(matches!(err_merged, AgentError::IneligibleWorkflow(_)));
+        assert!(err_merged.to_string().contains("no longer open"));
+
+        // 3. Open PR with missing viewer fails closed for Attack and Defend.
+        let open_pr = sample_pr("acme/api#118", "Jonas", false, PrLifecycleState::Open);
+        for workflow in [WorkflowKind::Attack, WorkflowKind::Defend] {
+            let err_viewer = start_workflow_session(
+                StartSessionRequest {
+                    pr_key: open_pr.key.clone(),
+                    workflow,
+                    picker_override: None,
+                    finish_override: None,
+                    team_key: None,
+                    pull_request: Some(open_pr.clone()),
+                    viewer: None,
+                    skills_override: None,
+                },
+                &cfg,
+                &store,
+                &runner,
+                &env,
+                &clock,
+            )
+            .await
+            .expect_err("missing viewer must fail closed");
+            assert!(matches!(err_viewer, AgentError::IneligibleWorkflow(_)));
+        }
+
+        // 4. Fleche on non-bot PR fails closed even when viewer is None.
+        let err_fleche = start_workflow_session(
+            StartSessionRequest {
+                pr_key: open_pr.key.clone(),
+                workflow: WorkflowKind::Fleche,
+                picker_override: None,
+                finish_override: None,
+                team_key: None,
+                pull_request: Some(open_pr),
+                viewer: None,
+                skills_override: None,
+            },
+            &cfg,
+            &store,
+            &runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect_err("fleche on non-bot PR must fail closed");
+        assert!(matches!(err_fleche, AgentError::IneligibleWorkflow(_)));
+    }
+
+    #[tokio::test]
+    async fn probe_all_providers_never_reports_ready_on_failed_auth_or_skill_inspection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        let _ = install_skills(
+            &skill_env,
+            &AgentProvider::ALL,
+            &load_embedded_skills(),
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install skills");
+
+        let env = StubEnv {
+            home: Some(home),
+            xdg_data_home: Some(data.clone()),
+            binaries: BTreeSet::from([
+                "claude".to_owned(),
+                "agy".to_owned(),
+                "codex".to_owned(),
+                "grok".to_owned(),
+            ]),
+            ..StubEnv::default()
+        };
+
+        // 1. Inconclusive/failed auth probes MUST report AuthCheckFailed with provider login remedies.
+        let auth_fail_runner = FakeRunner::default();
+        auth_fail_runner.set_response("claude", &["auth", "status"], 1, "", "unknown command");
+        auth_fail_runner.set_timeout("agy", &["login", "--status"]);
+        auth_fail_runner.set_response("codex", &["login", "status"], 1, "", "unrecognized");
+        auth_fail_runner.set_timeout("grok", &["whoami", "--format", "json"]);
+
+        let probes = probe_all_providers(&auth_fail_runner, &env, None).await;
+        for (probe, expected_cmd) in
+            probes
+                .iter()
+                .zip(["claude login", "agy login", "codex login", "grok login"])
+        {
+            assert!(!probe.is_ready(), "{} must not report Ready", probe.binary);
+            assert!(
+                matches!(probe.state, ProviderReadinessState::AuthCheckFailed { .. }),
+                "expected AuthCheckFailed for {}, got {:?}",
+                probe.binary,
+                probe.state
+            );
+            assert!(
+                probe.remedy.contains(expected_cmd),
+                "remedy for {} should mention {expected_cmd}: {}",
+                probe.binary,
+                probe.remedy
+            );
+        }
+
+        // 2. Corrupted skill manifest MUST report SkillsCheckFailed (never Ready).
+        fs::write(data.join("riposte/skills-manifest.json"), "{corrupted-json").expect("corrupt");
+        let ok_auth_runner = FakeRunner::default();
+        ok_auth_runner.set_response("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        ok_auth_runner.set_response("agy", &["login", "--status"], 0, "Signed in", "");
+        ok_auth_runner.set_response("codex", &["login", "status"], 0, "Logged in", "");
+        ok_auth_runner.set_response(
+            "grok",
+            &["whoami", "--format", "json"],
+            0,
+            "{\"authenticated\":true}",
+            "",
+        );
+
+        let skill_err_probes = probe_all_providers(&ok_auth_runner, &env, None).await;
+        for probe in &skill_err_probes {
+            assert!(!probe.is_ready(), "{} must not report Ready", probe.binary);
+            assert!(
+                matches!(
+                    probe.state,
+                    ProviderReadinessState::SkillsCheckFailed { .. }
+                ),
+                "expected SkillsCheckFailed for {}, got {:?}",
+                probe.binary,
+                probe.state
+            );
+            assert!(probe.remedy.contains("riposte skills status"));
+        }
     }
 }

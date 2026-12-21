@@ -59,7 +59,21 @@ If tests fail or a breaking API change requires editing code in the repository:
 
 1. Capture the exact **40-character lowercase hexadecimal head commit SHA** after all required checks pass and mergeability is clean.
 2. In **hold** mode (default):
-   - Write a UTF-8 plan file with `action = "approve_and_merge"`, exact plain-text `review` lines (summarizing the release notes and lockfile check), `method`, `base_branch`, `merge_summary`, and `impact`.
+   - Write a UTF-8 TOML plan file with `action = "approve_and_merge"`, `impact`, exact plain-text `review_lines = [...]` (or multiline `review` summarizing the release notes and lockfile check), and a `[merge]` table specifying `method` (`"squash"`, `"merge"`, or `"rebase"`), `base_branch`, and `summary`:
+
+     ```toml
+     action = "approve_and_merge"
+     impact = "Approves and squash-merges the verified bot dependency update into main."
+     review_lines = [
+       "Reviewed release notes and lockfile diff; no breaking changes or code edits needed.",
+     ]
+
+     [merge]
+     method = "squash"
+     base_branch = "main"
+     summary = "Approve and squash-merge verified dependency update into main."
+     ```
+
    - Run:
 
      ```bash

@@ -10,6 +10,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use jiff::SignedDuration;
@@ -24,16 +25,20 @@ use crate::agent::{
     REX_BUNDLED_MACOS_PATH, RexSessionInfo, adapter_for, list_rex_sessions, probe_all_providers,
 };
 use crate::config::{Config, ConfigError, RepoConfig, TeamConfig, expand_tilde};
-use crate::flows::FlowError;
+use crate::flows::{FlowError, is_pre_transmission_error, record_offline};
 use crate::github::{GitHubError, GitHubReader, RecentPrSummary};
 use crate::program::{Clock, ProgramRunner, ProgramSpec};
 use crate::skills::{
     EMBEDDED_VERSION, ProviderSkillSummary, SkillInstallState, inspect_provider_skills,
-    load_embedded_skills,
+    load_embedded_skills, sha256_hex,
 };
+use crate::store::{BudgetDecision, StoreHandle};
 
 const DISCOVERY_LOOKBACK_DAYS: i64 = 90;
+const ESTIMATED_SETUP_DISCOVERY_COST: u32 = 2;
 const MAX_CLONE_SCAN_DEPTH: usize = 3;
+const MAX_TEMP_ATTEMPTS: u32 = 10_000;
+static SETUP_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_SCAN_ROOTS: [&str; 4] = ["code", "dev", "src", "projects"];
 const SKIP_SCAN_DIRS: [&str; 8] = [
     ".git",
@@ -110,8 +115,11 @@ pub struct SetupPlan {
     pub is_existing: bool,
     /// `true` when `config_path` is a symbolic link whose target will be updated in place.
     pub is_symlink: bool,
-    /// Resolved target path written to disk (identical to `config_path` for regular files).
+    /// Resolved target path written to disk (canonical real target behind any symlink).
     pub resolved_target_path: PathBuf,
+    /// SHA-256 hex digest of the existing file observed when building this plan (`None` for fresh
+    /// files), verified immediately before writing to prevent discarding concurrent edits.
+    pub original_sha256: Option<String>,
     /// Human-readable preview of the proposed fresh file or minimal append block.
     pub preview: String,
     /// Complete resulting TOML validated via [`Config::parse_str`].
@@ -128,14 +136,17 @@ pub struct SetupPlan {
     pub discovery: SetupDiscovery,
 }
 
-/// Runs strictly read-only auto-discovery across GitHub (last 90 days), local Git clones,
-/// installed agent CLIs, and Rex sessions.
+/// Runs strictly read-only auto-discovery across GitHub (last 90 days, accounted in the rolling
+/// SQLite GraphQL budget ledger), local Git clones, installed agent CLIs, and Rex sessions.
 ///
 /// # Errors
-/// Returns [`FlowError::AuthRequired`] (exit 3) when `gh` authentication is required. Non-auth
-/// GitHub or Rex probe errors degrade cleanly into [`SetupDiscovery::warnings`].
+/// Returns [`FlowError::AuthRequired`] (exit 3) when `gh` authentication is required, or
+/// [`FlowError::Store`] if SQLite budget reservation fails. Non-auth GitHub or Rex probe errors
+/// and rolling budget deferral degrade cleanly into [`SetupDiscovery::warnings`].
+#[allow(clippy::too_many_lines)]
 pub async fn discover_setup(
     reader: &dyn GitHubReader,
+    store: &StoreHandle,
     runner: &dyn ProgramRunner,
     env: &dyn AgentEnvProbe,
     clock: &dyn Clock,
@@ -143,12 +154,10 @@ pub async fn discover_setup(
 ) -> Result<SetupDiscovery, FlowError> {
     let mut warnings = Vec::new();
 
-    // 1. Recent PRs over the last 90 days (strictly read-only).
+    // 1. Recent PRs over the last 90 days (strictly read-only, gated by rolling GraphQL ledger).
+    let now = clock.now();
     let lookback = SignedDuration::from_hours(DISCOVERY_LOOKBACK_DAYS * 24);
-    let since_ts = clock
-        .now()
-        .checked_sub(lookback)
-        .unwrap_or_else(|_| clock.now());
+    let since_ts = now.checked_sub(lookback).unwrap_or(now);
     let since_zoned = TimeZone::UTC.to_datetime(since_ts);
     let since_date = format!(
         "{:04}-{:02}-{:02}",
@@ -157,14 +166,54 @@ pub async fn discover_setup(
         since_zoned.day()
     );
 
-    let recent_prs = match reader.fetch_recent_prs_90d(&since_date).await {
-        Ok(resp) => resp.items,
-        Err(GitHubError::AuthRequired(msg)) => return Err(FlowError::AuthRequired(msg)),
-        Err(err) => {
-            warnings.push(format!(
-                "Could not query recent GitHub pull requests: {}",
-                clean_single_line(&err.to_string())
-            ));
+    let recent_prs = match store
+        .reserve_graphql_points(now, ESTIMATED_SETUP_DISCOVERY_COST, false, false)
+        .await?
+    {
+        BudgetDecision::Reserved(reservation) => {
+            match reader.fetch_recent_prs_90d(&since_date).await {
+                Ok(resp) => {
+                    let _ = store
+                        .reconcile_graphql_points(reservation.reservation_id, resp.rate_limit.cost)
+                        .await?;
+                    if let Ok(mut meta) = store.load_refresh_metadata().await {
+                        meta.rate_limit_remaining = Some(resp.rate_limit.remaining);
+                        meta.rate_limit_reset_at = resp.rate_limit.reset_at;
+                        meta.offline_since = None;
+                        let _ = store.save_refresh_metadata(meta).await;
+                    }
+                    resp.items
+                }
+                Err(err) => {
+                    let settled_cost = if is_pre_transmission_error(&err) {
+                        0
+                    } else {
+                        reservation.estimated_cost
+                    };
+                    let _ = store
+                        .reconcile_graphql_points(reservation.reservation_id, settled_cost)
+                        .await;
+                    if matches!(err, GitHubError::Offline(_)) {
+                        record_offline(store, now).await;
+                    }
+                    match err {
+                        GitHubError::AuthRequired(msg) => return Err(FlowError::AuthRequired(msg)),
+                        other => {
+                            warnings.push(format!(
+                                "Could not query recent GitHub pull requests: {}",
+                                clean_single_line(&other.to_string())
+                            ));
+                            Vec::new()
+                        }
+                    }
+                }
+            }
+        }
+        BudgetDecision::PausedStale { .. } | BudgetDecision::DeferredCap { .. } => {
+            warnings.push(
+                "GitHub hourly GraphQL budget cap reached; skipping 90-day PR discovery and using local clones."
+                    .to_owned(),
+            );
             Vec::new()
         }
     };
@@ -409,8 +458,25 @@ fn read_origin_from_git_config(repo_dir: &Path) -> Option<String> {
     None
 }
 
+const GIT_ENV_ISOLATION_VARS: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn git_spec_isolated() -> ProgramSpec {
+    let mut spec = ProgramSpec::new("git");
+    for var in GIT_ENV_ISOLATION_VARS {
+        spec = spec.env_remove(var);
+    }
+    spec
+}
+
 async fn read_origin_via_git_cli(repo_dir: &Path, runner: &dyn ProgramRunner) -> Option<String> {
-    let spec = ProgramSpec::new("git")
+    let spec = git_spec_isolated()
         .args([
             "-C",
             &repo_dir.to_string_lossy(),
@@ -503,6 +569,8 @@ pub fn build_setup_plan(
                 },
             )
         })
+    } else if is_existing {
+        fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf())
     } else {
         config_path.to_path_buf()
     };
@@ -607,6 +675,7 @@ fn build_fresh_setup_plan(
         is_existing: false,
         is_symlink,
         resolved_target_path,
+        original_sha256: None,
         preview: toml.clone(),
         final_content: toml,
         added_owners,
@@ -624,7 +693,8 @@ fn build_append_setup_plan(
     is_symlink: bool,
     discovery: SetupDiscovery,
 ) -> Result<SetupPlan, FlowError> {
-    let existing_raw = fs::read_to_string(config_path)?;
+    let existing_raw = fs::read_to_string(&resolved_target_path)?;
+    let original_sha256 = Some(sha256_hex(existing_raw.as_bytes()));
     let existing_cfg = Config::parse_str(&existing_raw, config_path)
         .map_err(|err| FlowError::Runtime(clean_multiline(&err.to_string())))?;
 
@@ -702,6 +772,7 @@ fn build_append_setup_plan(
             is_existing: true,
             is_symlink,
             resolved_target_path,
+            original_sha256,
             preview: String::new(),
             final_content: existing_raw,
             added_owners,
@@ -788,6 +859,7 @@ fn build_append_setup_plan(
         is_existing: true,
         is_symlink,
         resolved_target_path,
+        original_sha256,
         preview,
         final_content: base_content,
         added_owners,
@@ -836,11 +908,15 @@ fn format_toml_string_array(values: &[String]) -> String {
     TomlValue::Array(arr).to_string()
 }
 
-/// Applies a validated [`SetupPlan`] to disk, following symlinks without breaking them and using
-/// user-only permissions (`0700` new parent dirs, `0600` new config files) on Unix.
+/// Applies a validated [`SetupPlan`] atomically to disk without discarding concurrent edits.
+///
+/// Verifies that the resolved target file has not changed since previewing, preserves dotfile
+/// symlinks, and uses user-only permissions (`0700` new parent dirs, `0600` temp file atomically
+/// renamed into place) on Unix.
 ///
 /// # Errors
-/// Returns [`FlowError`] if validation fails or disk I/O fails.
+/// Returns [`FlowError`] if validation fails, if concurrent edits occurred since previewing, or if
+/// disk I/O fails.
 pub fn apply_setup_plan(plan: &SetupPlan) -> Result<(), FlowError> {
     if !plan.has_changes {
         return Ok(());
@@ -850,11 +926,39 @@ pub fn apply_setup_plan(plan: &SetupPlan) -> Result<(), FlowError> {
     Config::parse_str(&plan.final_content, &plan.config_path)
         .map_err(|err| FlowError::Runtime(format!("refusing to write invalid config: {err}")))?;
 
-    let target = if plan.is_symlink {
-        &plan.resolved_target_path
+    let target = &plan.resolved_target_path;
+
+    // Verify no concurrent edits occurred between building the plan and confirmation.
+    if plan.is_existing {
+        let current_bytes = match fs::read(target) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(FlowError::Runtime(format!(
+                    "configuration file {} was removed while waiting for confirmation; aborting without overwriting",
+                    clean_single_line(&target.to_string_lossy())
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let current_sha = sha256_hex(&current_bytes);
+        if plan.original_sha256.as_deref() != Some(current_sha.as_str()) {
+            return Err(FlowError::Runtime(format!(
+                "configuration file {} was modified while waiting for confirmation; aborting without discarding concurrent edits",
+                clean_single_line(&target.to_string_lossy())
+            )));
+        }
     } else {
-        &plan.config_path
-    };
+        match fs::symlink_metadata(target) {
+            Ok(_) => {
+                return Err(FlowError::Runtime(format!(
+                    "configuration file {} was created while waiting for confirmation; aborting without overwriting it",
+                    clean_single_line(&target.to_string_lossy())
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
 
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
@@ -862,12 +966,9 @@ pub fn apply_setup_plan(plan: &SetupPlan) -> Result<(), FlowError> {
         create_config_dirs_0700(parent)?;
     }
 
-    if plan.is_existing {
-        // Write directly through the resolved target so dotfile symlinks stay intact.
-        fs::write(target, plan.final_content.as_bytes())?;
-    } else {
-        write_new_config_file_0600(target, plan.final_content.as_bytes())?;
-    }
+    // Atomically write via a `0600` temp file in the resolved target's parent directory and rename
+    // onto `resolved_target_path`, keeping any symlink pointing to `target` completely intact.
+    atomic_write_config_file_0600(target, plan.final_content.as_bytes())?;
 
     Ok(())
 }
@@ -889,25 +990,76 @@ fn create_config_dirs_0700(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)
 }
 
-#[cfg(unix)]
-fn write_new_config_file_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn atomic_write_config_file_0600(target: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
+
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = {
+        let mut created = None;
+        for _ in 0..MAX_TEMP_ATTEMPTS {
+            let seq = SETUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{base_name}.tmp.{pid}.{seq}"));
+            let open_res = open_new_file_0600(&candidate);
+            match open_res {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+        }
+        created.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate unique temporary config file",
+            )
+        })?
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_new_file_0600(path: &Path) -> io::Result<fs::File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let mut file = fs::OpenOptions::new()
-        .create(true)
+    let file = fs::OpenOptions::new()
         .write(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)?;
     file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    Ok(file)
 }
 
 #[cfg(not(unix))]
-fn write_new_config_file_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    fs::write(path, bytes)
+fn open_new_file_0600(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
 }
 
 /// Formats a sanitized preview of [`SetupPlan`] for display prior to confirmation.
@@ -1259,15 +1411,25 @@ pub async fn run_doctor(
         }
     }
 
-    // 5. Inspect embedded skills across all 4 providers once, then probe all 4 agent CLIs.
+    // 5. Inspect embedded skills across all 4 providers once (preserving errors!), then probe all 4 agent CLIs.
     let skill_env = env.skill_env();
     let embedded_assets = load_embedded_skills();
-    let skill_summaries: Vec<ProviderSkillSummary> = AgentProvider::ALL
-        .into_iter()
-        .filter_map(|p| inspect_provider_skills(&skill_env, p, &embedded_assets).ok())
-        .collect();
+    let mut skill_results: BTreeMap<AgentProvider, Result<ProviderSkillSummary, String>> =
+        BTreeMap::new();
+    let mut ok_skill_summaries: Vec<ProviderSkillSummary> = Vec::new();
+    for provider in AgentProvider::ALL {
+        match inspect_provider_skills(&skill_env, provider, &embedded_assets) {
+            Ok(summary) => {
+                ok_skill_summaries.push(summary.clone());
+                skill_results.insert(provider, Ok(summary));
+            }
+            Err(err) => {
+                skill_results.insert(provider, Err(clean_single_line(&err.to_string())));
+            }
+        }
+    }
 
-    let provider_readiness = probe_all_providers(runner, env, Some(&skill_summaries)).await;
+    let provider_readiness = probe_all_providers(runner, env, Some(&ok_skill_summaries)).await;
     let referenced_agents: BTreeSet<AgentProvider> =
         loaded_config.as_ref().map_or_else(BTreeSet::new, |cfg| {
             cfg.referenced_agents().into_iter().collect()
@@ -1341,6 +1503,20 @@ pub async fn run_doctor(
                 ),
                 Some(readiness.remedy.clone()),
             ),
+            ProviderReadinessState::AuthCheckFailed {
+                detail: auth_detail,
+            } => (
+                if is_configured {
+                    DoctorSeverity::Blocking
+                } else {
+                    DoctorSeverity::Warning
+                },
+                format!(
+                    "{} auth check failed: {auth_detail} ({print_note}{extra_note})",
+                    readiness.binary
+                ),
+                Some(readiness.remedy.clone()),
+            ),
             ProviderReadinessState::SkillsMissing => (
                 if is_configured {
                     DoctorSeverity::Blocking
@@ -1374,6 +1550,20 @@ pub async fn run_doctor(
                     provider.id()
                 )),
             ),
+            ProviderReadinessState::SkillsCheckFailed {
+                detail: skill_detail,
+            } => (
+                if is_configured {
+                    DoctorSeverity::Blocking
+                } else {
+                    DoctorSeverity::Warning
+                },
+                format!(
+                    "{} skills check failed: {skill_detail} ({print_note}{extra_note})",
+                    readiness.binary
+                ),
+                Some(readiness.remedy.clone()),
+            ),
         };
 
         checks.push(DoctorCheck {
@@ -1385,68 +1575,87 @@ pub async fn run_doctor(
         });
 
         // Dedicated skill alignment entry for installed or configured providers.
-        if (!matches!(readiness.state, ProviderReadinessState::MissingBinary) || is_configured)
-            && let Some(summary) = skill_summaries.iter().find(|s| s.provider == provider)
-        {
-            let hand_edited_count = summary
-                .files
-                .iter()
-                .filter(|f| matches!(f.state, SkillInstallState::HandEdited { .. }))
-                .count();
-            let (skill_sev, skill_detail, skill_remedy) = if let Some((inst, exp)) =
-                summary.version_mismatch()
-            {
-                (
-                    if is_configured {
-                        DoctorSeverity::Blocking
+        if !matches!(readiness.state, ProviderReadinessState::MissingBinary) || is_configured {
+            match skill_results.get(&provider) {
+                Some(Ok(summary)) => {
+                    let hand_edited_count = summary
+                        .files
+                        .iter()
+                        .filter(|f| matches!(f.state, SkillInstallState::HandEdited { .. }))
+                        .count();
+                    let (skill_sev, skill_detail, skill_remedy) = if let Some((inst, exp)) =
+                        summary.version_mismatch()
+                    {
+                        (
+                            if is_configured {
+                                DoctorSeverity::Blocking
+                            } else {
+                                DoctorSeverity::Warning
+                            },
+                            format!("skills mismatch ({inst} != {exp})"),
+                            Some(format!(
+                                "Run `riposte skills install --agent {}`",
+                                provider.id()
+                            )),
+                        )
+                    } else if summary.has_missing_skills() {
+                        (
+                            if is_configured {
+                                DoctorSeverity::Blocking
+                            } else {
+                                DoctorSeverity::Warning
+                            },
+                            format!("{} skill(s) not installed", summary.missing_skills().len()),
+                            Some(format!(
+                                "Run `riposte skills install --agent {}`",
+                                provider.id()
+                            )),
+                        )
+                    } else if hand_edited_count > 0 {
+                        (
+                            DoctorSeverity::Warning,
+                            format!(
+                                "skills aligned to v{EMBEDDED_VERSION} ({hand_edited_count} hand-edited file(s))"
+                            ),
+                            Some("Run `riposte skills status` to review local edits".to_owned()),
+                        )
                     } else {
-                        DoctorSeverity::Warning
-                    },
-                    format!("skills mismatch ({inst} != {exp})"),
-                    Some(format!(
-                        "Run `riposte skills install --agent {}`",
-                        provider.id()
-                    )),
-                )
-            } else if summary.has_missing_skills() {
-                (
-                    if is_configured {
-                        DoctorSeverity::Blocking
-                    } else {
-                        DoctorSeverity::Warning
-                    },
-                    format!("{} skill(s) not installed", summary.missing_skills().len()),
-                    Some(format!(
-                        "Run `riposte skills install --agent {}`",
-                        provider.id()
-                    )),
-                )
-            } else if hand_edited_count > 0 {
-                (
-                    DoctorSeverity::Warning,
-                    format!(
-                        "skills aligned to v{EMBEDDED_VERSION} ({hand_edited_count} hand-edited file(s))"
-                    ),
-                    Some("Run `riposte skills status` to review local edits".to_owned()),
-                )
-            } else {
-                (
-                    DoctorSeverity::Ok,
-                    format!(
-                        "skills aligned to v{EMBEDDED_VERSION} ({} target dir(s))",
-                        adapter_for(provider).skill_dirs(&skill_env).len()
-                    ),
-                    None,
-                )
-            };
+                        (
+                            DoctorSeverity::Ok,
+                            format!(
+                                "skills aligned to v{EMBEDDED_VERSION} ({} target dir(s))",
+                                adapter_for(provider).skill_dirs(&skill_env).len()
+                            ),
+                            None,
+                        )
+                    };
 
-            checks.push(DoctorCheck {
-                category: "skills".to_owned(),
-                name: format!("Skills ({})", provider.display_name()),
-                severity: skill_sev,
-                detail: skill_detail,
-                remedy: skill_remedy,
-            });
+                    checks.push(DoctorCheck {
+                        category: "skills".to_owned(),
+                        name: format!("Skills ({})", provider.display_name()),
+                        severity: skill_sev,
+                        detail: skill_detail,
+                        remedy: skill_remedy,
+                    });
+                }
+                Some(Err(err_msg)) => {
+                    checks.push(DoctorCheck {
+                        category: "skills".to_owned(),
+                        name: format!("Skills ({})", provider.display_name()),
+                        severity: if is_configured {
+                            DoctorSeverity::Blocking
+                        } else {
+                            DoctorSeverity::Warning
+                        },
+                        detail: format!("failed to inspect skills: {err_msg}"),
+                        remedy: Some(format!(
+                            "Run `riposte skills status --agent {}`",
+                            provider.id()
+                        )),
+                    });
+                }
+                None => {}
+            }
         }
     }
 
@@ -1459,13 +1668,30 @@ pub async fn run_doctor(
 }
 
 async fn is_git_repository(folder: &Path, runner: &dyn ProgramRunner) -> bool {
-    if folder.join(".git").exists() {
-        return true;
-    }
-    let spec = ProgramSpec::new("git")
-        .args(["-C", &folder.to_string_lossy(), "rev-parse", "--git-dir"])
+    let spec = git_spec_isolated()
+        .args([
+            "-C",
+            &folder.to_string_lossy(),
+            "rev-parse",
+            "--show-toplevel",
+        ])
         .timeout(Some(Duration::from_secs(3)));
-    runner.run(&spec).await.is_ok_and(|out| out.success())
+    let Ok(out) = runner.run(&spec).await else {
+        return false;
+    };
+    if !out.success() {
+        return false;
+    }
+    let stdout = out.stdout_lossy();
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let toplevel = Path::new(trimmed);
+    match (fs::canonicalize(toplevel), fs::canonicalize(folder)) {
+        (Ok(canon_top), Ok(canon_folder)) => canon_top == canon_folder,
+        _ => toplevel == folder,
+    }
 }
 
 async fn run_grok_inspect_health(runner: &dyn ProgramRunner) -> bool {
@@ -1600,9 +1826,19 @@ mod tests {
     #[derive(Debug, Default)]
     struct TestRunner {
         responses: Mutex<BTreeMap<(String, Vec<String>), ProgramOutput>>,
+        timeouts: Mutex<BTreeSet<(String, Vec<String>)>>,
     }
 
     impl TestRunner {
+        fn set_timeout(&self, prog: &str, args: &[&str]) {
+            if let Ok(mut set) = self.timeouts.lock() {
+                set.insert((
+                    prog.to_owned(),
+                    args.iter().map(|s| (*s).to_owned()).collect(),
+                ));
+            }
+        }
+
         fn set(&self, prog: &str, args: &[&str], status: i32, stdout: &str, stderr: &str) {
             if let Ok(mut map) = self.responses.lock() {
                 map.insert(
@@ -1626,6 +1862,14 @@ mod tests {
             spec: &'a ProgramSpec,
         ) -> crate::program::BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
             Box::pin(async move {
+                if let Ok(set) = self.timeouts.lock()
+                    && set.contains(&(spec.program.clone(), spec.args.clone()))
+                {
+                    return Err(ProgramError::TimedOut {
+                        program: spec.program.clone(),
+                        timeout: PROBE_COMMAND_TIMEOUT,
+                    });
+                }
                 if let Ok(map) = self.responses.lock()
                     && let Some(out) = map.get(&(spec.program.clone(), spec.args.clone()))
                 {
@@ -1738,10 +1982,14 @@ mod tests {
             "",
         );
         let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+        let store = crate::store::SqliteStore::open(dir.path().join("setup.db"))
+            .await
+            .expect("open store");
 
         // 1. Fresh setup
         let discovery = discover_setup(
             &reader,
+            &store,
             &runner,
             &env,
             &clock,
@@ -1864,6 +2112,18 @@ folder = "~/code/api"
         let runner = TestRunner::default();
         runner.set("gh", &["auth", "status"], 0, "Logged in", "");
         runner.set("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        runner.set(
+            "git",
+            &[
+                "-C",
+                &repo_dir.to_string_lossy(),
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            0,
+            &format!("{}\n", repo_dir.to_string_lossy()),
+            "",
+        );
 
         // 1. Healthy (with auto team warning highlighted, still exit 0!).
         let healthy = run_doctor(&cfg_path, &runner, &env).await;
@@ -1955,7 +2215,7 @@ folder = "~/code/plain-folder"
                 "-C",
                 &non_git_dir.to_string_lossy(),
                 "rev-parse",
-                "--git-dir",
+                "--show-toplevel",
             ],
             128,
             "",
@@ -2035,5 +2295,321 @@ folder = "~/code/plain-folder"
         assert!(updated.contains("# inline comment"));
         let reloaded = Config::load_from_path(&existing_path).expect("valid merged config");
         assert_eq!(reloaded.owners, vec!["acme", "acme-labs"]);
+    }
+
+    #[tokio::test]
+    async fn discover_setup_respects_rolling_graphql_budget_cap_and_records_consumed_points() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        make_fake_git_repo(&home.join("code/api"), "git@github.com:acme/api.git");
+        let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+        let env = TestEnv {
+            home: Some(home),
+            ..TestEnv::default()
+        };
+        let runner = TestRunner::default();
+
+        // 1. Fresh store: records actual consumed GraphQL cost in rolling ledger.
+        let store_ok = crate::store::SqliteStore::open(dir.path().join("ok.db"))
+            .await
+            .expect("open store");
+        let reader_ok = FixtureReader::new(Viewer::new("Mina"));
+        reader_ok.set_recent_prs_cost(2);
+        reader_ok.set_recent_prs(vec![RecentPrSummary {
+            key: PrKey::parse("acme/api#118").expect("key"),
+            title: "API-12 Retry".to_owned(),
+            author: "Mina".to_owned(),
+            author_is_bot: false,
+        }]);
+        let found = discover_setup(
+            &reader_ok,
+            &store_ok,
+            &runner,
+            &env,
+            &clock,
+            &SetupDiscoveryRequest::default(),
+        )
+        .await
+        .expect("discover within budget");
+        assert_eq!(reader_ok.recent_prs_calls(), 1);
+        assert_eq!(found.owners, vec!["acme"]);
+        assert_eq!(
+            store_ok
+                .graphql_budget_used(clock.now())
+                .await
+                .expect("budget used"),
+            2
+        );
+
+        // 2. Exhausted rolling budget (500/500): NEVER calls reader.fetch_recent_prs_90d!
+        let store_full = crate::store::SqliteStore::open(dir.path().join("full.db"))
+            .await
+            .expect("open full store");
+        let _ = store_full
+            .reserve_graphql_points(clock.now(), 500, false, false)
+            .await
+            .expect("fill budget");
+        let reader_full = FixtureReader::new(Viewer::new("Mina"));
+        let deferred = discover_setup(
+            &reader_full,
+            &store_full,
+            &runner,
+            &env,
+            &clock,
+            &SetupDiscoveryRequest::default(),
+        )
+        .await
+        .expect("budget deferral degrades cleanly");
+        assert_eq!(
+            reader_full.recent_prs_calls(),
+            0,
+            "exhausted rolling budget must prevent calling GitHub"
+        );
+        assert!(
+            deferred
+                .warnings
+                .iter()
+                .any(|w| w.contains("budget cap reached")),
+            "expected budget warning: {:?}",
+            deferred.warnings
+        );
+        // Local clone fallback still infers owner `acme`.
+        assert_eq!(deferred.owners, vec!["acme"]);
+    }
+
+    #[test]
+    fn apply_setup_plan_rejects_concurrent_edits_and_preserves_symlink_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        let initial = "# Original\nowners = [\"acme\"]\n";
+        fs::write(&cfg_path, initial).expect("write initial");
+
+        let discovery = SetupDiscovery {
+            owners: vec!["acme".to_owned(), "acme-labs".to_owned()],
+            teams: vec![],
+            active_repos: vec![],
+            local_clones: vec![],
+            installed_agents: vec![AgentProvider::Claude],
+            proposed_default_agent: AgentProvider::Claude,
+            rex_sessions: vec![],
+            warnings: vec![],
+        };
+        let plan = build_setup_plan(&cfg_path, discovery.clone()).expect("build plan");
+        assert!(plan.original_sha256.is_some());
+
+        // Simulate user editing config.toml while preview confirmation is displayed!
+        let concurrent_edit =
+            "# User edited during confirmation\nowners = [\"acme\", \"custom\"]\n";
+        fs::write(&cfg_path, concurrent_edit).expect("concurrent edit");
+
+        let err = apply_setup_plan(&plan).expect_err("must reject concurrent modification");
+        assert!(
+            err.to_string().contains("modified while waiting"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&cfg_path).expect("read"),
+            concurrent_edit,
+            "concurrent user edit must not be discarded"
+        );
+
+        // Symlinked config stays a symlink after atomic replacement of its resolved target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let real_target = dir.path().join("dotfiles/config.toml");
+            fs::create_dir_all(real_target.parent().expect("parent")).expect("mkdir");
+            fs::write(&real_target, initial).expect("write target");
+            let link_path = dir.path().join("xdg/config.toml");
+            fs::create_dir_all(link_path.parent().expect("parent")).expect("mkdir");
+            symlink(&real_target, &link_path).expect("symlink");
+
+            let sym_plan = build_setup_plan(&link_path, discovery).expect("symlink plan");
+            assert!(sym_plan.is_symlink);
+            apply_setup_plan(&sym_plan).expect("apply symlink atomically");
+
+            assert!(
+                fs::symlink_metadata(&link_path)
+                    .expect("meta")
+                    .file_type()
+                    .is_symlink(),
+                "symlink must remain a symlink after atomic rename onto target"
+            );
+            assert_eq!(
+                fs::metadata(&real_target)
+                    .expect("target meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            let updated = fs::read_to_string(&real_target).expect("read target");
+            assert!(updated.contains("acme-labs"));
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_rejects_empty_git_file_and_nested_subfolder_using_real_git() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runner = crate::program::SystemProgramRunner;
+
+        // 1. Folder containing an empty `.git` file MUST be rejected!
+        let fake_git_dir = dir.path().join("empty-git-file");
+        fs::create_dir_all(&fake_git_dir).expect("mkdir");
+        fs::write(fake_git_dir.join(".git"), "").expect("write empty .git file");
+        assert!(
+            !is_git_repository(&fake_git_dir, &runner).await,
+            "empty .git file must not pass as a valid Git checkout"
+        );
+
+        // 2. Real git repo root passes, while a nested subfolder inside it MUST be rejected!
+        let real_repo = dir.path().join("real-repo");
+        fs::create_dir_all(&real_repo).expect("mkdir real repo");
+        let init_out = runner
+            .run(
+                &git_spec_isolated()
+                    .args(["init", "-q"])
+                    .cwd(&real_repo)
+                    .timeout(Some(Duration::from_secs(5))),
+            )
+            .await
+            .expect("git init");
+        assert!(init_out.success(), "git init must succeed");
+
+        let nested_sub = real_repo.join("packages/sub");
+        fs::create_dir_all(&nested_sub).expect("mkdir nested");
+
+        assert!(
+            is_git_repository(&real_repo, &runner).await,
+            "real git repo root must pass"
+        );
+        assert!(
+            !is_git_repository(&nested_sub, &runner).await,
+            "nested subfolder whose toplevel differs from configured folder must fail"
+        );
+
+        // 3. End-to-end through run_doctor: both invalid folders surface as Blocking!
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        let _ = install_skills(
+            &skill_env,
+            &[AgentProvider::Claude],
+            &load_embedded_skills(),
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install skills");
+
+        let cfg_path = dir.path().join("doctor-git.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "owners = [\"acme\"]\n[agent]\ndefault = \"claude\"\n[[repo]]\nname = \"acme/fake\"\nfolder = {:?}\n[[repo]]\nname = \"acme/nested\"\nfolder = {:?}\n",
+                fake_git_dir.to_string_lossy(),
+                nested_sub.to_string_lossy()
+            ),
+        )
+        .expect("write cfg");
+
+        let env = TestEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([fake_git_dir.clone(), nested_sub.clone()]),
+            binaries: BTreeSet::from(["gh".to_owned(), "git".to_owned(), "claude".to_owned()]),
+            ..TestEnv::default()
+        };
+        let stub = TestRunner::default();
+        stub.set("gh", &["auth", "status"], 0, "Logged in", "");
+        stub.set("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        stub.set(
+            "git",
+            &[
+                "-C",
+                &fake_git_dir.to_string_lossy(),
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            128,
+            "",
+            "fatal: not a git repository",
+        );
+        stub.set(
+            "git",
+            &[
+                "-C",
+                &nested_sub.to_string_lossy(),
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            0,
+            &format!("{}\n", real_repo.to_string_lossy()),
+            "",
+        );
+
+        let report = run_doctor(&cfg_path, &stub, &env).await;
+        assert_eq!(report.exit_code(), 1);
+        let repo_blocking_count = report
+            .checks
+            .iter()
+            .filter(|c| c.category == "repo" && c.severity == DoctorSeverity::Blocking)
+            .count();
+        assert_eq!(
+            repo_blocking_count, 2,
+            "both empty-.git folder and nested subfolder must be Blocking"
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_surfaces_failed_auth_probes_and_failed_skill_inspection_as_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\ndefault = \"claude\"\n",
+        )
+        .expect("write cfg");
+
+        let env = TestEnv {
+            home: Some(home),
+            xdg_data_home: Some(data.clone()),
+            binaries: BTreeSet::from(["gh".to_owned(), "git".to_owned(), "claude".to_owned()]),
+            ..TestEnv::default()
+        };
+
+        // 1. Auth probe timeout -> AuthCheckFailed (Blocking) with `claude login` remedy.
+        let runner_auth_timeout = TestRunner::default();
+        runner_auth_timeout.set("gh", &["auth", "status"], 0, "Logged in", "");
+        runner_auth_timeout.set_timeout("claude", &["auth", "status"]);
+        let report_auth = run_doctor(&cfg_path, &runner_auth_timeout, &env).await;
+        assert_eq!(report_auth.exit_code(), 1);
+        assert!(matches!(
+            report_auth.provider_readiness[0].state,
+            ProviderReadinessState::AuthCheckFailed { .. }
+        ));
+        let auth_text = format_doctor_report(&report_auth);
+        assert!(auth_text.contains("auth check failed"));
+        assert!(auth_text.contains("claude login"));
+
+        // 2. Corrupted skill manifest -> SkillsCheckFailed (Blocking) with `riposte skills status`.
+        fs::create_dir_all(data.join("riposte")).expect("mkdir");
+        fs::write(data.join("riposte/skills-manifest.json"), "{invalid").expect("write corrupt");
+        let runner_ok_auth = TestRunner::default();
+        runner_ok_auth.set("gh", &["auth", "status"], 0, "Logged in", "");
+        runner_ok_auth.set("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        let report_skills = run_doctor(&cfg_path, &runner_ok_auth, &env).await;
+        assert_eq!(report_skills.exit_code(), 1);
+        assert!(matches!(
+            report_skills.provider_readiness[0].state,
+            ProviderReadinessState::SkillsCheckFailed { .. }
+        ));
+        let skills_text = format_doctor_report(&report_skills);
+        assert!(skills_text.contains("skills check failed"));
+        assert!(skills_text.contains("riposte skills status --agent claude"));
     }
 }

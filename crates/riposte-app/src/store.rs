@@ -45,7 +45,7 @@ const INIT_RETRY_MAX_BACKOFF_MS: u64 = 100;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Latest embedded SQLite schema migration version.
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
 
 /// Alias matching the trait/handle naming in `docs/architecture.md`.
 pub type StoreHandle = SqliteStore;
@@ -126,6 +126,12 @@ pub enum StoreError {
         actual_pr: String,
         /// Pull request targeted by the caller.
         expected_pr: String,
+    },
+    /// Existing session was already stopped and cannot be resurrected.
+    #[error("session {session_id:?} is already stopped and cannot be reused")]
+    SessionAlreadyStopped {
+        /// Stopped session identifier.
+        session_id: String,
     },
     /// Stored value failed domain validation or conversion.
     #[error("corrupted or invalid stored record: {0}")]
@@ -629,6 +635,15 @@ pub enum SettleQuestionOutcome {
     PrMismatch,
 }
 
+/// Result of atomically reserving the single active session slot for a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionReservation {
+    /// Reservation succeeded and the new active session row was persisted.
+    Reserved(StoredSession),
+    /// An active (`stopped = 0`) session already exists for this pull request.
+    AlreadyActive(StoredSession),
+}
+
 /// Outcome of atomically stopping a specific linked session in [`SqliteStore::stop_session_matching`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopSessionStoreOutcome {
@@ -944,11 +959,75 @@ impl SqliteStore {
 
     /// Inserts or updates a linked coding agent session.
     ///
+    /// Rejects cross-PR session hijacking ([`StoreError::SessionPrMismatch`]) and refuses to
+    /// resurrect an already-stopped session ([`StoreError::SessionAlreadyStopped`]).
+    ///
     /// # Errors
-    /// Returns [`StoreError`] on SQLite or serialization failure.
+    /// Returns [`StoreError`] on SQLite, serialization, ownership, or stopped-session failure.
     pub async fn upsert_session(&self, session: StoredSession) -> Result<(), StoreError> {
         self.call(|reply| StoreRequest::UpsertSession {
             session: Box::new(session),
+            reply,
+        })
+        .await
+    }
+
+    /// Atomically reserves the single active (`stopped = 0`) session slot for `session.pr_key`
+    /// inside `BEGIN IMMEDIATE` BEFORE spawning any external agent process.
+    ///
+    /// Returns [`SessionReservation::AlreadyActive`] without inserting if another active session
+    /// already owns `session.pr_key`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite, serialization, ownership, or stopped-session failure.
+    pub async fn reserve_active_session(
+        &self,
+        session: StoredSession,
+    ) -> Result<SessionReservation, StoreError> {
+        self.call(|reply| StoreRequest::ReserveActiveSession {
+            session: Box::new(session),
+            reply,
+        })
+        .await
+    }
+
+    /// Atomically releases an active session reservation if spawning or launching failed, deleting
+    /// the exact `(session_id, pr_key)` row so retries are never blocked by a phantom session.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn release_session_reservation(
+        &self,
+        session_id: String,
+        pr_key: PrKey,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::ReleaseSessionReservation {
+            session_id,
+            pr_key,
+            reply,
+        })
+        .await
+    }
+
+    /// Atomically records external provider/Rex handles onto an active reserved session once the
+    /// external launch succeeds.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn finalize_session_launch(
+        &self,
+        session_id: String,
+        pr_key: PrKey,
+        external_session_id: Option<String>,
+        rex_block_id: Option<String>,
+        now: Timestamp,
+    ) -> Result<Option<StoredSession>, StoreError> {
+        self.call(|reply| StoreRequest::FinalizeSessionLaunch {
+            session_id,
+            pr_key,
+            external_session_id,
+            rex_block_id,
+            now,
             reply,
         })
         .await
@@ -1527,6 +1606,23 @@ enum StoreRequest {
         session: Box<StoredSession>,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    ReserveActiveSession {
+        session: Box<StoredSession>,
+        reply: oneshot::Sender<Result<SessionReservation, StoreError>>,
+    },
+    ReleaseSessionReservation {
+        session_id: String,
+        pr_key: PrKey,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    FinalizeSessionLaunch {
+        session_id: String,
+        pr_key: PrKey,
+        external_session_id: Option<String>,
+        rex_block_id: Option<String>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<Option<StoredSession>, StoreError>>,
+    },
     LoadSessions {
         reply: oneshot::Sender<Result<Vec<StoredSession>, StoreError>>,
     },
@@ -1855,6 +1951,33 @@ ALTER TABLE holds ADD COLUMN verified_readiness_fingerprint TEXT;
 ALTER TABLE holds ADD COLUMN dispatched_at INTEGER;
 ",
     },
+    Migration {
+        version: 3,
+        name: "0003_active_session_unique_per_pr",
+        sql: r"
+UPDATE sessions
+SET stopped = 1, watching = 0, activity_json = NULL
+WHERE stopped = 0
+  AND session_id NOT IN (
+    SELECT s1.session_id
+    FROM sessions s1
+    WHERE s1.stopped = 0
+      AND NOT EXISTS (
+        SELECT 1
+        FROM sessions s2
+        WHERE s2.pr_key = s1.pr_key
+          AND s2.stopped = 0
+          AND (
+            s2.updated_at > s1.updated_at
+            OR (s2.updated_at = s1.updated_at AND s2.session_id > s1.session_id)
+          )
+      )
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_one_active_per_pr
+ON sessions (pr_key)
+WHERE stopped = 0;
+",
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2174,6 +2297,42 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
             StoreRequest::UpsertSession { session, reply } => {
                 let res = handle_upsert_session(&mut conn, &session);
                 let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::ReserveActiveSession { session, reply } => {
+                let res = handle_reserve_active_session(&mut conn, &session);
+                let ok = matches!(res, Ok(SessionReservation::Reserved(_)));
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::ReleaseSessionReservation {
+                session_id,
+                pr_key,
+                reply,
+            } => {
+                let res = handle_release_session_reservation(&mut conn, &session_id, &pr_key);
+                let ok = matches!(res, Ok(true));
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::FinalizeSessionLaunch {
+                session_id,
+                pr_key,
+                external_session_id,
+                rex_block_id,
+                now,
+                reply,
+            } => {
+                let res = handle_finalize_session_launch(
+                    &mut conn,
+                    &session_id,
+                    &pr_key,
+                    external_session_id.as_deref(),
+                    rex_block_id.as_deref(),
+                    now,
+                );
+                let ok = matches!(res, Ok(Some(_)));
                 let _ = reply.send(res);
                 ok
             }
@@ -2747,24 +2906,120 @@ fn handle_clear_seen(conn: &mut Connection, pr_key: &PrKey) -> Result<(), StoreE
     Ok(())
 }
 
+type RawSessionRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    Option<String>,
+    i64,
+    Option<i64>,
+    i64,
+    i64,
+    i64,
+);
+
+fn extract_raw_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawSessionRow> {
+    Ok((
+        r.get::<_, String>(0)?,
+        r.get::<_, String>(1)?,
+        r.get::<_, String>(2)?,
+        r.get::<_, String>(3)?,
+        r.get::<_, String>(4)?,
+        r.get::<_, Option<String>>(5)?,
+        r.get::<_, Option<String>>(6)?,
+        r.get::<_, Option<String>>(7)?,
+        r.get::<_, i64>(8)?,
+        r.get::<_, Option<String>>(9)?,
+        r.get::<_, i64>(10)?,
+        r.get::<_, Option<i64>>(11)?,
+        r.get::<_, i64>(12)?,
+        r.get::<_, i64>(13)?,
+        r.get::<_, i64>(14)?,
+    ))
+}
+
+fn decode_session_row(row: RawSessionRow) -> Result<StoredSession, StoreError> {
+    let (
+        session_id,
+        pr_key_s,
+        provider_s,
+        role_s,
+        finish_s,
+        external_session_id,
+        rex_block_id,
+        activity_json,
+        watching,
+        prompt_json,
+        stopped,
+        heartbeat_at,
+        state_changed_at,
+        created_at,
+        updated_at,
+    ) = row;
+
+    let pr_key = PrKey::parse(&pr_key_s)
+        .map_err(|err| StoreError::CorruptData(format!("invalid session pr_key: {err}")))?;
+    let provider = AgentProvider::from_str(&provider_s)
+        .map_err(|err| StoreError::CorruptData(format!("invalid session provider: {err}")))?;
+    let role = parse_role_str(&role_s)?;
+    let finish_mode = parse_finish_str(&finish_s)?;
+    let activity = activity_json
+        .as_deref()
+        .map(serde_json::from_str::<AgentActivity>)
+        .transpose()?;
+    let terminal_prompt = prompt_json
+        .as_deref()
+        .map(serde_json::from_str::<TerminalPrompt>)
+        .transpose()?;
+
+    Ok(StoredSession {
+        session_id,
+        pr_key,
+        provider,
+        role,
+        finish_mode,
+        external_session_id,
+        rex_block_id,
+        activity,
+        watching: watching != 0,
+        terminal_prompt,
+        stopped: stopped != 0,
+        heartbeat_at: opt_nanos_to_ts(heartbeat_at)?,
+        state_changed_at: nanos_to_ts(state_changed_at)?,
+        created_at: nanos_to_ts(created_at)?,
+        updated_at: nanos_to_ts(updated_at)?,
+    })
+}
+
 fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let target_slug = session.pr_key.slug();
-    let existing_pr: Option<String> = tx
+    let existing: Option<(String, i64)> = tx
         .query_row(
-            "SELECT pr_key FROM sessions WHERE session_id = ?1",
+            "SELECT pr_key, stopped FROM sessions WHERE session_id = ?1",
             params![session.session_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some(actual_pr) = existing_pr
-        && actual_pr != target_slug
-    {
-        return Err(StoreError::SessionPrMismatch {
-            session_id: session.session_id.clone(),
-            actual_pr,
-            expected_pr: target_slug,
-        });
+    if let Some((actual_pr, stopped_flag)) = existing {
+        if actual_pr != target_slug {
+            return Err(StoreError::SessionPrMismatch {
+                session_id: session.session_id.clone(),
+                actual_pr,
+                expected_pr: target_slug,
+            });
+        }
+        if stopped_flag != 0 {
+            return Err(StoreError::SessionAlreadyStopped {
+                session_id: session.session_id.clone(),
+            });
+        }
     }
 
     let activity_json = session
@@ -2817,6 +3072,152 @@ fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Resu
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn handle_reserve_active_session(
+    conn: &mut Connection,
+    session: &StoredSession,
+) -> Result<SessionReservation, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let target_slug = session.pr_key.slug();
+
+    let existing_by_id: Option<RawSessionRow> = tx
+        .query_row(
+            "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
+                    rex_block_id, activity_json, watching, terminal_prompt, stopped,
+                    heartbeat_at, state_changed_at, created_at, updated_at
+             FROM sessions WHERE session_id = ?1",
+            params![session.session_id],
+            extract_raw_session_row,
+        )
+        .optional()?;
+    if let Some(raw) = existing_by_id {
+        let decoded = decode_session_row(raw)?;
+        if decoded.pr_key != session.pr_key {
+            return Err(StoreError::SessionPrMismatch {
+                session_id: session.session_id.clone(),
+                actual_pr: decoded.pr_key.slug(),
+                expected_pr: target_slug,
+            });
+        }
+        if decoded.stopped {
+            return Err(StoreError::SessionAlreadyStopped {
+                session_id: session.session_id.clone(),
+            });
+        }
+        return Ok(SessionReservation::AlreadyActive(decoded));
+    }
+
+    let existing_active: Option<RawSessionRow> = tx
+        .query_row(
+            "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
+                    rex_block_id, activity_json, watching, terminal_prompt, stopped,
+                    heartbeat_at, state_changed_at, created_at, updated_at
+             FROM sessions
+             WHERE pr_key = ?1 AND stopped = 0
+             ORDER BY updated_at DESC, session_id ASC
+             LIMIT 1",
+            params![target_slug],
+            extract_raw_session_row,
+        )
+        .optional()?;
+    if let Some(raw) = existing_active {
+        return Ok(SessionReservation::AlreadyActive(decode_session_row(raw)?));
+    }
+
+    let mut reserved = session.clone();
+    reserved.stopped = false;
+    let activity_json = reserved
+        .activity
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let prompt_json = reserved
+        .terminal_prompt
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+
+    tx.execute(
+        "INSERT INTO sessions (session_id, pr_key, provider, role, finish_mode,
+                               external_session_id, rex_block_id, activity_json, watching,
+                               terminal_prompt, stopped, heartbeat_at, state_changed_at,
+                               created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14)",
+        params![
+            reserved.session_id,
+            target_slug,
+            reserved.provider.id(),
+            reserved.role.as_str(),
+            reserved.finish_mode.as_str(),
+            reserved.external_session_id,
+            reserved.rex_block_id,
+            activity_json,
+            i64::from(reserved.watching),
+            prompt_json,
+            opt_ts_to_nanos(reserved.heartbeat_at)?,
+            ts_to_nanos(reserved.state_changed_at)?,
+            ts_to_nanos(reserved.created_at)?,
+            ts_to_nanos(reserved.updated_at)?,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(SessionReservation::Reserved(reserved))
+}
+
+fn handle_release_session_reservation(
+    conn: &mut Connection,
+    session_id: &str,
+    pr_key: &PrKey,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = tx.execute(
+        "DELETE FROM sessions WHERE session_id = ?1 AND pr_key = ?2 AND stopped = 0",
+        params![session_id, pr_key.slug()],
+    )?;
+    tx.commit()?;
+    Ok(deleted == 1)
+}
+
+fn handle_finalize_session_launch(
+    conn: &mut Connection,
+    session_id: &str,
+    pr_key: &PrKey,
+    external_session_id: Option<&str>,
+    rex_block_id: Option<&str>,
+    now: Timestamp,
+) -> Result<Option<StoredSession>, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let slug = pr_key.slug();
+    let now_nanos = ts_to_nanos(now)?;
+    let updated = tx.execute(
+        "UPDATE sessions
+         SET external_session_id = ?1, rex_block_id = ?2, heartbeat_at = ?3, updated_at = ?3
+         WHERE session_id = ?4 AND pr_key = ?5 AND stopped = 0",
+        params![
+            external_session_id,
+            rex_block_id,
+            now_nanos,
+            session_id,
+            slug
+        ],
+    )?;
+    if updated == 0 {
+        tx.commit()?;
+        return Ok(None);
+    }
+    let row: Option<RawSessionRow> = tx
+        .query_row(
+            "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
+                    rex_block_id, activity_json, watching, terminal_prompt, stopped,
+                    heartbeat_at, state_changed_at, created_at, updated_at
+             FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            extract_raw_session_row,
+        )
+        .optional()?;
+    tx.commit()?;
+    row.map(decode_session_row).transpose()
 }
 
 fn handle_load_session(
@@ -2896,78 +3297,11 @@ fn handle_load_sessions(conn: &Connection) -> Result<Vec<StoredSession>, StoreEr
          FROM sessions
          ORDER BY updated_at DESC, session_id ASC",
     )?;
-    let rows = stmt.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<String>>(7)?,
-            r.get::<_, i64>(8)?,
-            r.get::<_, Option<String>>(9)?,
-            r.get::<_, i64>(10)?,
-            r.get::<_, Option<i64>>(11)?,
-            r.get::<_, i64>(12)?,
-            r.get::<_, i64>(13)?,
-            r.get::<_, i64>(14)?,
-        ))
-    })?;
+    let rows = stmt.query_map([], extract_raw_session_row)?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (
-            session_id,
-            pr_key_s,
-            provider_s,
-            role_s,
-            finish_s,
-            external_session_id,
-            rex_block_id,
-            activity_json,
-            watching,
-            prompt_json,
-            stopped,
-            heartbeat_at,
-            state_changed_at,
-            created_at,
-            updated_at,
-        ) = row?;
-
-        let pr_key = PrKey::parse(&pr_key_s)
-            .map_err(|err| StoreError::CorruptData(format!("invalid session pr_key: {err}")))?;
-        let provider = AgentProvider::from_str(&provider_s)
-            .map_err(|err| StoreError::CorruptData(format!("invalid session provider: {err}")))?;
-        let role = parse_role_str(&role_s)?;
-        let finish_mode = parse_finish_str(&finish_s)?;
-        let activity = activity_json
-            .as_deref()
-            .map(serde_json::from_str::<AgentActivity>)
-            .transpose()?;
-        let terminal_prompt = prompt_json
-            .as_deref()
-            .map(serde_json::from_str::<TerminalPrompt>)
-            .transpose()?;
-
-        out.push(StoredSession {
-            session_id,
-            pr_key,
-            provider,
-            role,
-            finish_mode,
-            external_session_id,
-            rex_block_id,
-            activity,
-            watching: watching != 0,
-            terminal_prompt,
-            stopped: stopped != 0,
-            heartbeat_at: opt_nanos_to_ts(heartbeat_at)?,
-            state_changed_at: nanos_to_ts(state_changed_at)?,
-            created_at: nanos_to_ts(created_at)?,
-            updated_at: nanos_to_ts(updated_at)?,
-        });
+        out.push(decode_session_row(row?)?);
     }
     Ok(out)
 }
@@ -2983,20 +3317,20 @@ fn handle_update_session_heartbeat(
     let updated = match watching {
         Some(true) => tx.execute(
             "UPDATE sessions
-             SET heartbeat_at = ?1, watching = 1, stopped = 0, activity_json = NULL, updated_at = ?1
-             WHERE session_id = ?2",
+             SET heartbeat_at = ?1, watching = 1, activity_json = NULL, updated_at = ?1
+             WHERE session_id = ?2 AND stopped = 0",
             params![now_nanos, session_id],
         )?,
         Some(false) => tx.execute(
             "UPDATE sessions
              SET heartbeat_at = ?1, watching = 0, updated_at = ?1
-             WHERE session_id = ?2",
+             WHERE session_id = ?2 AND stopped = 0",
             params![now_nanos, session_id],
         )?,
         None => tx.execute(
             "UPDATE sessions
              SET heartbeat_at = ?1, updated_at = ?1
-             WHERE session_id = ?2",
+             WHERE session_id = ?2 AND stopped = 0",
             params![now_nanos, session_id],
         )?,
     };
@@ -5673,5 +6007,234 @@ mod tests {
         assert!(sessions[0].watching);
         assert!(!sessions[0].stopped);
         assert_eq!(store.load_open_holds().await.expect("open holds").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn migration_v2_to_v3_deduplicates_active_sessions_and_enforces_partial_unique_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy-v2.db");
+        let t1 = ts(1_766_300_000);
+        let t2 = ts(1_766_300_100);
+        let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+
+        // Build a real v2 schema database containing duplicate active sessions for the same PR.
+        {
+            let conn = Connection::open(&db_path).expect("open raw v2 db");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at INTEGER NOT NULL
+                );",
+            )
+            .expect("create schema_migrations");
+            for m in &MIGRATIONS[..2] {
+                conn.execute_batch(m.sql).expect("apply v1/v2");
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    params![m.version, m.name, ts_to_nanos(t1).expect("nanos")],
+                )
+                .expect("record migration");
+            }
+            for (sid, updated, stopped) in [
+                ("sess-old-active", t1, 0i64),
+                ("sess-new-active", t2, 0i64),
+                ("sess-prior-stopped-1", t1, 1i64),
+                ("sess-prior-stopped-2", t2, 1i64),
+            ] {
+                let updated_nanos = ts_to_nanos(updated).expect("nanos");
+                conn.execute(
+                    "INSERT INTO sessions (session_id, pr_key, provider, role, finish_mode,
+                                           external_session_id, rex_block_id, activity_json,
+                                           watching, terminal_prompt, stopped, heartbeat_at,
+                                           state_changed_at, created_at, updated_at)
+                     VALUES (?1, ?2, 'claude', 'author', 'hold', NULL, NULL, NULL,
+                             1, NULL, ?3, ?4, ?4, ?4, ?4)",
+                    params![sid, pr_key.slug(), stopped, updated_nanos],
+                )
+                .expect("insert legacy session");
+            }
+        }
+
+        let store = SqliteStore::open(&db_path).await.expect("upgrade v2 -> v3");
+        assert_eq!(
+            store.schema_version().await.expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
+        assert_eq!(LATEST_SCHEMA_VERSION, 3);
+
+        let sessions = store.load_sessions().await.expect("load sessions");
+        let active: Vec<&StoredSession> = sessions.iter().filter(|s| !s.stopped).collect();
+        assert_eq!(active.len(), 1, "v3 must keep strictly one active session");
+        assert_eq!(active[0].session_id, "sess-new-active");
+
+        let demoted = store
+            .load_session("sess-old-active".to_owned())
+            .await
+            .expect("load demoted")
+            .expect("exists");
+        assert!(demoted.stopped);
+        assert!(!demoted.watching);
+
+        // Reserving a new session while sess-new-active is active returns AlreadyActive.
+        let res = store
+            .reserve_active_session(sample_session(
+                "sess-third",
+                pr_key.clone(),
+                ts(t2.as_second() + 10),
+            ))
+            .await
+            .expect("reserve");
+        assert!(matches!(
+            res,
+            SessionReservation::AlreadyActive(ref s) if s.session_id == "sess-new-active"
+        ));
+    }
+
+    #[tokio::test]
+    async fn concurrent_reserve_active_session_across_two_connections_wins_strictly_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("race.db");
+        let conn1 = SqliteStore::open(&db_path).await.expect("open conn1");
+        let conn2 = SqliteStore::open(&db_path).await.expect("open conn2");
+        let now = ts(1_766_300_000);
+
+        for round in 1u64..=8 {
+            let pr_key = PrKey::new("acme", "web-app", round).expect("valid key");
+            let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+            let b1 = barrier.clone();
+            let c1 = conn1.clone();
+            let s1 = sample_session(&format!("race-a-{round}"), pr_key.clone(), now);
+            let t1 = tokio::spawn(async move {
+                b1.wait().await;
+                c1.reserve_active_session(s1).await
+            });
+
+            let b2 = barrier.clone();
+            let c2 = conn2.clone();
+            let s2 = sample_session(&format!("race-b-{round}"), pr_key.clone(), now);
+            let t2 = tokio::spawn(async move {
+                b2.wait().await;
+                c2.reserve_active_session(s2).await
+            });
+
+            let r1 = t1.await.expect("join 1").expect("reserve 1");
+            let r2 = t2.await.expect("join 2").expect("reserve 2");
+
+            let (winner, loser_seen) = match (r1, r2) {
+                (SessionReservation::Reserved(w), SessionReservation::AlreadyActive(l))
+                | (SessionReservation::AlreadyActive(l), SessionReservation::Reserved(w)) => (w, l),
+                other => {
+                    assert!(
+                        matches!(
+                            other,
+                            (
+                                SessionReservation::Reserved(_),
+                                SessionReservation::AlreadyActive(_)
+                            )
+                        ),
+                        "round {round}: expected strictly one Reserved and one AlreadyActive, got {other:?}"
+                    );
+                    return;
+                }
+            };
+            assert_eq!(winner.session_id, loser_seen.session_id);
+
+            // Finalize launch updates external and Rex handles atomically.
+            let finalized = conn1
+                .finalize_session_launch(
+                    winner.session_id.clone(),
+                    pr_key.clone(),
+                    Some(format!("ext-{round}")),
+                    Some(format!("blk-{round}")),
+                    ts(now.as_second() + 1),
+                )
+                .await
+                .expect("finalize")
+                .expect("updated");
+            assert_eq!(
+                finalized.external_session_id.as_deref(),
+                Some(format!("ext-{round}").as_str())
+            );
+            assert_eq!(
+                finalized.rex_block_id.as_deref(),
+                Some(format!("blk-{round}").as_str())
+            );
+
+            // Releasing deletes the exact row so a fresh reservation can succeed.
+            assert!(
+                conn2
+                    .release_session_reservation(winner.session_id, pr_key.clone())
+                    .await
+                    .expect("release")
+            );
+            let retry = conn2
+                .reserve_active_session(sample_session(
+                    &format!("race-retry-{round}"),
+                    pr_key,
+                    ts(now.as_second() + 2),
+                ))
+                .await
+                .expect("retry reserve");
+            assert!(matches!(retry, SessionReservation::Reserved(_)));
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_session_cannot_be_resurrected_by_upsert_or_heartbeat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("no-resurrect.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+
+        let mut sess = sample_session("sess-stop-me", pr_key.clone(), now);
+        sess.finish_mode = FinishMode::Auto;
+        store.upsert_session(sess.clone()).await.expect("insert");
+
+        let stop_out = store
+            .stop_session_matching(
+                "sess-stop-me".to_owned(),
+                pr_key.clone(),
+                ts(now.as_second() + 5),
+            )
+            .await
+            .expect("stop");
+        assert!(matches!(stop_out, StopSessionStoreOutcome::Stopped { .. }));
+
+        // Attempting to upsert the stopped session back to stopped = false MUST fail cleanly.
+        let mut resurrect = sess;
+        resurrect.stopped = false;
+        resurrect.updated_at = ts(now.as_second() + 10);
+        let err = store
+            .upsert_session(resurrect)
+            .await
+            .expect_err("must reject stopped session resurrection");
+        assert!(matches!(
+            err,
+            StoreError::SessionAlreadyStopped { ref session_id } if session_id == "sess-stop-me"
+        ));
+
+        // Heartbeat with watching = Some(true) MUST NOT resurrect a stopped session.
+        assert!(
+            !store
+                .update_session_heartbeat(
+                    "sess-stop-me".to_owned(),
+                    Some(true),
+                    ts(now.as_second() + 15),
+                )
+                .await
+                .expect("heartbeat")
+        );
+
+        let reloaded = store
+            .load_session("sess-stop-me".to_owned())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert!(reloaded.stopped);
+        assert!(!reloaded.watching);
     }
 }

@@ -74,7 +74,18 @@ Re-run `riposte state acme/web-app#95 --role author` after waking and repeat Ste
 
 1. Capture the exact **40-character lowercase hexadecimal head commit SHA** that passed checks and approvals.
 2. In **hold** mode (default):
-   - Write a UTF-8 plan file with `action = "merge"`, `method` (`"squash"`, `"merge"`, or `"rebase"`), `base_branch`, `merge_summary`, and `impact` (explicitly naming any deploy conditions).
+   - Write a UTF-8 TOML plan file with `action = "merge"`, `impact` (explicitly naming any deploy conditions), and a `[merge]` table specifying `method` (`"squash"`, `"merge"`, or `"rebase"`), `base_branch`, and `summary`:
+
+     ```toml
+     action = "merge"
+     impact = "Merges into main; triggers standard web-app deployment."
+
+     [merge]
+     method = "squash"
+     base_branch = "main"
+     summary = "Squash WEB-311 into main after all checks and approvals pass."
+     ```
+
    - Run:
 
      ```bash

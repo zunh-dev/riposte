@@ -72,7 +72,17 @@ riposte ask acme/api#118 --role reviewer --text-file question.toml
 
 1. Capture the exact **40-character lowercase hexadecimal head commit SHA** you reviewed.
 2. In **hold** mode (default):
-   - Write a UTF-8 plan file specifying `action = "approve"`, exact plain-text `review` lines to post, and `impact` (for example `"Posts your review without merging"`).
+   - Write a UTF-8 TOML plan file with `action = "approve"`, `impact`, and exact plain-text `review_lines = [...]` (or multiline `review`):
+
+     ```toml
+     action = "approve"
+     impact = "Posts your review without merging."
+     review_lines = [
+       "Verified the fix and local tests pass.",
+       "Looks good to merge once checks stay green.",
+     ]
+     ```
+
    - Run:
 
      ```bash

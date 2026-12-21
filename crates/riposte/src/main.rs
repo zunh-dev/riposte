@@ -11,20 +11,22 @@ use clap::{Parser, Subcommand, ValueEnum};
 use jiff::tz::TimeZone;
 use riposte_app::agent::{
     AgentEnvProbe, AgentError, AttachOutcome, StartSessionOutcome, StartSessionRequest,
-    SystemAgentEnvProbe, active_session_target_for_pr, focus_pr_session, format_sessions_list,
-    list_session_views, start_workflow_session, stop_session_by_id,
+    SystemAgentEnvProbe, active_session_target_for_pr, find_active_session_for_pr,
+    focus_pr_session, format_sessions_list, list_session_views, start_workflow_session,
+    stop_session_by_id,
 };
 use riposte_app::config::{
     CONFIG_DOCS, Config, ConfigEnvProbe, SystemConfigEnvProbe, check_config_environment,
     resolve_config_path_with_env,
 };
 use riposte_app::flows::{
-    AskRequest, AskSettledRequest, DoneRequest, FlowError, HistoryRequest, HoldRequest,
-    SessionContext, SetupDiscoveryRequest, StateRequest, WatchRequest, apply_setup_plan,
-    build_setup_plan, discover_setup, format_doctor_report, format_done_report,
-    format_history_report, format_hold_outcome, format_setup_preview, format_state_report,
-    format_watch_outcome, parse_hold_plan_file, parse_pr_arg, parse_question_file, run_ask,
-    run_ask_settled, run_doctor, run_done, run_history, run_hold, run_state, run_watch,
+    AskRequest, AskSettledRequest, BudgetedPrDetail, BudgetedViewerResolve, DoneRequest, FlowError,
+    HistoryRequest, HoldRequest, SessionContext, SetupDiscoveryRequest, StateRequest, WatchRequest,
+    apply_setup_plan, build_setup_plan, discover_setup, fetch_pr_detail_for_workflow,
+    format_doctor_report, format_done_report, format_history_report, format_hold_outcome,
+    format_setup_preview, format_state_report, format_watch_outcome, parse_hold_plan_file,
+    parse_pr_arg, parse_question_file, resolve_viewer_budgeted, run_ask, run_ask_settled,
+    run_doctor, run_done, run_history, run_hold, run_state, run_watch,
 };
 use riposte_app::github::{GhCliReader, GitHubReader};
 use riposte_app::program::{Clock, ProgramRunner, SystemClock, SystemProgramRunner};
@@ -877,43 +879,114 @@ async fn run_start_command(
         }
     };
 
-    let cached_pr = deps
-        .store
-        .load_snapshot(pr_key.clone())
-        .await
-        .ok()
-        .flatten()
-        .map(|s| s.pr);
-    let pr_meta = match cached_pr {
-        Some(pr) => Some(pr),
-        None => deps
-            .reader
-            .fetch_details_batch(std::slice::from_ref(&pr_key))
+    // Fast path: if an active session already exists for this PR, focus/attach directly without
+    // spending GitHub GraphQL points.
+    match deps.store.load_sessions().await {
+        Ok(existing) if find_active_session_for_pr(&existing, &pr_key).is_some() => {
+            return match focus_pr_session(
+                &deps.store,
+                Some(&config),
+                &pr_key,
+                deps.runner.as_ref(),
+                deps.agent_env.as_ref(),
+            )
             .await
-            .ok()
-            .and_then(|resp| resp.pull_requests.into_iter().find(|p| p.key == pr_key)),
+            {
+                Ok(attach) => {
+                    finish_attach_outcome(attach, deps.runner.as_ref(), stdout, stderr).await
+                }
+                Err(err) => CommandOutput::from_agent_error(&err).write_to(stdout, stderr),
+            };
+        }
+        Ok(_) => {}
+        Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+    }
+
+    let workflow_kind: WorkflowKind = workflow.into();
+
+    // Fail-closed PR metadata lookup routed through the rolling GraphQL budget ledger.
+    let cached_pr = match deps.store.load_snapshot(pr_key.clone()).await {
+        Ok(snap) => snap.map(|s| s.pr),
+        Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+    };
+    let pr_meta = match cached_pr {
+        Some(pr) => pr,
+        None => match fetch_pr_detail_for_workflow(
+            deps.reader.as_ref(),
+            &deps.store,
+            deps.clock.as_ref(),
+            &pr_key,
+        )
+        .await
+        {
+            Ok(BudgetedPrDetail::Fetched(Some(pr))) => *pr,
+            Ok(BudgetedPrDetail::Fetched(None)) => {
+                return CommandOutput::err(format!(
+                    "Pull request {} was not found.",
+                    pr_key.slug()
+                ))
+                .write_to(stdout, stderr);
+            }
+            Ok(BudgetedPrDetail::BudgetDeferred) => {
+                return CommandOutput::err(format!(
+                    "GitHub hourly budget cap reached; cannot verify pull request {} before launching.",
+                    pr_key.slug()
+                ))
+                .write_to(stdout, stderr);
+            }
+            Err(err) => return CommandOutput::from_flow_error(&err).write_to(stdout, stderr),
+        },
     };
 
-    let team_key = pr_meta.as_ref().and_then(|pr| {
-        let rules = config.team_rules();
-        assign_team(&pr.key, &pr.title, &rules)
-    });
+    // Unconditionally reject closed/merged PRs regardless of viewer lookup.
+    if !pr_meta.state.is_active() {
+        return CommandOutput::err(format!(
+            "Pull request {} is no longer open.",
+            pr_meta.key.slug()
+        ))
+        .write_to(stdout, stderr);
+    }
 
-    let viewer = if !clean_single_line(&deps.viewer.login).is_empty() {
-        Some(deps.viewer.clone())
-    } else if pr_meta.is_some() {
-        deps.reader.fetch_viewer().await.ok().map(|v| v.viewer)
-    } else {
-        None
+    let team_key = {
+        let rules = config.team_rules();
+        assign_team(&pr_meta.key, &pr_meta.title, &rules)
+    };
+
+    // Ownership-sensitive workflows (`attack` and `defend`) REQUIRE verified viewer identity
+    // routed through the rolling GraphQL budget ledger (propagating AuthRequired as exit 3).
+    let viewer = match workflow_kind {
+        WorkflowKind::Attack | WorkflowKind::Defend => {
+            match resolve_viewer_budgeted(
+                deps.reader.as_ref(),
+                &deps.store,
+                deps.clock.as_ref(),
+                &deps.viewer,
+            )
+            .await
+            {
+                Ok(BudgetedViewerResolve::Resolved(v)) => Some(v),
+                Ok(BudgetedViewerResolve::BudgetDeferred) => {
+                    return CommandOutput::err(format!(
+                        "GitHub hourly budget cap reached; cannot verify viewer identity for {} before launching.",
+                        pr_meta.key.slug()
+                    ))
+                    .write_to(stdout, stderr);
+                }
+                Err(err) => return CommandOutput::from_flow_error(&err).write_to(stdout, stderr),
+            }
+        }
+        WorkflowKind::Fleche => {
+            (!clean_single_line(&deps.viewer.login).is_empty()).then(|| deps.viewer.clone())
+        }
     };
 
     let req = StartSessionRequest {
         pr_key,
-        workflow: workflow.into(),
+        workflow: workflow_kind,
         picker_override: agent.map(AgentProvider::from),
         finish_override: auto.then_some(FinishMode::Auto),
         team_key,
-        pull_request: pr_meta,
+        pull_request: Some(pr_meta),
         viewer,
         skills_override: None,
     };
@@ -984,7 +1057,18 @@ async fn run_start_command(
                     );
                     CliExit::Error
                 }
-                Err(err) => CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+                Err(err) => {
+                    // Release the SQLite reservation immediately when spawning the interactive
+                    // handoff fails so no phantom active session blocks retrying `start`.
+                    let _ = deps
+                        .store
+                        .release_session_reservation(
+                            session.session_id.clone(),
+                            session.pr_key.clone(),
+                        )
+                        .await;
+                    CommandOutput::err(err.to_string()).write_to(stdout, stderr)
+                }
             }
         }
         Err(err) => CommandOutput::from_agent_error(&err).write_to(stdout, stderr),
@@ -1204,6 +1288,7 @@ async fn run_setup_command(
     skip_skills: bool,
     config_override: Option<&Path>,
     env: &CliEnv,
+    store: &StoreHandle,
     reader: &dyn GitHubReader,
     runner: &dyn ProgramRunner,
     agent_env: &dyn AgentEnvProbe,
@@ -1223,6 +1308,7 @@ async fn run_setup_command(
 
     let discovery = match discover_setup(
         reader,
+        store,
         runner,
         agent_env,
         clock,
@@ -1500,6 +1586,7 @@ async fn run_cli_async_with_input(
                 skip_skills,
                 config_override,
                 env,
+                &deps.store,
                 deps.reader.as_ref(),
                 deps.runner.as_ref(),
                 deps.agent_env.as_ref(),
@@ -1621,24 +1708,41 @@ fn main() -> ExitCode {
                     return CliExit::Error.into();
                 }
             };
-            let runner = Arc::new(SystemProgramRunner);
-            let reader = GhCliReader::new(runner.clone());
-            let agent_env = SystemAgentEnvProbe;
-            let clock = SystemClock;
-            runtime.block_on(run_setup_command(
-                yes,
-                scan_dirs,
-                skip_skills,
-                cli.config.as_deref(),
-                &env,
-                &reader,
-                runner.as_ref(),
-                &agent_env,
-                &clock,
-                &mut stdin,
-                &mut stdout,
-                &mut stderr,
-            ))
+            runtime.block_on(async {
+                let store = match SqliteStore::open_with_env(
+                    None,
+                    env.xdg_data_home.as_deref(),
+                    env.home.as_deref(),
+                )
+                .await
+                {
+                    Ok(store) => store,
+                    Err(err) => {
+                        let _ = writeln!(stderr, "{}", clean_single_line(&err.to_string()));
+                        return CliExit::Error;
+                    }
+                };
+                let runner = Arc::new(SystemProgramRunner);
+                let reader = GhCliReader::new(runner.clone());
+                let agent_env = SystemAgentEnvProbe;
+                let clock = SystemClock;
+                run_setup_command(
+                    yes,
+                    scan_dirs,
+                    skip_skills,
+                    cli.config.as_deref(),
+                    &env,
+                    &store,
+                    &reader,
+                    runner.as_ref(),
+                    &agent_env,
+                    &clock,
+                    &mut stdin,
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .await
+            })
         }
         Some(Command::Doctor) => {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -1718,7 +1822,7 @@ fn main() -> ExitCode {
                     viewer,
                     config_override: cli.config.clone(),
                     default_provider: loaded_cfg.as_ref().map(|c| c.agent.default),
-                    default_finish: Some(FinishMode::Hold),
+                    default_finish: None,
                 };
 
                 execute_skill_command(store_cmd, &deps, &env, &mut stdin, &mut stdout, &mut stderr)
@@ -1816,9 +1920,16 @@ mod tests {
         responses: Mutex<BTreeMap<(String, Vec<String>), ProgramOutput>>,
         prefix_responses: Mutex<Vec<(String, Vec<String>, ProgramOutput)>>,
         handoffs: Mutex<Vec<ProgramSpec>>,
+        handoff_error: Mutex<Option<String>>,
     }
 
     impl StubRunner {
+        fn set_handoff_error(&self, program: Option<&str>) {
+            if let Ok(mut guard) = self.handoff_error.lock() {
+                *guard = program.map(str::to_owned);
+            }
+        }
+
         fn set(&self, program: &str, args: &[&str], status: i32, stdout: &str, stderr: &str) {
             if let Ok(mut map) = self.responses.lock() {
                 map.insert(
@@ -1910,6 +2021,13 @@ mod tests {
             Box::pin(async move {
                 if let Ok(mut list) = self.handoffs.lock() {
                     list.push(spec.clone());
+                }
+                if let Ok(guard) = self.handoff_error.lock()
+                    && let Some(prog) = guard.as_ref()
+                {
+                    return Err(ProgramError::BinaryNotFound {
+                        program: prog.clone(),
+                    });
                 }
                 Ok(0)
             })
@@ -2035,7 +2153,7 @@ mod tests {
             viewer: Viewer::new("jonas"),
             config_override: None,
             default_provider: Some(AgentProvider::Claude),
-            default_finish: Some(FinishMode::Hold),
+            default_finish: None,
         };
         (deps, reader)
     }
@@ -2855,6 +2973,18 @@ summary = "Squash WEB-311 into main."
         let runner = Arc::new(StubRunner::default());
         runner.set("gh", &["auth", "status"], 0, "Logged in", "");
         runner.set("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        runner.set(
+            "git",
+            &[
+                "-C",
+                &repo_dir.to_string_lossy(),
+                "rev-parse",
+                "--show-toplevel",
+            ],
+            0,
+            &format!("{}\n", repo_dir.to_string_lossy()),
+            "",
+        );
 
         let agent_env = Arc::new(StubAgentEnv {
             home: Some(home),
@@ -2996,5 +3126,524 @@ summary = "Squash WEB-311 into main."
         let installed_content =
             fs::read_to_string(home.join(".claude/skills/attack/SKILL.md")).expect("read");
         assert!(installed_content.contains("0.9.0-dev"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cli_state_and_watch_preserve_auto_finish_and_reject_stopped_session_resurrection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_766_320_000);
+        let head = sha('a');
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let repo_dir = home.join("code/web-app");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\ndefault = \"claude\"\n[[repo]]\nname = \"acme/web-app\"\nfolder = \"~/code/web-app\"\n",
+        )
+        .expect("write config");
+
+        let env = CliEnv {
+            home: Some(home.clone().into_os_string()),
+            xdg_data_home: Some(data.clone().into_os_string()),
+            ..CliEnv::default()
+        };
+
+        let runner = Arc::new(StubRunner::default());
+        runner.set("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        runner.set_prefix("claude", &["--bg"], 0, "bg-auto-95\n", "");
+        runner.set("claude", &["stop", "bg-auto-95"], 0, "", "");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.runner = runner;
+        deps.agent_env = Arc::new(StubAgentEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([repo_dir]),
+            binaries: BTreeSet::from(["claude".to_owned()]),
+            ..StubAgentEnv::default()
+        });
+        deps.config_override = Some(cfg_path);
+        reader.set_detail(sample_ready_pr("acme/web-app#95", &head, now));
+
+        let _ = run_cli_async(
+            &["riposte", "skills", "install", "--agent", "claude", "--yes"],
+            &env,
+            &deps,
+        )
+        .await;
+
+        // 1. Start session with `--auto`.
+        let started = run_cli_async(
+            &["riposte", "start", "defend", "acme/web-app#95", "--auto"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(started.exit, CliExit::Ok);
+        let sess = deps
+            .store
+            .load_sessions()
+            .await
+            .expect("sessions")
+            .into_iter()
+            .next()
+            .expect("started session");
+        assert_eq!(sess.finish_mode, FinishMode::Auto);
+
+        // 2. Running `state` and `watch` MUST preserve `FinishMode::Auto` (never downgrade to Hold!).
+        let st = run_cli_async(
+            &[
+                "riposte",
+                "state",
+                "acme/web-app#95",
+                "--role",
+                "author",
+                "--session-id",
+                &sess.session_id,
+            ],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(st.exit, CliExit::Ok);
+        let after_state = deps
+            .store
+            .load_session(sess.session_id.clone())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(
+            after_state.finish_mode,
+            FinishMode::Auto,
+            "state must preserve FinishMode::Auto"
+        );
+
+        // Make PR merged so `watch` wakes immediately and persists session update.
+        let mut merged_pr = sample_ready_pr("acme/web-app#95", &head, ts(now.as_second() + 10));
+        merged_pr.state = PrLifecycleState::Merged;
+        merged_pr.merged_at = Some(ts(now.as_second() + 10));
+        reader.set_detail(merged_pr);
+
+        let wt = run_cli_async(
+            &[
+                "riposte",
+                "watch",
+                "acme/web-app#95",
+                "--role",
+                "author",
+                "--session-id",
+                &sess.session_id,
+            ],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(wt.exit, CliExit::Ok);
+        let after_watch = deps
+            .store
+            .load_session(sess.session_id.clone())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert_eq!(
+            after_watch.finish_mode,
+            FinishMode::Auto,
+            "watch must preserve FinishMode::Auto"
+        );
+
+        // 3. Stop the session; delayed `state`, `hold`, and `watch` targeting its session_id MUST
+        //    fail cleanly and NEVER resurrect the stopped session!
+        let stopped = run_cli_async(
+            &["riposte", "stop", "acme/web-app#95", "--yes"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(stopped.exit, CliExit::Ok);
+
+        let plan_file = dir.path().join("delayed-hold.toml");
+        fs::write(
+            &plan_file,
+            "action = \"merge\"\nimpact = \"Merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash into main.\"\n",
+        )
+        .expect("write plan");
+
+        let delayed_state = run_cli_async(
+            &[
+                "riposte",
+                "state",
+                "acme/web-app#95",
+                "--role",
+                "author",
+                "--session-id",
+                &sess.session_id,
+            ],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(delayed_state.exit, CliExit::Error);
+
+        let delayed_watch = run_cli_async(
+            &[
+                "riposte",
+                "watch",
+                "acme/web-app#95",
+                "--role",
+                "author",
+                "--session-id",
+                &sess.session_id,
+            ],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(delayed_watch.exit, CliExit::Error);
+
+        let delayed_hold = run_cli_async(
+            &[
+                "riposte",
+                "hold",
+                "acme/web-app#95",
+                "--role",
+                "author",
+                "--head",
+                &head,
+                "--text-file",
+                plan_file.to_str().expect("utf8"),
+                "--session-id",
+                &sess.session_id,
+            ],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(delayed_hold.exit, CliExit::Error);
+
+        let final_sess = deps
+            .store
+            .load_session(sess.session_id)
+            .await
+            .expect("load")
+            .expect("exists");
+        assert!(
+            final_sess.stopped,
+            "delayed skill commands must never resurrect a stopped session"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_start_fails_closed_on_merged_pr_and_auth_required_viewer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_766_320_000);
+        let head = sha('a');
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let repo_dir = home.join("code/web-app");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\ndefault = \"claude\"\n[[repo]]\nname = \"acme/web-app\"\nfolder = \"~/code/web-app\"\n",
+        )
+        .expect("write config");
+
+        let env = CliEnv {
+            home: Some(home.clone().into_os_string()),
+            xdg_data_home: Some(data.clone().into_os_string()),
+            ..CliEnv::default()
+        };
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.viewer = Viewer::new("");
+        deps.config_override = Some(cfg_path);
+        deps.agent_env = Arc::new(StubAgentEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([repo_dir]),
+            binaries: BTreeSet::from(["claude".to_owned()]),
+            ..StubAgentEnv::default()
+        });
+
+        // 1. Merged PR cached in SQLite MUST be rejected even when viewer lookup would fail!
+        let mut merged_pr = sample_ready_pr("acme/web-app#95", &head, now);
+        merged_pr.state = PrLifecycleState::Merged;
+        deps.store
+            .upsert_snapshot(riposte_app::store::StoredSnapshot {
+                pr: merged_pr,
+                overview_fingerprint: "fp-merged".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("cache merged pr");
+        reader.set_auth_error(true);
+
+        let merged_res = run_cli_async(
+            &["riposte", "start", "defend", "acme/web-app#95"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(merged_res.exit, CliExit::Error);
+        assert!(merged_res.stderr.contains("no longer open"));
+
+        // 2. Open PR with AuthRequired viewer lookup MUST exit 3 for both defend and attack!
+        let open_pr = sample_ready_pr("acme/web-app#96", &head, now);
+        deps.store
+            .upsert_snapshot(riposte_app::store::StoredSnapshot {
+                pr: open_pr,
+                overview_fingerprint: "fp-open".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("cache open pr");
+
+        let defend_auth = run_cli_async(
+            &["riposte", "start", "defend", "acme/web-app#96"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(defend_auth.exit, CliExit::AuthRequired);
+
+        let attack_auth = run_cli_async(
+            &["riposte", "start", "attack", "acme/web-app#96"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(attack_auth.exit, CliExit::AuthRequired);
+
+        // 3. Uncached fleche with AuthRequired MUST also exit 3 (fail closed)!
+        let fleche_auth = run_cli_async(
+            &["riposte", "start", "fleche", "acme/web-app#97"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(fleche_auth.exit, CliExit::AuthRequired);
+        assert_eq!(deps.store.load_sessions().await.expect("sessions").len(), 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cli_start_and_setup_respect_rolling_graphql_budget_and_record_consumed_points() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_766_320_000);
+        let head = sha('b');
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let scan_root = home.join("code");
+        let repo_dir = scan_root.join("web-app");
+        fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
+        fs::write(
+            repo_dir.join(".git/config"),
+            "[remote \"origin\"]\n\turl = git@github.com:acme/web-app.git\n",
+        )
+        .expect("write git config");
+
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\ndefault = \"claude\"\n[[repo]]\nname = \"acme/web-app\"\nfolder = \"~/code/web-app\"\n",
+        )
+        .expect("write cfg");
+
+        let env = CliEnv {
+            home: Some(home.clone().into_os_string()),
+            xdg_data_home: Some(data.clone().into_os_string()),
+            ..CliEnv::default()
+        };
+
+        let runner = Arc::new(StubRunner::default());
+        runner.set("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        runner.set_prefix("claude", &["--bg"], 0, "bg-budget-95\n", "");
+
+        let agent_env = Arc::new(StubAgentEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([repo_dir]),
+            binaries: BTreeSet::from(["claude".to_owned()]),
+            ..StubAgentEnv::default()
+        });
+
+        // 1. Exhausted rolling budget (500/500): neither setup nor start invokes GitHub!
+        let (mut deps_full, reader_full) = test_deps(&dir.path().join("full"), now).await;
+        deps_full.viewer = Viewer::new("");
+        deps_full.runner = runner.clone();
+        deps_full.agent_env = agent_env.clone();
+        deps_full.config_override = Some(cfg_path.clone());
+        reader_full.set_detail(sample_ready_pr("acme/web-app#95", &head, now));
+        let _ = deps_full
+            .store
+            .reserve_graphql_points(now, 500, false, false)
+            .await
+            .expect("exhaust budget");
+
+        let setup_deferred = run_cli_async(
+            &[
+                "riposte",
+                "setup",
+                "--yes",
+                "--skip-skills",
+                "--scan-dir",
+                scan_root.to_str().expect("utf8"),
+            ],
+            &env,
+            &deps_full,
+        )
+        .await;
+        assert_eq!(setup_deferred.exit, CliExit::Ok);
+        assert_eq!(reader_full.recent_prs_calls(), 0);
+
+        let start_deferred = run_cli_async(
+            &["riposte", "start", "defend", "acme/web-app#95"],
+            &env,
+            &deps_full,
+        )
+        .await;
+        assert_eq!(start_deferred.exit, CliExit::Error);
+        assert_eq!(reader_full.recorded_detail_batches().len(), 0);
+        assert_eq!(reader_full.viewer_calls(), 0);
+
+        // 2. Fresh store: start records detail (1 pt) + viewer/teams (2 pts) = 3 pts, and setup records its cost.
+        let (mut deps_ok, reader_ok) = test_deps(&dir.path().join("ok"), now).await;
+        deps_ok.viewer = Viewer::new("");
+        deps_ok.runner = runner;
+        deps_ok.agent_env = agent_env;
+        deps_ok.config_override = Some(cfg_path);
+        reader_ok.set_viewer(Viewer::with_teams("jonas", vec!["web".to_owned()]));
+        reader_ok.set_viewer_cost(2);
+        reader_ok.set_recent_prs_cost(2);
+        reader_ok.set_detail(sample_ready_pr("acme/web-app#95", &head, now));
+
+        let _ = run_cli_async(
+            &["riposte", "skills", "install", "--agent", "claude", "--yes"],
+            &env,
+            &deps_ok,
+        )
+        .await;
+
+        let started = run_cli_async(
+            &["riposte", "start", "defend", "acme/web-app#95"],
+            &env,
+            &deps_ok,
+        )
+        .await;
+        assert_eq!(started.exit, CliExit::Ok);
+        assert_eq!(
+            deps_ok
+                .store
+                .graphql_budget_used(now)
+                .await
+                .expect("budget after start"),
+            3,
+            "start must record 1 detail pt + 2 viewer/teams pts"
+        );
+
+        let setup_ok = run_cli_async(
+            &[
+                "riposte",
+                "setup",
+                "--yes",
+                "--skip-skills",
+                "--scan-dir",
+                scan_root.to_str().expect("utf8"),
+            ],
+            &env,
+            &deps_ok,
+        )
+        .await;
+        assert_eq!(setup_ok.exit, CliExit::Ok);
+        assert_eq!(reader_ok.recent_prs_calls(), 1);
+        assert_eq!(
+            deps_ok
+                .store
+                .graphql_budget_used(now)
+                .await
+                .expect("budget after setup"),
+            5,
+            "setup must record 2 recent-PR discovery pts on top of start's 3 pts"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_start_releases_reservation_when_interactive_handoff_spawn_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_766_320_000);
+        let head = sha('c');
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let repo_dir = home.join("code/web-app");
+        fs::create_dir_all(&repo_dir).expect("mkdir repo");
+
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\ndefault = \"codex\"\n[[repo]]\nname = \"acme/web-app\"\nfolder = \"~/code/web-app\"\n",
+        )
+        .expect("write config");
+
+        let env = CliEnv {
+            home: Some(home.clone().into_os_string()),
+            xdg_data_home: Some(data.clone().into_os_string()),
+            ..CliEnv::default()
+        };
+
+        let runner = Arc::new(StubRunner::default());
+        runner.set("codex", &["login", "status"], 0, "Logged in", "");
+        runner.set_handoff_error(Some("codex"));
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.runner = runner.clone();
+        deps.agent_env = Arc::new(StubAgentEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([repo_dir]),
+            binaries: BTreeSet::from(["codex".to_owned()]),
+            ..StubAgentEnv::default()
+        });
+        deps.config_override = Some(cfg_path);
+        reader.set_detail(sample_ready_pr("acme/web-app#95", &head, now));
+
+        let _ = run_cli_async(
+            &["riposte", "skills", "install", "--agent", "codex", "--yes"],
+            &env,
+            &deps,
+        )
+        .await;
+
+        // 1. Interactive handoff spawn failure MUST release the SQLite reservation!
+        let failed = run_cli_async(
+            &["riposte", "start", "defend", "acme/web-app#95"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(failed.exit, CliExit::Error);
+        assert_eq!(
+            deps.store.load_sessions().await.expect("sessions").len(),
+            0,
+            "no phantom active session may remain after interactive spawn failure"
+        );
+
+        // 2. Subsequent retry launches cleanly without hitting a phantom session!
+        runner.set_handoff_error(None);
+        let retried = run_cli_async(
+            &["riposte", "start", "defend", "acme/web-app#95"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(retried.exit, CliExit::Ok);
+        assert!(retried.stdout.contains("Launching Codex"));
+        assert_eq!(deps.store.load_sessions().await.expect("sessions").len(), 1);
     }
 }

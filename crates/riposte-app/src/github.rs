@@ -2407,12 +2407,15 @@ fn parse_timeline_nodes(node: &Value) -> Vec<PrEvent> {
 #[derive(Debug)]
 struct FixtureState {
     viewer: Viewer,
+    viewer_cost: u32,
     overview: Option<Result<OverviewResponse, String>>,
     recent_prs: Option<Vec<RecentPrSummary>>,
+    recent_prs_cost: u32,
     details: BTreeMap<PrKey, PullRequest>,
     detail_rate_limit: RateLimitInfo,
     viewer_calls: usize,
     overview_calls: usize,
+    recent_prs_calls: usize,
     detail_batches: Vec<Vec<PrKey>>,
     event_stream: EventStreamSupport,
     fail_overview_with_auth: bool,
@@ -2431,6 +2434,7 @@ impl FixtureReader {
         Self {
             state: Arc::new(Mutex::new(FixtureState {
                 viewer: viewer.clone(),
+                viewer_cost: 1,
                 overview: Some(Ok(OverviewResponse {
                     viewer,
                     items: Vec::new(),
@@ -2441,6 +2445,7 @@ impl FixtureReader {
                     },
                 })),
                 recent_prs: None,
+                recent_prs_cost: 1,
                 details: BTreeMap::new(),
                 detail_rate_limit: RateLimitInfo {
                     cost: 2,
@@ -2449,6 +2454,7 @@ impl FixtureReader {
                 },
                 viewer_calls: 0,
                 overview_calls: 0,
+                recent_prs_calls: 0,
                 detail_batches: Vec::new(),
                 event_stream: EventStreamSupport::PollingFallback {
                     interval: WATCH_POLL_FALLBACK_CADENCE,
@@ -2472,6 +2478,26 @@ impl FixtureReader {
     /// Number of `fetch_viewer` calls received.
     pub fn viewer_calls(&self) -> usize {
         self.state.lock().map_or(0, |g| g.viewer_calls)
+    }
+
+    /// Configures total GraphQL cost reported by `fetch_viewer` (for example `2` when the
+    /// optional viewer-team query also executes).
+    pub fn set_viewer_cost(&self, cost: u32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.viewer_cost = cost;
+        }
+    }
+
+    /// Number of `fetch_recent_prs_90d` calls received.
+    pub fn recent_prs_calls(&self) -> usize {
+        self.state.lock().map_or(0, |g| g.recent_prs_calls)
+    }
+
+    /// Configures GraphQL cost reported by `fetch_recent_prs_90d`.
+    pub fn set_recent_prs_cost(&self, cost: u32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.recent_prs_cost = cost;
+        }
     }
 
     /// Replaces the overview response served on subsequent `fetch_overview` calls.
@@ -2552,6 +2578,7 @@ impl FixtureReader {
         if let Ok(mut guard) = self.state.lock() {
             guard.viewer_calls = 0;
             guard.overview_calls = 0;
+            guard.recent_prs_calls = 0;
             guard.detail_batches.clear();
         }
     }
@@ -2578,11 +2605,11 @@ impl GitHubReader for FixtureReader {
             Ok(ViewerResponse {
                 viewer: guard.viewer.clone(),
                 rate_limit: Some(RateLimitInfo {
-                    cost: 1,
+                    cost: guard.viewer_cost,
                     remaining: guard.detail_rate_limit.remaining,
                     reset_at: guard.detail_rate_limit.reset_at,
                 }),
-                cost: 1,
+                cost: guard.viewer_cost,
             })
         })
     }
@@ -2676,10 +2703,11 @@ impl GitHubReader for FixtureReader {
     ) -> BoxFuture<'a, Result<RecentPrsResponse, GitHubError>> {
         Box::pin(async move {
             validate_iso_date_str(since_date)?;
-            let guard = self
+            let mut guard = self
                 .state
                 .lock()
                 .map_err(|_| GitHubError::Decode("fixture lock poisoned".to_owned()))?;
+            guard.recent_prs_calls += 1;
             if guard.fail_overview_with_auth {
                 return Err(GitHubError::AuthRequired(
                     "To get started with GitHub CLI, please run: gh auth login".to_owned(),
@@ -2724,7 +2752,7 @@ impl GitHubReader for FixtureReader {
                 viewer: guard.viewer.clone(),
                 items,
                 rate_limit: RateLimitInfo {
-                    cost: 1,
+                    cost: guard.recent_prs_cost,
                     remaining: guard.detail_rate_limit.remaining,
                     reset_at: guard.detail_rate_limit.reset_at,
                 },
