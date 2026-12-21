@@ -634,10 +634,14 @@ pub async fn run_state(
         .filter(|q| matches!(q.state, QuestionState::Open | QuestionState::Answered))
         .collect();
 
-    let marker = SeenMarker::from_pr(&pr, now);
-    store
-        .upsert_seen(request.pr_key.clone(), request.role, marker)
-        .await?;
+    // Never advance the seen marker when budget exhaustion left the viewer unresolved, otherwise
+    // direct/team review requests would be silently swallowed before viewer resolution succeeds.
+    if !viewer_budget_deferred {
+        let marker = SeenMarker::from_pr(&pr, now);
+        store
+            .upsert_seen(request.pr_key.clone(), request.role, marker)
+            .await?;
+    }
 
     Ok(StateReport {
         session,
@@ -705,8 +709,15 @@ async fn resolve_viewer_via_reader(
             Ok(ViewerResolve::Resolved(fetched))
         }
         Err(err) => {
+            // Only refund points when offline prevented reaching GitHub; for decode/auth/GraphQL
+            // errors where 1-2 queries may have executed, retain the conservative 2-pt cost so
+            // consumed quota is never undercounted.
+            let settled_cost = match &err {
+                GitHubError::Offline(_) => 0,
+                _ => 2,
+            };
             let _ = store
-                .reconcile_graphql_points(reservation.reservation_id, 0)
+                .reconcile_graphql_points(reservation.reservation_id, settled_cost)
                 .await;
             Err(FlowError::from(err))
         }

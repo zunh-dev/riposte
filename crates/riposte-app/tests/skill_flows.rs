@@ -3246,100 +3246,121 @@ mod tests {
         (acquired, release, handle)
     }
 
-    #[tokio::test]
-    async fn hold_cancellation_during_sqlite_write_contention_never_emits_go() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("contended.db");
-        let store = SqliteStore::open(&db_path).await.expect("open store");
-        let start = ts(1_766_320_000);
-        let clock = Arc::new(TokioSyncedClock::new(start));
-        let head = sha('f');
-        let pr = make_pr("acme/web-app#195", "jonas", &head, start);
-
-        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
-        reader.inner().set_detail(pr.clone());
-
+    async fn seed_approved_hold(
+        store: &SqliteStore,
+        pr_key: &PrKey,
+        head: &str,
+        now: Timestamp,
+    ) -> HoldRecord {
         let plan = parse_hold_plan_input(
-            "impact = \"Deploys web-app after merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash into main\"\n",
+            "impact = \"Deploys web-app\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash\"\n",
             Role::Author,
         )
         .expect("valid plan");
-
-        let cancel = CancellationToken::new();
-        let hold_req = HoldRequest {
-            pr_key: pr.key.clone(),
+        let session = riposte_app::store::StoredSession {
+            session_id: "sess-sqlite-cancel".to_owned(),
+            pr_key: pr_key.clone(),
+            provider: AgentProvider::Claude,
             role: Role::Author,
-            head_sha: head.clone(),
-            plan,
-            session_ctx: SessionContext {
-                provider: Some(AgentProvider::Claude),
-                session_id: Some("sess-sqlite-cancel".to_owned()),
-                ..SessionContext::default()
-            },
+            finish_mode: riposte_core::agent::FinishMode::Hold,
+            external_session_id: None,
+            rex_block_id: None,
+            activity: None,
+            watching: false,
+            terminal_prompt: None,
+            stopped: false,
+            heartbeat_at: Some(now),
+            state_changed_at: now,
+            created_at: now,
+            updated_at: now,
         };
-        let (store_task, clock_task, reader_task, cancel_task) = (
-            store.clone(),
-            Arc::clone(&clock),
-            Arc::clone(&reader),
-            cancel.clone(),
-        );
-        let hold_handle = tokio::spawn(async move {
-            run_hold(
-                reader_task.as_ref(),
-                &store_task,
-                clock_task.as_ref(),
-                &cancel_task,
-                hold_req,
-            )
+        store.upsert_session(session).await.expect("upsert session");
+        let hold = HoldRecord {
+            id: "hold-contended-1".to_owned(),
+            revision: 1,
+            session_id: "sess-sqlite-cancel".to_owned(),
+            pr_key: pr_key.clone(),
+            head_sha: head.to_owned(),
+            action_kind: plan.action_kind,
+            review_lines: plan.review_lines,
+            merge_plan: plan.merge_plan,
+            impact: plan.impact,
+            readiness_evidence: Some(riposte_core::agent::HoldReadinessEvidence {
+                head_sha: head.to_owned(),
+                checks_summary: "Required checks passing".to_owned(),
+                checks_passing: true,
+                approvers: vec!["Mina".to_owned()],
+                unresolved_points: 0,
+                mergeable_clean: true,
+            }),
+            state: HoldState::Open,
+            verification: HoldVerification::Verified,
+            created_at: now,
+            heartbeat_at: Some(now),
+        };
+        let reg = store
+            .upsert_hold_replacing_open(hold, now)
             .await
-        });
-
-        let registered = loop {
-            if let Some(h) = store
-                .load_open_holds()
-                .await
-                .expect("load open holds")
-                .into_iter()
-                .find(|h| h.session_id == "sess-sqlite-cancel")
-                && h.verification == HoldVerification::Verified
-            {
-                break h;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-
-        let (entered, release) = reader.arm_next_detail_gate();
-        let decision = store
+            .expect("register hold");
+        let dec = store
             .decide_hold(
                 HoldDecisionRequest {
-                    hold_id: registered.id.clone(),
-                    revision: registered.revision,
-                    session_id: registered.session_id.clone(),
-                    pr_key: pr.key.clone(),
-                    head_sha: head.clone(),
+                    hold_id: reg.id.clone(),
+                    revision: reg.revision,
+                    session_id: reg.session_id.clone(),
+                    pr_key: pr_key.clone(),
+                    head_sha: head.to_owned(),
                     decision: HoldDecision::Go,
                 },
-                ts(start.as_second() + 1),
+                ts(now.as_second() + 1),
             )
             .await
             .expect("approve hold");
-        assert!(matches!(decision, HoldDecisionOutcome::Accepted(_)));
-        entered.notified().await;
+        assert!(matches!(dec, HoldDecisionOutcome::Accepted(_)));
+        reg
+    }
+
+    #[tokio::test]
+    async fn confirm_hold_dispatchable_cancels_cleanly_under_sqlite_write_contention() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("contended-dispatch.db");
+        let store = SqliteStore::open(&db_path).await.expect("open store");
+        let now = ts(1_766_320_000);
+        let head = sha('f');
+        let pr_key = PrKey::parse("acme/web-app#195").expect("valid key");
+        let reg = seed_approved_hold(&store, &pr_key, &head, now).await;
 
         let (lock_acquired, lock_release, blocker) = spawn_sqlite_write_lock_blocker(db_path);
         lock_acquired.notified().await;
 
-        release.notify_one();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        let cancel = CancellationToken::new();
+        let (store_task, cancel_task, hold_id) = (store.clone(), cancel.clone(), reg.id.clone());
+        let dispatch_handle = tokio::spawn(async move {
+            store_task
+                .confirm_hold_dispatchable(
+                    hold_id,
+                    reg.revision,
+                    reg.session_id,
+                    pr_key,
+                    head,
+                    None,
+                    Some(cancel_task),
+                    ts(now.as_second() + 2),
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
         cancel.cancel();
         lock_release.notify_one();
         blocker.join().expect("join blocker");
 
-        let outcome = hold_handle.await.expect("join hold");
-        assert!(matches!(outcome, Err(FlowError::Interrupted)));
-
+        assert_eq!(
+            dispatch_handle.await.expect("join").expect("dispatch"),
+            riposte_app::store::HoldDispatchOutcome::Cancelled
+        );
         let stored = store
-            .load_hold_with_meta(registered.id)
+            .load_hold_with_meta(reg.id)
             .await
             .expect("load hold meta")
             .expect("hold exists");
@@ -3347,19 +3368,7 @@ mod tests {
         assert!(stored.dispatched_at.is_none());
     }
 
-    #[tokio::test]
-    async fn viewer_queries_respect_rolling_graphql_budget_cap() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = SqliteStore::open(dir.path().join("budget.db"))
-            .await
-            .expect("open store");
-        let now = ts(1_766_320_000);
-        let clock = TokioSyncedClock::new(now);
-        let reader = FixtureReader::new(Viewer::with_teams("aiko", vec!["platform".to_owned()]));
-        let pr = make_pr("acme/web-app#95", "jonas", &sha('b'), now);
-        reader.set_detail(pr.clone());
-
-        // Exhaust the 500-point rolling hourly budget completely.
+    async fn exhaust_rolling_budget(store: &SqliteStore, now: Timestamp) {
         let decision = store
             .reserve_graphql_points(now, 500, true, false)
             .await
@@ -3375,8 +3384,21 @@ mod tests {
             .reconcile_graphql_points(reservation.reservation_id, 500)
             .await
             .expect("reconcile 500");
+    }
 
-        // `run_state` with unset viewer must NOT call `reader.fetch_viewer()` once capped.
+    #[tokio::test]
+    async fn viewer_queries_respect_rolling_graphql_budget_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("budget.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_320_000);
+        let clock = TokioSyncedClock::new(now);
+        let reader = FixtureReader::new(Viewer::with_teams("aiko", vec!["platform".to_owned()]));
+        let pr = make_pr("acme/web-app#95", "jonas", &sha('b'), now);
+        reader.set_detail(pr.clone());
+        exhaust_rolling_budget(&store, now).await;
+
         let state_err = run_state(
             &reader,
             &store,
@@ -3392,10 +3414,99 @@ mod tests {
         .await
         .expect_err("budget capped with no cache");
         assert!(state_err.to_string().contains("budget"));
-        assert_eq!(
-            reader.viewer_calls(),
-            0,
-            "fetch_viewer must not run when GraphQL budget is exhausted"
+        assert_eq!(reader.viewer_calls(), 0);
+
+        let mut cached_pr = pr.clone();
+        cached_pr.reviews.clear();
+        cached_pr.review_requests = vec![riposte_core::pull::ReviewRequest::Direct {
+            login: "aiko".to_owned(),
+            requested_at: Some(now),
+        }];
+        store
+            .upsert_snapshot(riposte_app::store::StoredSnapshot {
+                pr: cached_pr.clone(),
+                overview_fingerprint: "fp-cached".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed cached snapshot");
+        let cached_report = run_state(
+            &reader,
+            &store,
+            &clock,
+            StateRequest {
+                pr_key: cached_pr.key.clone(),
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("cached fallback succeeds");
+        assert!(cached_report.from_cache);
+        assert!(
+            store
+                .load_seen(cached_pr.key.clone(), Role::Reviewer)
+                .await
+                .expect("load seen")
+                .is_none()
+        );
+
+        let later = ts(now.as_second() + 3_700);
+        let later_clock = TokioSyncedClock::new(later);
+        reader.set_detail(cached_pr.clone());
+        let recovered = run_state(
+            &reader,
+            &store,
+            &later_clock,
+            StateRequest {
+                pr_key: cached_pr.key,
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("recovered state");
+        assert!(!recovered.from_cache);
+        assert!(
+            recovered
+                .news
+                .contains(&PrNews::ReviewRequested { direct: true })
+        );
+    }
+
+    #[tokio::test]
+    async fn non_offline_viewer_failure_retains_reserved_graphql_points() {
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let store2 = SqliteStore::open(dir2.path().join("budget-err.db"))
+            .await
+            .expect("open store2");
+        let now = ts(1_766_320_000);
+        let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+        let err_reader = FixtureReader::new(Viewer::new("aiko"));
+        err_reader.set_auth_error(true);
+        let err_clock = TokioSyncedClock::new(now);
+        let _ = run_state(
+            &err_reader,
+            &store2,
+            &err_clock,
+            StateRequest {
+                pr_key,
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect_err("auth error");
+        assert!(
+            store2.graphql_budget_used(now).await.expect("rolling") >= 2,
+            "non-offline viewer failure must retain reserved points in rolling budget"
         );
     }
 
