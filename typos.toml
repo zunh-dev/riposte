@@ -7,6 +7,7 @@ extend-exclude = [
   "mise.lock",
   "Cargo.lock",
   "target/",
+  "crates/riposte-tui/tests/snapshots/",
 ]
 
 [default.extend-words]

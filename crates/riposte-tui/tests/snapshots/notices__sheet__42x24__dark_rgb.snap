@@ -1,0 +1,60 @@
+---
+source: crates/riposte-tui/tests/golden_interactions.rs
+expression: content
+---
+meta: size=42x24 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 |╭─ Needs you · Auto enabled for WEB, AP…─╮|
+01 |│ Agents can finish without asking.      │|
+02 |╰────────────────────────────────────────╯|
+03 |╭─ Notices ──────────────────────────────╮|
+04 |│   ← Back       ▲ more        ▼ more    │|
+05 |├────────────────────────────────────────┤|
+06 |│ Needs you · Auto enabled               │|
+07 |│ Agents can finish without asking.      │|
+08 |│ Team: WEB                              │|
+09 |│ Team: API                              │|
+10 |│ Team: KIT                              │|
+11 |│ Team: CORE                             │|
+12 |│ Team: DOCS                             │|
+13 |│ Team: MOBILE                           │|
+14 |│ Team: DATA                             │|
+15 |│ Team: INFRA                            │|
+16 |│ Repo: acme/web-app                     │|
+17 |│ Repo: acme/api                         │|
+18 |│ Repo: acme/design-kit                  │|
+19 |│ Repo: acme/web-worker                  │|
+20 |│ Repo: acme/api-gateway                 │|
+21 |│ Repo: acme/design-tokens               │|
+22 |│ Repo: acme/mobile-shell                │|
+23 |│ Repo: acme/docs-site                   │|
+style_runs:
+00: [0..2:fg=#FFD270 bg=- mod=-] [2..40:fg=#FFD270 bg=- mod=B] [40..42:fg=#FFD270 bg=- mod=-]
+01: [0..1:fg=#FFD270 bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#FFD270 bg=- mod=-]
+02: [0..42:fg=#FFD270 bg=- mod=-]
+03: [0..2:fg=#A3ACBA bg=- mod=-] [2..11:fg=#FFD270 bg=- mod=B] [11..42:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [4..10:fg=#EBEDF2 bg=- mod=-] [17..23:fg=#B5BDCA bg=- mod=-] [31..37:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+05: [0..42:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [2..26:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+10: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [2..12:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [2..12:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+13: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+14: [0..1:fg=#A3ACBA bg=- mod=-] [2..12:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+15: [0..1:fg=#A3ACBA bg=- mod=-] [2..13:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+16: [0..1:fg=#A3ACBA bg=- mod=-] [2..20:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+17: [0..1:fg=#A3ACBA bg=- mod=-] [2..16:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+18: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+19: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+20: [0..1:fg=#A3ACBA bg=- mod=-] [2..24:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+21: [0..1:fg=#A3ACBA bg=- mod=-] [2..26:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+22: [0..1:fg=#A3ACBA bg=- mod=-] [2..25:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+23: [0..1:fg=#A3ACBA bg=- mod=-] [2..22:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+hit_rects:
+[0, 42) x [0, 3) Notice -> Notice { index: 0, exposure_id: Some(42) }
+[1, 14) x [3, 6) Overlay -> ModalBack
+[27, 41) x [3, 6) Overlay -> ModalPageDown

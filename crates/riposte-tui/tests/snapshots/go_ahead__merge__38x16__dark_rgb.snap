@@ -1,0 +1,43 @@
+---
+source: crates/riposte-tui/tests/golden_interactions.rs
+expression: content
+---
+meta: size=38x16 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 |╭─ Confirm merge ────────────────────╮|
+01 |│   ← Back      ▲ more      ▼ more   │|
+02 |├────────────────────────────────────┤|
+03 |│ acme/web-app#95                    │|
+04 |│ Claude · Squash into main          │|
+05 |│ Squashes 3 commits into main       │|
+06 |│                                    │|
+07 |│ Commit                             │|
+08 |│3f9c2ab49786adc0a21b56c0a556ea2193eb│|
+09 |│5d10                                │|
+10 |│                                    │|
+11 |│ ✓ Required checks passing          │|
+12 |│ ✓ Approved by Mina                 │|
+13 |│                                    │|
+14 |│ Merge plan                         │|
+15 |│ Squash 3 commits onto main and     │|
+style_runs:
+00: [0..2:fg=#A3ACBA bg=- mod=-] [2..17:fg=#EBEDF2 bg=- mod=B] [17..38:fg=#A3ACBA bg=- mod=-]
+01: [0..1:fg=#A3ACBA bg=- mod=-] [4..10:fg=#EBEDF2 bg=- mod=-] [16..22:fg=#B5BDCA bg=- mod=-] [28..34:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+02: [0..38:fg=#A3ACBA bg=- mod=-]
+03: [0..1:fg=#A3ACBA bg=- mod=-] [2..17:fg=#EBEDF2 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [2..27:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#A3ACBA bg=- mod=-] [2..30:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [2..8:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [1..37:fg=#EBEDF2 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [1..5:fg=#EBEDF2 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+10: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [2..27:fg=#76D89B bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [2..20:fg=#76D89B bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+13: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+14: [0..1:fg=#A3ACBA bg=- mod=-] [2..12:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+15: [0..1:fg=#A3ACBA bg=- mod=-] [2..32:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+hit_rects:
+[1, 13) x [0, 3) Overlay -> ModalBack
+[25, 37) x [0, 3) Overlay -> ModalPageDown

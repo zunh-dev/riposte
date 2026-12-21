@@ -1,0 +1,45 @@
+---
+source: crates/riposte-tui/tests/golden_interactions.rs
+expression: content
+---
+meta: size=38x16 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 |╭─ Confirm merge ────────────────────╮|
+01 |│   ← Back      ▲ more      ▼ more   │|
+02 |├────────────────────────────────────┤|
+03 |│ delete branch.                     │|
+04 |│                                    │|
+05 |│ Only Claude will act on this       │|
+06 |│ commit.                            │|
+07 |╭────────────────────────────────────╮|
+08 |│          Confirm go ahead          │|
+09 |╰────────────────────────────────────╯|
+10 |╭────────────────────────────────────╮|
+11 |│               Cancel               │|
+12 |╰────────────────────────────────────╯|
+13 |│                                    │|
+14 |│                                    │|
+15 |│                                    │|
+style_runs:
+00: [0..2:fg=#A3ACBA bg=- mod=-] [2..17:fg=#EBEDF2 bg=- mod=B] [17..38:fg=#A3ACBA bg=- mod=-]
+01: [0..1:fg=#A3ACBA bg=- mod=-] [4..10:fg=#EBEDF2 bg=- mod=-] [16..22:fg=#EBEDF2 bg=- mod=-] [28..34:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+02: [0..38:fg=#A3ACBA bg=- mod=-]
+03: [0..1:fg=#A3ACBA bg=- mod=-] [2..16:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#A3ACBA bg=- mod=-] [2..30:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [2..9:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+07: [0..38:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [11..27:fg=#76D89B bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+09: [0..38:fg=#A3ACBA bg=- mod=-]
+10: [0..38:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [16..22:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+12: [0..38:fg=#A3ACBA bg=- mod=-]
+13: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+14: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+15: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+hit_rects:
+[1, 13) x [0, 3) Overlay -> ModalBack
+[13, 25) x [0, 3) Overlay -> ModalPageUp
+[0, 38) x [7, 10) Overlay -> ModalConfirmGoAhead { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude", pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, head_sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10" }
+[0, 38) x [10, 13) Overlay -> ModalBack

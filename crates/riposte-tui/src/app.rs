@@ -1,5 +1,8 @@
-//! Zero-CPU idle baseline TUI event loop, local dashboard state, stable selection survival,
-//! keyboard navigation, dynamic tab-title deduplication, and interactive attach handoff.
+//! Interactive TUI event loop, modal layer stack, and safety invariants.
+//!
+//! Covers pointer stability/double-tap guards, motion/feedback one-shot timers, async decision
+//! dispatch with 2 s Quit flush, dynamic tab-title deduplication, verified-host `OSC 8` links,
+//! and interactive attach handoff.
 
 use std::fmt;
 use std::future::poll_fn;
@@ -8,34 +11,55 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crossterm::event::{
-    Event, EventStream, KeyCode as CtKeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    Event, EventStream, KeyCode as CtKeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
+    MouseEvent, MouseEventKind,
 };
 use futures_core::Stream;
+use jiff::Span;
+use jiff::civil::{ISOWeekDate, Weekday};
 use jiff::tz::TimeZone;
 use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::layout::Rect;
 use ratatui::{Frame, Terminal};
 use riposte_app::agent::{AttachOutcome, SessionTarget};
-use riposte_app::backend::{DashboardSnapshot, UiBackend, UserAction};
+use riposte_app::backend::{ActionOutcome, BackendError, DashboardSnapshot, UiBackend, UserAction};
 use riposte_app::config::{FocusContext, KeyAction, KeyCode};
 use riposte_app::host::{HostCapabilities, TerminalHost};
 use riposte_app::program::{BoxFuture, ProgramRunner};
+use riposte_app::store::{HoldDecision, HoldDecisionRequest, QuestionAnswerRequest};
+use riposte_core::agent::{
+    AgentProvider, FinishMode, HoldState, HoldVerification, QuestionAnswer, Role, SessionSignal,
+    StaleReason, TerminalPrompt, WorkflowKind,
+};
 use riposte_core::board::AttentionGroup;
+use riposte_core::clean::clean_single_line;
 use riposte_core::pull::PrKey;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::interaction::{
+    FeedbackState, FindFilter, FrozenHoldInfo, GoAheadModalState, HelpModalState,
+    InFlightActionKey, InFlightTracker, ModalCaller, ModalFrame, ModalKind, ModalWrapLayout,
+    MotionHighlightTracker, NOT_YET_PRESETS, NotYetModalState, NoticesModalState, PhoneMenuAction,
+    PickerModalState, PointerActivation, PointerTracker, QuestionModalState, SearchModalState,
+    StopModalState, SurfaceSignature, TextEditorState, WHEEL_SCROLL_LINES, WeekModalState,
+    rect_contains,
+};
 use crate::terminal::{
     CrosstermOps, TerminalGuard, TerminalOps, TuiError, clear_without_cursor_query,
-    install_panic_hook, suspend_for_handoff,
+    emit_osc8_links, install_panic_hook, suspend_for_handoff,
 };
 use crate::theme::{Theme, ThemeInput};
 use crate::views::{
-    BoardLayout, FocusedPane, HitMap, LayoutBreakpoint, PhoneSurface, ViewContext,
-    render_dashboard, visible_board_items,
+    BoardLayout, DetailsActionKind, FocusedPane, HitMap, HitTarget, InteractiveRenderResult,
+    LayoutBreakpoint, Osc8Link, OverlayContext, PhoneSurface, ViewContext,
+    hold_verification_notice, phone_list_pr_at_scroll, render_dashboard_with_state,
+    visible_board_items_filtered,
 };
 
 // ---------------------------------------------------------------------------
-// Local UI state & stable selection survival
+// Pending async effects & completion records
 // ---------------------------------------------------------------------------
 
 /// Side effect produced by handling a terminal input event, executed asynchronously by [`TuiApp`].
@@ -46,6 +70,32 @@ pub enum PendingEffect {
     /// Focus or interactively attach to an active linked coding agent session.
     AttachSession(SessionTarget),
 }
+
+struct CompletedDispatch {
+    id: u64,
+    target_key: InFlightActionKey,
+    action: UserAction,
+    result: Result<ActionOutcome, BackendError>,
+}
+
+/// Detects whether tap-only pointer normalization should be enabled from an injectable environment
+/// reader (`RIPOSTE_TAP_ONLY=1|true`, case-insensitive).
+pub fn detect_tap_only_with_env<F>(mut get_var: F) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    get_var("RIPOSTE_TAP_ONLY")
+        .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+/// Detects tap-only host mode from the live process environment (`RIPOSTE_TAP_ONLY`).
+pub fn detect_tap_only_from_env() -> bool {
+    detect_tap_only_with_env(|key| std::env::var(key).ok())
+}
+
+// ---------------------------------------------------------------------------
+// Local UI state, modal stack, pointer/motion/feedback trackers
+// ---------------------------------------------------------------------------
 
 /// Frontend-local dashboard state owned solely by `riposte-tui` (never pushed into `riposte-app`).
 #[allow(clippy::struct_excessive_bools)]
@@ -69,6 +119,24 @@ pub struct UiState {
     pub max_details_scroll: usize,
     /// Whether `Done today` is expanded past the default 5-item cap.
     pub done_today_expanded: bool,
+    /// Applied board Find filter (empty when inactive).
+    pub applied_filter: FindFilter,
+    /// Transient per-PR coding agent picker override (cleared on launch, PR change, or reset).
+    pub picker_override: Option<(PrKey, AgentProvider)>,
+    /// Active modal layer stack (topmost layer owns focus).
+    pub modal_stack: Vec<ModalFrame>,
+    /// Press-release pointer capture, 500 ms stability guard, and 500 ms double-tap guard.
+    pub pointer: PointerTracker,
+    /// 1,000 ms visible group-transition title highlight tracker.
+    pub motion: MotionHighlightTracker,
+    /// 3,000 ms transient feedback banner state.
+    pub feedback: FeedbackState,
+    /// In-flight backend dispatch deduplication & 2 s Quit flush state.
+    pub in_flight: InFlightTracker,
+    /// Normalize standalone pointer releases on tap-only hosts (`docs/design.md`).
+    pub tap_only_host: bool,
+    /// Whether the terminal host verified `OSC 8` hyperlink support.
+    pub osc8_hyperlinks: bool,
     /// Theme resolution inputs (capabilities, bold-brightening, ambiguous-wide, emoji).
     pub theme_input: ThemeInput,
     /// Resolved accessible theme.
@@ -79,14 +147,19 @@ pub struct UiState {
     pub hit_map: HitMap,
     /// Breakpoint active during the most recent render pass.
     pub last_breakpoint: LayoutBreakpoint,
-    /// Viewport area from the most recent render pass (used for phone list continuation paging).
-    last_area: ratatui::layout::Rect,
+    /// Layout rectangles from the most recent render pass.
+    pub last_layout: BoardLayout,
+    /// Verified-host `OSC 8` links emitted by the latest render pass.
+    pub last_osc8_links: Vec<Osc8Link>,
+    /// Active text insertion caret coordinates from the latest render pass.
+    pub last_cursor: Option<(u16, u16)>,
     /// Dirty flag gating rendering (ensuring 0 redraws while idle).
     pub dirty: bool,
     /// Request flag to exit the event loop cleanly.
     pub should_quit: bool,
     /// Total number of frames rendered so far (used by zero-CPU idle tests).
     pub render_count: u64,
+    last_area: Rect,
     list_page_step: usize,
     details_page_step: usize,
     details_next_page: Option<usize>,
@@ -96,11 +169,14 @@ pub struct UiState {
     last_visible_order: Vec<PrKey>,
     selected_was_done: bool,
     last_tab_title_key: Option<(usize, bool)>,
+    auto_banner_fully_visible: bool,
+    next_other_dispatch_seq: u64,
 }
 
 impl UiState {
     /// Creates initial dashboard UI state from probed terminal capabilities and explicit timezone.
     pub fn new(theme_input: ThemeInput, time_zone: TimeZone) -> Self {
+        let osc8_hyperlinks = theme_input.capabilities.osc8_hyperlinks;
         let theme = Theme::resolve(&theme_input);
         Self {
             active_team_index: 0,
@@ -112,15 +188,37 @@ impl UiState {
             details_scroll: 0,
             max_details_scroll: 0,
             done_today_expanded: false,
+            applied_filter: FindFilter::default(),
+            picker_override: None,
+            modal_stack: Vec::new(),
+            pointer: PointerTracker::default(),
+            motion: MotionHighlightTracker::default(),
+            feedback: FeedbackState::default(),
+            in_flight: InFlightTracker::default(),
+            tap_only_host: false,
+            osc8_hyperlinks,
             theme_input,
             theme,
             time_zone,
             hit_map: HitMap::default(),
             last_breakpoint: LayoutBreakpoint::Wide,
-            last_area: ratatui::layout::Rect::default(),
+            last_layout: BoardLayout {
+                breakpoint: LayoutBreakpoint::Wide,
+                notices: Rect::default(),
+                header: Rect::default(),
+                list: Rect::default(),
+                divider: Rect::default(),
+                details: Rect::default(),
+                footer: Rect::default(),
+                frame: Rect::default(),
+                scroll: crate::views::ScrollBounds::default(),
+            },
+            last_osc8_links: Vec::new(),
+            last_cursor: None,
             dirty: true,
             should_quit: false,
             render_count: 0,
+            last_area: Rect::default(),
             list_page_step: 1,
             details_page_step: 5,
             details_next_page: None,
@@ -130,22 +228,34 @@ impl UiState {
             last_visible_order: Vec::new(),
             selected_was_done: false,
             last_tab_title_key: None,
+            auto_banner_fully_visible: false,
+            next_other_dispatch_seq: 1,
         }
     }
 
-    /// Synchronizes team bounds, theme emoji flag, and stable `PrKey` selection against `snapshot`.
-    ///
-    /// Implements `docs/design.md#focus-and-input` selection survival:
-    /// - Retains `selected_pr` through reorder, group changes, and refreshes while visible.
-    /// - If the selected open PR was removed, filtered out, or newly merged, selects the next
-    ///   surviving open neighbor in the old order, then previous, then first visible open, then
-    ///   first visible `Done today`, else `None`.
-    /// - Already browsing `Done today` retains its key while visible.
-    pub fn sync_with_snapshot(&mut self, snapshot: &DashboardSnapshot) {
-        self.sync_with_snapshot_mode(snapshot, false);
+    /// Returns `true` when the currently selected pull request was already in `Done today` when
+    /// selected (so snapshot refreshes do not treat it as newly merged).
+    pub const fn selected_was_done(&self) -> bool {
+        self.selected_was_done
     }
 
-    fn sync_with_snapshot_mode(&mut self, snapshot: &DashboardSnapshot, team_changed: bool) {
+    /// Synchronizes team bounds, theme emoji flag, motion highlights, open modal invalidation,
+    /// and stable `PrKey` selection against `snapshot` at the current Tokio instant.
+    pub fn sync_with_snapshot(&mut self, snapshot: &DashboardSnapshot) {
+        self.sync_with_snapshot_at(snapshot, Instant::now());
+    }
+
+    /// Synchronizes state against `snapshot` at explicit monotonic instant `now`.
+    pub fn sync_with_snapshot_at(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        self.sync_with_snapshot_mode(snapshot, false, now);
+    }
+
+    fn sync_with_snapshot_mode(
+        &mut self,
+        snapshot: &DashboardSnapshot,
+        team_or_filter_changed: bool,
+        now: Instant,
+    ) {
         // Re-resolve theme if `[look].emoji` changed on config reload.
         if self.theme_input.emoji != snapshot.config.emoji {
             self.theme_input.emoji = snapshot.config.emoji;
@@ -162,8 +272,14 @@ impl UiState {
             self.active_team_index = 0;
         }
 
-        let (visible, _) =
-            visible_board_items(snapshot, self.active_team_index, self.done_today_expanded);
+        let active_filter = (!self.applied_filter.is_empty()).then_some(&self.applied_filter);
+        let (visible, _) = visible_board_items_filtered(
+            snapshot,
+            self.active_team_index,
+            self.done_today_expanded,
+            active_filter,
+        );
+        self.sync_motion_with_visible(&visible, snapshot.config.motion, now);
 
         let visible_open = |key: &PrKey| -> bool {
             visible
@@ -206,8 +322,7 @@ impl UiState {
                     } else {
                         Some(prev_key.clone())
                     }
-                } else if team_changed {
-                    // A new team starts at its first result when the old key is absent.
+                } else if team_or_filter_changed {
                     first_open().or_else(first_done)
                 } else {
                     pick_surviving_neighbor(
@@ -223,6 +338,14 @@ impl UiState {
 
         if resolved != self.selected_pr {
             self.reset_details_scroll();
+            // Transient picker override clears automatically on changing selected PR.
+            if self
+                .picker_override
+                .as_ref()
+                .is_some_and(|(k, _)| resolved.as_ref() != Some(k))
+            {
+                self.picker_override = None;
+            }
         }
         self.selected_pr = resolved;
         self.selected_was_done = self.selected_pr.as_ref().is_some_and(|sel| {
@@ -232,18 +355,399 @@ impl UiState {
                 .is_some_and(|item| item.group == AttentionGroup::DoneToday)
         });
         self.last_visible_order = visible.iter().map(|item| item.key.clone()).collect();
+
+        // Reconcile open modals with incoming snapshot (non-auto-closing freeze on invalidation!).
+        self.reconcile_modals_with_snapshot(snapshot);
     }
 
-    const fn reset_details_scroll(&mut self) {
-        self.details_scroll = 0;
-        self.details_next_page = None;
-        self.details_prev_page = None;
-        self.details_bounds_valid = false;
+    #[allow(clippy::too_many_lines)]
+    fn reconcile_modals_with_snapshot(&mut self, snapshot: &DashboardSnapshot) {
+        for frame in &mut self.modal_stack {
+            match &mut frame.kind {
+                ModalKind::Question(q) => {
+                    if q.is_terminal_prompt_only() || q.frozen_reason.is_some() {
+                        continue;
+                    }
+                    let Some(viewed) = &q.question else {
+                        continue;
+                    };
+                    let detail = snapshot.pr_details.get(&q.pr_key);
+                    let session_alive = detail.and_then(|d| d.session.as_ref()).is_some_and(|s| {
+                        s.session.session_id == viewed.session_id && !s.session.stopped
+                    });
+                    let same_open_question = detail
+                        .and_then(|d| d.open_question.as_ref())
+                        .is_some_and(|live| {
+                            live.is_open()
+                                && live.id == viewed.id
+                                && live.revision == viewed.revision
+                                && live.session_id == viewed.session_id
+                        });
+                    if !same_open_question || !session_alive {
+                        q.frozen_reason = Some("Already answered. Close to return.".to_owned());
+                        self.dirty = true;
+                    }
+                }
+                ModalKind::GoAhead(ga) => {
+                    if ga.frozen.is_some() {
+                        continue;
+                    }
+                    let Some(detail) = snapshot.pr_details.get(&ga.pr_key) else {
+                        ga.frozen = Some(FrozenHoldInfo {
+                            sentence: "Plan changed. Nothing sent.".to_owned(),
+                            latest_sha: None,
+                        });
+                        self.dirty = true;
+                        continue;
+                    };
+                    let session_alive = detail.session.as_ref().is_some_and(|s| {
+                        s.session.session_id == ga.hold.session_id && !s.session.stopped
+                    });
+                    if !session_alive {
+                        ga.frozen = Some(FrozenHoldInfo {
+                            sentence: StaleReason::SessionEnded.sentence().to_owned(),
+                            latest_sha: None,
+                        });
+                        self.dirty = true;
+                        continue;
+                    }
+                    let pr_sha = clean_single_line(&detail.pull_request.head_sha);
+                    let Some(live_hold) = &detail.open_hold else {
+                        let frozen = if !pr_sha.is_empty() && pr_sha != ga.hold.head_sha {
+                            FrozenHoldInfo {
+                                sentence: StaleReason::NewCommit {
+                                    latest_head_sha: Some(pr_sha.clone()),
+                                }
+                                .sentence()
+                                .to_owned(),
+                                latest_sha: Some(pr_sha),
+                            }
+                        } else {
+                            FrozenHoldInfo {
+                                sentence: StaleReason::PlanChanged.sentence().to_owned(),
+                                latest_sha: None,
+                            }
+                        };
+                        ga.frozen = Some(frozen);
+                        self.dirty = true;
+                        continue;
+                    };
+
+                    // Replacement or SHA mismatch -> freeze old confirmation (NEVER retarget!).
+                    if live_hold.id != ga.hold.id
+                        || live_hold.revision != ga.hold.revision
+                        || live_hold.session_id != ga.hold.session_id
+                        || live_hold.head_sha != ga.hold.head_sha
+                        || (!pr_sha.is_empty() && pr_sha != ga.hold.head_sha)
+                    {
+                        let latest_sha = if live_hold.head_sha != ga.hold.head_sha {
+                            Some(clean_single_line(&live_hold.head_sha))
+                        } else if !pr_sha.is_empty() && pr_sha != ga.hold.head_sha {
+                            Some(pr_sha)
+                        } else {
+                            None
+                        };
+                        let sentence = if latest_sha.is_some() {
+                            StaleReason::NewCommit {
+                                latest_head_sha: latest_sha.clone(),
+                            }
+                            .sentence()
+                            .to_owned()
+                        } else {
+                            StaleReason::PlanChanged.sentence().to_owned()
+                        };
+                        ga.frozen = Some(FrozenHoldInfo {
+                            sentence,
+                            latest_sha,
+                        });
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    let live_ver = detail
+                        .hold_verification
+                        .as_ref()
+                        .unwrap_or(&live_hold.verification);
+                    if let HoldVerification::Superseded { reason } = live_ver {
+                        let latest_sha = match reason {
+                            StaleReason::NewCommit { latest_head_sha } => {
+                                latest_head_sha.clone().or_else(|| {
+                                    (!pr_sha.is_empty() && pr_sha != ga.hold.head_sha)
+                                        .then_some(pr_sha)
+                                })
+                            }
+                            _ => None,
+                        };
+                        ga.frozen = Some(FrozenHoldInfo {
+                            sentence: reason.sentence().to_owned(),
+                            latest_sha,
+                        });
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    if !live_hold.is_open() {
+                        let sentence = match &live_hold.state {
+                            HoldState::Stale { reason } => reason.sentence().to_owned(),
+                            _ => StaleReason::PlanChanged.sentence().to_owned(),
+                        };
+                        ga.frozen = Some(FrozenHoldInfo {
+                            sentence,
+                            latest_sha: None,
+                        });
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    // If already verified and readiness evidence changed on the same hold -> freeze!
+                    if ga.verification.can_confirm()
+                        && live_hold.readiness_evidence != ga.hold.readiness_evidence
+                    {
+                        let sentence = classify_evidence_change(
+                            ga.hold.readiness_evidence.as_ref(),
+                            live_hold.readiness_evidence.as_ref(),
+                        )
+                        .sentence()
+                        .to_owned();
+                        ga.frozen = Some(FrozenHoldInfo {
+                            sentence,
+                            latest_sha: None,
+                        });
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    // Same exact revision transitioning verification (e.g. CacheLag -> Verified).
+                    if ga.verification != *live_ver
+                        || ga.hold.readiness_evidence != live_hold.readiness_evidence
+                    {
+                        let became_verified =
+                            !ga.verification.can_confirm() && live_ver.can_confirm();
+                        ga.verification = live_ver.clone();
+                        ga.hold.verification = live_ver.clone();
+                        ga.hold.readiness_evidence = live_hold.readiness_evidence.clone();
+                        if became_verified {
+                            ga.seen_end = false;
+                        }
+                        self.dirty = true;
+                    }
+                }
+                ModalKind::NotYet(ny) => {
+                    if ny.frozen_reason.is_some() {
+                        continue;
+                    }
+                    let Some(detail) = snapshot.pr_details.get(&ny.pr_key) else {
+                        ny.frozen_reason = Some(StaleReason::PlanChanged.sentence().to_owned());
+                        self.dirty = true;
+                        continue;
+                    };
+                    let session_alive = detail.session.as_ref().is_some_and(|s| {
+                        s.session.session_id == ny.session_id && !s.session.stopped
+                    });
+                    if !session_alive {
+                        ny.frozen_reason = Some(StaleReason::SessionEnded.sentence().to_owned());
+                        self.dirty = true;
+                        continue;
+                    }
+                    let pr_sha = clean_single_line(&detail.pull_request.head_sha);
+                    let Some(live_hold) = &detail.open_hold else {
+                        let sentence = if !pr_sha.is_empty() && pr_sha != ny.head_sha {
+                            StaleReason::NewCommit {
+                                latest_head_sha: Some(pr_sha),
+                            }
+                            .sentence()
+                        } else {
+                            StaleReason::PlanChanged.sentence()
+                        };
+                        ny.frozen_reason = Some(sentence.to_owned());
+                        self.dirty = true;
+                        continue;
+                    };
+
+                    // Replacement or commit SHA mismatch -> freeze NotYet (preserving any draft!).
+                    let same_hold_identity =
+                        (
+                            live_hold.id.as_str(),
+                            live_hold.revision,
+                            live_hold.session_id.as_str(),
+                        ) == (ny.hold_id.as_str(), ny.revision, ny.session_id.as_str());
+                    let sha_changed = live_hold.head_sha != ny.head_sha
+                        || (!pr_sha.is_empty() && pr_sha != ny.head_sha);
+                    if !same_hold_identity || sha_changed {
+                        let sentence = if sha_changed {
+                            StaleReason::NewCommit {
+                                latest_head_sha: None,
+                            }
+                            .sentence()
+                        } else {
+                            StaleReason::PlanChanged.sentence()
+                        };
+                        ny.frozen_reason = Some(sentence.to_owned());
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    let live_ver = detail
+                        .hold_verification
+                        .as_ref()
+                        .unwrap_or(&live_hold.verification);
+                    if let HoldVerification::Superseded { reason } = live_ver {
+                        ny.frozen_reason = Some(reason.sentence().to_owned());
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    if !live_hold.is_open() {
+                        let sentence = match &live_hold.state {
+                            HoldState::Stale { reason } => reason.sentence(),
+                            _ => StaleReason::PlanChanged.sentence(),
+                        };
+                        ny.frozen_reason = Some(sentence.to_owned());
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    // If already verified and readiness evidence changed on the same hold -> freeze!
+                    if ny.verification.can_confirm()
+                        && live_hold.readiness_evidence != ny.readiness_evidence
+                    {
+                        ny.frozen_reason = Some(
+                            classify_evidence_change(
+                                ny.readiness_evidence.as_ref(),
+                                live_hold.readiness_evidence.as_ref(),
+                            )
+                            .sentence()
+                            .to_owned(),
+                        );
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    if ny.verification != *live_ver
+                        || ny.readiness_evidence != live_hold.readiness_evidence
+                    {
+                        ny.verification = live_ver.clone();
+                        ny.readiness_evidence = live_hold.readiness_evidence.clone();
+                        self.dirty = true;
+                    }
+                }
+                ModalKind::Stop(st) => {
+                    if st.frozen_reason.is_some() {
+                        continue;
+                    }
+                    let still_stoppable = snapshot
+                        .pr_details
+                        .get(&st.pr_key)
+                        .and_then(|d| d.session.as_ref())
+                        .is_some_and(|s| s.session.session_id == st.session_id && s.can_stop);
+                    if !still_stoppable {
+                        st.frozen_reason = Some("Session ended. Nothing stopped.".to_owned());
+                        self.dirty = true;
+                    }
+                }
+                ModalKind::Notices(nt) => {
+                    let current_id = snapshot
+                        .config
+                        .auto_exposure
+                        .as_ref()
+                        .map(|e| e.exposure_id);
+                    if nt.seen_exposure_id != current_id {
+                        nt.seen_exposure_id = current_id;
+                        nt.seen_auto_scopes_end = false;
+                        nt.wrap_layout = None;
+                        frame.scroll = 0;
+                        frame.max_scroll = 0;
+                        frame.next_page = None;
+                        frame.prev_page = None;
+                        self.dirty = true;
+                    }
+                }
+                ModalKind::Search(sr) => {
+                    let filter = FindFilter::parse(sr.editor.text());
+                    let (matches, _) = visible_board_items_filtered(
+                        snapshot,
+                        self.active_team_index,
+                        true,
+                        Some(&filter),
+                    );
+                    if sr
+                        .preview_selected_pr
+                        .as_ref()
+                        .is_none_or(|k| !matches.iter().any(|m| &m.key == k))
+                    {
+                        sr.preview_selected_pr = matches.first().map(|m| m.key.clone());
+                    }
+                }
+                ModalKind::Picker(_)
+                | ModalKind::Help(_)
+                | ModalKind::PhoneMenu
+                | ModalKind::Week(_) => {}
+            }
+        }
     }
 
-    /// Renders one frame using [`render_dashboard`], updating `hit_map`, `last_breakpoint`, and
-    /// clamped scroll offsets/bounds.
+    /// Shows a transient 3,000 ms feedback banner message, restarting the timer even on repeats.
+    pub fn show_feedback(&mut self, message: impl AsRef<str>, now: Instant) {
+        self.feedback.show(message, now);
+        self.dirty = true;
+    }
+
+    /// Returns the next active one-shot deadline (`feedback`, `motion`, or 2 s `Quit` flush), or
+    /// `None` when completely idle (guaranteeing 0 idle wakeups and 0 idle redraws).
+    pub fn next_timer_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for candidate in [
+            self.feedback.next_deadline(),
+            self.motion.next_deadline(),
+            self.in_flight.quit_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            earliest = Some(earliest.map_or(candidate, |prev| prev.min(candidate)));
+        }
+        earliest
+    }
+
+    /// Expires active motion highlights, feedback banners, and 2 s Quit flush timeouts at `now`.
+    /// Sets `dirty = true` strictly when visible state changed.
+    pub fn expire_timers(&mut self, now: Instant) {
+        let mut changed = false;
+        changed |= self.motion.expire(now);
+        changed |= self.feedback.expire(now);
+        if self.in_flight.check_quit_timeout(now) {
+            // Keep UI open with exact warning and NEVER resend automatically!
+            self.should_quit = false;
+            self.feedback
+                .show("Decision not confirmed. Check the session.", now);
+            changed = true;
+        }
+        if changed {
+            self.dirty = true;
+        }
+    }
+
+    /// Renders one frame using [`render_dashboard_with_state`] at the current Tokio instant.
     pub fn render(&mut self, frame: &mut Frame<'_>, snapshot: &DashboardSnapshot) -> BoardLayout {
+        self.render_at(frame, snapshot, Instant::now()).board
+    }
+
+    /// Renders one full interactive frame at explicit monotonic instant `now`, updating `hit_map`,
+    /// `pointer` stability tracking, `motion` rendered PRs, modal scroll/end-seen flags, and
+    /// verified-host `OSC 8` links.
+    pub fn render_at(
+        &mut self,
+        frame: &mut Frame<'_>,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> InteractiveRenderResult {
+        let area = frame.area();
+        self.reset_incomplete_scroll_gates_on_reflow(area);
+        let highlighted = self.motion.active_keys(now);
+        let feedback_msg = self.feedback.current(now).map(str::to_owned);
+        let picker_ov = self.picker_override.as_ref().map(|(k, p)| (k, *p));
+        let applied_f = (!self.applied_filter.is_empty()).then_some(&self.applied_filter);
+
         let ctx = ViewContext {
             active_team_index: self.active_team_index,
             selected_pr: self.selected_pr.as_ref(),
@@ -255,21 +759,39 @@ impl UiState {
             theme: &self.theme,
             time_zone: &self.time_zone,
         };
-        let area = frame.area();
-        let layout = render_dashboard(frame, snapshot, &ctx, &mut self.hit_map);
+        let overlay = OverlayContext {
+            applied_filter: applied_f,
+            picker_override: picker_ov,
+            highlighted_prs: (!highlighted.is_empty()).then_some(&highlighted),
+            feedback_message: feedback_msg.as_deref(),
+            modal_stack: &self.modal_stack,
+            in_flight: Some(&self.in_flight),
+            osc8_hyperlinks: self.osc8_hyperlinks,
+        };
+        let res = render_dashboard_with_state(frame, snapshot, &ctx, &overlay, &mut self.hit_map);
+        let layout = res.board;
+
         self.last_breakpoint = layout.breakpoint;
+        self.last_layout = layout;
         self.last_area = area;
+        self.last_osc8_links.clone_from(&res.osc8_links);
+        self.last_cursor = res.cursor;
+        self.auto_banner_fully_visible = res.auto_banner_fully_visible;
+
         let list_rendered = layout.breakpoint != LayoutBreakpoint::TooSmall
             && (layout.breakpoint != LayoutBreakpoint::Narrow
-                || self.phone_surface == PhoneSurface::List);
+                || (self.phone_surface == PhoneSurface::List && self.modal_stack.is_empty()));
         let details_rendered = layout.breakpoint != LayoutBreakpoint::TooSmall
             && (layout.breakpoint != LayoutBreakpoint::Narrow
-                || self.phone_surface != PhoneSurface::List);
+                || (self.phone_surface != PhoneSurface::List && self.modal_stack.is_empty()));
         if list_rendered {
             self.list_scroll = layout.scroll.list_scroll;
             self.max_list_scroll = layout.scroll.max_list_scroll;
             self.list_page_step = layout.scroll.list_page_step.max(1);
             self.list_bounds_valid = true;
+            self.motion.record_rendered_prs(&res.rendered_list_prs);
+        } else {
+            let _ = self.motion.clear_hidden();
         }
         if details_rendered {
             self.details_scroll = layout.scroll.details_scroll;
@@ -279,18 +801,74 @@ impl UiState {
             self.details_prev_page = layout.scroll.details_prev_page;
             self.details_bounds_valid = true;
         }
-        layout
+
+        if let (Some(ms), Some(top)) = (res.modal_scroll, self.modal_stack.last_mut()) {
+            top.scroll = ms.scroll;
+            top.max_scroll = ms.max_scroll;
+            top.page_step = ms.page_step.max(1);
+            top.next_page = ms.next_page;
+            top.prev_page = ms.prev_page;
+            match &mut top.kind {
+                ModalKind::GoAhead(ga) => {
+                    if ms.reached_end && ga.verification.can_confirm() && ga.frozen.is_none() {
+                        ga.seen_end = true;
+                    }
+                }
+                ModalKind::Notices(nt)
+                    if ms.auto_scopes_reached_end
+                        && nt.seen_exposure_id.is_some()
+                        && nt.seen_exposure_id
+                            == snapshot
+                                .config
+                                .auto_exposure
+                                .as_ref()
+                                .map(|e| e.exposure_id) =>
+                {
+                    nt.seen_auto_scopes_end = true;
+                }
+                ModalKind::Search(sr) => {
+                    sr.reveal_preview = false;
+                }
+                _ => {}
+            }
+        }
+
+        let surf = SurfaceSignature {
+            phone_surface: self.phone_surface,
+            active_team_index: self.active_team_index,
+            modal_depth: self.modal_stack.len(),
+            top_modal_tag: self.modal_stack.last().map_or(0, |m| m.kind.surface_tag()),
+            notices_height: layout.notices.height,
+        };
+        self.pointer
+            .record_rendered_hit_map(&self.hit_map, surf, now);
+
+        res
     }
 
-    /// Handles one Crossterm [`Event`], mutating local state and marking `dirty` ONLY when visible
-    /// state actually changes.
+    /// Handles one Crossterm [`Event`] at the current Tokio instant.
     pub fn handle_event(
         &mut self,
         event: &Event,
         snapshot: &DashboardSnapshot,
     ) -> Option<PendingEffect> {
+        self.handle_event_at(event, snapshot, Instant::now())
+    }
+
+    /// Handles one Crossterm [`Event`] at explicit monotonic instant `now`, mutating local state
+    /// and marking `dirty` ONLY when visible state actually changes.
+    pub fn handle_event_at(
+        &mut self,
+        event: &Event,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
         match event {
-            Event::Resize(_, _) => {
+            Event::Resize(w, h) => {
+                // Retain modal stack and drafts verbatim; discard active pointer capture and
+                // restart incomplete scroll-gated progress if wrapping changes across reflow!
+                self.pointer.cancel_capture();
+                self.reset_incomplete_scroll_gates_on_reflow(Rect::new(0, 0, *w, *h));
                 self.dirty = true;
                 None
             }
@@ -300,54 +878,998 @@ impl UiState {
             Event::FocusLost => Some(PendingEffect::Dispatch(UserAction::SetFocused {
                 focused: false,
             })),
-            Event::Key(key_event) => self.handle_key_event(*key_event, snapshot),
-            Event::Mouse(_) | Event::Paste(_) => None,
+            Event::Key(key_event) => self.handle_key_event_at(*key_event, snapshot, now),
+            Event::Mouse(mouse_event) => self.handle_mouse_event_at(*mouse_event, snapshot, now),
+            Event::Paste(raw) => {
+                self.handle_paste(raw, snapshot);
+                None
+            }
         }
     }
 
-    /// Handles one keyboard event respecting `snapshot.config.keymap`, repeat/release guards, and
-    /// too-small action suspension.
+    /// Handles bracketed paste strictly as sanitized plain text data inside Editor or Search only.
+    fn handle_paste(&mut self, raw: &str, snapshot: &DashboardSnapshot) {
+        if self.last_breakpoint == LayoutBreakpoint::TooSmall {
+            return;
+        }
+        let Some(top) = self.modal_stack.last_mut() else {
+            return;
+        };
+        match &mut top.kind {
+            ModalKind::Question(q) => {
+                if !q.is_frozen()
+                    && let Some(ed) = &mut q.editor
+                    && ed.insert_sanitized(raw)
+                {
+                    self.dirty = true;
+                }
+            }
+            ModalKind::NotYet(ny) => {
+                if ny.frozen_reason.is_none()
+                    && let Some(ed) = &mut ny.editor
+                    && ed.insert_sanitized(raw)
+                {
+                    self.dirty = true;
+                }
+            }
+            ModalKind::Search(sr) => {
+                if sr.editor.insert_sanitized(raw) {
+                    let filter = FindFilter::parse(sr.editor.text());
+                    let (matches, _) = visible_board_items_filtered(
+                        snapshot,
+                        self.active_team_index,
+                        true,
+                        Some(&filter),
+                    );
+                    sr.preview_selected_pr = matches.first().map(|m| m.key.clone());
+                    top.scroll = 0;
+                    self.dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handles one pointer/mouse event through press-release capture, drag/scroll cancellation,
+    /// 500 ms stability guard, and 500 ms cross-layer double-tap guard.
+    pub fn handle_mouse_event_at(
+        &mut self,
+        mouse: MouseEvent,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        if self.last_breakpoint == LayoutBreakpoint::TooSmall {
+            self.pointer.cancel_capture();
+            return None;
+        }
+
+        let (col, row) = (mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pointer.on_press(col, row, &self.hit_map, now);
+                None
+            }
+            MouseEventKind::Drag(_) => {
+                self.pointer.on_drag(col, row, &self.hit_map);
+                None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                match self
+                    .pointer
+                    .on_release(col, row, &self.hit_map, now, self.tap_only_host)
+                {
+                    PointerActivation::Activate { target, rect } => {
+                        self.activate_hit_target(target, rect, snapshot, now)
+                    }
+                    PointerActivation::BlockedLayoutChanged => {
+                        self.show_feedback("Layout changed. Tap again.", now);
+                        None
+                    }
+                    PointerActivation::Ignored => None,
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                self.pointer.cancel_capture();
+                self.handle_wheel_scroll(col, row, -WHEEL_SCROLL_LINES.cast_signed());
+                None
+            }
+            MouseEventKind::ScrollDown => {
+                self.pointer.cancel_capture();
+                self.handle_wheel_scroll(col, row, WHEEL_SCROLL_LINES.cast_signed());
+                None
+            }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                self.pointer.cancel_capture();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Handles a normalized single-tap activation for tap-only terminal hosts.
+    pub fn handle_single_tap_at(
+        &mut self,
+        col: u16,
+        row: u16,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        if self.last_breakpoint == LayoutBreakpoint::TooSmall {
+            return None;
+        }
+        match self.pointer.on_single_tap(col, row, &self.hit_map, now) {
+            PointerActivation::Activate { target, rect } => {
+                self.activate_hit_target(target, rect, snapshot, now)
+            }
+            PointerActivation::BlockedLayoutChanged => {
+                self.show_feedback("Layout changed. Tap again.", now);
+                None
+            }
+            PointerActivation::Ignored => None,
+        }
+    }
+
+    fn handle_wheel_scroll(&mut self, col: u16, row: u16, delta: isize) {
+        if let Some(top) = self.modal_stack.last_mut() {
+            if let ModalKind::Search(sr) = &mut top.kind {
+                sr.reveal_preview = false;
+            }
+            if top.scroll_by(delta) {
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.last_breakpoint == LayoutBreakpoint::Narrow {
+            match self.phone_surface {
+                PhoneSurface::List => self.scroll_list_by(delta),
+                PhoneSurface::Details | PhoneSurface::History => self.scroll_details_by(delta),
+            }
+            return;
+        }
+        if rect_contains(self.last_layout.details, col, row) {
+            self.scroll_details_by(delta);
+        } else if rect_contains(self.last_layout.list, col, row) {
+            self.scroll_list_by(delta);
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
+    fn activate_hit_target(
+        &mut self,
+        target: HitTarget,
+        rect: Rect,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        match target {
+            HitTarget::Notice { .. } => {
+                if !matches!(
+                    self.modal_stack.last().map(|m| &m.kind),
+                    Some(ModalKind::Notices(_))
+                ) {
+                    self.open_notices(snapshot, None);
+                }
+                None
+            }
+            HitTarget::FeedbackBanner => {
+                let full_fb = self.feedback.current(now).map(str::to_owned);
+                self.open_notices(snapshot, full_fb);
+                None
+            }
+            HitTarget::TeamTab { index } => {
+                self.jump_team(index, snapshot, now);
+                None
+            }
+            HitTarget::TeamTabPrev => {
+                self.cycle_team(-1, snapshot, now);
+                None
+            }
+            HitTarget::TeamTabNext => {
+                self.cycle_team(1, snapshot, now);
+                None
+            }
+            HitTarget::PrRow { pr_key } => {
+                self.select_pr_key(&pr_key, snapshot);
+                // Desktop click selects without launching; phone tap opens Details!
+                if self.last_breakpoint == LayoutBreakpoint::Narrow {
+                    self.phone_surface = PhoneSurface::Details;
+                    self.reset_details_scroll();
+                }
+                self.dirty = true;
+                None
+            }
+            HitTarget::ToggleDoneToday => {
+                self.toggle_done_today(snapshot, now);
+                None
+            }
+            HitTarget::FocusDetails => {
+                self.focused_pane = FocusedPane::Details;
+                self.dirty = true;
+                None
+            }
+            HitTarget::FilterClear => {
+                self.clear_applied_filter(snapshot, now);
+                None
+            }
+            HitTarget::DetailsAction { pr_key, action } => {
+                self.select_pr_key(&pr_key, snapshot);
+                match action {
+                    DetailsActionKind::GoAhead { .. } => {
+                        self.open_go_ahead_for_selected(snapshot, now);
+                        None
+                    }
+                    DetailsActionKind::NotYet { .. } => {
+                        self.open_not_yet_for_selected(snapshot, now);
+                        None
+                    }
+                    DetailsActionKind::AnswerQuestion { .. } => {
+                        self.open_question_for_selected(snapshot, now);
+                        None
+                    }
+                    DetailsActionKind::OpenAgent { session_id } => {
+                        Some(PendingEffect::AttachSession(SessionTarget {
+                            session_id,
+                            pr_key,
+                        }))
+                    }
+                    DetailsActionKind::OpenBrowser => {
+                        Some(PendingEffect::Dispatch(UserAction::OpenBrowser { pr_key }))
+                    }
+                    DetailsActionKind::StopSession { .. } => {
+                        self.open_stop_for_selected(snapshot, now);
+                        None
+                    }
+                    DetailsActionKind::StartWorkflow { workflow, finish } => {
+                        self.dispatch_start_workflow(&pr_key, workflow, Some(finish), snapshot, now)
+                    }
+                    DetailsActionKind::PickAgent => {
+                        self.open_picker_for_selected(Some(rect), snapshot, now);
+                        None
+                    }
+                }
+            }
+            HitTarget::FooterAction { action } => {
+                self.execute_board_action(action, None, Some(rect), snapshot, now)
+            }
+            HitTarget::PhoneBack => self.handle_board_back(snapshot, now),
+            HitTarget::PhoneHistory => {
+                if self.selected_pr.is_some() {
+                    self.phone_surface = PhoneSurface::History;
+                    self.reset_details_scroll();
+                    self.dirty = true;
+                }
+                None
+            }
+            HitTarget::PhonePageUp => {
+                self.page_active_surface(false, snapshot);
+                None
+            }
+            HitTarget::PhonePageDown => {
+                self.page_active_surface(true, snapshot);
+                None
+            }
+            HitTarget::PhoneFind => {
+                self.open_search(snapshot);
+                None
+            }
+            HitTarget::PhoneMenu => {
+                self.push_modal(ModalKind::PhoneMenu);
+                None
+            }
+            HitTarget::ModalBack => {
+                self.handle_modal_back(snapshot, now);
+                None
+            }
+            HitTarget::ModalPageUp => {
+                self.page_top_modal(false);
+                None
+            }
+            HitTarget::ModalPageDown => {
+                self.page_top_modal(true);
+                None
+            }
+            HitTarget::ModalOption { index } => self.handle_modal_option(index, snapshot, now),
+            HitTarget::ModalReply | HitTarget::ModalEditorField => {
+                self.open_modal_editor();
+                None
+            }
+            HitTarget::ModalDelegate => self.handle_question_delegate(now),
+            HitTarget::ModalOpenAgent { session_id, pr_key } => {
+                Some(PendingEffect::AttachSession(SessionTarget {
+                    session_id,
+                    pr_key,
+                }))
+            }
+            HitTarget::ModalSend => self.submit_modal_editor(now),
+            HitTarget::ModalConfirmGoAhead {
+                hold_id,
+                revision,
+                session_id,
+                pr_key,
+                head_sha,
+            } => self.confirm_go_ahead_exact(hold_id, revision, session_id, pr_key, head_sha, now),
+            HitTarget::ModalConfirmStop { session_id, pr_key } => {
+                self.confirm_stop_exact(session_id, pr_key, now)
+            }
+            HitTarget::PickerReset => {
+                self.reset_picker_override(now);
+                None
+            }
+            HitTarget::SearchApply => {
+                self.apply_search_modal(snapshot, now);
+                None
+            }
+            HitTarget::SearchClear => {
+                self.clear_search_modal(snapshot);
+                None
+            }
+            HitTarget::SearchPreviewRow { pr_key } => {
+                if let Some(ModalFrame {
+                    kind: ModalKind::Search(sr),
+                    ..
+                }) = self.modal_stack.last_mut()
+                {
+                    sr.preview_selected_pr = Some(pr_key);
+                    self.dirty = true;
+                }
+                None
+            }
+            HitTarget::NoticeAcknowledge { exposure_id } => {
+                self.acknowledge_auto_in_notices(exposure_id, snapshot, now)
+            }
+            HitTarget::PhoneMenuItem { action } => {
+                // Pop PhoneMenu before invoking the selected top-level tool/action.
+                self.pop_modal(snapshot, now);
+                match action {
+                    PhoneMenuAction::Find => {
+                        self.open_search(snapshot);
+                        None
+                    }
+                    PhoneMenuAction::Week => {
+                        self.push_modal(ModalKind::Week(WeekModalState));
+                        None
+                    }
+                    PhoneMenuAction::Help => {
+                        self.open_help("board");
+                        None
+                    }
+                    PhoneMenuAction::Refresh => {
+                        Some(PendingEffect::Dispatch(UserAction::Refresh {
+                            force_pr: None,
+                        }))
+                    }
+                    PhoneMenuAction::ToggleDoneToday => {
+                        self.toggle_done_today(snapshot, now);
+                        None
+                    }
+                    PhoneMenuAction::Notices => {
+                        self.open_notices(snapshot, None);
+                        None
+                    }
+                    PhoneMenuAction::Quit => {
+                        self.request_quit(now);
+                        None
+                    }
+                }
+            }
+            HitTarget::WeekOlder => Some(PendingEffect::Dispatch(UserAction::LoadWeek {
+                iso_week: Some(shift_iso_week(&snapshot.week.iso_week, -1)),
+            })),
+            HitTarget::WeekNewer => Some(PendingEffect::Dispatch(UserAction::LoadWeek {
+                iso_week: Some(shift_iso_week(&snapshot.week.iso_week, 1)),
+            })),
+            HitTarget::WeekWriteReport => Some(PendingEffect::Dispatch(UserAction::WriteReport {
+                iso_week: snapshot.week.iso_week.clone(),
+            })),
+            HitTarget::WeekOpenReport => snapshot.report.local_path.clone().map(|path| {
+                PendingEffect::Dispatch(UserAction::OpenReport {
+                    iso_week: snapshot.week.iso_week.clone(),
+                    path,
+                })
+            }),
+        }
+    }
+
+    /// Handles one keyboard event at the current Tokio instant.
     pub fn handle_key_event(
         &mut self,
         key: KeyEvent,
         snapshot: &DashboardSnapshot,
     ) -> Option<PendingEffect> {
+        self.handle_key_event_at(key, snapshot, Instant::now())
+    }
+
+    /// Handles one keyboard event at explicit monotonic instant `now`, enforcing active focus
+    /// exclusivity, `snapshot.config.keymap`, repeat/release guards, and Escape priority.
+    #[allow(clippy::too_many_lines)]
+    pub fn handle_key_event_at(
+        &mut self,
+        key: KeyEvent,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
         if key.kind == KeyEventKind::Release {
             return None;
         }
 
-        // Ctrl-C always exits cleanly even on a too-small terminal.
+        // Ctrl-C always routes through graceful Quit (enforcing the 2 s decision flush window even
+        // on a too-small terminal).
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, CtKeyCode::Char('c' | 'C'))
         {
-            self.should_quit = true;
+            if key.kind != KeyEventKind::Repeat {
+                self.request_quit(now);
+            }
             return None;
         }
 
+        // Too-small screen suspends all board and modal actions while keeping clean Quit accessible.
+        if self.last_breakpoint == LayoutBreakpoint::TooSmall {
+            if let Some(mapped) = map_crossterm_key(key)
+                && key.kind != KeyEventKind::Repeat
+                && snapshot
+                    .config
+                    .keymap
+                    .action_for(FocusContext::Board, mapped)
+                    == Some(KeyAction::Quit)
+            {
+                self.request_quit(now);
+            }
+            return None;
+        }
+
+        // Route strictly to the topmost active focus owner (modal/editor/search vs board).
+        if !self.modal_stack.is_empty() {
+            return self.handle_modal_key_event(key, snapshot, now);
+        }
+
         let mapped = map_crossterm_key(key)?;
-        // Resolve strictly through effective config bindings (no hardcoded legacy fallbacks).
         let action = snapshot
             .config
             .keymap
             .action_for(FocusContext::Board, mapped)?;
 
-        // Ignore key repeat for destructive/state-mutating/quit actions.
+        // Ignore key repeat for decisions, confirmations, workflow starts, and quit!
         if key.kind == KeyEventKind::Repeat && !is_repeatable_navigation(action) {
             return None;
         }
 
-        // Too-small screen suspends board actions while keeping clean Quit accessible.
-        if self.last_breakpoint == LayoutBreakpoint::TooSmall {
-            if action == KeyAction::Quit {
-                self.should_quit = true;
+        self.execute_board_action(action, Some(mapped), None, snapshot, now)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_modal_key_event(
+        &mut self,
+        key: KeyEvent,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let keymap = &snapshot.config.keymap;
+        let top_is_editor = matches!(
+            self.modal_stack.last().map(|m| &m.kind),
+            Some(
+                ModalKind::Question(QuestionModalState {
+                    editor: Some(_),
+                    ..
+                }) | ModalKind::NotYet(NotYetModalState {
+                    editor: Some(_),
+                    ..
+                })
+            )
+        );
+        if top_is_editor {
+            return self.handle_editor_key_event(key, keymap, now);
+        }
+
+        let top_is_search = matches!(
+            self.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::Search(_))
+        );
+        if top_is_search {
+            return self.handle_search_key_event(key, snapshot, now);
+        }
+
+        let mapped = map_crossterm_key(key)?;
+        let is_repeat = key.kind == KeyEventKind::Repeat;
+
+        let kind_tag = self.modal_stack.last().map_or(0, |m| m.kind.surface_tag());
+
+        match kind_tag {
+            1 => {
+                // Question (not editing).
+                let is_prompt_only = matches!(
+                    self.modal_stack.last().map(|m| &m.kind),
+                    Some(ModalKind::Question(q)) if q.is_terminal_prompt_only()
+                );
+                if is_prompt_only {
+                    if keymap.action_for(FocusContext::Question, mapped) == Some(KeyAction::Back) {
+                        self.pop_modal(snapshot, now);
+                        return None;
+                    }
+                    if !is_repeat
+                        && keymap.action_for(FocusContext::Board, mapped) == Some(KeyAction::Agent)
+                        && let Some(ModalFrame {
+                            kind: ModalKind::Question(q),
+                            ..
+                        }) = self.modal_stack.last()
+                    {
+                        return Some(PendingEffect::AttachSession(SessionTarget {
+                            session_id: q.session_id.clone(),
+                            pr_key: q.pr_key.clone(),
+                        }));
+                    }
+                    return None;
+                }
+
+                let action = keymap.action_for(FocusContext::Question, mapped)?;
+                if is_repeat && !is_repeatable_navigation(action) {
+                    return None;
+                }
+                match action {
+                    KeyAction::Back => {
+                        self.pop_modal(snapshot, now);
+                        None
+                    }
+                    KeyAction::ScrollUp => {
+                        self.scroll_top_modal(-1);
+                        None
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_top_modal(1);
+                        None
+                    }
+                    KeyAction::PageUp => {
+                        self.page_top_modal(false);
+                        None
+                    }
+                    KeyAction::PageDown => {
+                        self.page_top_modal(true);
+                        None
+                    }
+                    KeyAction::Option1 => self.handle_modal_option(0, snapshot, now),
+                    KeyAction::Option2 => self.handle_modal_option(1, snapshot, now),
+                    KeyAction::Option3 => self.handle_modal_option(2, snapshot, now),
+                    KeyAction::Option4 => self.handle_modal_option(3, snapshot, now),
+                    KeyAction::Reply => {
+                        self.open_modal_editor();
+                        None
+                    }
+                    KeyAction::Delegate => self.handle_question_delegate(now),
+                    _ => None,
+                }
             }
+            2 => {
+                // GoAhead confirmation (`Enter` is STRICTLY INERT!).
+                let action = keymap.action_for(FocusContext::GoAhead, mapped)?;
+                if is_repeat && !is_repeatable_navigation(action) {
+                    return None;
+                }
+                match action {
+                    KeyAction::Back => {
+                        self.pop_modal(snapshot, now);
+                        None
+                    }
+                    KeyAction::ScrollUp => {
+                        self.scroll_top_modal(-1);
+                        None
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_top_modal(1);
+                        None
+                    }
+                    KeyAction::PageUp => {
+                        self.page_top_modal(false);
+                        None
+                    }
+                    KeyAction::PageDown => {
+                        self.page_top_modal(true);
+                        None
+                    }
+                    KeyAction::Confirm => self.confirm_top_go_ahead(now),
+                    _ => None,
+                }
+            }
+            3 => {
+                // NotYet (not editing; `Enter` is STRICTLY INERT!).
+                let action = keymap.action_for(FocusContext::NotYet, mapped)?;
+                if is_repeat && !is_repeatable_navigation(action) {
+                    return None;
+                }
+                match action {
+                    KeyAction::Back => {
+                        self.pop_modal(snapshot, now);
+                        None
+                    }
+                    KeyAction::ScrollUp => {
+                        self.scroll_top_modal(-1);
+                        None
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_top_modal(1);
+                        None
+                    }
+                    KeyAction::PageUp => {
+                        self.page_top_modal(false);
+                        None
+                    }
+                    KeyAction::PageDown => {
+                        self.page_top_modal(true);
+                        None
+                    }
+                    KeyAction::Option1 => self.handle_modal_option(0, snapshot, now),
+                    KeyAction::Option2 => self.handle_modal_option(1, snapshot, now),
+                    KeyAction::Option3 => self.handle_modal_option(2, snapshot, now),
+                    KeyAction::Note => {
+                        self.open_modal_editor();
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            4 => {
+                // Agent Picker (`Enter` is STRICTLY INERT!).
+                let action = keymap.action_for(FocusContext::Picker, mapped)?;
+                if is_repeat && !is_repeatable_navigation(action) {
+                    return None;
+                }
+                match action {
+                    KeyAction::Back => {
+                        self.pop_modal(snapshot, now);
+                        None
+                    }
+                    KeyAction::ScrollUp => {
+                        self.scroll_top_modal(-1);
+                        None
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_top_modal(1);
+                        None
+                    }
+                    KeyAction::PageUp => {
+                        self.page_top_modal(false);
+                        None
+                    }
+                    KeyAction::PageDown => {
+                        self.page_top_modal(true);
+                        None
+                    }
+                    KeyAction::Option1 => self.handle_modal_option(0, snapshot, now),
+                    KeyAction::Option2 => self.handle_modal_option(1, snapshot, now),
+                    KeyAction::Option3 => self.handle_modal_option(2, snapshot, now),
+                    KeyAction::Option4 => self.handle_modal_option(3, snapshot, now),
+                    KeyAction::ResetAgent => {
+                        self.reset_picker_override(now);
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            6 | 9 => {
+                // Help or PhoneMenu (Dialog context).
+                let action = keymap.action_for(FocusContext::Dialog, mapped)?;
+                match action {
+                    KeyAction::Back => {
+                        self.pop_modal(snapshot, now);
+                        None
+                    }
+                    KeyAction::ScrollUp => {
+                        self.scroll_top_modal(-1);
+                        None
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_top_modal(1);
+                        None
+                    }
+                    KeyAction::PageUp => {
+                        self.page_top_modal(false);
+                        None
+                    }
+                    KeyAction::PageDown => {
+                        self.page_top_modal(true);
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            7 => {
+                // Stop confirmation (`Enter` is STRICTLY INERT!).
+                let action = keymap.action_for(FocusContext::Stop, mapped)?;
+                if is_repeat && !is_repeatable_navigation(action) {
+                    return None;
+                }
+                match action {
+                    KeyAction::Back => {
+                        self.pop_modal(snapshot, now);
+                        None
+                    }
+                    KeyAction::ScrollUp => {
+                        self.scroll_top_modal(-1);
+                        None
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_top_modal(1);
+                        None
+                    }
+                    KeyAction::PageUp => {
+                        self.page_top_modal(false);
+                        None
+                    }
+                    KeyAction::PageDown => {
+                        self.page_top_modal(true);
+                        None
+                    }
+                    KeyAction::ConfirmStop => self.confirm_top_stop(now),
+                    _ => None,
+                }
+            }
+            8 => {
+                // Notices sheet (`AutoNotice` context).
+                let action = keymap.action_for(FocusContext::AutoNotice, mapped)?;
+                if is_repeat && !is_repeatable_navigation(action) {
+                    return None;
+                }
+                match action {
+                    KeyAction::Back => {
+                        // Back closes Notices WITHOUT acknowledging!
+                        self.pop_modal(snapshot, now);
+                        None
+                    }
+                    KeyAction::ScrollUp => {
+                        self.scroll_top_modal(-1);
+                        None
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_top_modal(1);
+                        None
+                    }
+                    KeyAction::PageUp => {
+                        self.page_top_modal(false);
+                        None
+                    }
+                    KeyAction::PageDown => {
+                        self.page_top_modal(true);
+                        None
+                    }
+                    KeyAction::Acknowledge => {
+                        snapshot.config.auto_exposure.as_ref().and_then(|exp| {
+                            self.acknowledge_auto_in_notices(exp.exposure_id, snapshot, now)
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            10 => {
+                // Week surface (`Week` context).
+                let action = keymap.action_for(FocusContext::Week, mapped)?;
+                if is_repeat && !is_repeatable_navigation(action) {
+                    return None;
+                }
+                match action {
+                    KeyAction::Back | KeyAction::Week => {
+                        self.pop_modal(snapshot, now);
+                        None
+                    }
+                    KeyAction::Help => {
+                        self.open_help("week");
+                        None
+                    }
+                    KeyAction::Notices => {
+                        self.open_notices(snapshot, None);
+                        None
+                    }
+                    KeyAction::Quit => {
+                        self.request_quit(now);
+                        None
+                    }
+                    KeyAction::PreviousWeek => {
+                        Some(PendingEffect::Dispatch(UserAction::LoadWeek {
+                            iso_week: Some(shift_iso_week(&snapshot.week.iso_week, -1)),
+                        }))
+                    }
+                    KeyAction::NextWeek => Some(PendingEffect::Dispatch(UserAction::LoadWeek {
+                        iso_week: Some(shift_iso_week(&snapshot.week.iso_week, 1)),
+                    })),
+                    KeyAction::WriteReport => {
+                        Some(PendingEffect::Dispatch(UserAction::WriteReport {
+                            iso_week: snapshot.week.iso_week.clone(),
+                        }))
+                    }
+                    KeyAction::OpenReport => snapshot.report.local_path.clone().map(|path| {
+                        PendingEffect::Dispatch(UserAction::OpenReport {
+                            iso_week: snapshot.week.iso_week.clone(),
+                            path,
+                        })
+                    }),
+                    KeyAction::ScrollUp => {
+                        self.scroll_top_modal(-1);
+                        None
+                    }
+                    KeyAction::ScrollDown => {
+                        self.scroll_top_modal(1);
+                        None
+                    }
+                    KeyAction::PageUp => {
+                        self.page_top_modal(false);
+                        None
+                    }
+                    KeyAction::PageDown => {
+                        self.page_top_modal(true);
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_editor_key_event(
+        &mut self,
+        key: KeyEvent,
+        keymap: &riposte_app::config::Keymap,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        if let Some(mapped) = map_crossterm_key(key)
+            && let Some(action) = keymap.action_for(FocusContext::Editor, mapped)
+        {
+            match action {
+                KeyAction::Back => {
+                    // Cancel ONLY the innermost editor, revealing its parent modal!
+                    if let Some(top) = self.modal_stack.last_mut() {
+                        match &mut top.kind {
+                            ModalKind::Question(q) => q.editor = None,
+                            ModalKind::NotYet(ny) => ny.editor = None,
+                            _ => {}
+                        }
+                        self.dirty = true;
+                    }
+                    return None;
+                }
+                KeyAction::Send => {
+                    if key.kind == KeyEventKind::Repeat {
+                        return None;
+                    }
+                    return self.submit_modal_editor(now);
+                }
+                KeyAction::PageUp => {
+                    self.page_top_modal(false);
+                    return None;
+                }
+                KeyAction::PageDown => {
+                    self.page_top_modal(true);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return None;
         }
 
+        let top = self.modal_stack.last_mut()?;
+        let (is_frozen, editor) = match &mut top.kind {
+            ModalKind::Question(q) => (q.is_frozen(), q.editor.as_mut()),
+            ModalKind::NotYet(ny) => (ny.frozen_reason.is_some(), ny.editor.as_mut()),
+            _ => (true, None),
+        };
+        if is_frozen {
+            return None;
+        }
+        let ed = editor?;
+        let changed = match key.code {
+            CtKeyCode::Backspace => ed.backspace(),
+            CtKeyCode::Char(c) => ed.push_char(c),
+            _ => false,
+        };
+        if changed {
+            self.dirty = true;
+        }
+        None
+    }
+
+    fn handle_search_key_event(
+        &mut self,
+        key: KeyEvent,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let keymap = &snapshot.config.keymap;
+        if let Some(mapped) = map_crossterm_key(key)
+            && let Some(action) = keymap.action_for(FocusContext::Search, mapped)
+        {
+            match action {
+                KeyAction::Back => {
+                    self.cancel_search_modal(snapshot, now);
+                    return None;
+                }
+                KeyAction::ApplyFilter => {
+                    if key.kind == KeyEventKind::Repeat {
+                        return None;
+                    }
+                    self.apply_search_modal(snapshot, now);
+                    return None;
+                }
+                KeyAction::PreviousResult => {
+                    self.move_search_preview(-1, snapshot);
+                    return None;
+                }
+                KeyAction::NextResult => {
+                    self.move_search_preview(1, snapshot);
+                    return None;
+                }
+                KeyAction::PageUp => {
+                    self.page_top_modal(false);
+                    return None;
+                }
+                KeyAction::PageDown => {
+                    self.page_top_modal(true);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return None;
+        }
+
+        let changed = if let Some(ModalFrame {
+            kind: ModalKind::Search(sr),
+            scroll,
+            ..
+        }) = self.modal_stack.last_mut()
+        {
+            let edited = match key.code {
+                CtKeyCode::Backspace => sr.editor.backspace(),
+                CtKeyCode::Char(c) => sr.editor.push_char(c),
+                _ => false,
+            };
+            if edited {
+                let filter = FindFilter::parse(sr.editor.text());
+                let (matches, _) = visible_board_items_filtered(
+                    snapshot,
+                    self.active_team_index,
+                    true,
+                    Some(&filter),
+                );
+                if sr
+                    .preview_selected_pr
+                    .as_ref()
+                    .is_none_or(|k| !matches.iter().any(|m| &m.key == k))
+                {
+                    sr.preview_selected_pr = matches.first().map(|m| m.key.clone());
+                }
+                *scroll = 0;
+            }
+            edited
+        } else {
+            false
+        };
+        if changed {
+            self.dirty = true;
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_board_action(
+        &mut self,
+        action: KeyAction,
+        raw_key: Option<KeyCode>,
+        trigger_rect: Option<Rect>,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
         match action {
             KeyAction::Quit => {
-                self.should_quit = true;
+                self.request_quit(now);
                 None
             }
             KeyAction::Up => {
@@ -359,51 +1881,51 @@ impl UiState {
                 None
             }
             KeyAction::PreviousTeam => {
-                self.cycle_team(-1, snapshot);
+                self.cycle_team(-1, snapshot, now);
                 None
             }
             KeyAction::NextTeam => {
-                self.cycle_team(1, snapshot);
+                self.cycle_team(1, snapshot, now);
                 None
             }
             KeyAction::Team0 => {
-                self.jump_team(0, snapshot);
+                self.jump_team(0, snapshot, now);
                 None
             }
             KeyAction::Team1 => {
-                self.jump_team(1, snapshot);
+                self.jump_team(1, snapshot, now);
                 None
             }
             KeyAction::Team2 => {
-                self.jump_team(2, snapshot);
+                self.jump_team(2, snapshot, now);
                 None
             }
             KeyAction::Team3 => {
-                self.jump_team(3, snapshot);
+                self.jump_team(3, snapshot, now);
                 None
             }
             KeyAction::Team4 => {
-                self.jump_team(4, snapshot);
+                self.jump_team(4, snapshot, now);
                 None
             }
             KeyAction::Team5 => {
-                self.jump_team(5, snapshot);
+                self.jump_team(5, snapshot, now);
                 None
             }
             KeyAction::Team6 => {
-                self.jump_team(6, snapshot);
+                self.jump_team(6, snapshot, now);
                 None
             }
             KeyAction::Team7 => {
-                self.jump_team(7, snapshot);
+                self.jump_team(7, snapshot, now);
                 None
             }
             KeyAction::Team8 => {
-                self.jump_team(8, snapshot);
+                self.jump_team(8, snapshot, now);
                 None
             }
             KeyAction::Team9 => {
-                self.jump_team(9, snapshot);
+                self.jump_team(9, snapshot, now);
                 None
             }
             KeyAction::Details => {
@@ -425,19 +1947,65 @@ impl UiState {
                 }
                 None
             }
-            KeyAction::Main => {
-                if self.last_breakpoint == LayoutBreakpoint::Narrow
-                    && self.phone_surface == PhoneSurface::List
-                {
-                    if self.selected_pr.is_some() {
-                        self.phone_surface = PhoneSurface::Details;
-                        self.reset_details_scroll();
-                        self.dirty = true;
-                    }
-                    return None;
-                }
-                self.selected_attach_target(snapshot)
-                    .map(PendingEffect::AttachSession)
+            KeyAction::Main => self.execute_main_context_action(snapshot, now),
+            KeyAction::Start => self.execute_start_key(raw_key, FinishMode::Hold, snapshot, now),
+            KeyAction::StartAuto => {
+                self.execute_start_key(raw_key, FinishMode::Auto, snapshot, now)
+            }
+            KeyAction::Fleche => self.execute_fleche_key(FinishMode::Hold, snapshot, now),
+            KeyAction::FlecheAuto => self.execute_fleche_key(FinishMode::Auto, snapshot, now),
+            KeyAction::GoAhead => {
+                self.open_go_ahead_for_selected(snapshot, now);
+                None
+            }
+            KeyAction::NotYet => {
+                self.open_not_yet_for_selected(snapshot, now);
+                None
+            }
+            KeyAction::Stop => {
+                self.open_stop_for_selected(snapshot, now);
+                None
+            }
+            KeyAction::PickAgent => {
+                self.open_picker_for_selected(trigger_rect, snapshot, now);
+                None
+            }
+            KeyAction::Agent => self.selected_attach_target(snapshot).map_or_else(
+                || {
+                    self.show_feedback("No active agent session on this PR.", now);
+                    None
+                },
+                |target| Some(PendingEffect::AttachSession(target)),
+            ),
+            KeyAction::Browser => self.selected_pr.clone().map_or_else(
+                || {
+                    self.show_feedback("No pull request selected.", now);
+                    None
+                },
+                |pr_key| Some(PendingEffect::Dispatch(UserAction::OpenBrowser { pr_key })),
+            ),
+            KeyAction::Find => {
+                self.open_search(snapshot);
+                None
+            }
+            KeyAction::More => {
+                self.toggle_done_today(snapshot, now);
+                None
+            }
+            KeyAction::Refresh => Some(PendingEffect::Dispatch(UserAction::Refresh {
+                force_pr: None,
+            })),
+            KeyAction::Week => {
+                self.push_modal(ModalKind::Week(WeekModalState));
+                None
+            }
+            KeyAction::Notices => {
+                self.open_notices(snapshot, None);
+                None
+            }
+            KeyAction::Help => {
+                self.open_help("board");
+                None
             }
             KeyAction::PageUp => {
                 self.page_active_surface(false, snapshot);
@@ -455,42 +2023,1437 @@ impl UiState {
                 self.scroll_details_by(1);
                 None
             }
-            KeyAction::More => {
-                self.done_today_expanded = !self.done_today_expanded;
-                self.list_bounds_valid = false;
-                self.sync_with_snapshot(snapshot);
+            KeyAction::Back => self.handle_board_back(snapshot, now),
+            _ => None,
+        }
+    }
+
+    /// Resolves `Enter` (`KeyAction::Main`) per `docs/design.md#default-keymap`:
+    /// Phone List -> Details; otherwise in strict order:
+    /// 1. Pending question -> Question modal
+    /// 2. Terminal prompt or stopped session -> focus/attach session (or prompt modal if unattachable)
+    /// 3. Active hold or merged PR -> inspect in Details (read-only; NEVER opens Go ahead!)
+    /// 4. Active session -> focus/attach session
+    /// 5. Otherwise -> launch applicable workflow with displayed effective finish (flèche for bots).
+    fn execute_main_context_action(
+        &mut self,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        if self.last_breakpoint == LayoutBreakpoint::Narrow
+            && self.phone_surface == PhoneSurface::List
+        {
+            if self.selected_pr.is_some() {
+                self.phone_surface = PhoneSurface::Details;
+                self.reset_details_scroll();
                 self.dirty = true;
-                None
             }
-            KeyAction::Refresh => Some(PendingEffect::Dispatch(UserAction::Refresh {
-                force_pr: None,
-            })),
-            KeyAction::Agent => self
-                .selected_attach_target(snapshot)
-                .map(PendingEffect::AttachSession),
-            KeyAction::Browser => self
-                .selected_pr
-                .clone()
-                .map(|pr_key| PendingEffect::Dispatch(UserAction::OpenBrowser { pr_key })),
-            KeyAction::Back => {
-                if self.last_breakpoint == LayoutBreakpoint::Narrow {
-                    let next = match self.phone_surface {
-                        PhoneSurface::History => PhoneSurface::Details,
-                        PhoneSurface::Details | PhoneSurface::List => PhoneSurface::List,
-                    };
-                    if next != self.phone_surface {
-                        self.phone_surface = next;
-                        self.reset_details_scroll();
-                        self.dirty = true;
-                    }
-                } else if self.focused_pane == FocusedPane::Details {
-                    self.focused_pane = FocusedPane::List;
+            return None;
+        }
+
+        let pr_key = self.selected_pr.clone()?;
+        let item = snapshot.board.items.iter().find(|it| it.key == pr_key)?;
+        let detail = snapshot.pr_details.get(&pr_key);
+
+        if let Some(d) = detail {
+            // 1. Open pending question -> Question modal directly.
+            if d.open_question
+                .as_ref()
+                .is_some_and(riposte_core::agent::QuestionRecord::is_open)
+            {
+                self.open_question_for_selected(snapshot, now);
+                return None;
+            }
+            // 2. Terminal permission/sign-in prompt or stopped session -> attach session.
+            if let Some(sess) = &d.session
+                && matches!(
+                    sess.signal,
+                    SessionSignal::PermissionRequired { .. }
+                        | SessionSignal::SignInRequired { .. }
+                        | SessionSignal::Stopped { .. }
+                )
+            {
+                if sess.can_attach {
+                    return Some(PendingEffect::AttachSession(SessionTarget {
+                        session_id: sess.session.session_id.clone(),
+                        pr_key,
+                    }));
+                }
+                self.open_question_for_selected(snapshot, now);
+                return None;
+            }
+            // 3. Active hold or merged PR -> inspect in Details (read-only; NEVER opens Go ahead!).
+            if d.open_hold.is_some() || item.group == AttentionGroup::DoneToday {
+                if self.last_breakpoint != LayoutBreakpoint::Narrow
+                    && self.focused_pane != FocusedPane::Details
+                {
+                    self.focused_pane = FocusedPane::Details;
                     self.dirty = true;
+                }
+                return None;
+            }
+            // 4. Active work / watch -> attach session.
+            if let Some(sess) = &d.session
+                && sess.can_attach
+            {
+                return Some(PendingEffect::AttachSession(SessionTarget {
+                    session_id: sess.session.session_id.clone(),
+                    pr_key,
+                }));
+            }
+            // 5. Open PR without session -> launch applicable workflow with displayed effective finish!
+            if item.group != AttentionGroup::DoneToday
+                && let Some(&workflow) = item.eligible_workflows.first()
+            {
+                return self.dispatch_start_workflow(
+                    &pr_key,
+                    workflow,
+                    Some(d.next_launch.effective_finish),
+                    snapshot,
+                    now,
+                );
+            }
+        }
+        None
+    }
+
+    fn execute_start_key(
+        &mut self,
+        raw_key: Option<KeyCode>,
+        finish: FinishMode,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let Some(pr_key) = self.selected_pr.clone() else {
+            self.show_feedback("No pull request selected.", now);
+            return None;
+        };
+        let item = snapshot.board.items.iter().find(|it| it.key == pr_key)?;
+        if item.group == AttentionGroup::DoneToday {
+            self.show_feedback("This PR is already merged.", now);
+            return None;
+        }
+
+        // Default letters (`a`/`d`, `A`/`D`) are role-specific; a single override uses the
+        // applicable role (`docs/design.md#default-keymap`).
+        let action = if finish == FinishMode::Hold {
+            KeyAction::Start
+        } else {
+            KeyAction::StartAuto
+        };
+        let bound_keys = snapshot.config.keymap.keys_for(action);
+        let is_default_dual = bound_keys.len() >= 2;
+
+        let requested_wf = if is_default_dual {
+            match raw_key {
+                Some(k) if k == bound_keys[0] => {
+                    if item.role == Role::Author {
+                        self.show_feedback("Attack is for teammates' PRs.", now);
+                        return None;
+                    }
+                    WorkflowKind::Attack
+                }
+                Some(k) if k == bound_keys[1] => {
+                    if item.role != Role::Author {
+                        self.show_feedback("Defend is for your own PRs.", now);
+                        return None;
+                    }
+                    WorkflowKind::Defend
+                }
+                _ => {
+                    let Some(wf) = item.eligible_workflows.first().copied() else {
+                        self.show_feedback("No workflow available for this PR.", now);
+                        return None;
+                    };
+                    wf
+                }
+            }
+        } else {
+            let Some(wf) = item.eligible_workflows.first().copied() else {
+                self.show_feedback("No workflow available for this PR.", now);
+                return None;
+            };
+            wf
+        };
+
+        self.dispatch_start_workflow(&pr_key, requested_wf, Some(finish), snapshot, now)
+    }
+
+    fn execute_fleche_key(
+        &mut self,
+        finish: FinishMode,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let Some(pr_key) = self.selected_pr.clone() else {
+            self.show_feedback("No pull request selected.", now);
+            return None;
+        };
+        let item = snapshot.board.items.iter().find(|it| it.key == pr_key)?;
+        if !item.eligible_workflows.contains(&WorkflowKind::Fleche) {
+            self.show_feedback("Fl\u{00E8}che is for bot updates.", now);
+            return None;
+        }
+        self.dispatch_start_workflow(&pr_key, WorkflowKind::Fleche, Some(finish), snapshot, now)
+    }
+
+    fn dispatch_start_workflow(
+        &mut self,
+        pr_key: &PrKey,
+        workflow: WorkflowKind,
+        finish_override: Option<FinishMode>,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let key = InFlightActionKey::StartWorkflow {
+            pr_key: pr_key.clone(),
+        };
+        if self.in_flight.is_key_in_flight(&key) {
+            return None;
+        }
+
+        // Surface missing repo folder / unavailable provider diagnostic cleanly if known.
+        let provider_override = self
+            .picker_override
+            .as_ref()
+            .and_then(|(k, p)| (k == pr_key).then_some(*p));
+
+        if let Some(detail) = snapshot.pr_details.get(pr_key)
+            && detail.session.is_none()
+            && let Some(remedy) = detail.repo_diagnostic.remedy()
+        {
+            self.show_feedback(remedy, now);
+            return None;
+        }
+
+        Some(PendingEffect::Dispatch(UserAction::StartWorkflow {
+            pr_key: pr_key.clone(),
+            workflow,
+            provider_override,
+            finish_override,
+        }))
+    }
+
+    // --- Modal opening helpers ---
+
+    fn current_caller(&self) -> ModalCaller {
+        ModalCaller {
+            selected_pr: self.selected_pr.clone(),
+            focused_pane: self.focused_pane,
+            phone_surface: self.phone_surface,
+            list_scroll: self.list_scroll,
+            details_scroll: self.details_scroll,
+        }
+    }
+
+    /// Pushes a new modal layer capturing caller state and discarding active pointer capture.
+    pub fn push_modal(&mut self, kind: ModalKind) {
+        let caller = self.current_caller();
+        self.pointer.cancel_capture();
+        self.modal_stack.push(ModalFrame::new(caller, kind));
+        self.dirty = true;
+    }
+
+    /// Pops the topmost modal layer, restoring caller surface/selection/scroll if still visible.
+    pub fn pop_modal(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        let Some(frame) = self.modal_stack.pop() else {
+            return;
+        };
+        self.pointer.cancel_capture();
+        if self.modal_stack.is_empty() {
+            self.focused_pane = frame.caller.focused_pane;
+            self.phone_surface = frame.caller.phone_surface;
+            self.list_scroll = frame.caller.list_scroll;
+            self.details_scroll = frame.caller.details_scroll;
+            if let Some(prev_pr) = frame.caller.selected_pr {
+                let active_filter =
+                    (!self.applied_filter.is_empty()).then_some(&self.applied_filter);
+                let (vis, _) = visible_board_items_filtered(
+                    snapshot,
+                    self.active_team_index,
+                    self.done_today_expanded,
+                    active_filter,
+                );
+                if vis.iter().any(|it| it.key == prev_pr) {
+                    self.selected_pr = Some(prev_pr);
+                }
+            }
+            self.sync_with_snapshot_at(snapshot, now);
+        }
+        self.dirty = true;
+    }
+
+    /// Opens the calling-you-in Question modal for the currently selected PR (or terminal prompt
+    /// / stopped session view if applicable).
+    pub fn open_question_for_selected(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        let Some(pr_key) = self.selected_pr.clone() else {
+            self.show_feedback("No question on this PR.", now);
+            return;
+        };
+        let Some(detail) = snapshot.pr_details.get(&pr_key) else {
+            self.show_feedback("No question on this PR.", now);
+            return;
+        };
+
+        // Check terminal permission / sign-in prompt first!
+        if let Some(sess) = &detail.session {
+            match sess.signal {
+                SessionSignal::PermissionRequired { provider, .. } => {
+                    self.push_modal(ModalKind::Question(QuestionModalState {
+                        pr_key,
+                        provider,
+                        session_id: sess.session.session_id.clone(),
+                        question: None,
+                        terminal_prompt: Some(TerminalPrompt::Permission),
+                        session_stopped: false,
+                        frozen_reason: None,
+                        editor: None,
+                    }));
+                    return;
+                }
+                SessionSignal::SignInRequired { provider, .. } => {
+                    self.push_modal(ModalKind::Question(QuestionModalState {
+                        pr_key,
+                        provider,
+                        session_id: sess.session.session_id.clone(),
+                        question: None,
+                        terminal_prompt: Some(TerminalPrompt::SignIn),
+                        session_stopped: false,
+                        frozen_reason: None,
+                        editor: None,
+                    }));
+                    return;
+                }
+                SessionSignal::Stopped { provider, .. } => {
+                    self.push_modal(ModalKind::Question(QuestionModalState {
+                        pr_key,
+                        provider,
+                        session_id: sess.session.session_id.clone(),
+                        question: None,
+                        terminal_prompt: None,
+                        session_stopped: true,
+                        frozen_reason: None,
+                        editor: None,
+                    }));
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let Some(question) = detail.open_question.clone() else {
+            self.show_feedback("No question on this PR.", now);
+            return;
+        };
+        let provider = detail
+            .session
+            .as_ref()
+            .map_or(detail.next_launch.provider, |s| s.session.provider);
+        let frozen_reason =
+            (!question.is_open()).then(|| "Already answered. Close to return.".to_owned());
+        self.push_modal(ModalKind::Question(QuestionModalState {
+            pr_key,
+            provider,
+            session_id: question.session_id.clone(),
+            question: Some(question),
+            terminal_prompt: None,
+            session_stopped: false,
+            frozen_reason,
+            editor: None,
+        }));
+    }
+
+    /// Opens the commit-pinned Go-ahead confirmation modal for the currently selected PR.
+    pub fn open_go_ahead_for_selected(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        let Some(pr_key) = self.selected_pr.clone() else {
+            self.show_feedback("No hold on this PR.", now);
+            return;
+        };
+        let Some(detail) = snapshot.pr_details.get(&pr_key) else {
+            self.show_feedback("No hold on this PR.", now);
+            return;
+        };
+        let Some(hold) = detail.open_hold.clone() else {
+            self.show_feedback("No hold on this PR.", now);
+            return;
+        };
+        let provider = detail
+            .session
+            .as_ref()
+            .map_or(detail.next_launch.provider, |s| s.session.provider);
+        let verification = detail
+            .hold_verification
+            .clone()
+            .unwrap_or_else(|| hold.verification.clone());
+        let pr_sha = clean_single_line(&detail.pull_request.head_sha);
+
+        let frozen = if let HoldVerification::Superseded { reason } = &verification {
+            let latest_sha = match reason {
+                StaleReason::NewCommit { latest_head_sha } => latest_head_sha
+                    .clone()
+                    .or_else(|| (!pr_sha.is_empty() && pr_sha != hold.head_sha).then_some(pr_sha)),
+                _ => None,
+            };
+            Some(FrozenHoldInfo {
+                sentence: reason.sentence().to_owned(),
+                latest_sha,
+            })
+        } else if !pr_sha.is_empty() && pr_sha != hold.head_sha {
+            Some(FrozenHoldInfo {
+                sentence: StaleReason::NewCommit {
+                    latest_head_sha: Some(pr_sha.clone()),
+                }
+                .sentence()
+                .to_owned(),
+                latest_sha: Some(pr_sha),
+            })
+        } else {
+            None
+        };
+
+        self.push_modal(ModalKind::GoAhead(GoAheadModalState {
+            pr_key,
+            provider,
+            hold,
+            verification,
+            frozen,
+            seen_end: false,
+            cancel_underlined: true,
+            wrap_layout: None,
+        }));
+    }
+
+    /// Opens the Not-yet deferral modal for the currently selected PR.
+    pub fn open_not_yet_for_selected(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        let Some(pr_key) = self.selected_pr.clone() else {
+            self.show_feedback("No hold on this PR.", now);
+            return;
+        };
+        let Some(detail) = snapshot.pr_details.get(&pr_key) else {
+            self.show_feedback("No hold on this PR.", now);
+            return;
+        };
+        let Some(hold) = detail.open_hold.as_ref() else {
+            self.show_feedback("No hold on this PR.", now);
+            return;
+        };
+        let provider = detail
+            .session
+            .as_ref()
+            .map_or(detail.next_launch.provider, |s| s.session.provider);
+        let verification = detail
+            .hold_verification
+            .clone()
+            .unwrap_or_else(|| hold.verification.clone());
+        let pr_sha = clean_single_line(&detail.pull_request.head_sha);
+        let session_alive = detail
+            .session
+            .as_ref()
+            .is_some_and(|s| s.session.session_id == hold.session_id && !s.session.stopped);
+
+        let frozen_reason = if !session_alive {
+            Some(StaleReason::SessionEnded.sentence().to_owned())
+        } else if let HoldVerification::Superseded { reason } = &verification {
+            Some(reason.sentence().to_owned())
+        } else if !pr_sha.is_empty() && pr_sha != hold.head_sha {
+            Some(
+                StaleReason::NewCommit {
+                    latest_head_sha: Some(pr_sha),
+                }
+                .sentence()
+                .to_owned(),
+            )
+        } else if !hold.is_open() {
+            let sentence = match &hold.state {
+                HoldState::Stale { reason } => reason.sentence(),
+                _ => StaleReason::PlanChanged.sentence(),
+            };
+            Some(sentence.to_owned())
+        } else {
+            None
+        };
+
+        self.push_modal(ModalKind::NotYet(NotYetModalState {
+            pr_key,
+            provider,
+            hold_id: hold.id.clone(),
+            revision: hold.revision,
+            session_id: hold.session_id.clone(),
+            head_sha: hold.head_sha.clone(),
+            verification,
+            readiness_evidence: hold.readiness_evidence.clone(),
+            frozen_reason,
+            editor: None,
+        }));
+    }
+
+    /// Opens the Stop-session confirmation modal for the currently selected PR.
+    pub fn open_stop_for_selected(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        let Some(pr_key) = self.selected_pr.clone() else {
+            self.show_feedback("No session to stop.", now);
+            return;
+        };
+        let Some(detail) = snapshot.pr_details.get(&pr_key) else {
+            self.show_feedback("No session to stop.", now);
+            return;
+        };
+        let Some(sess) = detail.session.as_ref().filter(|s| s.can_stop) else {
+            self.show_feedback("No session to stop.", now);
+            return;
+        };
+        let title = snapshot
+            .board
+            .items
+            .iter()
+            .find(|it| it.key == pr_key)
+            .map_or_else(|| pr_key.slug(), |it| clean_single_line(&it.title));
+        let activity_phrase = describe_session_stop_activity(sess);
+        self.push_modal(ModalKind::Stop(StopModalState {
+            pr_key,
+            title,
+            provider: sess.session.provider,
+            session_id: sess.session.session_id.clone(),
+            activity_phrase,
+            frozen_reason: None,
+            cancel_underlined: true,
+        }));
+    }
+
+    /// Opens the Coding Agent Picker modal for the currently selected PR.
+    pub fn open_picker_for_selected(
+        &mut self,
+        anchor_rect: Option<Rect>,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) {
+        let Some(pr_key) = self.selected_pr.clone() else {
+            self.show_feedback("Select an open PR to pick an agent.", now);
+            return;
+        };
+        let is_done = snapshot
+            .board
+            .items
+            .iter()
+            .find(|it| it.key == pr_key)
+            .is_some_and(|it| it.group == AttentionGroup::DoneToday);
+        if is_done {
+            self.show_feedback("Select an open PR to pick an agent.", now);
+            return;
+        }
+        self.push_modal(ModalKind::Picker(PickerModalState {
+            pr_key,
+            anchor_rect,
+            remedy_notice: None,
+        }));
+    }
+
+    /// Opens the live Find modal pre-populated with any active filter query.
+    pub fn open_search(&mut self, snapshot: &DashboardSnapshot) {
+        let prior_query = self.applied_filter.query().to_owned();
+        let filter = FindFilter::parse(&prior_query);
+        let (matches, _) =
+            visible_board_items_filtered(snapshot, self.active_team_index, true, Some(&filter));
+        let preview_selected = self
+            .selected_pr
+            .clone()
+            .filter(|k| matches.iter().any(|m| &m.key == k))
+            .or_else(|| matches.first().map(|m| m.key.clone()));
+        self.push_modal(ModalKind::Search(SearchModalState {
+            editor: TextEditorState::with_text(&prior_query),
+            prior_query,
+            prior_selected_pr: self.selected_pr.clone(),
+            preview_selected_pr: preview_selected,
+            reveal_preview: false,
+        }));
+    }
+
+    /// Opens the dynamic Keybinding Help modal for `origin_label` (`"board"` or `"week"`).
+    pub fn open_help(&mut self, origin_label: &str) {
+        self.push_modal(ModalKind::Help(HelpModalState {
+            origin_label: origin_label.to_owned(),
+        }));
+    }
+
+    /// Opens the complete Notices sheet.
+    pub fn open_notices(
+        &mut self,
+        snapshot: &DashboardSnapshot,
+        full_feedback_text: Option<String>,
+    ) {
+        let seen_exposure_id = snapshot
+            .config
+            .auto_exposure
+            .as_ref()
+            .map(|e| e.exposure_id);
+        self.push_modal(ModalKind::Notices(NoticesModalState {
+            seen_exposure_id,
+            seen_auto_scopes_end: false,
+            full_feedback_text,
+            wrap_layout: None,
+        }));
+    }
+
+    // --- Modal action handlers ---
+
+    fn handle_modal_back(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        // Editor -> parent modal; Search -> cancel restoring prior filter/selection; other -> pop 1 layer!
+        let has_editor = matches!(
+            self.modal_stack.last().map(|m| &m.kind),
+            Some(
+                ModalKind::Question(QuestionModalState {
+                    editor: Some(_),
+                    ..
+                }) | ModalKind::NotYet(NotYetModalState {
+                    editor: Some(_),
+                    ..
+                })
+            )
+        );
+        if has_editor {
+            if let Some(top) = self.modal_stack.last_mut() {
+                match &mut top.kind {
+                    ModalKind::Question(q) => q.editor = None,
+                    ModalKind::NotYet(ny) => ny.editor = None,
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+            return;
+        }
+        if matches!(
+            self.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::Search(_))
+        ) {
+            self.cancel_search_modal(snapshot, now);
+            return;
+        }
+        self.pop_modal(snapshot, now);
+    }
+
+    fn open_modal_editor(&mut self) {
+        let Some(top) = self.modal_stack.last_mut() else {
+            return;
+        };
+        match &mut top.kind {
+            ModalKind::Question(q) => {
+                if !q.is_frozen() && !q.is_terminal_prompt_only() && q.editor.is_none() {
+                    q.editor = Some(TextEditorState::new());
+                    top.scroll = 0;
+                    self.dirty = true;
+                }
+            }
+            ModalKind::NotYet(ny) if ny.frozen_reason.is_none() && ny.editor.is_none() => {
+                ny.editor = Some(TextEditorState::new());
+                top.scroll = 0;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_modal_option(
+        &mut self,
+        idx: usize,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let top = self.modal_stack.last()?.kind.clone();
+        match top {
+            ModalKind::Question(q) => {
+                if q.is_frozen() || q.editor.is_some() || q.is_terminal_prompt_only() {
+                    return None;
+                }
+                let rec = q.question?;
+                let opt = rec.options.get(idx)?;
+                let key = InFlightActionKey::AnswerQuestion {
+                    question_id: rec.id.clone(),
+                    revision: rec.revision,
+                };
+                if self.in_flight.is_key_in_flight(&key) {
+                    return None;
+                }
+                Some(PendingEffect::Dispatch(UserAction::AnswerQuestion {
+                    request: QuestionAnswerRequest {
+                        question_id: rec.id,
+                        revision: rec.revision,
+                        session_id: rec.session_id,
+                        answer: QuestionAnswer::Option {
+                            option_id: opt.id.clone(),
+                        },
+                    },
+                }))
+            }
+            ModalKind::NotYet(ny) => {
+                if ny.frozen_reason.is_some() || ny.editor.is_some() {
+                    return None;
+                }
+                let preset = NOT_YET_PRESETS.get(idx)?;
+                let key = InFlightActionKey::DecideHold {
+                    hold_id: ny.hold_id.clone(),
+                    revision: ny.revision,
+                };
+                if self.in_flight.is_key_in_flight(&key) {
+                    return None;
+                }
+                Some(PendingEffect::Dispatch(UserAction::DecideHold {
+                    request: HoldDecisionRequest {
+                        hold_id: ny.hold_id,
+                        revision: ny.revision,
+                        session_id: ny.session_id,
+                        pr_key: ny.pr_key,
+                        head_sha: ny.head_sha,
+                        decision: HoldDecision::NotYet {
+                            note: Some((*preset).to_owned()),
+                        },
+                    },
+                }))
+            }
+            ModalKind::Picker(pk) => {
+                let provider = *AgentProvider::ALL.get(idx)?;
+                let readiness = snapshot
+                    .provider_readiness
+                    .iter()
+                    .find(|r| r.provider == provider);
+                let is_ready =
+                    readiness.is_none_or(riposte_app::agent::ProviderReadiness::is_ready);
+                if is_ready {
+                    self.picker_override = Some((pk.pr_key, provider));
+                    self.pop_modal(snapshot, now);
+                    self.show_feedback(
+                        format!("Next launch: {} (picker).", provider.display_name()),
+                        now,
+                    );
+                } else if let Some(r) = readiness {
+                    let remedy = clean_single_line(&r.remedy);
+                    if let Some(ModalFrame {
+                        kind: ModalKind::Picker(p),
+                        ..
+                    }) = self.modal_stack.last_mut()
+                    {
+                        p.remedy_notice = Some(remedy.clone());
+                    }
+                    self.show_feedback(remedy, now);
                 }
                 None
             }
             _ => None,
         }
+    }
+
+    fn handle_question_delegate(&self, _now: Instant) -> Option<PendingEffect> {
+        let Some(ModalFrame {
+            kind: ModalKind::Question(q),
+            ..
+        }) = self.modal_stack.last()
+        else {
+            return None;
+        };
+        if q.is_frozen() || q.editor.is_some() || q.is_terminal_prompt_only() {
+            return None;
+        }
+        let rec = q.question.as_ref()?;
+        let key = InFlightActionKey::AnswerQuestion {
+            question_id: rec.id.clone(),
+            revision: rec.revision,
+        };
+        if self.in_flight.is_key_in_flight(&key) {
+            return None;
+        }
+        Some(PendingEffect::Dispatch(UserAction::AnswerQuestion {
+            request: QuestionAnswerRequest {
+                question_id: rec.id.clone(),
+                revision: rec.revision,
+                session_id: rec.session_id.clone(),
+                answer: QuestionAnswer::Delegated,
+            },
+        }))
+    }
+
+    fn submit_modal_editor(&mut self, now: Instant) -> Option<PendingEffect> {
+        let top = self.modal_stack.last()?.kind.clone();
+        match top {
+            ModalKind::Question(q) => {
+                if let Some(reason) = q.frozen_reason {
+                    self.show_feedback(reason, now);
+                    return None;
+                }
+                let rec = q.question?;
+                let ed = q.editor?;
+                let cleaned = ed.cleaned_submission();
+                if cleaned.is_empty() {
+                    self.show_feedback("Reply cannot be empty.", now);
+                    return None;
+                }
+                let key = InFlightActionKey::AnswerQuestion {
+                    question_id: rec.id.clone(),
+                    revision: rec.revision,
+                };
+                if self.in_flight.is_key_in_flight(&key) {
+                    return None;
+                }
+                Some(PendingEffect::Dispatch(UserAction::AnswerQuestion {
+                    request: QuestionAnswerRequest {
+                        question_id: rec.id,
+                        revision: rec.revision,
+                        session_id: rec.session_id,
+                        answer: QuestionAnswer::CustomReply { text: cleaned },
+                    },
+                }))
+            }
+            ModalKind::NotYet(ny) => {
+                if let Some(reason) = ny.frozen_reason {
+                    self.show_feedback(reason, now);
+                    return None;
+                }
+                let ed = ny.editor?;
+                let cleaned = ed.cleaned_submission();
+                if cleaned.is_empty() {
+                    self.show_feedback("Note cannot be empty.", now);
+                    return None;
+                }
+                let key = InFlightActionKey::DecideHold {
+                    hold_id: ny.hold_id.clone(),
+                    revision: ny.revision,
+                };
+                if self.in_flight.is_key_in_flight(&key) {
+                    return None;
+                }
+                Some(PendingEffect::Dispatch(UserAction::DecideHold {
+                    request: HoldDecisionRequest {
+                        hold_id: ny.hold_id,
+                        revision: ny.revision,
+                        session_id: ny.session_id,
+                        pr_key: ny.pr_key,
+                        head_sha: ny.head_sha,
+                        decision: HoldDecision::NotYet {
+                            note: Some(cleaned),
+                        },
+                    },
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    fn confirm_top_go_ahead(&mut self, now: Instant) -> Option<PendingEffect> {
+        let Some(ModalFrame {
+            kind: ModalKind::GoAhead(ga),
+            ..
+        }) = self.modal_stack.last().cloned()
+        else {
+            return None;
+        };
+        if let Some(frozen) = &ga.frozen {
+            self.show_feedback(&frozen.sentence, now);
+            return None;
+        }
+        if !ga.verification.can_confirm() {
+            self.show_feedback(hold_verification_notice(&ga.verification), now);
+            return None;
+        }
+        if !ga.seen_end {
+            self.show_feedback("Scroll to review the full plan first.", now);
+            return None;
+        }
+        self.confirm_go_ahead_exact(
+            ga.hold.id,
+            ga.hold.revision,
+            ga.hold.session_id,
+            ga.pr_key,
+            ga.hold.head_sha,
+            now,
+        )
+    }
+
+    fn confirm_go_ahead_exact(
+        &mut self,
+        hold_id: String,
+        revision: u64,
+        session_id: String,
+        pr_key: PrKey,
+        head_sha: String,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        // Re-verify exact modal state before dispatching so stale clicks/races never submit!
+        let (mismatch_or_blocked, frozen_msg, seen_end) = match self.modal_stack.last() {
+            Some(ModalFrame {
+                kind: ModalKind::GoAhead(ga),
+                ..
+            }) => {
+                let blocked = ga.hold.id != hold_id
+                    || ga.hold.revision != revision
+                    || ga.hold.session_id != session_id
+                    || ga.pr_key != pr_key
+                    || ga.hold.head_sha != head_sha
+                    || !ga.can_confirm_now();
+                (
+                    blocked,
+                    ga.frozen.as_ref().map(|f| f.sentence.clone()),
+                    ga.seen_end,
+                )
+            }
+            _ => return None,
+        };
+        if mismatch_or_blocked {
+            if let Some(msg) = frozen_msg {
+                self.show_feedback(msg, now);
+            } else if !seen_end {
+                self.show_feedback("Scroll to review the full plan first.", now);
+            }
+            return None;
+        }
+        let key = InFlightActionKey::DecideHold {
+            hold_id: hold_id.clone(),
+            revision,
+        };
+        if self.in_flight.is_key_in_flight(&key) {
+            return None;
+        }
+        Some(PendingEffect::Dispatch(UserAction::DecideHold {
+            request: HoldDecisionRequest {
+                hold_id,
+                revision,
+                session_id,
+                pr_key,
+                head_sha,
+                decision: HoldDecision::Go,
+            },
+        }))
+    }
+
+    fn confirm_top_stop(&mut self, now: Instant) -> Option<PendingEffect> {
+        let Some(ModalFrame {
+            kind: ModalKind::Stop(st),
+            ..
+        }) = self.modal_stack.last().cloned()
+        else {
+            return None;
+        };
+        if let Some(reason) = st.frozen_reason {
+            self.show_feedback(reason, now);
+            return None;
+        }
+        self.confirm_stop_exact(st.session_id, st.pr_key, now)
+    }
+
+    fn confirm_stop_exact(
+        &mut self,
+        session_id: String,
+        pr_key: PrKey,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let (blocked, frozen_msg) = match self.modal_stack.last() {
+            Some(ModalFrame {
+                kind: ModalKind::Stop(st),
+                ..
+            }) => (
+                st.session_id != session_id || st.pr_key != pr_key || st.frozen_reason.is_some(),
+                st.frozen_reason.clone(),
+            ),
+            _ => return None,
+        };
+        if blocked {
+            if let Some(msg) = frozen_msg {
+                self.show_feedback(msg, now);
+            }
+            return None;
+        }
+        let key = InFlightActionKey::StopSession {
+            session_id: session_id.clone(),
+        };
+        if self.in_flight.is_key_in_flight(&key) {
+            return None;
+        }
+        Some(PendingEffect::Dispatch(UserAction::StopSession {
+            target: SessionTarget { session_id, pr_key },
+        }))
+    }
+
+    fn reset_picker_override(&mut self, now: Instant) {
+        self.picker_override = None;
+        if matches!(
+            self.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::Picker(_))
+        ) {
+            self.modal_stack.pop();
+            self.pointer.cancel_capture();
+        }
+        self.show_feedback("Using configured agent.", now);
+    }
+
+    fn move_search_preview(&mut self, delta: isize, snapshot: &DashboardSnapshot) {
+        let Some(ModalFrame {
+            kind: ModalKind::Search(sr),
+            ..
+        }) = self.modal_stack.last_mut()
+        else {
+            return;
+        };
+        let filter = FindFilter::parse(sr.editor.text());
+        let (matches, _) =
+            visible_board_items_filtered(snapshot, self.active_team_index, true, Some(&filter));
+        if matches.is_empty() {
+            sr.preview_selected_pr = None;
+            return;
+        }
+        let cur = sr
+            .preview_selected_pr
+            .as_ref()
+            .and_then(|sel| matches.iter().position(|m| &m.key == sel))
+            .unwrap_or(0);
+        let next = if delta < 0 {
+            cur.saturating_sub(delta.unsigned_abs())
+        } else {
+            cur.saturating_add(delta.unsigned_abs())
+                .min(matches.len().saturating_sub(1))
+        };
+        let next_key = matches[next].key.clone();
+        if sr.preview_selected_pr.as_ref() != Some(&next_key) {
+            sr.preview_selected_pr = Some(next_key);
+            sr.reveal_preview = true;
+            self.dirty = true;
+        }
+    }
+
+    fn apply_search_modal(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        let Some(ModalFrame {
+            kind: ModalKind::Search(sr),
+            ..
+        }) = self.modal_stack.pop()
+        else {
+            return;
+        };
+        self.pointer.cancel_capture();
+        self.applied_filter = FindFilter::parse(sr.editor.text());
+        self.motion.suppress_next();
+        self.list_scroll = 0;
+        self.list_bounds_valid = false;
+        self.focused_pane = FocusedPane::List;
+        self.phone_surface = PhoneSurface::List;
+        if let Some(preview) = sr.preview_selected_pr {
+            self.select_pr_key(&preview, snapshot);
+        }
+        self.sync_with_snapshot_mode(snapshot, true, now);
+        self.dirty = true;
+    }
+
+    fn cancel_search_modal(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        let Some(ModalFrame {
+            kind: ModalKind::Search(sr),
+            caller,
+            ..
+        }) = self.modal_stack.pop()
+        else {
+            return;
+        };
+        self.pointer.cancel_capture();
+        self.applied_filter = FindFilter::parse(&sr.prior_query);
+        self.motion.suppress_next();
+        self.selected_pr = sr.prior_selected_pr;
+        self.focused_pane = caller.focused_pane;
+        self.phone_surface = caller.phone_surface;
+        self.list_scroll = caller.list_scroll;
+        self.details_scroll = caller.details_scroll;
+        self.sync_with_snapshot_mode(snapshot, false, now);
+        self.dirty = true;
+    }
+
+    fn clear_search_modal(&mut self, snapshot: &DashboardSnapshot) {
+        if let Some(ModalFrame {
+            kind: ModalKind::Search(sr),
+            scroll,
+            ..
+        }) = self.modal_stack.last_mut()
+        {
+            sr.editor.clear();
+            let (matches, _) =
+                visible_board_items_filtered(snapshot, self.active_team_index, true, None);
+            sr.preview_selected_pr = matches.first().map(|m| m.key.clone());
+            *scroll = 0;
+            self.dirty = true;
+        }
+    }
+
+    fn clear_applied_filter(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        if self.applied_filter.is_empty() {
+            return;
+        }
+        self.applied_filter = FindFilter::default();
+        self.motion.suppress_next();
+        self.list_scroll = 0;
+        self.list_bounds_valid = false;
+        self.sync_with_snapshot_mode(snapshot, true, now);
+        self.dirty = true;
+    }
+
+    fn acknowledge_auto_in_notices(
+        &mut self,
+        exposure_id: u64,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let Some(ModalFrame {
+            kind: ModalKind::Notices(nt),
+            ..
+        }) = self.modal_stack.last()
+        else {
+            return None;
+        };
+        let Some(exp) = &snapshot.config.auto_exposure else {
+            return None;
+        };
+        if exp.exposure_id != exposure_id || nt.seen_exposure_id != Some(exposure_id) {
+            return None;
+        }
+        if !nt.seen_auto_scopes_end {
+            self.show_feedback("Scroll through all affected scopes first.", now);
+            return None;
+        }
+        let key = InFlightActionKey::AcknowledgeAutoExposure { exposure_id };
+        if self.in_flight.is_key_in_flight(&key) {
+            return None;
+        }
+        Some(PendingEffect::Dispatch(
+            UserAction::AcknowledgeAutoExposure { exposure_id },
+        ))
+    }
+
+    /// Implements board-level Escape priority after modals/editors/search/Week:
+    /// Details -> applied filter -> fully-visible pinned auto warning (or open Notices if collapsed).
+    fn handle_board_back(
+        &mut self,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        if self.last_breakpoint == LayoutBreakpoint::Narrow {
+            let next = match self.phone_surface {
+                PhoneSurface::History => PhoneSurface::Details,
+                PhoneSurface::Details | PhoneSurface::List => PhoneSurface::List,
+            };
+            if next != self.phone_surface {
+                self.phone_surface = next;
+                self.reset_details_scroll();
+                self.dirty = true;
+                return None;
+            }
+        } else if self.focused_pane == FocusedPane::Details {
+            self.focused_pane = FocusedPane::List;
+            self.dirty = true;
+            return None;
+        }
+
+        if !self.applied_filter.is_empty() {
+            self.clear_applied_filter(snapshot, now);
+            return None;
+        }
+
+        if let Some(exp) = &snapshot.config.auto_exposure {
+            if self.auto_banner_fully_visible {
+                let key = InFlightActionKey::AcknowledgeAutoExposure {
+                    exposure_id: exp.exposure_id,
+                };
+                if !self.in_flight.is_key_in_flight(&key) {
+                    return Some(PendingEffect::Dispatch(
+                        UserAction::AcknowledgeAutoExposure {
+                            exposure_id: exp.exposure_id,
+                        },
+                    ));
+                }
+            } else {
+                self.open_notices(snapshot, None);
+            }
+        }
+
+        None
+    }
+
+    /// Requests graceful Quit at `now`, deferring up to 2 seconds if a decision/answer dispatch is
+    /// currently awaiting local acknowledgement.
+    pub fn request_quit(&mut self, now: Instant) {
+        if self.in_flight.request_quit(now) {
+            self.should_quit = true;
+        } else {
+            self.show_feedback("Waiting for decision confirmation...", now);
+        }
+    }
+
+    /// Allocates an [`InFlightActionKey`] for `action` and registers it in `in_flight`.
+    /// Returns `None` if an identical action is already in flight (deduplicating duplicate submits).
+    pub fn begin_dispatch(&mut self, action: &UserAction) -> Option<u64> {
+        self.begin_dispatch_tagged(action).map(|(id, _)| id)
+    }
+
+    fn begin_dispatch_tagged(&mut self, action: &UserAction) -> Option<(u64, InFlightActionKey)> {
+        let key = match action {
+            UserAction::AnswerQuestion { request } => InFlightActionKey::AnswerQuestion {
+                question_id: request.question_id.clone(),
+                revision: request.revision,
+            },
+            UserAction::DecideHold { request } => InFlightActionKey::DecideHold {
+                hold_id: request.hold_id.clone(),
+                revision: request.revision,
+            },
+            UserAction::StopSession { target } => InFlightActionKey::StopSession {
+                session_id: target.session_id.clone(),
+            },
+            UserAction::StartWorkflow { pr_key, .. } => InFlightActionKey::StartWorkflow {
+                pr_key: pr_key.clone(),
+            },
+            UserAction::AcknowledgeAutoExposure { exposure_id } => {
+                InFlightActionKey::AcknowledgeAutoExposure {
+                    exposure_id: *exposure_id,
+                }
+            }
+            _ => {
+                let seq = self.next_other_dispatch_seq;
+                self.next_other_dispatch_seq = self.next_other_dispatch_seq.saturating_add(1);
+                InFlightActionKey::Other(seq)
+            }
+        };
+        let id = self.in_flight.begin(key.clone())?;
+        self.dirty = true;
+        Some((id, key))
+    }
+
+    /// Applies the completed outcome of an async `UserAction` dispatch at `now`.
+    pub fn complete_dispatch(
+        &mut self,
+        id: u64,
+        action: &UserAction,
+        result: Result<ActionOutcome, BackendError>,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<riposte_app::program::ProgramSpec> {
+        self.complete_dispatch_with_key(id, None, action, result, snapshot, now)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn complete_dispatch_with_key(
+        &mut self,
+        id: u64,
+        tagged_key: Option<&InFlightActionKey>,
+        action: &UserAction,
+        result: Result<ActionOutcome, BackendError>,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<riposte_app::program::ProgramSpec> {
+        let (finished_key, can_complete_quit) = self.in_flight.finish(id);
+        let target_key = finished_key.as_ref().or(tagged_key);
+        let mut handoff_spec = None;
+
+        match result {
+            Ok(ActionOutcome::Accepted { message }) => {
+                // Close the top modal ONLY if it still targets this exact action identity!
+                if self
+                    .modal_stack
+                    .last()
+                    .is_some_and(|top| modal_matches_action(&top.kind, action, target_key))
+                {
+                    self.pop_modal(snapshot, now);
+                }
+                if let UserAction::StartWorkflow { pr_key, .. } = action
+                    && self
+                        .picker_override
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == pr_key)
+                {
+                    // Clear transient picker override ONLY on successful launch!
+                    self.picker_override = None;
+                }
+                // Silence noisy focus/refresh acknowledgements if needed, show actionable feedback.
+                if !matches!(action, UserAction::SetFocused { .. }) {
+                    self.show_feedback(message, now);
+                }
+            }
+            Ok(ActionOutcome::FocusedExternal { message }) => {
+                if let UserAction::StartWorkflow { pr_key, .. } = action
+                    && self
+                        .picker_override
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == pr_key)
+                {
+                    self.picker_override = None;
+                }
+                self.show_feedback(message, now);
+            }
+            Ok(ActionOutcome::Refused { message }) => {
+                self.show_feedback(message, now);
+            }
+            Ok(ActionOutcome::Stale { message }) => {
+                // Freeze ONLY an open modal whose exact target identity matches this action
+                // (never auto-close, and never freeze an unrelated modal opened after dismissal!).
+                for frame in &mut self.modal_stack {
+                    if !modal_matches_action(&frame.kind, action, target_key) {
+                        continue;
+                    }
+                    match &mut frame.kind {
+                        ModalKind::Question(q) => q.frozen_reason = Some(message.clone()),
+                        ModalKind::GoAhead(ga) => {
+                            ga.frozen = Some(FrozenHoldInfo {
+                                sentence: message.clone(),
+                                latest_sha: None,
+                            });
+                        }
+                        ModalKind::NotYet(ny) => ny.frozen_reason = Some(message.clone()),
+                        ModalKind::Stop(st) => st.frozen_reason = Some(message.clone()),
+                        _ => {}
+                    }
+                }
+                self.show_feedback(message, now);
+            }
+            Ok(ActionOutcome::InteractiveHandoff { spec, .. }) => {
+                handoff_spec = Some(spec);
+            }
+            Err(err) => {
+                self.show_feedback(clean_single_line(&err.to_string()), now);
+            }
+        }
+
+        if can_complete_quit {
+            self.should_quit = true;
+        }
+        self.dirty = true;
+        handoff_spec
+    }
+
+    // --- Scroll, selection, team, and title helpers ---
+
+    fn sync_motion_with_visible(
+        &mut self,
+        visible: &[&riposte_core::board::BoardItem],
+        motion_enabled: bool,
+        now: Instant,
+    ) {
+        if self.is_list_visible() {
+            let visible_groups: Vec<(PrKey, AttentionGroup)> = visible
+                .iter()
+                .map(|item| (item.key.clone(), item.group))
+                .collect();
+            if self
+                .motion
+                .update_from_visible(&visible_groups, motion_enabled, now)
+            {
+                self.dirty = true;
+            }
+        } else if self.motion.clear_hidden() {
+            self.dirty = true;
+        }
+    }
+
+    fn is_list_visible(&self) -> bool {
+        self.last_breakpoint != LayoutBreakpoint::TooSmall
+            && (self.last_breakpoint != LayoutBreakpoint::Narrow
+                || (self.phone_surface == PhoneSurface::List && self.modal_stack.is_empty()))
+    }
+
+    const fn reset_details_scroll(&mut self) {
+        self.details_scroll = 0;
+        self.details_next_page = None;
+        self.details_prev_page = None;
+        self.details_bounds_valid = false;
+    }
+
+    fn modal_wrap_layout_for_area(&self, area: Rect) -> Option<ModalWrapLayout> {
+        if area.width < 38 || area.height < 16 {
+            return None;
+        }
+        let is_phone = area.width < 70;
+        let content_width = if is_phone {
+            area.width.saturating_sub(4)
+        } else {
+            64u16.min(area.width.saturating_sub(2)).saturating_sub(4)
+        };
+        Some(ModalWrapLayout {
+            content_width,
+            is_phone,
+            emoji: self.theme.emoji_enabled(),
+            ambiguous_wide: self.theme.ambiguous_wide(),
+        })
+    }
+
+    fn reset_incomplete_scroll_gates_on_reflow(&mut self, area: Rect) {
+        let Some(layout) = self.modal_wrap_layout_for_area(area) else {
+            return;
+        };
+        for frame in &mut self.modal_stack {
+            match &mut frame.kind {
+                ModalKind::Notices(nt) => {
+                    let changed = nt.wrap_layout.is_some_and(|prev| prev != layout);
+                    nt.wrap_layout = Some(layout);
+                    if changed && !nt.seen_auto_scopes_end {
+                        frame.scroll = 0;
+                        frame.max_scroll = 0;
+                        frame.next_page = None;
+                        frame.prev_page = None;
+                        self.dirty = true;
+                    }
+                }
+                ModalKind::GoAhead(ga) => {
+                    let changed = ga.wrap_layout.is_some_and(|prev| prev != layout);
+                    ga.wrap_layout = Some(layout);
+                    if changed && !ga.seen_end {
+                        frame.scroll = 0;
+                        frame.max_scroll = 0;
+                        frame.next_page = None;
+                        frame.prev_page = None;
+                        self.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn scroll_top_modal(&mut self, delta: isize) {
+        if let Some(top) = self.modal_stack.last_mut() {
+            if let ModalKind::Search(sr) = &mut top.kind {
+                sr.reveal_preview = false;
+            }
+            if top.scroll_by(delta) {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn page_top_modal(&mut self, forward: bool) {
+        if let Some(top) = self.modal_stack.last_mut() {
+            if let ModalKind::Search(sr) = &mut top.kind {
+                sr.reveal_preview = false;
+            }
+            if top.page(forward) {
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn select_pr_key(&mut self, pr_key: &PrKey, snapshot: &DashboardSnapshot) {
+        let changed = self.selected_pr.as_ref() != Some(pr_key);
+        if changed {
+            self.selected_pr = Some(pr_key.clone());
+            self.selected_was_done = snapshot
+                .board
+                .items
+                .iter()
+                .find(|it| &it.key == pr_key)
+                .is_some_and(|it| it.group == AttentionGroup::DoneToday);
+            self.reset_details_scroll();
+            self.dirty = true;
+        }
+        if self
+            .picker_override
+            .as_ref()
+            .is_some_and(|(k, _)| k != pr_key)
+        {
+            self.picker_override = None;
+            self.dirty = true;
+        }
+    }
+
+    fn toggle_done_today(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
+        self.done_today_expanded = !self.done_today_expanded;
+        self.list_bounds_valid = false;
+        self.sync_with_snapshot_at(snapshot, now);
+        self.dirty = true;
     }
 
     fn selected_attach_target(&self, snapshot: &DashboardSnapshot) -> Option<SessionTarget> {
@@ -507,8 +3470,6 @@ impl UiState {
     }
 
     fn page_active_surface(&mut self, forward: bool, snapshot: &DashboardSnapshot) {
-        // Per `docs/design.md#default-keymap`: PgUp/PgDn pages the active body on phone, and
-        // pages Details even when List has focus on desktop.
         if self.last_breakpoint == LayoutBreakpoint::Narrow
             && self.phone_surface == PhoneSurface::List
         {
@@ -525,8 +3486,14 @@ impl UiState {
             };
             if next != self.list_scroll {
                 self.list_scroll = next;
-                let (visible, _) =
-                    visible_board_items(snapshot, self.active_team_index, self.done_today_expanded);
+                let active_filter =
+                    (!self.applied_filter.is_empty()).then_some(&self.applied_filter);
+                let (visible, _) = visible_board_items_filtered(
+                    snapshot,
+                    self.active_team_index,
+                    self.done_today_expanded,
+                    active_filter,
+                );
                 let ctx = ViewContext {
                     active_team_index: self.active_team_index,
                     selected_pr: self.selected_pr.as_ref(),
@@ -538,18 +3505,12 @@ impl UiState {
                     theme: &self.theme,
                     time_zone: &self.time_zone,
                 };
-                let target_key =
-                    crate::views::phone_list_pr_at_scroll(snapshot, &ctx, self.last_area, next)
-                        .or_else(|| visible.get(next).map(|item| item.key.clone()));
+                let target_key = phone_list_pr_at_scroll(snapshot, &ctx, self.last_area, next)
+                    .or_else(|| visible.get(next).map(|item| item.key.clone()));
                 if let Some(target_key) = target_key
                     && self.selected_pr.as_ref() != Some(&target_key)
                 {
-                    self.selected_was_done = visible
-                        .iter()
-                        .find(|item| item.key == target_key)
-                        .is_some_and(|item| item.group == AttentionGroup::DoneToday);
-                    self.selected_pr = Some(target_key);
-                    self.reset_details_scroll();
+                    self.select_pr_key(&target_key, snapshot);
                 }
                 self.dirty = true;
             }
@@ -592,6 +3553,23 @@ impl UiState {
         }
     }
 
+    fn scroll_list_by(&mut self, delta: isize) {
+        let next = if delta < 0 {
+            self.list_scroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            let raw = self.list_scroll.saturating_add(delta.unsigned_abs());
+            if self.list_bounds_valid {
+                raw.min(self.max_list_scroll)
+            } else {
+                raw
+            }
+        };
+        if next != self.list_scroll {
+            self.list_scroll = next;
+            self.dirty = true;
+        }
+    }
+
     fn scroll_details_by(&mut self, delta: isize) {
         let next = if delta < 0 {
             self.details_scroll.saturating_sub(delta.unsigned_abs())
@@ -610,8 +3588,13 @@ impl UiState {
     }
 
     fn move_selection(&mut self, delta: isize, snapshot: &DashboardSnapshot) {
-        let (visible, _) =
-            visible_board_items(snapshot, self.active_team_index, self.done_today_expanded);
+        let active_filter = (!self.applied_filter.is_empty()).then_some(&self.applied_filter);
+        let (visible, _) = visible_board_items_filtered(
+            snapshot,
+            self.active_team_index,
+            self.done_today_expanded,
+            active_filter,
+        );
         if visible.is_empty() {
             return;
         }
@@ -628,15 +3611,10 @@ impl UiState {
                 .min(visible.len().saturating_sub(1))
         };
         let next_key = visible[next_idx].key.clone();
-        if self.selected_pr.as_ref() != Some(&next_key) {
-            self.selected_pr = Some(next_key);
-            self.selected_was_done = visible[next_idx].group == AttentionGroup::DoneToday;
-            self.reset_details_scroll();
-            self.dirty = true;
-        }
+        self.select_pr_key(&next_key, snapshot);
     }
 
-    fn cycle_team(&mut self, delta: isize, snapshot: &DashboardSnapshot) {
+    fn cycle_team(&mut self, delta: isize, snapshot: &DashboardSnapshot, now: Instant) {
         if snapshot.config.team_keys.len() < 2 {
             return;
         }
@@ -650,10 +3628,10 @@ impl UiState {
         } else {
             (self.active_team_index + 1) % total
         };
-        self.jump_team(next, snapshot);
+        self.jump_team(next, snapshot, now);
     }
 
-    fn jump_team(&mut self, idx: usize, snapshot: &DashboardSnapshot) {
+    fn jump_team(&mut self, idx: usize, snapshot: &DashboardSnapshot, now: Instant) {
         let max_idx = if snapshot.config.team_keys.len() >= 2 {
             snapshot.config.team_keys.len()
         } else {
@@ -666,7 +3644,8 @@ impl UiState {
         self.list_scroll = 0;
         self.list_bounds_valid = false;
         self.reset_details_scroll();
-        self.sync_with_snapshot_mode(snapshot, true);
+        self.motion.suppress_next();
+        self.sync_with_snapshot_mode(snapshot, true, now);
         self.dirty = true;
     }
 
@@ -682,6 +3661,151 @@ impl UiState {
     }
 }
 
+fn describe_session_stop_activity(sess: &riposte_app::backend::SessionSnapshot) -> String {
+    match &sess.signal {
+        SessionSignal::Active { activity, .. } => {
+            let full = activity.status_sentence(sess.session.provider);
+            let prefix = format!("{} is ", sess.session.provider.display_name());
+            full.strip_prefix(&prefix).unwrap_or("working").to_owned()
+        }
+        SessionSignal::Watching { .. } => "watching".to_owned(),
+        SessionSignal::Hold { .. } => "waiting on this hold".to_owned(),
+        SessionSignal::Question { .. } => "waiting on this question".to_owned(),
+        SessionSignal::PermissionRequired { .. } => "waiting for permission".to_owned(),
+        SessionSignal::SignInRequired { .. } => "waiting for sign-in".to_owned(),
+        SessionSignal::Stopped { .. } => "working".to_owned(),
+    }
+}
+
+fn classify_evidence_change(
+    old: Option<&riposte_core::agent::HoldReadinessEvidence>,
+    new: Option<&riposte_core::agent::HoldReadinessEvidence>,
+) -> StaleReason {
+    let (Some(a), Some(b)) = (old, new) else {
+        return StaleReason::PlanChanged;
+    };
+    if a.head_sha != b.head_sha {
+        return StaleReason::NewCommit {
+            latest_head_sha: Some(b.head_sha.clone()),
+        };
+    }
+    if a.checks_passing != b.checks_passing || a.checks_summary != b.checks_summary {
+        return StaleReason::ChecksChanged;
+    }
+    if a.approvers != b.approvers || a.unresolved_points != b.unresolved_points {
+        return StaleReason::ReviewsChanged;
+    }
+    StaleReason::PlanChanged
+}
+
+/// Returns `true` strictly when `modal` targets the exact same resource identity as `action`
+/// (and its optional tagged `InFlightActionKey`), preventing late async outcomes from freezing or
+/// closing an unrelated dialog.
+fn modal_matches_action(
+    modal: &ModalKind,
+    action: &UserAction,
+    target_key: Option<&InFlightActionKey>,
+) -> bool {
+    match (modal, action) {
+        (
+            ModalKind::Question(QuestionModalState {
+                question: Some(q), ..
+            }),
+            UserAction::AnswerQuestion { request },
+        ) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::AnswerQuestion {
+                        question_id,
+                        revision,
+                    } if *question_id == request.question_id && *revision == request.revision
+                )
+            });
+            key_ok
+                && q.id == request.question_id
+                && q.revision == request.revision
+                && q.session_id == request.session_id
+        }
+        (ModalKind::GoAhead(ga), UserAction::DecideHold { request }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::DecideHold { hold_id, revision }
+                        if *hold_id == request.hold_id && *revision == request.revision
+                )
+            });
+            key_ok
+                && ga.hold.id == request.hold_id
+                && ga.hold.revision == request.revision
+                && ga.hold.session_id == request.session_id
+                && ga.pr_key == request.pr_key
+                && ga.hold.head_sha == request.head_sha
+        }
+        (ModalKind::NotYet(ny), UserAction::DecideHold { request }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::DecideHold { hold_id, revision }
+                        if *hold_id == request.hold_id && *revision == request.revision
+                )
+            });
+            key_ok
+                && ny.hold_id == request.hold_id
+                && ny.revision == request.revision
+                && ny.session_id == request.session_id
+                && ny.pr_key == request.pr_key
+                && ny.head_sha == request.head_sha
+        }
+        (ModalKind::Stop(st), UserAction::StopSession { target }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::StopSession { session_id }
+                        if *session_id == target.session_id
+                )
+            });
+            key_ok && st.session_id == target.session_id && st.pr_key == target.pr_key
+        }
+        (ModalKind::Notices(nt), UserAction::AcknowledgeAutoExposure { exposure_id }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::AcknowledgeAutoExposure { exposure_id: k_id }
+                        if k_id == exposure_id
+                )
+            });
+            key_ok && nt.seen_exposure_id == Some(*exposure_id)
+        }
+        _ => false,
+    }
+}
+
+/// Shifts an ISO 8601 week string (`YYYY-Www`) by `delta` weeks using exact ISO week-date calendar
+/// arithmetic so 53-week years such as `2026-W53` navigate accurately.
+pub fn shift_iso_week(current: &str, delta: i32) -> String {
+    let Some((year_s, week_s)) = current.split_once("-W") else {
+        return current.to_owned();
+    };
+    let (Ok(year), Ok(week)) = (year_s.parse::<i16>(), week_s.parse::<i8>()) else {
+        return current.to_owned();
+    };
+    let Ok(iso_week) = ISOWeekDate::new(year, week, Weekday::Monday) else {
+        return current.to_owned();
+    };
+    let Some(days) = i64::from(delta).checked_mul(7) else {
+        return current.to_owned();
+    };
+    let Ok(span) = Span::new().try_days(days) else {
+        return current.to_owned();
+    };
+    let Ok(next_date) = iso_week.date().checked_add(span) else {
+        return current.to_owned();
+    };
+    let next_iso = next_date.iso_week_date();
+    format!("{:04}-W{:02}", next_iso.year(), next_iso.week())
+}
+
 fn pick_surviving_neighbor<F, G, H>(
     prev_key: &PrKey,
     old_order: &[PrKey],
@@ -695,11 +3819,9 @@ where
     H: Fn() -> Option<PrKey>,
 {
     if let Some(old_pos) = old_order.iter().position(|k| k == prev_key) {
-        // 1. Next surviving open neighbor in old order.
         if let Some(next_open) = old_order[old_pos + 1..].iter().find(|k| is_visible_open(k)) {
             return Some(next_open.clone());
         }
-        // 2. Previous surviving open neighbor in old order.
         if let Some(prev_open) = old_order[..old_pos]
             .iter()
             .rev()
@@ -708,7 +3830,6 @@ where
             return Some(prev_open.clone());
         }
     }
-    // 3. First visible open PR, 4. First visible Done today PR, 5. None.
     first_open().or_else(first_done)
 }
 
@@ -723,6 +3844,8 @@ const fn is_repeatable_navigation(action: KeyAction) -> bool {
             | KeyAction::PageDown
             | KeyAction::ScrollUp
             | KeyAction::ScrollDown
+            | KeyAction::PreviousResult
+            | KeyAction::NextResult
     )
 }
 
@@ -751,7 +3874,7 @@ fn map_crossterm_key(key: KeyEvent) -> Option<KeyCode> {
 }
 
 // ---------------------------------------------------------------------------
-// Async EventSource & Zero-CPU Idle TuiApp
+// Async EventSource & Zero-CPU Idle Interactive TuiApp
 // ---------------------------------------------------------------------------
 
 /// Injectable asynchronous terminal event stream allowing headless deterministic event-loop tests.
@@ -794,13 +3917,16 @@ impl EventSource for CrosstermEventSource {
     }
 }
 
-/// Baseline dashboard application driving zero-CPU idle rendering and backend interaction.
+/// Interactive dashboard application driving zero-CPU idle rendering, async decision dispatch,
+/// one-shot timers, verified-host `OSC 8` hyperlinks, and clean attach handoff.
 pub struct TuiApp {
     backend: Arc<dyn UiBackend>,
     host: Arc<dyn TerminalHost>,
     runner: Arc<dyn ProgramRunner>,
     snapshot_rx: watch::Receiver<Arc<DashboardSnapshot>>,
-    /// Observable local UI state (active tab, selection, hit map, render counter).
+    dispatch_tx: mpsc::UnboundedSender<CompletedDispatch>,
+    dispatch_rx: mpsc::UnboundedReceiver<CompletedDispatch>,
+    /// Observable local UI state (active tab, selection, modal stack, hit map, render counter).
     pub state: UiState,
 }
 
@@ -825,7 +3951,9 @@ impl TuiApp {
     ) -> Self {
         let initial_emoji = backend.subscribe().borrow().config.emoji;
         let theme_input = ThemeInput::from_capabilities_with_env(capabilities, initial_emoji);
-        Self::with_theme_input(backend, host, runner, theme_input, time_zone)
+        let mut app = Self::with_theme_input(backend, host, runner, theme_input, time_zone);
+        app.state.tap_only_host = detect_tap_only_from_env();
+        app
     }
 
     /// Constructs a [`TuiApp`] with an explicit [`ThemeInput`] (deterministic for offline tests).
@@ -838,13 +3966,17 @@ impl TuiApp {
     ) -> Self {
         let snapshot_rx = backend.subscribe();
         let mut state = UiState::new(theme_input, time_zone);
+        state.osc8_hyperlinks = host.capabilities().osc8_hyperlinks;
         let initial_snap = snapshot_rx.borrow().clone();
-        state.sync_with_snapshot(&initial_snap);
+        state.sync_with_snapshot_at(&initial_snap, Instant::now());
+        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
         Self {
             backend,
             host,
             runner,
             snapshot_rx,
+            dispatch_tx,
+            dispatch_rx,
             state,
         }
     }
@@ -852,8 +3984,8 @@ impl TuiApp {
     /// Runs the zero-CPU idle event loop strictly via `tokio::select!` until user quit, `cancel`,
     /// or terminal/stream error, ALWAYS invoking `backend.shutdown().await` before returning.
     ///
-    /// Renders ONLY when `state.dirty` is set (initial paint, snapshot update, state-changing
-    /// input, or resize) — guaranteeing **0 idle redraws**.
+    /// Arms a one-shot `sleep_until` timer ONLY when a feedback banner, motion highlight, or 2 s
+    /// Quit flush timer is active — guaranteeing **0 idle redraws**.
     ///
     /// # Errors
     /// Returns [`TuiError`] on terminal drawing, handoff restoration, or input stream I/O failure.
@@ -875,11 +4007,11 @@ impl TuiApp {
         let result = self
             .run_loop_inner(guard, terminal, event_source, make_stream, cancel)
             .await;
-        // Flush pending local decisions cleanly on EVERY exit path (normal, signal, or error).
         self.backend.shutdown().await;
         result
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run_loop_inner<O, B, S, MkStream>(
         &mut self,
         guard: &mut TerminalGuard<O>,
@@ -897,14 +4029,26 @@ impl TuiApp {
     {
         loop {
             if self.state.dirty {
+                let now = Instant::now();
                 let snap = self.snapshot_rx.borrow_and_update().clone();
                 self.state.sync_tab_title(&snap, self.host.as_ref());
-                self.state.sync_with_snapshot(&snap);
+                self.state.sync_with_snapshot_at(&snap, now);
                 terminal
                     .draw(|frame| {
-                        self.state.render(frame, &snap);
+                        let _ = self.state.render_at(frame, &snap, now);
                     })
                     .map_err(|err| io::Error::other(err.to_string()))?;
+
+                // Emit OSC 8 PR hyperlinks strictly on verified hosts using PrKey::github_url(),
+                // clipped to each span's rendered width with cursor position/visibility restored!
+                if self.host.capabilities().osc8_hyperlinks {
+                    let _ = emit_osc8_links(
+                        guard.ops_mut(),
+                        &self.state.last_osc8_links,
+                        self.state.last_cursor,
+                    );
+                }
+
                 self.state.dirty = false;
                 self.state.render_count = self.state.render_count.saturating_add(1);
             }
@@ -913,13 +4057,42 @@ impl TuiApp {
                 break;
             }
 
+            let next_deadline = self.state.next_timer_deadline();
+
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
                     self.state.should_quit = true;
                 }
+                Some(completed) = self.dispatch_rx.recv() => {
+                    let now = Instant::now();
+                    let snap = self.snapshot_rx.borrow_and_update().clone();
+                    if let Some(spec) = self.state.complete_dispatch_with_key(
+                        completed.id,
+                        Some(&completed.target_key),
+                        &completed.action,
+                        completed.result,
+                        &snap,
+                        now,
+                    ) {
+                        self.run_handoff(
+                            &spec,
+                            guard,
+                            &mut event_source,
+                            terminal,
+                            &mut make_stream,
+                        )
+                        .await?;
+                    }
+                }
+                () = wait_optional_deadline(next_deadline) => {
+                    self.state.expire_timers(Instant::now());
+                }
                 changed = self.snapshot_rx.changed() => {
                     if changed.is_ok() {
+                        let now = Instant::now();
+                        let snap = self.snapshot_rx.borrow_and_update().clone();
+                        self.state.sync_with_snapshot_at(&snap, now);
                         self.state.dirty = true;
                     } else {
                         self.state.should_quit = true;
@@ -928,8 +4101,9 @@ impl TuiApp {
                 maybe_ev = next_optional_event(&mut event_source) => {
                     match maybe_ev {
                         Some(Ok(ev)) => {
+                            let now = Instant::now();
                             let snap = self.snapshot_rx.borrow().clone();
-                            if let Some(effect) = self.state.handle_event(&ev, &snap) {
+                            if let Some(effect) = self.state.handle_event_at(&ev, &snap, now) {
                                 self.execute_effect(
                                     effect,
                                     guard,
@@ -971,31 +4145,77 @@ impl TuiApp {
     {
         match effect {
             PendingEffect::Dispatch(action) => {
-                let _ = self.backend.dispatch(action).await;
+                // Spawn async dispatch so duplicate submits stay disabled and Quit observes
+                // pending decisions for up to 2 seconds!
+                let Some((id, target_key)) = self.state.begin_dispatch_tagged(&action) else {
+                    return Ok(());
+                };
+                let backend = self.backend.clone();
+                let tx = self.dispatch_tx.clone();
+                tokio::spawn(async move {
+                    let result = backend.dispatch(action.clone()).await;
+                    let _ = tx.send(CompletedDispatch {
+                        id,
+                        target_key,
+                        action,
+                        result,
+                    });
+                });
             }
             PendingEffect::AttachSession(target) => {
-                if let Ok(AttachOutcome::InteractiveHandoff { spec, .. }) =
-                    self.backend.attach_handoff(&target).await
-                {
-                    let backend = self.backend.clone();
-                    let _ = suspend_for_handoff(
-                        guard,
-                        event_source,
-                        terminal,
-                        self.runner.as_ref(),
-                        &spec,
-                        make_stream,
-                        move || async move {
-                            let _ = backend
-                                .dispatch(UserAction::Refresh { force_pr: None })
-                                .await;
-                        },
-                    )
-                    .await?;
-                    self.state.dirty = true;
+                match self.backend.attach_handoff(&target).await {
+                    Ok(AttachOutcome::InteractiveHandoff { spec, .. }) => {
+                        self.run_handoff(&spec, guard, event_source, terminal, make_stream)
+                            .await?;
+                    }
+                    Ok(AttachOutcome::FocusedRex { destination, .. }) => {
+                        self.state
+                            .show_feedback(format!("Focused {destination}."), Instant::now());
+                    }
+                    Ok(AttachOutcome::FallbackHint { hint, .. }) => {
+                        self.state.show_feedback(hint, Instant::now());
+                    }
+                    Err(err) => {
+                        self.state
+                            .show_feedback(clean_single_line(&err.to_string()), Instant::now());
+                    }
                 }
             }
         }
+        Ok(())
+    }
+
+    async fn run_handoff<O, B, S, MkStream>(
+        &mut self,
+        spec: &riposte_app::program::ProgramSpec,
+        guard: &mut TerminalGuard<O>,
+        event_source: &mut Option<S>,
+        terminal: &mut Terminal<B>,
+        make_stream: &mut MkStream,
+    ) -> Result<(), TuiError>
+    where
+        O: TerminalOps,
+        B: Backend,
+        B::Error: fmt::Display,
+        S: EventSource,
+        MkStream: FnMut() -> S,
+    {
+        let backend = self.backend.clone();
+        let _ = suspend_for_handoff(
+            guard,
+            event_source,
+            terminal,
+            self.runner.as_ref(),
+            spec,
+            make_stream,
+            move || async move {
+                let _ = backend
+                    .dispatch(UserAction::Refresh { force_pr: None })
+                    .await;
+            },
+        )
+        .await?;
+        self.state.dirty = true;
         Ok(())
     }
 }
@@ -1003,6 +4223,13 @@ impl TuiApp {
 async fn next_optional_event<S: EventSource>(source: &mut Option<S>) -> Option<io::Result<Event>> {
     match source.as_mut() {
         Some(stream) => stream.next_event().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_optional_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
 }
@@ -1101,6 +4328,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::views::visible_board_items;
 
     #[derive(Debug, Default)]
     struct NoopOps;
@@ -1212,7 +4440,6 @@ mod tests {
 
         let cancel_clone = cancel.clone();
         let driver = tokio::spawn(async move {
-            // Advance virtual time by 1 full hour while idle -> 0 extra frames must be drawn!
             tokio::time::sleep(Duration::from_secs(3_600)).await;
             drop(tx);
             cancel_clone.cancel();
@@ -1236,7 +4463,6 @@ mod tests {
             app.state.render_count, 1,
             "idle dashboard MUST render strictly once (initial frame) and 0 times while idle"
         );
-        // Tab title set exactly once for initial (3, true).
         assert_eq!(host.recorded_tab_titles().len(), 1);
     }
 
@@ -1250,20 +4476,17 @@ mod tests {
         );
         state.sync_with_snapshot(&snap);
 
-        // Initial selection is first Needs you PR (acme/web-app#95).
         assert_eq!(
             state.selected_pr.as_ref().map(PrKey::slug).as_deref(),
             Some("acme/web-app#95")
         );
 
-        // Move down to second Needs you PR (acme/api#121).
         state.handle_key_event(KeyEvent::new(CtKeyCode::Down, KeyModifiers::NONE), &snap);
         assert_eq!(
             state.selected_pr.as_ref().map(PrKey::slug).as_deref(),
             Some("acme/api#121")
         );
 
-        // Done today defaults to 5 capped items out of 6 in demo; pressing `m` expands to 6.
         let (vis_before, total_done) =
             visible_board_items(&snap, state.active_team_index, state.done_today_expanded);
         assert_eq!(total_done, 6);
@@ -1285,13 +4508,11 @@ mod tests {
             .filter(|i| i.group == AttentionGroup::DoneToday)
             .count();
         assert_eq!(done_after, 6);
-        // Expanding in place preserved selected_pr!
         assert_eq!(
             state.selected_pr.as_ref().map(PrKey::slug).as_deref(),
             Some("acme/api#121")
         );
 
-        // Switching to team WEB (index 1) where api#121 is absent selects first WEB PR (web-app#95).
         state.handle_key_event(
             KeyEvent::new(CtKeyCode::Char('1'), KeyModifiers::NONE),
             &snap,
@@ -1302,7 +4523,6 @@ mod tests {
             Some("acme/web-app#95")
         );
 
-        // Switching back to All (index 0) preserves web-app#95 because it is visible in All.
         state.handle_key_event(
             KeyEvent::new(CtKeyCode::Char('0'), KeyModifiers::NONE),
             &snap,
@@ -1313,8 +4533,6 @@ mod tests {
             Some("acme/web-app#95")
         );
 
-        // Simulate web-app#95 moving to DoneToday (newly merged): selection moves to next surviving
-        // open neighbor in old order (acme/api#121).
         let mut merged_snap = (*snap).clone();
         for item in &mut merged_snap.board.items {
             if item.key.slug() == "acme/web-app#95" {
@@ -1327,19 +4545,16 @@ mod tests {
             Some("acme/api#121")
         );
 
-        // Tab title deduplication: calling sync_tab_title twice with same (count, emoji) writes once.
         let host = RecordingHost::new(dark_caps());
         state.sync_tab_title(&snap, &host);
         state.sync_tab_title(&snap, &host);
         assert_eq!(host.recorded_tab_titles().len(), 1);
 
-        // Changing emoji triggers one update.
         let mut emoji_off = (*snap).clone();
         emoji_off.config.emoji = false;
         state.sync_tab_title(&emoji_off, &host);
         assert_eq!(host.recorded_tab_titles().len(), 2);
 
-        // Non-TTY run_tui fails fast cleanly without touching terminal.
         let non_tty_caps = HostCapabilities {
             interactive_tty: false,
             ..dark_caps()
