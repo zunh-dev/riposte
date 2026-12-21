@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
@@ -21,7 +22,10 @@ use thiserror::Error;
 use tracing::debug;
 
 use crate::program::{BoxFuture, Clock, ProgramError, ProgramRunner, ProgramSpec};
-use crate::store::{BudgetDecision, RefreshMetadata, SqliteStore, StoreError, StoredSnapshot};
+use crate::store::{
+    BackfillWatermark, BudgetDecision, RefreshMetadata, SqliteStore, StoreError, StoredSnapshot,
+    StoredStoryEvent,
+};
 
 /// Steady-state refresh cadence while the dashboard is focused (`60 s`).
 pub const FOCUSED_CADENCE: Duration = Duration::from_secs(60);
@@ -58,6 +62,9 @@ pub const ESTIMATED_BATCH_DETAIL_COST: u32 = 2;
 
 /// Worst-case estimated GraphQL point cost reserved for a single-PR detail query.
 pub const ESTIMATED_SINGLE_DETAIL_COST: u32 = 1;
+
+/// Worst-case estimated GraphQL point cost reserved per historical backfill search page.
+pub const ESTIMATED_BACKFILL_COST: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // ReadOnlyQuery guard
@@ -610,6 +617,44 @@ pub struct RecentPrsResponse {
     pub rate_limit: RateLimitInfo,
 }
 
+/// Decoded strictly read-only eight-week historical backfill response (zero comment bodies).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackfillResponse {
+    /// Authenticated GitHub viewer identity.
+    pub viewer: Viewer,
+    /// Deduplicated sanitized historical pull requests with raw timeline events.
+    pub pull_requests: Vec<PullRequest>,
+    /// Reported GraphQL rate limit telemetry.
+    pub rate_limit: RateLimitInfo,
+}
+
+/// Outcome of a strictly read-only budgeted eight-week historical backfill pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillOutcome {
+    /// All configured owners already have watermarks covering the requested eight-week window.
+    AlreadyCurrent,
+    /// Historical raw PR metadata and timeline events were fetched and stored cleanly.
+    Completed {
+        /// Number of historical pull requests persisted into `past_prs`.
+        prs_stored: usize,
+        /// Number of newly inserted raw events persisted into `stories`.
+        events_stored: usize,
+        /// Latest rate-limit telemetry observed during backfill.
+        rate_limit: Option<RateLimitInfo>,
+    },
+    /// Backfill deferred cleanly because remaining GitHub quota fell below `1,000` points.
+    DeferredLowQuota {
+        /// Remaining hourly GitHub GraphQL quota points.
+        remaining: u32,
+    },
+    /// Backfill deferred cleanly because the shared hourly GraphQL budget reached its background
+    /// threshold (`>= 400` points/hour).
+    DeferredByBudget {
+        /// Current rolling 60-minute reserved+spent GraphQL points.
+        rolling_used: u32,
+    },
+}
+
 /// Strictly read-only GitHub data source trait.
 pub trait GitHubReader: fmt::Debug + Send + Sync {
     /// Resolves the authenticated GitHub viewer identity (login and optional team slugs).
@@ -638,6 +683,26 @@ pub trait GitHubReader: fmt::Debug + Send + Sync {
             Ok(RecentPrsResponse {
                 viewer: Viewer::new(""),
                 items: Vec::new(),
+                rate_limit: RateLimitInfo {
+                    cost: 0,
+                    remaining: 5_000,
+                    reset_at: None,
+                },
+            })
+        })
+    }
+
+    /// Strictly read-only eight-week historical pull request backfill for one configured owner
+    /// (metadata, reviews, review requests, and raw timeline events only — zero comment bodies).
+    fn fetch_backfill_prs<'a>(
+        &'a self,
+        _owner: &'a str,
+        _since_date: &'a str,
+    ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
+        Box::pin(async {
+            Ok(BackfillResponse {
+                viewer: Viewer::new(""),
+                pull_requests: Vec::new(),
                 rate_limit: RateLimitInfo {
                     cost: 0,
                     remaining: 5_000,
@@ -935,6 +1000,39 @@ impl GitHubReader for GhCliReader {
                 )
                 .await?;
             parse_recent_prs_payload(&payload)
+        })
+    }
+
+    fn fetch_backfill_prs<'a>(
+        &'a self,
+        owner: &'a str,
+        since_date: &'a str,
+    ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
+        Box::pin(async move {
+            if !is_valid_github_owner(owner) {
+                return Err(GitHubError::InvalidInput(format!(
+                    "invalid GitHub owner {:?}",
+                    clean_single_line(owner)
+                )));
+            }
+            validate_iso_date_str(since_date)?;
+            let doc = build_backfill_query()?;
+            let authored_q =
+                format!("is:pr author:@me user:{owner} updated:>={since_date} sort:updated-desc");
+            let reviewed_q = format!(
+                "is:pr reviewed-by:@me user:{owner} updated:>={since_date} sort:updated-desc"
+            );
+
+            let payload = self
+                .execute_read_only_graphql(
+                    &doc,
+                    &[
+                        ("authoredQuery", &authored_q),
+                        ("reviewedQuery", &reviewed_q),
+                    ],
+                )
+                .await?;
+            parse_backfill_payload(&payload, owner)
         })
     }
 
@@ -1266,6 +1364,373 @@ pub fn parse_recent_prs_payload(payload: &Value) -> Result<RecentPrsResponse, Gi
     })
 }
 
+/// Builds the strictly read-only eight-week historical backfill GraphQL query (metadata, reviews,
+/// review requests, and raw timeline events only — ZERO comment bodies and ZERO mutations).
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
+#[allow(clippy::too_many_lines)]
+pub fn build_backfill_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    ReadOnlyQuery::parse(
+        r"
+query RiposteWeeklyBackfill(
+  $authoredQuery: String!
+  $reviewedQuery: String!
+) {
+  viewer {
+    login
+  }
+  rateLimit {
+    cost
+    remaining
+    resetAt
+  }
+  authored: search(query: $authoredQuery, type: ISSUE, first: 50) {
+    nodes { ...BackfillPrFields }
+  }
+  reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50) {
+    nodes { ...BackfillPrFields }
+  }
+}
+
+fragment BackfillPrFields on PullRequest {
+  number
+  title
+  state
+  isDraft
+  createdAt
+  updatedAt
+  mergedAt
+  baseRefName
+  headRefOid
+  mergeable
+  author {
+    __typename
+    login
+  }
+  repository {
+    name
+    owner { login }
+    defaultBranchRef { name }
+  }
+  reviews(last: 30) {
+    nodes {
+      state
+      submittedAt
+      author {
+        __typename
+        login
+      }
+      commit { oid }
+    }
+  }
+  reviewRequests(first: 20) {
+    nodes {
+      requestedReviewer {
+        __typename
+        ... on User { login }
+        ... on Team { slug }
+      }
+    }
+  }
+  timelineItems(last: 50) {
+    nodes {
+      __typename
+      ... on PullRequestCommit {
+        id
+        commit {
+          oid
+          committedDate
+          author {
+            user { login }
+            name
+          }
+        }
+      }
+      ... on PullRequestReview {
+        id
+        state
+        submittedAt
+        author {
+          __typename
+          login
+        }
+        comments { totalCount }
+      }
+      ... on ReviewDismissedEvent {
+        id
+        createdAt
+        previousReviewState
+        actor { login }
+        review {
+          author {
+            __typename
+            login
+          }
+        }
+      }
+      ... on ReviewRequestedEvent {
+        id
+        createdAt
+        requestedReviewer {
+          __typename
+          ... on User { login }
+          ... on Team { slug }
+        }
+      }
+      ... on IssueComment {
+        id
+        createdAt
+        author {
+          __typename
+          login
+        }
+      }
+      ... on ReadyForReviewEvent {
+        id
+        createdAt
+      }
+      ... on ConvertToDraftEvent {
+        id
+        createdAt
+      }
+      ... on MergedEvent {
+        id
+        createdAt
+        actor { login }
+      }
+      ... on ClosedEvent {
+        id
+        createdAt
+      }
+      ... on ReopenedEvent {
+        id
+        createdAt
+      }
+    }
+  }
+}
+",
+    )
+}
+
+/// Parses a strictly read-only eight-week historical backfill GraphQL payload into sanitized
+/// [`PullRequest`] values scoped strictly to `expected_owner`.
+///
+/// # Errors
+/// Returns [`GitHubError::Decode`] if the top-level `data` object is absent.
+pub fn parse_backfill_payload(
+    payload: &Value,
+    expected_owner: &str,
+) -> Result<BackfillResponse, GitHubError> {
+    let data = payload
+        .get("data")
+        .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
+    let viewer_login = data
+        .get("viewer")
+        .and_then(|v| v.get("login"))
+        .and_then(Value::as_str)
+        .map_or_default(clean_single_line);
+    let rate_limit = parse_rate_limit(data);
+
+    let mut by_key: BTreeMap<PrKey, PullRequest> = BTreeMap::new();
+    for bucket in ["authored", "reviewed"] {
+        let Some(nodes) = data
+            .get(bucket)
+            .and_then(|b| b.get("nodes"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for node in nodes {
+            let Some(repo_obj) = node.get("repository") else {
+                continue;
+            };
+            let Some(owner) = repo_obj
+                .get("owner")
+                .and_then(|o| o.get("login"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            if !owner.eq_ignore_ascii_case(expected_owner) {
+                continue;
+            }
+            let Some(repo) = repo_obj.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(number) = node.get("number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Ok(key) = PrKey::new(owner, repo, number) else {
+                continue;
+            };
+            let default_branch = repo_obj
+                .get("defaultBranchRef")
+                .and_then(|r| r.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("main");
+            if let Ok(pr) = parse_detail_pr_node(key.clone(), default_branch, node) {
+                by_key
+                    .entry(key)
+                    .or_insert_with(|| sanitize_pull_request(pr));
+            }
+        }
+    }
+
+    Ok(BackfillResponse {
+        viewer: Viewer::new(viewer_login),
+        pull_requests: by_key.into_values().collect(),
+        rate_limit,
+    })
+}
+
+/// Runs one strictly read-only, budget-guarded historical backfill pass across `owners` covering
+/// `window_start..now`.
+///
+/// - Defers immediately with [`BackfillOutcome::DeferredLowQuota`] whenever remaining GitHub
+///   GraphQL quota is below `1,000` points.
+/// - Atomically reserves every query against the shared SQLite GraphQL budget ledger with
+///   `is_stale_reread = true`, yielding cleanly once rolling spend reaches `400` points/hour so
+///   live refreshes and `riposte watch` are never starved.
+/// - Persists ONLY raw sanitized PR metadata (`past_prs`), raw timeline events (`stories`), and
+///   per-owner watermarks (`past`) — never derived weekly aggregates.
+///
+/// # Errors
+/// Returns [`GitHubError`] on authentication failure, offline error, invalid owner input, or
+/// SQLite persistence failure.
+#[allow(clippy::too_many_lines)]
+pub async fn run_historical_backfill(
+    reader: &dyn GitHubReader,
+    store: &SqliteStore,
+    clock: &dyn Clock,
+    owners: &[String],
+    window_start: Timestamp,
+    time_zone: &TimeZone,
+) -> Result<BackfillOutcome, GitHubError> {
+    if owners.is_empty() {
+        return Ok(BackfillOutcome::AlreadyCurrent);
+    }
+    for owner in owners {
+        if !is_valid_github_owner(owner) {
+            return Err(GitHubError::InvalidInput(format!(
+                "invalid GitHub owner {:?}",
+                clean_single_line(owner)
+            )));
+        }
+    }
+
+    let now = clock.now();
+    let mut meta = store.load_refresh_metadata().await?;
+    if let Some(rem) = meta.rate_limit_remaining
+        && RefreshEngine::<FixtureReader, crate::program::SystemClock>::should_defer_backfill(Some(
+            rem,
+        ))
+    {
+        return Ok(BackfillOutcome::DeferredLowQuota { remaining: rem });
+    }
+
+    let since_civil = time_zone.to_datetime(window_start).date();
+    let since_date = format!(
+        "{:04}-{:02}-{:02}",
+        since_civil.year(),
+        since_civil.month(),
+        since_civil.day()
+    );
+
+    let mut pending_owners = Vec::new();
+    for owner in owners {
+        let wm = store.load_backfill_watermark(owner.clone()).await?;
+        let covered = wm.is_some_and(|w| w.backfilled_before <= window_start);
+        if !covered {
+            pending_owners.push(owner.clone());
+        }
+    }
+    if pending_owners.is_empty() {
+        return Ok(BackfillOutcome::AlreadyCurrent);
+    }
+
+    let mut prs_stored = 0usize;
+    let mut events_stored = 0usize;
+    let mut latest_rl: Option<RateLimitInfo> = None;
+
+    for owner in pending_owners {
+        let reservation = match store
+            .reserve_graphql_points(now, ESTIMATED_BACKFILL_COST, false, true)
+            .await?
+        {
+            BudgetDecision::Reserved(res) => res,
+            BudgetDecision::PausedStale { rolling_used, .. }
+            | BudgetDecision::DeferredCap { rolling_used, .. } => {
+                return Ok(BackfillOutcome::DeferredByBudget { rolling_used });
+            }
+        };
+
+        let resp = match reader.fetch_backfill_prs(&owner, &since_date).await {
+            Ok(resp) => {
+                let _ = store
+                    .reconcile_graphql_points(reservation.reservation_id, resp.rate_limit.cost)
+                    .await?;
+                resp
+            }
+            Err(err) => {
+                if err.is_pre_network_failure() {
+                    let _ = store
+                        .reconcile_graphql_points(reservation.reservation_id, 0)
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+
+        latest_rl = Some(resp.rate_limit);
+        meta.rate_limit_remaining = Some(resp.rate_limit.remaining);
+        meta.rate_limit_reset_at = resp.rate_limit.reset_at;
+        let login = clean_single_line(&resp.viewer.login);
+        if meta.viewer_login.is_none() && !login.is_empty() {
+            meta.viewer_login = Some(login);
+        }
+        store.save_refresh_metadata(meta.clone()).await?;
+
+        let mut past_batch = Vec::with_capacity(resp.pull_requests.len());
+        let mut story_batch = Vec::new();
+        for pr in resp.pull_requests {
+            let clean = sanitize_pull_request(pr);
+            for ev in &clean.timeline {
+                story_batch.push(StoredStoryEvent {
+                    pr_key: clean.key.clone(),
+                    event: ev.clone(),
+                });
+            }
+            past_batch.push((clean, now));
+        }
+
+        prs_stored += store.upsert_past_prs_batch(past_batch).await?;
+        events_stored += store.insert_story_events_batch(story_batch).await?;
+        store
+            .upsert_backfill_watermark(BackfillWatermark {
+                owner,
+                backfilled_before: window_start,
+                updated_at: now,
+            })
+            .await?;
+
+        if RefreshEngine::<FixtureReader, crate::program::SystemClock>::should_defer_backfill(Some(
+            resp.rate_limit.remaining,
+        )) {
+            return Ok(BackfillOutcome::DeferredLowQuota {
+                remaining: resp.rate_limit.remaining,
+            });
+        }
+    }
+
+    Ok(BackfillOutcome::Completed {
+        prs_stored,
+        events_stored,
+        rate_limit: latest_rl,
+    })
+}
+
 /// Builds the strictly read-only 4-bucket aliased GraphQL overview query (zero comment bodies).
 ///
 /// # Errors
@@ -1428,6 +1893,15 @@ fragment DetailPrFields on PullRequest {
             __typename
             login
           }
+        }
+      }
+      ... on ReviewRequestedEvent {
+        id
+        createdAt
+        requestedReviewer {
+          __typename
+          ... on User { login }
+          ... on Team { slug }
         }
       }
       ... on IssueComment {
@@ -2289,6 +2763,7 @@ fn parse_review_dismissed_node(id: String, item: &Value) -> Option<PrEvent> {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_single_timeline_node(idx: usize, item: &Value) -> Option<PrEvent> {
     let typename = item.get("__typename").and_then(Value::as_str)?;
     let id = item
@@ -2340,6 +2815,30 @@ fn parse_single_timeline_node(idx: usize, item: &Value) -> Option<PrEvent> {
             })
         }
         "ReviewDismissedEvent" => parse_review_dismissed_node(id, item),
+        "ReviewRequestedEvent" => {
+            let at = parse_opt_timestamp_field(item, "createdAt")?;
+            let reviewer = item.get("requestedReviewer")?;
+            let target = if reviewer.get("__typename").and_then(Value::as_str) == Some("Team") {
+                let slug = reviewer
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .map(clean_single_line)
+                    .filter(|s| !s.is_empty())?;
+                ReviewTarget::Team { team_slug: slug }
+            } else {
+                let login = reviewer
+                    .get("login")
+                    .and_then(Value::as_str)
+                    .map(clean_single_line)
+                    .filter(|s| !s.is_empty())?;
+                ReviewTarget::User { login }
+            };
+            Some(PrEvent {
+                id,
+                at,
+                kind: PrEventKind::ReviewRequested { target },
+            })
+        }
         "IssueComment" => {
             let at = parse_opt_timestamp_field(item, "createdAt")?;
             let (author, is_bot) = parse_author_fields(item);
@@ -2411,11 +2910,14 @@ struct FixtureState {
     overview: Option<Result<OverviewResponse, String>>,
     recent_prs: Option<Vec<RecentPrSummary>>,
     recent_prs_cost: u32,
+    backfill_prs: BTreeMap<String, Vec<PullRequest>>,
+    backfill_rate_limit: RateLimitInfo,
     details: BTreeMap<PrKey, PullRequest>,
     detail_rate_limit: RateLimitInfo,
     viewer_calls: usize,
     overview_calls: usize,
     recent_prs_calls: usize,
+    backfill_calls: usize,
     detail_batches: Vec<Vec<PrKey>>,
     event_stream: EventStreamSupport,
     fail_overview_with_auth: bool,
@@ -2446,6 +2948,12 @@ impl FixtureReader {
                 })),
                 recent_prs: None,
                 recent_prs_cost: 1,
+                backfill_prs: BTreeMap::new(),
+                backfill_rate_limit: RateLimitInfo {
+                    cost: 2,
+                    remaining: 4_890,
+                    reset_at: None,
+                },
                 details: BTreeMap::new(),
                 detail_rate_limit: RateLimitInfo {
                     cost: 2,
@@ -2455,6 +2963,7 @@ impl FixtureReader {
                 viewer_calls: 0,
                 overview_calls: 0,
                 recent_prs_calls: 0,
+                backfill_calls: 0,
                 detail_batches: Vec::new(),
                 event_stream: EventStreamSupport::PollingFallback {
                     interval: WATCH_POLL_FALLBACK_CADENCE,
@@ -2533,6 +3042,27 @@ impl FixtureReader {
         }
     }
 
+    /// Configures historical pull requests served by `fetch_backfill_prs` for `owner`.
+    pub fn set_backfill_prs(&self, owner: impl Into<String>, prs: Vec<PullRequest>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .backfill_prs
+                .insert(owner.into().to_ascii_lowercase(), prs);
+        }
+    }
+
+    /// Configures the `RateLimitInfo` returned by `fetch_backfill_prs`.
+    pub fn set_backfill_rate_limit(&self, rate_limit: RateLimitInfo) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.backfill_rate_limit = rate_limit;
+        }
+    }
+
+    /// Number of `fetch_backfill_prs` calls received.
+    pub fn backfill_calls(&self) -> usize {
+        self.state.lock().map_or(0, |g| g.backfill_calls)
+    }
+
     /// Inserts or replaces a detailed fixture pull request.
     pub fn set_detail(&self, pr: PullRequest) {
         if let Ok(mut guard) = self.state.lock() {
@@ -2579,6 +3109,7 @@ impl FixtureReader {
             guard.viewer_calls = 0;
             guard.overview_calls = 0;
             guard.recent_prs_calls = 0;
+            guard.backfill_calls = 0;
             guard.detail_batches.clear();
         }
     }
@@ -2757,6 +3288,53 @@ impl GitHubReader for FixtureReader {
                     reset_at: guard.detail_rate_limit.reset_at,
                 },
             })
+        })
+    }
+
+    fn fetch_backfill_prs<'a>(
+        &'a self,
+        owner: &'a str,
+        since_date: &'a str,
+    ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
+        Box::pin(async move {
+            if !is_valid_github_owner(owner) {
+                return Err(GitHubError::InvalidInput(format!(
+                    "invalid GitHub owner {:?}",
+                    clean_single_line(owner)
+                )));
+            }
+            validate_iso_date_str(since_date)?;
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| GitHubError::Decode("fixture lock poisoned".to_owned()))?;
+            guard.backfill_calls += 1;
+            if guard.fail_overview_with_auth {
+                return Err(GitHubError::AuthRequired(
+                    "To get started with GitHub CLI, please run: gh auth login".to_owned(),
+                ));
+            }
+            if guard.fail_overview_with_offline {
+                return Err(GitHubError::Offline(
+                    "error connecting to api.github.com".to_owned(),
+                ));
+            }
+            let owner_key = owner.to_ascii_lowercase();
+            let prs: Vec<PullRequest> = guard
+                .backfill_prs
+                .get(&owner_key)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(sanitize_pull_request)
+                .collect();
+            let resp = BackfillResponse {
+                viewer: guard.viewer.clone(),
+                pull_requests: prs,
+                rate_limit: guard.backfill_rate_limit,
+            };
+            drop(guard);
+            Ok(resp)
         })
     }
 
@@ -3192,6 +3770,8 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         // Persist detailed snapshots and update overview metadata while invalidating outdated
         // readiness evidence for any new or changed PR whose detail fetch was deferred.
         let active_keys: Vec<PrKey> = overview_by_key.keys().cloned().collect();
+        let mut archive_prs: Vec<(PullRequest, Timestamp)> = Vec::new();
+        let mut archive_stories: Vec<StoredStoryEvent> = Vec::new();
         for (key, (overview_item, fp)) in &overview_by_key {
             if let Some(detailed_pr) = detailed_keys.get(key) {
                 self.store
@@ -3202,6 +3782,13 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                         detail_refreshed_at: Some(now_wall),
                     })
                     .await?;
+                archive_prs.push((detailed_pr.clone(), now_wall));
+                for ev in &detailed_pr.timeline {
+                    archive_stories.push(StoredStoryEvent {
+                        pr_key: detailed_pr.key.clone(),
+                        event: ev.clone(),
+                    });
+                }
             } else if changed_set.contains(key) {
                 self.store
                     .upsert_snapshot(StoredSnapshot {
@@ -3212,6 +3799,15 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                     })
                     .await?;
             }
+        }
+        if !archive_prs.is_empty() {
+            let _ = self.store.upsert_past_prs_batch(archive_prs).await?;
+        }
+        if !archive_stories.is_empty() {
+            let _ = self
+                .store
+                .insert_story_events_batch(archive_stories)
+                .await?;
         }
 
         let _ = self.store.delete_snapshots_except(active_keys).await?;
@@ -5021,5 +5617,219 @@ mod tests {
         assert_eq!(resp.items[0].title, "API-402 Retry webhook");
         assert_eq!(resp.items[1].key.slug(), "acme/web-app#95");
         assert_eq!(resp.items[1].title, "WEB-311 Mark months");
+    }
+
+    #[test]
+    fn backfill_query_is_strictly_read_only_with_zero_comment_bodies_and_parses_direct_requests() {
+        let query = build_backfill_query().expect("read-only backfill query");
+        assert!(!query.as_str().contains("mutation"));
+        assert!(!query.as_str().contains("subscription"));
+        assert!(!query.as_str().contains("body"));
+        assert!(query.as_str().contains("ReviewRequestedEvent"));
+
+        let payload: Value = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 2, "remaining": 4500, "resetAt": "2026-12-21T16:00:00Z" },
+                "authored": {
+                    "nodes": [{
+                        "number": 95,
+                        "title": "WEB-311 \u{001b}[31mBackfilled\u{001b}[0m",
+                        "state": "MERGED",
+                        "isDraft": false,
+                        "createdAt": "2026-12-14T09:00:00Z",
+                        "updatedAt": "2026-12-14T15:00:00Z",
+                        "mergedAt": "2026-12-14T15:00:00Z",
+                        "baseRefName": "main",
+                        "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+                        "mergeable": "MERGEABLE",
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "repository": {
+                            "name": "web-app",
+                            "owner": { "login": "acme" },
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "reviews": { "nodes": [] },
+                        "reviewRequests": { "nodes": [] },
+                        "timelineItems": {
+                            "nodes": [
+                                {
+                                    "__typename": "ReviewRequestedEvent",
+                                    "id": "rr-1",
+                                    "createdAt": "2026-12-14T10:00:00Z",
+                                    "requestedReviewer": { "__typename": "User", "login": "mina" }
+                                },
+                                {
+                                    "__typename": "MergedEvent",
+                                    "id": "m-1",
+                                    "createdAt": "2026-12-14T15:00:00Z",
+                                    "actor": { "login": "jonas" }
+                                }
+                            ]
+                        }
+                    }]
+                },
+                "reviewed": { "nodes": [] }
+            }
+        });
+        let resp = parse_backfill_payload(&payload, "acme").expect("parse backfill");
+        assert_eq!(resp.pull_requests.len(), 1);
+        let pr = &resp.pull_requests[0];
+        assert_eq!(pr.title, "WEB-311 Backfilled");
+        assert!(pr.timeline.iter().any(|ev| matches!(
+            &ev.kind,
+            PrEventKind::ReviewRequested { target: ReviewTarget::User { login } } if login == "mina"
+        )));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn historical_backfill_defers_below_1000_quota_and_respects_budget_and_stores_raw_events()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("backfill.db"))
+            .await
+            .expect("open store");
+        let now = "2026-12-18T15:00:00Z".parse::<Timestamp>().expect("ts");
+        let window_start = "2026-10-26T00:00:00Z".parse::<Timestamp>().expect("ts");
+        let clock = FakeClock::new(now);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        let mut hist_pr = sample_pr_for_backfill("acme/web-app#95", now);
+        hist_pr.state = PrLifecycleState::Merged;
+        hist_pr.merged_at = Some(now);
+        hist_pr.timeline.push(PrEvent {
+            id: "bf-merge-1".to_owned(),
+            at: now,
+            kind: PrEventKind::Merged {
+                by: Some("jonas".to_owned()),
+            },
+        });
+        reader.set_backfill_prs("acme", vec![hist_pr]);
+
+        // 1. Remaining quota < 1,000 -> defers immediately with ZERO GitHub calls.
+        store
+            .save_refresh_metadata(RefreshMetadata {
+                rate_limit_remaining: Some(999),
+                ..RefreshMetadata::default()
+            })
+            .await
+            .expect("save low quota");
+        let low = run_historical_backfill(
+            &reader,
+            &store,
+            &clock,
+            &["acme".to_owned()],
+            window_start,
+            &TimeZone::UTC,
+        )
+        .await
+        .expect("low quota defer");
+        assert_eq!(low, BackfillOutcome::DeferredLowQuota { remaining: 999 });
+        assert_eq!(reader.backfill_calls(), 0);
+
+        // 2. Sufficient quota -> executes budgeted backfill, stores raw past_prs + stories + past.
+        store
+            .save_refresh_metadata(RefreshMetadata {
+                rate_limit_remaining: Some(4_500),
+                ..RefreshMetadata::default()
+            })
+            .await
+            .expect("save healthy quota");
+        let ok = run_historical_backfill(
+            &reader,
+            &store,
+            &clock,
+            &["acme".to_owned()],
+            window_start,
+            &TimeZone::UTC,
+        )
+        .await
+        .expect("backfill succeeds");
+        assert!(matches!(
+            ok,
+            BackfillOutcome::Completed {
+                prs_stored: 1,
+                events_stored: 1,
+                ..
+            }
+        ));
+        assert_eq!(reader.backfill_calls(), 1);
+        assert_eq!(store.load_past_prs().await.expect("past_prs").len(), 1);
+        assert_eq!(
+            store
+                .load_all_story_events()
+                .await
+                .expect("stories")
+                .values()
+                .map(Vec::len)
+                .sum::<usize>(),
+            1
+        );
+        assert!(
+            store
+                .load_backfill_watermark("acme".to_owned())
+                .await
+                .expect("wm")
+                .is_some()
+        );
+
+        // 3. Re-running for the same window is AlreadyCurrent with zero extra GitHub calls.
+        let again = run_historical_backfill(
+            &reader,
+            &store,
+            &clock,
+            &["acme".to_owned()],
+            window_start,
+            &TimeZone::UTC,
+        )
+        .await
+        .expect("already current");
+        assert_eq!(again, BackfillOutcome::AlreadyCurrent);
+        assert_eq!(reader.backfill_calls(), 1);
+
+        // 4. When rolling GraphQL budget >= 400 pts/hr, backfill yields cleanly without calling GitHub.
+        let earlier_window = "2026-09-01T00:00:00Z".parse::<Timestamp>().expect("ts");
+        let _ = store
+            .reserve_graphql_points(now, 400, false, false)
+            .await
+            .expect("saturate budget");
+        let deferred = run_historical_backfill(
+            &reader,
+            &store,
+            &clock,
+            &["acme".to_owned()],
+            earlier_window,
+            &TimeZone::UTC,
+        )
+        .await
+        .expect("budget defer");
+        assert!(matches!(deferred, BackfillOutcome::DeferredByBudget { .. }));
+        assert_eq!(reader.backfill_calls(), 1);
+    }
+
+    fn sample_pr_for_backfill(slug: &str, now: Timestamp) -> PullRequest {
+        PullRequest {
+            key: PrKey::parse(slug).expect("key"),
+            title: "WEB-311 Backfill sample".to_owned(),
+            author: "jonas".to_owned(),
+            author_is_bot: false,
+            state: PrLifecycleState::Open,
+            created_at: now,
+            updated_at: now,
+            ready_at: Some(now),
+            merged_at: None,
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned(),
+            head_pushed_at: Some(now),
+            checks: None,
+            mergeability: Mergeability::Mergeable,
+            required_approvals: 1,
+            reviews: Vec::new(),
+            review_requests: Vec::new(),
+            resolved_threads: 0,
+            total_threads: 0,
+            timeline: Vec::new(),
+        }
     }
 }

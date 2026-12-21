@@ -1,0 +1,45 @@
+---
+source: crates/riposte-tui/tests/golden_week.rs
+expression: content
+---
+meta: size=38x16 breakpoint=Narrow mode=NoColor selected_bg=- cursor_reversed=true emoji=false ambiguous_wide=true
+cursor: none
+rows:
+00 |+- Week 51 . 14-20 Dec -- 3 need you +|
+01 || Back   Older  Newer ^ more  v more ||
+02 |+------------------------------------+|
+03 || Your PRs     WEB 3   API 2   KIT 1 ||
+04 || Merged          6 24353846         ||
+05 || To merge     4.2h 56483532 faster  ||
+06 || First review 1.1h 34832322 steady  ||
+07 || Rounds        1.5 43833222 steady  ||
+08 ||                                    ||
+09 || Your reviews    9 34383647         ||
+10 || Response     1.4h 45384321 faster  ||
+11 ||                                    ||
+12 || Agents' share . 14/18 rounds . 5/6 ||
+13 |+------------------------------------+|
+14 ||            Write report            ||
+15 |+------------------------------------+|
+style_runs:
+00: [0..2:fg=- bg=- mod=D] [3..22:fg=- bg=- mod=U] [23..25:fg=- bg=- mod=D] [25..37:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+01: [0..1:fg=- bg=- mod=D] [37..38:fg=- bg=- mod=D]
+02: [0..38:fg=- bg=- mod=D]
+03: [0..1:fg=- bg=- mod=D] [2..10:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+04: [0..1:fg=- bg=- mod=D] [14..19:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+05: [0..1:fg=- bg=- mod=D] [14..19:fg=- bg=- mod=B] [28..35:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+06: [0..1:fg=- bg=- mod=D] [14..19:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+07: [0..1:fg=- bg=- mod=D] [14..19:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+08: [0..1:fg=- bg=- mod=D] [37..38:fg=- bg=- mod=D]
+09: [0..1:fg=- bg=- mod=D] [14..19:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+10: [0..1:fg=- bg=- mod=D] [14..19:fg=- bg=- mod=B] [28..35:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+11: [0..1:fg=- bg=- mod=D] [37..38:fg=- bg=- mod=D]
+12: [0..1:fg=- bg=- mod=D] [2..36:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+13: [0..38:fg=- bg=- mod=D]
+14: [0..1:fg=- bg=- mod=D] [13..25:fg=- bg=- mod=B] [37..38:fg=- bg=- mod=D]
+15: [0..38:fg=- bg=- mod=D]
+hit_rects:
+[1, 8) x [0, 3) Overlay -> ModalBack
+[8, 15) x [0, 3) Overlay -> WeekOlder
+[29, 37) x [0, 3) Overlay -> ModalPageDown
+[0, 38) x [13, 16) Overlay -> WeekWriteReport

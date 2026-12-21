@@ -1,0 +1,47 @@
+---
+source: crates/riposte-tui/tests/golden_week.rs
+expression: content
+---
+meta: size=38x16 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 |╭─ Needs you · Auto enabled for WEB…─╮|
+01 |│ Agents can finish without asking.  │|
+02 |╰────────────────────────────────────╯|
+03 |╭─ Week 51 · 14–20 Dec ── 3 need you ╮|
+04 |│ Back   Older  Newer ▲ more  ▼ more │|
+05 |├────────────────────────────────────┤|
+06 |│ Your reviews    9 ▃▄▃█▃▆▄▇         │|
+07 |│ Response     1.4h ▄▅▃█▄▃▂▁ faster  │|
+08 |│                                    │|
+09 |│ Agents’ share · 14/18 rounds · 5/6 │|
+10 |│ PRs                                │|
+11 |│ Claude 6 rounds      Antigravity 4 │|
+12 |│ Codex 3              Grok 1        │|
+13 |╭────────────────────────────────────╮|
+14 |│            Write report            │|
+15 |╰────────────────────────────────────╯|
+style_runs:
+00: [0..2:fg=#FFD270 bg=- mod=-] [2..36:fg=#FFD270 bg=- mod=B] [36..38:fg=#FFD270 bg=- mod=-]
+01: [0..1:fg=#FFD270 bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#FFD270 bg=- mod=-]
+02: [0..38:fg=#FFD270 bg=- mod=-]
+03: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..22:fg=#EBEDF2 bg=- mod=U] [22..23:fg=#EBEDF2 bg=- mod=-] [23..25:fg=#A3ACBA bg=- mod=-] [25..37:fg=#FFD270 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [2..6:fg=#EBEDF2 bg=- mod=-] [9..14:fg=#EBEDF2 bg=- mod=-] [16..21:fg=#B5BDCA bg=- mod=-] [22..28:fg=#EBEDF2 bg=- mod=-] [30..36:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+05: [0..38:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [28..35:fg=#76D89B bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [2..36:fg=#EBEDF2 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+10: [0..1:fg=#A3ACBA bg=- mod=-] [2..5:fg=#EBEDF2 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [2..8:fg=#98BEFF bg=- mod=-] [8..23:fg=#EBEDF2 bg=- mod=-] [23..34:fg=#98BEFF bg=- mod=-] [34..36:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [2..7:fg=#98BEFF bg=- mod=-] [7..23:fg=#EBEDF2 bg=- mod=-] [23..27:fg=#98BEFF bg=- mod=-] [27..29:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+13: [0..38:fg=#A3ACBA bg=- mod=-]
+14: [0..1:fg=#A3ACBA bg=- mod=-] [13..25:fg=#EBEDF2 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+15: [0..38:fg=#A3ACBA bg=- mod=-]
+hit_rects:
+[0, 38) x [0, 3) Notice -> Notice { index: 0, exposure_id: Some(7) }
+[1, 8) x [3, 6) Overlay -> ModalBack
+[8, 15) x [3, 6) Overlay -> WeekOlder
+[22, 29) x [3, 6) Overlay -> ModalPageUp
+[29, 37) x [3, 6) Overlay -> ModalPageDown
+[0, 38) x [13, 16) Overlay -> WeekWriteReport

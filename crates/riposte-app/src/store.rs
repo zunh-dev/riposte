@@ -45,7 +45,7 @@ const INIT_RETRY_MAX_BACKOFF_MS: u64 = 100;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Latest embedded SQLite schema migration version.
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 /// Alias matching the trait/handle naming in `docs/architecture.md`.
 pub type StoreHandle = SqliteStore;
@@ -1473,6 +1473,15 @@ impl SqliteStore {
             .await
     }
 
+    /// Loads all recorded questions (open, answered, and settled) ordered oldest to newest.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_all_questions(&self) -> Result<Vec<QuestionRecord>, StoreError> {
+        self.call(|reply| StoreRequest::LoadAllQuestions { reply })
+            .await
+    }
+
     /// Atomically marks an open or answered question settled for `pr_key` (`riposte ask --settled`).
     ///
     /// # Errors
@@ -1543,6 +1552,19 @@ impl SqliteStore {
         .await
     }
 
+    /// Records a batch of raw historical PR events in `stories` inside one transaction
+    /// (idempotent by event ID). Returns the number of newly inserted rows.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn insert_story_events_batch(
+        &self,
+        stories: Vec<StoredStoryEvent>,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| StoreRequest::InsertStoryEventsBatch { stories, reply })
+            .await
+    }
+
     /// Loads historical timeline events for `pr_key` ordered oldest to newest.
     ///
     /// # Errors
@@ -1550,6 +1572,36 @@ impl SqliteStore {
     pub async fn load_story_events(&self, pr_key: PrKey) -> Result<Vec<PrEvent>, StoreError> {
         self.call(|reply| StoreRequest::LoadStoryEvents { pr_key, reply })
             .await
+    }
+
+    /// Loads all raw historical timeline events grouped by [`PrKey`] ordered oldest to newest.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_all_story_events(&self) -> Result<BTreeMap<PrKey, Vec<PrEvent>>, StoreError> {
+        self.call(|reply| StoreRequest::LoadAllStoryEvents { reply })
+            .await
+    }
+
+    /// Saves a batch of raw sanitized historical PR metadata records in `past_prs` (never stores
+    /// comment bodies or derived weekly aggregates).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn upsert_past_prs_batch(
+        &self,
+        prs: Vec<(PullRequest, Timestamp)>,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| StoreRequest::UpsertPastPrsBatch { prs, reply })
+            .await
+    }
+
+    /// Loads all raw sanitized historical PR metadata records persisted in `past_prs`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_past_prs(&self) -> Result<Vec<PullRequest>, StoreError> {
+        self.call(|reply| StoreRequest::LoadPastPrs { reply }).await
     }
 
     /// Saves historical backfill watermark for an owner (`past`).
@@ -1573,6 +1625,15 @@ impl SqliteStore {
         owner: String,
     ) -> Result<Option<BackfillWatermark>, StoreError> {
         self.call(|reply| StoreRequest::LoadBackfillWatermark { owner, reply })
+            .await
+    }
+
+    /// Loads all historical backfill watermarks persisted in `past`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn load_all_backfill_watermarks(&self) -> Result<Vec<BackfillWatermark>, StoreError> {
+        self.call(|reply| StoreRequest::LoadAllBackfillWatermarks { reply })
             .await
     }
 
@@ -1899,6 +1960,9 @@ enum StoreRequest {
     LoadOpenQuestions {
         reply: oneshot::Sender<Result<Vec<QuestionRecord>, StoreError>>,
     },
+    LoadAllQuestions {
+        reply: oneshot::Sender<Result<Vec<QuestionRecord>, StoreError>>,
+    },
     SettleQuestion {
         question_id: String,
         pr_key: PrKey,
@@ -1920,9 +1984,23 @@ enum StoreRequest {
         story: Box<StoredStoryEvent>,
         reply: oneshot::Sender<Result<(), StoreError>>,
     },
+    InsertStoryEventsBatch {
+        stories: Vec<StoredStoryEvent>,
+        reply: oneshot::Sender<Result<usize, StoreError>>,
+    },
     LoadStoryEvents {
         pr_key: PrKey,
         reply: oneshot::Sender<Result<Vec<PrEvent>, StoreError>>,
+    },
+    LoadAllStoryEvents {
+        reply: oneshot::Sender<Result<BTreeMap<PrKey, Vec<PrEvent>>, StoreError>>,
+    },
+    UpsertPastPrsBatch {
+        prs: Vec<(PullRequest, Timestamp)>,
+        reply: oneshot::Sender<Result<usize, StoreError>>,
+    },
+    LoadPastPrs {
+        reply: oneshot::Sender<Result<Vec<PullRequest>, StoreError>>,
     },
     UpsertBackfillWatermark {
         watermark: BackfillWatermark,
@@ -1931,6 +2009,9 @@ enum StoreRequest {
     LoadBackfillWatermark {
         owner: String,
         reply: oneshot::Sender<Result<Option<BackfillWatermark>, StoreError>>,
+    },
+    LoadAllBackfillWatermarks {
+        reply: oneshot::Sender<Result<Vec<BackfillWatermark>, StoreError>>,
     },
     UpsertReport {
         report: StoredReport,
@@ -2175,6 +2256,21 @@ ALTER TABLE sessions ADD COLUMN launch_state TEXT NOT NULL DEFAULT 'active';
 ALTER TABLE refreshed ADD COLUMN viewer_login TEXT;
 ALTER TABLE refreshed ADD COLUMN viewer_teams_json TEXT;
 ALTER TABLE alerted ADD COLUMN claimed_seq INTEGER NOT NULL DEFAULT 0;
+",
+    },
+    Migration {
+        version: 5,
+        name: "0005_historical_pr_metadata",
+        sql: r"
+CREATE TABLE past_prs (
+    pr_key TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    pr_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_past_prs_owner_updated ON past_prs (owner, updated_at);
 ",
     },
 ];
@@ -2724,6 +2820,10 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 let _ = reply.send(handle_load_open_questions(&conn));
                 false
             }
+            StoreRequest::LoadAllQuestions { reply } => {
+                let _ = reply.send(handle_load_all_questions(&conn));
+                false
+            }
             StoreRequest::SettleQuestion {
                 question_id,
                 pr_key,
@@ -2763,8 +2863,28 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 let _ = reply.send(res);
                 ok
             }
+            StoreRequest::InsertStoryEventsBatch { stories, reply } => {
+                let res = handle_insert_story_events_batch(&mut conn, &stories);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
             StoreRequest::LoadStoryEvents { pr_key, reply } => {
                 let _ = reply.send(handle_load_story_events(&conn, &pr_key));
+                false
+            }
+            StoreRequest::LoadAllStoryEvents { reply } => {
+                let _ = reply.send(handle_load_all_story_events(&conn));
+                false
+            }
+            StoreRequest::UpsertPastPrsBatch { prs, reply } => {
+                let res = handle_upsert_past_prs_batch(&mut conn, &prs);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadPastPrs { reply } => {
+                let _ = reply.send(handle_load_past_prs(&conn));
                 false
             }
             StoreRequest::UpsertBackfillWatermark { watermark, reply } => {
@@ -2775,6 +2895,10 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
             }
             StoreRequest::LoadBackfillWatermark { owner, reply } => {
                 let _ = reply.send(handle_load_backfill_watermark(&conn, &owner));
+                false
+            }
+            StoreRequest::LoadAllBackfillWatermarks { reply } => {
+                let _ = reply.send(handle_load_all_backfill_watermarks(&conn));
                 false
             }
             StoreRequest::UpsertReport { report, reply } => {
@@ -4748,6 +4872,21 @@ fn handle_load_open_questions(conn: &Connection) -> Result<Vec<QuestionRecord>, 
     Ok(out)
 }
 
+fn handle_load_all_questions(conn: &Connection) -> Result<Vec<QuestionRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, revision, session_id, pr_key, state_json, prompt, context, options_json,
+                independent_work, answer_json, created_at
+         FROM questions
+         ORDER BY created_at ASC, revision ASC, id ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(decode_question_row(row)?);
+    }
+    Ok(out)
+}
+
 fn handle_settle_question(
     conn: &mut Connection,
     question_id: &str,
@@ -4975,6 +5114,34 @@ fn handle_insert_story_event(
     Ok(())
 }
 
+fn handle_insert_story_events_batch(
+    conn: &mut Connection,
+    stories: &[StoredStoryEvent],
+) -> Result<usize, StoreError> {
+    if stories.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut inserted = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT OR IGNORE INTO stories (event_id, pr_key, occurred_at, event_json)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for story in stories {
+            let event_json = serde_json::to_string(&story.event)?;
+            inserted += stmt.execute(params![
+                story.event.id,
+                story.pr_key.slug(),
+                ts_to_nanos(story.event.at)?,
+                event_json,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
 fn handle_load_story_events(conn: &Connection, pr_key: &PrKey) -> Result<Vec<PrEvent>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT event_json FROM stories WHERE pr_key = ?1 ORDER BY occurred_at ASC, event_id ASC",
@@ -4984,6 +5151,72 @@ fn handle_load_story_events(conn: &Connection, pr_key: &PrKey) -> Result<Vec<PrE
     for row in rows {
         let json = row?;
         out.push(serde_json::from_str::<PrEvent>(&json)?);
+    }
+    Ok(out)
+}
+
+fn handle_load_all_story_events(
+    conn: &Connection,
+) -> Result<BTreeMap<PrKey, Vec<PrEvent>>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT pr_key, event_json FROM stories ORDER BY pr_key ASC, occurred_at ASC, event_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out: BTreeMap<PrKey, Vec<PrEvent>> = BTreeMap::new();
+    for row in rows {
+        let (pr_key_s, json) = row?;
+        let key = PrKey::parse(&pr_key_s)
+            .map_err(|err| StoreError::CorruptData(format!("invalid story pr_key: {err}")))?;
+        let ev = serde_json::from_str::<PrEvent>(&json)?;
+        out.entry(key).or_default().push(ev);
+    }
+    Ok(out)
+}
+
+fn handle_upsert_past_prs_batch(
+    conn: &mut Connection,
+    prs: &[(PullRequest, Timestamp)],
+) -> Result<usize, StoreError> {
+    if prs.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut affected = 0usize;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO past_prs (pr_key, owner, repo, number, pr_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(pr_key) DO UPDATE SET
+                pr_json = excluded.pr_json,
+                updated_at = excluded.updated_at
+             WHERE excluded.updated_at >= past_prs.updated_at",
+        )?;
+        for (pr, updated_at) in prs {
+            let pr_json = serde_json::to_string(pr)?;
+            let number = i64::try_from(pr.key.number())
+                .map_err(|_| StoreError::CorruptData("PR number overflow".to_owned()))?;
+            affected += stmt.execute(params![
+                pr.key.slug(),
+                pr.key.owner(),
+                pr.key.repo(),
+                number,
+                pr_json,
+                ts_to_nanos(*updated_at)?,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(affected)
+}
+
+fn handle_load_past_prs(conn: &Connection) -> Result<Vec<PullRequest>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT pr_json FROM past_prs ORDER BY updated_at DESC, pr_key ASC")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let json = row?;
+        out.push(serde_json::from_str::<PullRequest>(&json)?);
     }
     Ok(out)
 }
@@ -5034,6 +5267,30 @@ fn handle_load_backfill_watermark(
         backfilled_before: nanos_to_ts(before)?,
         updated_at: nanos_to_ts(updated)?,
     }))
+}
+
+fn handle_load_all_backfill_watermarks(
+    conn: &Connection,
+) -> Result<Vec<BackfillWatermark>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT owner, backfilled_before, updated_at FROM past ORDER BY owner ASC")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (owner, before, updated) = row?;
+        out.push(BackfillWatermark {
+            owner,
+            backfilled_before: nanos_to_ts(before)?,
+            updated_at: nanos_to_ts(updated)?,
+        });
+    }
+    Ok(out)
 }
 
 fn handle_upsert_report(conn: &mut Connection, report: &StoredReport) -> Result<(), StoreError> {
@@ -6653,7 +6910,7 @@ mod tests {
             store.schema_version().await.expect("version"),
             LATEST_SCHEMA_VERSION
         );
-        assert_eq!(LATEST_SCHEMA_VERSION, 4);
+        assert_eq!(LATEST_SCHEMA_VERSION, 5);
 
         let sessions = store.load_sessions().await.expect("load sessions");
         let active: Vec<&StoredSession> = sessions.iter().filter(|s| !s.stopped).collect();
@@ -7046,8 +7303,13 @@ mod tests {
             .expect("insert legacy alert");
         }
 
-        let store = SqliteStore::open(&db_path).await.expect("upgrade v3 -> v4");
-        assert_eq!(store.schema_version().await.expect("schema version"), 4);
+        let store = SqliteStore::open(&db_path)
+            .await
+            .expect("upgrade v3 -> latest");
+        assert_eq!(
+            store.schema_version().await.expect("schema version"),
+            LATEST_SCHEMA_VERSION
+        );
 
         // Legacy alert row defaults claimed_seq = 0 and remains readable.
         let alerts = store.load_alerts().await.expect("load alerts");
@@ -7134,5 +7396,78 @@ mod tests {
             .expect("exists");
         assert_eq!(still_newer.pr.title, "Newer title");
         assert_eq!(still_newer.detail_refreshed_at, Some(t_new));
+    }
+
+    #[tokio::test]
+    async fn past_prs_batch_stories_all_questions_and_watermarks_persist_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("week-history.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let pr1 = sample_pr("acme/web-app#95");
+        let pr2 = sample_pr("acme/api#121");
+
+        let count = store
+            .upsert_past_prs_batch(vec![(pr1.clone(), now), (pr2.clone(), now)])
+            .await
+            .expect("upsert past_prs");
+        assert_eq!(count, 2);
+        let loaded_prs = store.load_past_prs().await.expect("load past_prs");
+        assert_eq!(loaded_prs.len(), 2);
+
+        let inserted = store
+            .insert_story_events_batch(vec![
+                StoredStoryEvent {
+                    pr_key: pr1.key.clone(),
+                    event: PrEvent {
+                        id: "ev-1".to_owned(),
+                        at: now,
+                        kind: PrEventKind::Merged {
+                            by: Some("jonas".to_owned()),
+                        },
+                    },
+                },
+                StoredStoryEvent {
+                    pr_key: pr1.key.clone(),
+                    event: PrEvent {
+                        id: "ev-1".to_owned(),
+                        at: now,
+                        kind: PrEventKind::Merged {
+                            by: Some("jonas".to_owned()),
+                        },
+                    },
+                },
+            ])
+            .await
+            .expect("insert stories batch");
+        assert_eq!(inserted, 1, "idempotent by event_id");
+
+        let all_stories = store
+            .load_all_story_events()
+            .await
+            .expect("load all stories");
+        assert_eq!(all_stories[&pr1.key].len(), 1);
+
+        store
+            .upsert_backfill_watermark(BackfillWatermark {
+                owner: "acme".to_owned(),
+                backfilled_before: ts(1_760_000_000),
+                updated_at: now,
+            })
+            .await
+            .expect("watermark");
+        let wms = store
+            .load_all_backfill_watermarks()
+            .await
+            .expect("all watermarks");
+        assert_eq!(wms.len(), 1);
+        assert_eq!(wms[0].owner, "acme");
+
+        let all_q = store
+            .load_all_questions()
+            .await
+            .expect("load all questions");
+        assert_eq!(all_q, Vec::new());
     }
 }

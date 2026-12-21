@@ -24,7 +24,7 @@ use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
     PullRequest, Review, ReviewRequest, ReviewVerdict, Viewer,
 };
-use riposte_core::week::WorkingCalendar;
+use riposte_core::week::{IsoWeek, WorkingCalendar};
 use tokio::sync::watch;
 
 use crate::agent::{
@@ -51,8 +51,9 @@ pub const DEMO_FROZEN_EPOCH_SECS: i64 = 1_773_844_200;
 /// Full 40-character demo commit SHA matching `docs/design.md`.
 pub const DEMO_HOLD_SHA: &str = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
 
-const DEMO_ISO_WEEK: &str = "2026-W12";
-const DEMO_WEEK_RANGE: &str = "16\u{2013}22 Mar 2026";
+/// Canonical current ISO week for the deterministic demo Week screen (`docs/design.md#week`).
+pub const DEMO_ISO_WEEK: &str = "2026-W51";
+const DEMO_WEEK_RANGE: &str = "14\u{2013}20 Dec 2026";
 
 #[derive(Debug)]
 struct DemoState {
@@ -74,6 +75,7 @@ struct DemoState {
     last_outcome: Option<ActionOutcomeRecord>,
     week: WeekSnapshot,
     report: ReportSnapshot,
+    saved_reports: BTreeMap<String, ReportSnapshot>,
 }
 
 /// Completely offline, deterministic [`UiBackend`] driving `--demo` and golden snapshot fixtures.
@@ -113,7 +115,7 @@ impl DemoBackend {
             guard.auto_exposure = exposure;
             let snap = Arc::new(guard.build_snapshot());
             drop(guard);
-            let _ = self.snapshot_tx.send(snap);
+            let _ = self.snapshot_tx.send_replace(snap);
         }
     }
 
@@ -123,7 +125,37 @@ impl DemoBackend {
             guard.config.look.emoji = emoji;
             let snap = Arc::new(guard.build_snapshot());
             drop(guard);
-            let _ = self.snapshot_tx.send(snap);
+            let _ = self.snapshot_tx.send_replace(snap);
+        }
+    }
+
+    /// Configures whether the Friday-afternoon weekly report reminder is active (for tests).
+    pub fn set_report_reminder_due(&self, reminder_due: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.report.reminder_due = reminder_due;
+            let snap = Arc::new(guard.build_snapshot());
+            drop(guard);
+            let _ = self.snapshot_tx.send_replace(snap);
+        }
+    }
+
+    /// Replaces the demo [`WeekSnapshot`] directly (useful for TUI golden snapshot fixtures).
+    pub fn set_week_snapshot(&self, week: WeekSnapshot) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.week = week;
+            let snap = Arc::new(guard.build_snapshot());
+            drop(guard);
+            let _ = self.snapshot_tx.send_replace(snap);
+        }
+    }
+
+    /// Replaces the demo [`ReportSnapshot`] directly (useful for TUI golden snapshot fixtures).
+    pub fn set_report_snapshot(&self, report: ReportSnapshot) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.report = report;
+            let snap = Arc::new(guard.build_snapshot());
+            drop(guard);
+            let _ = self.snapshot_tx.send_replace(snap);
         }
     }
 }
@@ -139,7 +171,7 @@ impl UiBackend for DemoBackend {
             let outcome = guard.apply_action(action);
             let snap = Arc::new(guard.build_snapshot());
             drop(guard);
-            let _ = self.snapshot_tx.send(snap);
+            let _ = self.snapshot_tx.send_replace(snap);
             Ok(outcome)
         })
     }
@@ -234,24 +266,61 @@ impl DemoState {
             UserAction::AnswerQuestion { request } => self.apply_answer_question(request),
             UserAction::DecideHold { request } => self.apply_decide_hold(request),
             UserAction::LoadWeek { iso_week } => {
-                let week_id = iso_week
-                    .map(|w| clean_single_line(&w))
-                    .filter(|w| !w.is_empty())
-                    .unwrap_or_else(|| DEMO_ISO_WEEK.to_owned());
-                self.week.iso_week.clone_from(&week_id);
-                self.report.iso_week.clone_from(&week_id);
-                ActionOutcome::Accepted {
-                    message: format!("Loaded {week_id} (demo)."),
+                let current_demo = IsoWeek::parse(DEMO_ISO_WEEK)
+                    .unwrap_or_else(|_| IsoWeek::from_timestamp_in_tz(self.now, &self.time_zone));
+                let parsed = iso_week.map_or(Ok(current_demo), |raw| {
+                    let clean = clean_single_line(&raw);
+                    if clean.is_empty() {
+                        Ok(current_demo)
+                    } else {
+                        match IsoWeek::parse(&clean) {
+                            Ok(w) if w > current_demo => {
+                                Err("Cannot navigate past the current week.".to_owned())
+                            }
+                            Ok(w) => Ok(w),
+                            Err(_) => {
+                                Err(format!("Invalid ISO week {clean:?}; expected YYYY-WNN."))
+                            }
+                        }
+                    }
+                });
+                match parsed {
+                    Ok(target_week) => {
+                        let week_id = target_week.to_string();
+                        self.week = build_demo_week_snapshot(target_week, current_demo);
+                        self.report =
+                            self.saved_reports
+                                .get(&week_id)
+                                .cloned()
+                                .unwrap_or_else(|| ReportSnapshot {
+                                    iso_week: week_id.clone(),
+                                    reminder_due: false,
+                                    provider: self.config.agent.report,
+                                    status: ReportStatus::Absent,
+                                    local_path: None,
+                                    can_open: false,
+                                });
+                        self.report.reminder_due = false;
+                        ActionOutcome::Accepted {
+                            message: format!("Loaded {week_id} (demo)."),
+                        }
+                    }
+                    Err(message) => ActionOutcome::Refused { message },
                 }
             }
             UserAction::WriteReport { iso_week } => {
                 let clean_week = clean_single_line(&iso_week);
                 let path = PathBuf::from(format!("/demo/reports/{clean_week}.md"));
-                self.report.iso_week.clone_from(&clean_week);
-                self.report.status = ReportStatus::Draft;
-                self.report.local_path = Some(path);
-                self.report.can_open = true;
-                self.report.reminder_due = false;
+                let saved = ReportSnapshot {
+                    iso_week: clean_week.clone(),
+                    reminder_due: false,
+                    provider: self.config.agent.report,
+                    status: ReportStatus::Draft,
+                    local_path: Some(path),
+                    can_open: true,
+                };
+                self.saved_reports.insert(clean_week.clone(), saved.clone());
+                self.report = saved;
                 ActionOutcome::Accepted {
                     message: format!("Draft saved for {clean_week} (demo)."),
                 }
@@ -1502,155 +1571,9 @@ fn build_initial_demo_state() -> DemoState {
         },
     ];
 
-    let week = WeekSnapshot {
-        iso_week: DEMO_ISO_WEEK.to_owned(),
-        date_range_label: DEMO_WEEK_RANGE.to_owned(),
-        has_previous_week: true,
-        has_next_week: false,
-        backfill_state: crate::backend::BackfillState::Complete,
-        team_merged_counts: vec![
-            ("WEB".to_owned(), 3),
-            ("API".to_owned(), 2),
-            ("KIT".to_owned(), 1),
-        ],
-        merged_series: MetricSeriesSnapshot {
-            samples: [
-                Some(2),
-                Some(4),
-                Some(3),
-                Some(5),
-                Some(3),
-                Some(8),
-                Some(4),
-                Some(6),
-            ],
-            latest_display: Some("6".to_owned()),
-            sample_size: 6,
-            median_display: None,
-            trend: None,
-        },
-        ready_to_merged_series: MetricSeriesSnapshot {
-            samples: [
-                Some(54),
-                Some(62),
-                Some(48),
-                Some(78),
-                Some(41),
-                Some(55),
-                Some(46),
-                Some(42),
-            ],
-            latest_display: Some("4.2h".to_owned()),
-            sample_size: 6,
-            median_display: Some("4.2h".to_owned()),
-            trend: Some(TrendDirection::Faster),
-        },
-        first_human_review_series: MetricSeriesSnapshot {
-            samples: [
-                Some(12),
-                Some(14),
-                Some(22),
-                Some(12),
-                Some(10),
-                Some(12),
-                Some(11),
-                Some(11),
-            ],
-            latest_display: Some("1.1h".to_owned()),
-            sample_size: 6,
-            median_display: Some("1.1h".to_owned()),
-            trend: Some(TrendDirection::Steady),
-        },
-        rounds_series: MetricSeriesSnapshot {
-            samples: [
-                Some(20),
-                Some(15),
-                Some(30),
-                Some(18),
-                Some(16),
-                Some(15),
-                Some(15),
-                Some(15),
-            ],
-            latest_display: Some("1.5".to_owned()),
-            sample_size: 6,
-            median_display: Some("1.5".to_owned()),
-            trend: Some(TrendDirection::Steady),
-        },
-        reviews_given_series: MetricSeriesSnapshot {
-            samples: [
-                Some(4),
-                Some(5),
-                Some(4),
-                Some(10),
-                Some(4),
-                Some(7),
-                Some(5),
-                Some(9),
-            ],
-            latest_display: Some("9".to_owned()),
-            sample_size: 9,
-            median_display: None,
-            trend: None,
-        },
-        review_response_series: MetricSeriesSnapshot {
-            samples: [
-                Some(24),
-                Some(28),
-                Some(19),
-                Some(35),
-                Some(22),
-                Some(18),
-                Some(15),
-                Some(14),
-            ],
-            latest_display: Some("1.4h".to_owned()),
-            sample_size: 9,
-            median_display: Some("1.4h".to_owned()),
-            trend: Some(TrendDirection::Faster),
-        },
-        handled_rounds: 14,
-        total_rounds: 18,
-        handled_prs: 5,
-        total_prs: 6,
-        interventions: 2,
-        provider_shares: vec![
-            ProviderWeekShare {
-                provider: AgentProvider::Claude,
-                rounds: 6,
-                distinct_prs: 2,
-            },
-            ProviderWeekShare {
-                provider: AgentProvider::Antigravity,
-                rounds: 4,
-                distinct_prs: 1,
-            },
-            ProviderWeekShare {
-                provider: AgentProvider::Codex,
-                rounds: 3,
-                distinct_prs: 1,
-            },
-            ProviderWeekShare {
-                provider: AgentProvider::Grok,
-                rounds: 1,
-                distinct_prs: 1,
-            },
-        ],
-        stuck: vec![
-            StuckPrSnapshot {
-                pr_key: demo_key("acme", "api", 110),
-                title: "API-390 Backfill ledger".to_owned(),
-                idle_secs: 6 * 86_400,
-                waiting_summary: "Waiting for Mina to review".to_owned(),
-            },
-            StuckPrSnapshot {
-                pr_key: demo_key("acme", "web-app", 88),
-                title: "WEB-303 Search filters".to_owned(),
-                idle_secs: 4 * 86_400,
-                waiting_summary: "Checks running".to_owned(),
-            },
-        ],
-    };
+    let current_demo_week = IsoWeek::parse(DEMO_ISO_WEEK)
+        .unwrap_or_else(|_| IsoWeek::from_timestamp_in_tz(now, &TimeZone::UTC));
+    let week = build_demo_week_snapshot(current_demo_week, current_demo_week);
 
     let report = ReportSnapshot {
         iso_week: DEMO_ISO_WEEK.to_owned(),
@@ -1698,6 +1621,320 @@ fn build_initial_demo_state() -> DemoState {
         last_outcome: None,
         week,
         report,
+        saved_reports: BTreeMap::new(),
+    }
+}
+
+/// Builds a deterministic [`WeekSnapshot`] for `selected` in `DemoBackend`, matching the
+/// `docs/design.md#week` wireframe (`2026-W51 · 14–20 Dec 2026`) on the current demo week and
+/// producing realistic navigable older weeks across the 8-week window.
+#[allow(clippy::too_many_lines)]
+fn build_demo_week_snapshot(selected: IsoWeek, current_demo: IsoWeek) -> WeekSnapshot {
+    if selected == current_demo {
+        return WeekSnapshot {
+            iso_week: DEMO_ISO_WEEK.to_owned(),
+            date_range_label: DEMO_WEEK_RANGE.to_owned(),
+            has_previous_week: true,
+            has_next_week: false,
+            backfill_state: crate::backend::BackfillState::Complete,
+            team_merged_counts: vec![
+                ("WEB".to_owned(), 3),
+                ("API".to_owned(), 2),
+                ("KIT".to_owned(), 1),
+            ],
+            // Produces exact `docs/design.md#week` sparklines:
+            // Merged: `▂▄▃▅▃█▄▆`, Ready: `▅▆▄█▃▅▃▂`, First rev: `▃▄█▃▂▃▂▂`,
+            // Rounds: `▄▃█▃▃▂▂▂`, Given: `▃▄▃█▃▆▄▇`, Response: `▄▅▃█▄▃▂▁`.
+            merged_series: MetricSeriesSnapshot {
+                samples: [
+                    Some(1),
+                    Some(3),
+                    Some(2),
+                    Some(5),
+                    Some(2),
+                    Some(8),
+                    Some(3),
+                    Some(6),
+                ],
+                latest_display: Some("6".to_owned()),
+                sample_size: 6,
+                median_display: None,
+                trend: None,
+            },
+            ready_to_merged_series: MetricSeriesSnapshot {
+                samples: [
+                    Some(120),
+                    Some(150),
+                    Some(90),
+                    Some(210),
+                    Some(60),
+                    Some(120),
+                    Some(60),
+                    Some(42),
+                ],
+                latest_display: Some("4.2h".to_owned()),
+                sample_size: 6,
+                median_display: Some("4.2h".to_owned()),
+                trend: Some(TrendDirection::Faster),
+            },
+            first_human_review_series: MetricSeriesSnapshot {
+                samples: [
+                    Some(16),
+                    Some(24),
+                    Some(55),
+                    Some(16),
+                    Some(11),
+                    Some(16),
+                    Some(11),
+                    Some(11),
+                ],
+                latest_display: Some("1.1h".to_owned()),
+                sample_size: 6,
+                median_display: Some("1.1h".to_owned()),
+                trend: Some(TrendDirection::Steady),
+            },
+            rounds_series: MetricSeriesSnapshot {
+                samples: [
+                    Some(32),
+                    Some(22),
+                    Some(75),
+                    Some(22),
+                    Some(22),
+                    Some(15),
+                    Some(15),
+                    Some(15),
+                ],
+                latest_display: Some("1.5".to_owned()),
+                sample_size: 6,
+                median_display: Some("1.5".to_owned()),
+                trend: Some(TrendDirection::Steady),
+            },
+            reviews_given_series: MetricSeriesSnapshot {
+                samples: [
+                    Some(3),
+                    Some(5),
+                    Some(3),
+                    Some(11),
+                    Some(3),
+                    Some(8),
+                    Some(5),
+                    Some(9),
+                ],
+                latest_display: Some("9".to_owned()),
+                sample_size: 9,
+                median_display: None,
+                trend: None,
+            },
+            review_response_series: MetricSeriesSnapshot {
+                samples: [
+                    Some(90),
+                    Some(120),
+                    Some(60),
+                    Some(210),
+                    Some(90),
+                    Some(60),
+                    Some(30),
+                    Some(14),
+                ],
+                latest_display: Some("1.4h".to_owned()),
+                sample_size: 9,
+                median_display: Some("1.4h".to_owned()),
+                trend: Some(TrendDirection::Faster),
+            },
+            handled_rounds: 14,
+            total_rounds: 18,
+            handled_prs: 5,
+            total_prs: 6,
+            interventions: 2,
+            provider_shares: vec![
+                ProviderWeekShare {
+                    provider: AgentProvider::Claude,
+                    rounds: 6,
+                    distinct_prs: 2,
+                },
+                ProviderWeekShare {
+                    provider: AgentProvider::Antigravity,
+                    rounds: 4,
+                    distinct_prs: 1,
+                },
+                ProviderWeekShare {
+                    provider: AgentProvider::Codex,
+                    rounds: 3,
+                    distinct_prs: 1,
+                },
+                ProviderWeekShare {
+                    provider: AgentProvider::Grok,
+                    rounds: 1,
+                    distinct_prs: 1,
+                },
+            ],
+            stuck: vec![
+                StuckPrSnapshot {
+                    pr_key: demo_key("acme", "api", 110),
+                    title: "API-390 Backfill ledger".to_owned(),
+                    idle_secs: 6 * 86_400,
+                    waiting_summary: "Waiting for Jonas to review".to_owned(),
+                },
+                StuckPrSnapshot {
+                    pr_key: demo_key("acme", "web-app", 88),
+                    title: "WEB-303 Search filters".to_owned(),
+                    idle_secs: 4 * 86_400,
+                    waiting_summary: "Checks running".to_owned(),
+                },
+            ],
+        };
+    }
+
+    // Deterministic older week fixture rotating realistic numbers across history.
+    let offset = u32::from(current_demo.week().saturating_sub(selected.week()));
+    let merged_total = [3u32, 8, 2, 5, 2, 3, 1, 4][(offset.saturating_sub(1) as usize) % 8];
+    let web_n = merged_total.div_ceil(2);
+    let api_n = (merged_total.saturating_sub(web_n)).div_ceil(2);
+    let kit_n = merged_total.saturating_sub(web_n + api_n);
+    let given_n = [5u32, 8, 3, 11, 3, 5, 3, 6][(offset.saturating_sub(1) as usize) % 8];
+    let ready_tenths = [46u64, 55, 41, 78, 48, 62, 54, 50][(offset.saturating_sub(1) as usize) % 8];
+    let resp_tenths = [15u64, 18, 22, 35, 19, 28, 24, 20][(offset.saturating_sub(1) as usize) % 8];
+
+    WeekSnapshot {
+        iso_week: selected.to_string(),
+        date_range_label: selected.format_date_range(true),
+        has_previous_week: selected.shift(-1).is_some(),
+        has_next_week: selected < current_demo,
+        backfill_state: crate::backend::BackfillState::Complete,
+        team_merged_counts: vec![
+            ("WEB".to_owned(), web_n),
+            ("API".to_owned(), api_n),
+            ("KIT".to_owned(), kit_n),
+        ],
+        merged_series: MetricSeriesSnapshot {
+            samples: [
+                Some(2),
+                Some(1),
+                Some(3),
+                Some(2),
+                Some(5),
+                Some(2),
+                Some(8),
+                Some(u64::from(merged_total)),
+            ],
+            latest_display: Some(merged_total.to_string()),
+            sample_size: merged_total as usize,
+            median_display: None,
+            trend: None,
+        },
+        ready_to_merged_series: MetricSeriesSnapshot {
+            samples: [
+                Some(110),
+                Some(120),
+                Some(150),
+                Some(90),
+                Some(210),
+                Some(60),
+                Some(120),
+                Some(ready_tenths),
+            ],
+            latest_display: Some(format!("{}.{}h", ready_tenths / 10, ready_tenths % 10)),
+            sample_size: merged_total as usize,
+            median_display: Some(format!("{}.{}h", ready_tenths / 10, ready_tenths % 10)),
+            trend: (merged_total >= 3).then_some(TrendDirection::Steady),
+        },
+        first_human_review_series: MetricSeriesSnapshot {
+            samples: [
+                Some(18),
+                Some(16),
+                Some(24),
+                Some(55),
+                Some(16),
+                Some(11),
+                Some(16),
+                Some(13),
+            ],
+            latest_display: Some("1.3h".to_owned()),
+            sample_size: merged_total as usize,
+            median_display: Some("1.3h".to_owned()),
+            trend: (merged_total >= 3).then_some(TrendDirection::Steady),
+        },
+        rounds_series: MetricSeriesSnapshot {
+            samples: [
+                Some(20),
+                Some(32),
+                Some(22),
+                Some(75),
+                Some(22),
+                Some(22),
+                Some(15),
+                Some(15),
+            ],
+            latest_display: Some("1.5".to_owned()),
+            sample_size: merged_total as usize,
+            median_display: Some("1.5".to_owned()),
+            trend: (merged_total >= 3).then_some(TrendDirection::Steady),
+        },
+        reviews_given_series: MetricSeriesSnapshot {
+            samples: [
+                Some(4),
+                Some(3),
+                Some(5),
+                Some(3),
+                Some(11),
+                Some(3),
+                Some(8),
+                Some(u64::from(given_n)),
+            ],
+            latest_display: Some(given_n.to_string()),
+            sample_size: given_n as usize,
+            median_display: None,
+            trend: None,
+        },
+        review_response_series: MetricSeriesSnapshot {
+            samples: [
+                Some(80),
+                Some(90),
+                Some(120),
+                Some(60),
+                Some(210),
+                Some(90),
+                Some(60),
+                Some(resp_tenths),
+            ],
+            latest_display: Some(format!("{}.{}h", resp_tenths / 10, resp_tenths % 10)),
+            sample_size: given_n as usize,
+            median_display: Some(format!("{}.{}h", resp_tenths / 10, resp_tenths % 10)),
+            trend: (given_n >= 3).then_some(TrendDirection::Steady),
+        },
+        handled_rounds: merged_total.saturating_mul(2),
+        total_rounds: merged_total.saturating_mul(3),
+        handled_prs: merged_total.saturating_sub(1).max(1).min(merged_total),
+        total_prs: merged_total,
+        interventions: 1,
+        provider_shares: vec![
+            ProviderWeekShare {
+                provider: AgentProvider::Claude,
+                rounds: merged_total,
+                distinct_prs: 1,
+            },
+            ProviderWeekShare {
+                provider: AgentProvider::Antigravity,
+                rounds: merged_total / 2,
+                distinct_prs: 1,
+            },
+            ProviderWeekShare {
+                provider: AgentProvider::Codex,
+                rounds: merged_total.saturating_sub(merged_total / 2),
+                distinct_prs: 1,
+            },
+            ProviderWeekShare {
+                provider: AgentProvider::Grok,
+                rounds: 0,
+                distinct_prs: 0,
+            },
+        ],
+        stuck: vec![StuckPrSnapshot {
+            pr_key: demo_key("acme", "api", 110),
+            title: "API-390 Backfill ledger".to_owned(),
+            idle_secs: 6 * 86_400,
+            waiting_summary: "Waiting for Jonas to review".to_owned(),
+        }],
     }
 }
 
@@ -1801,6 +2038,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn demo_backend_supports_full_interactive_dispatch_in_memory() {
         let backend = DemoBackend::new();
         let rx = backend.subscribe();
@@ -1888,7 +2126,37 @@ mod tests {
             .expect("stale stop");
         assert!(matches!(stale_stop, ActionOutcome::Stale { .. }));
 
-        // 5. Write demo weekly report in memory.
+        // 5. Write demo weekly report in memory and verify interactive week switching.
+        backend.set_report_reminder_due(true);
+        assert!(rx.borrow().report.reminder_due);
+
+        let older = backend
+            .dispatch(UserAction::LoadWeek {
+                iso_week: Some("2026-W50".to_owned()),
+            })
+            .await
+            .expect("load older week");
+        assert!(matches!(older, ActionOutcome::Accepted { .. }));
+        assert_eq!(rx.borrow().week.iso_week, "2026-W50");
+        assert!(rx.borrow().week.has_next_week);
+        assert!(!rx.borrow().report.reminder_due);
+
+        let future = backend
+            .dispatch(UserAction::LoadWeek {
+                iso_week: Some("2026-W52".to_owned()),
+            })
+            .await
+            .expect("future refused");
+        assert!(matches!(future, ActionOutcome::Refused { .. }));
+
+        let back = backend
+            .dispatch(UserAction::LoadWeek { iso_week: None })
+            .await
+            .expect("back to current");
+        assert!(matches!(back, ActionOutcome::Accepted { .. }));
+        assert_eq!(rx.borrow().week.iso_week, DEMO_ISO_WEEK);
+        assert!(!rx.borrow().week.has_next_week);
+
         let wrote = backend
             .dispatch(UserAction::WriteReport {
                 iso_week: DEMO_ISO_WEEK.to_owned(),

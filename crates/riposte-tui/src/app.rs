@@ -15,8 +15,6 @@ use crossterm::event::{
     MouseEvent, MouseEventKind,
 };
 use futures_core::Stream;
-use jiff::Span;
-use jiff::civil::{ISOWeekDate, Weekday};
 use jiff::tz::TimeZone;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
@@ -1129,7 +1127,17 @@ impl UiState {
                 }
             }
             HitTarget::FooterAction { action } => {
-                self.execute_board_action(action, None, Some(rect), snapshot, now)
+                if action == KeyAction::Help
+                    && matches!(
+                        self.modal_stack.last().map(|m| &m.kind),
+                        Some(ModalKind::Week(_))
+                    )
+                {
+                    self.open_help("week");
+                    None
+                } else {
+                    self.execute_board_action(action, None, Some(rect), snapshot, now)
+                }
             }
             HitTarget::PhoneBack => self.handle_board_back(snapshot, now),
             HitTarget::PhoneHistory => {
@@ -1227,7 +1235,9 @@ impl UiState {
                     }
                     PhoneMenuAction::Week => {
                         self.push_modal(ModalKind::Week(WeekModalState));
-                        None
+                        Some(PendingEffect::Dispatch(UserAction::LoadWeek {
+                            iso_week: None,
+                        }))
                     }
                     PhoneMenuAction::Help => {
                         self.open_help("board");
@@ -1258,15 +1268,32 @@ impl UiState {
             HitTarget::WeekNewer => Some(PendingEffect::Dispatch(UserAction::LoadWeek {
                 iso_week: Some(shift_iso_week(&snapshot.week.iso_week, 1)),
             })),
-            HitTarget::WeekWriteReport => Some(PendingEffect::Dispatch(UserAction::WriteReport {
-                iso_week: snapshot.week.iso_week.clone(),
-            })),
-            HitTarget::WeekOpenReport => snapshot.report.local_path.clone().map(|path| {
-                PendingEffect::Dispatch(UserAction::OpenReport {
-                    iso_week: snapshot.week.iso_week.clone(),
-                    path,
-                })
-            }),
+            HitTarget::WeekWriteReport => {
+                if matches!(
+                    snapshot.report.status,
+                    riposte_app::backend::ReportStatus::Writing
+                ) {
+                    self.show_feedback("Report is already writing locally.", now);
+                    None
+                } else {
+                    Some(PendingEffect::Dispatch(UserAction::WriteReport {
+                        iso_week: snapshot.week.iso_week.clone(),
+                    }))
+                }
+            }
+            HitTarget::WeekOpenReport => {
+                if snapshot.report.can_open
+                    && let Some(path) = snapshot.report.local_path.clone()
+                {
+                    Some(PendingEffect::Dispatch(UserAction::OpenReport {
+                        iso_week: snapshot.week.iso_week.clone(),
+                        path,
+                    }))
+                } else {
+                    self.show_feedback("No saved report for this week.", now);
+                    None
+                }
+            }
         }
     }
 
@@ -1670,16 +1697,31 @@ impl UiState {
                         iso_week: Some(shift_iso_week(&snapshot.week.iso_week, 1)),
                     })),
                     KeyAction::WriteReport => {
-                        Some(PendingEffect::Dispatch(UserAction::WriteReport {
-                            iso_week: snapshot.week.iso_week.clone(),
-                        }))
+                        if matches!(
+                            snapshot.report.status,
+                            riposte_app::backend::ReportStatus::Writing
+                        ) {
+                            self.show_feedback("Report is already writing locally.", now);
+                            None
+                        } else {
+                            Some(PendingEffect::Dispatch(UserAction::WriteReport {
+                                iso_week: snapshot.week.iso_week.clone(),
+                            }))
+                        }
                     }
-                    KeyAction::OpenReport => snapshot.report.local_path.clone().map(|path| {
-                        PendingEffect::Dispatch(UserAction::OpenReport {
-                            iso_week: snapshot.week.iso_week.clone(),
-                            path,
-                        })
-                    }),
+                    KeyAction::OpenReport => {
+                        if snapshot.report.can_open
+                            && let Some(path) = snapshot.report.local_path.clone()
+                        {
+                            Some(PendingEffect::Dispatch(UserAction::OpenReport {
+                                iso_week: snapshot.week.iso_week.clone(),
+                                path,
+                            }))
+                        } else {
+                            self.show_feedback("No saved report for this week.", now);
+                            None
+                        }
+                    }
                     KeyAction::ScrollUp => {
                         self.scroll_top_modal(-1);
                         None
@@ -1997,7 +2039,9 @@ impl UiState {
             })),
             KeyAction::Week => {
                 self.push_modal(ModalKind::Week(WeekModalState));
-                None
+                Some(PendingEffect::Dispatch(UserAction::LoadWeek {
+                    iso_week: None,
+                }))
             }
             KeyAction::Notices => {
                 self.open_notices(snapshot, None);
@@ -3784,26 +3828,10 @@ fn modal_matches_action(
 /// Shifts an ISO 8601 week string (`YYYY-Www`) by `delta` weeks using exact ISO week-date calendar
 /// arithmetic so 53-week years such as `2026-W53` navigate accurately.
 pub fn shift_iso_week(current: &str, delta: i32) -> String {
-    let Some((year_s, week_s)) = current.split_once("-W") else {
-        return current.to_owned();
-    };
-    let (Ok(year), Ok(week)) = (year_s.parse::<i16>(), week_s.parse::<i8>()) else {
-        return current.to_owned();
-    };
-    let Ok(iso_week) = ISOWeekDate::new(year, week, Weekday::Monday) else {
-        return current.to_owned();
-    };
-    let Some(days) = i64::from(delta).checked_mul(7) else {
-        return current.to_owned();
-    };
-    let Ok(span) = Span::new().try_days(days) else {
-        return current.to_owned();
-    };
-    let Ok(next_date) = iso_week.date().checked_add(span) else {
-        return current.to_owned();
-    };
-    let next_iso = next_date.iso_week_date();
-    format!("{:04}-W{:02}", next_iso.year(), next_iso.week())
+    riposte_core::week::IsoWeek::parse(current)
+        .ok()
+        .and_then(|iw| iw.shift(delta))
+        .map_or_else(|| current.to_owned(), |iw| iw.to_string())
 }
 
 fn pick_surviving_neighbor<F, G, H>(

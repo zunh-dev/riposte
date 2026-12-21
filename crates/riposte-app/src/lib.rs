@@ -12,6 +12,7 @@ pub mod flows;
 pub mod github;
 pub mod host;
 pub mod program;
+pub mod report;
 mod setup_doctor;
 pub mod skills;
 pub mod store;

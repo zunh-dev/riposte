@@ -16,14 +16,14 @@ use riposte_app::agent::{
     stop_session_by_id,
 };
 use riposte_app::backend::{
-    DashboardSnapshot, LiveBackend, LiveBackendOptions, UiBackend, UserAction,
-    restore_viewer_from_metadata,
+    BackfillState, DashboardSnapshot, LiveBackend, LiveBackendOptions, ReportSnapshot,
+    ReportStatus, UiBackend, UserAction, WeekSnapshot, restore_viewer_from_metadata,
 };
 use riposte_app::config::{
     AlertsConfig, CONFIG_DOCS, Config, ConfigEnvProbe, ConfigReloader, SystemConfigEnvProbe,
     check_config_environment, resolve_config_path_with_env,
 };
-use riposte_app::demo::DemoBackend;
+use riposte_app::demo::{DEMO_ISO_WEEK, DemoBackend};
 use riposte_app::flows::{
     AskRequest, AskSettledRequest, BudgetedPrDetail, BudgetedViewerResolve, DoneRequest, FlowError,
     HistoryRequest, HoldRequest, SessionContext, SetupDiscoveryRequest, StateRequest, WatchRequest,
@@ -33,9 +33,15 @@ use riposte_app::flows::{
     parse_pr_arg, parse_question_file, resolve_viewer_budgeted, run_ask, run_ask_settled,
     run_doctor, run_done, run_history, run_hold, run_state, run_watch,
 };
-use riposte_app::github::{GhCliReader, GitHubReader};
+use riposte_app::github::{
+    BackfillOutcome, GhCliReader, GitHubError, GitHubReader, run_historical_backfill,
+};
 use riposte_app::host::{NoopHost, SystemTerminalHost, TerminalHost, TerminalProbe, TtyProbe};
 use riposte_app::program::{Clock, ProgramRunner, SystemClock, SystemProgramRunner};
+use riposte_app::report::{
+    build_weekly_report_facts, compute_weekly_metrics_from_store, generate_weekly_report,
+    resolve_reports_dir_with_env, save_weekly_report_local,
+};
 use riposte_app::skills::{
     SkillAsset, SkillEnv, SkillInstallState, format_skills_install_report, format_skills_status,
     inspect_skills, install_skills, load_embedded_skills, load_skills_from_dir,
@@ -50,7 +56,9 @@ use riposte_core::board::{
 };
 use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{PrKey, Viewer};
-use riposte_core::week::{WorkingCalendar, WorkingSchedule};
+use riposte_core::week::{
+    IsoWeek, WorkingCalendar, WorkingSchedule, format_compact_age, render_sparkline,
+};
 use riposte_tui::run_tui;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -187,6 +195,21 @@ enum Command {
         #[arg(long)]
         known: bool,
         /// Use deterministic offline demo data with zero network or disk access.
+        #[arg(long)]
+        demo: bool,
+    },
+    /// Print weekly flow metrics or draft a local fact-checked weekly report.
+    Week {
+        /// Optional ISO 8601 week (`YYYY-WNN`, for example `2026-W51`); defaults to current week.
+        #[arg(value_name = "YYYY-WNN")]
+        iso_week: Option<String>,
+        /// Draft and save a local fact-checked weekly Markdown report (`0600`).
+        #[arg(long)]
+        report: bool,
+        /// Output structured sanitized JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+        /// Use deterministic offline demo data with zero network or disk writes.
         #[arg(long)]
         demo: bool,
     },
@@ -663,6 +686,24 @@ async fn execute_skill_command(
             )
             .await
         }
+        Command::Week {
+            iso_week,
+            report,
+            json,
+            demo,
+        } => {
+            run_week_command(
+                iso_week.as_deref(),
+                report,
+                json,
+                demo,
+                deps,
+                env,
+                stdout,
+                stderr,
+            )
+            .await
+        }
         Command::Alert { kind } => {
             run_alert_command(kind.unwrap_or_default(), deps, env, stdout, stderr).await
         }
@@ -1042,6 +1083,544 @@ async fn run_list_command(
     }
 
     render_list_snapshot(&snap, as_json, team_filter, stdout, stderr)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn run_week_command(
+    raw_iso_week: Option<&str>,
+    write_report: bool,
+    as_json: bool,
+    demo: bool,
+    deps: &SkillRuntimeDeps,
+    env: &CliEnv,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> CliExit {
+    if demo {
+        return run_week_demo_command(raw_iso_week, write_report, as_json, stdout, stderr).await;
+    }
+
+    let now = deps.clock.now();
+    let tz = deps.calendar.time_zone();
+    let current_week = IsoWeek::from_timestamp_in_tz(now, tz);
+    let selected_week = match validate_cli_iso_week(raw_iso_week, current_week) {
+        Ok(week) => week,
+        Err(msg) => return CommandOutput::usage(msg).write_to(stdout, stderr),
+    };
+
+    let config_path = match resolve_config_path_with_env(
+        deps.config_override.as_deref(),
+        env.xdg_config_home.as_deref(),
+        env.home.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+    };
+    let config = match Config::load_from_path(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
+            let _ = writeln!(stderr, "Run `riposte setup` to create or fix config.toml.");
+            return CliExit::Error;
+        }
+    };
+
+    let refresh_meta = deps.store.load_refresh_metadata().await.unwrap_or_default();
+    let mut viewer = restore_viewer_from_metadata(&deps.viewer, &refresh_meta);
+    let mut offline = false;
+
+    if clean_single_line(&viewer.login).is_empty() {
+        match resolve_viewer_budgeted(
+            deps.reader.as_ref(),
+            &deps.store,
+            deps.clock.as_ref(),
+            &viewer,
+        )
+        .await
+        {
+            Ok(BudgetedViewerResolve::Resolved(resolved)) => viewer = resolved,
+            Err(FlowError::AuthRequired(msg)) => {
+                let _ = writeln!(
+                    stderr,
+                    "Signed out. Run `gh auth login`. ({})",
+                    clean_single_line(&msg)
+                );
+                return CliExit::AuthRequired;
+            }
+            Err(FlowError::GitHub(GitHubError::Offline(_))) => {
+                offline = true;
+            }
+            Ok(BudgetedViewerResolve::BudgetDeferred) | Err(_) => {}
+        }
+    }
+
+    // Attempt budgeted read-only historical backfill when online; cleanly degrade to cached data
+    // if offline or quota-constrained.
+    let window_start = selected_week.rolling_eight_weeks()[0].start_timestamp(tz);
+    let backfill_state = match run_historical_backfill(
+        deps.reader.as_ref(),
+        &deps.store,
+        deps.clock.as_ref(),
+        &config.owners,
+        window_start,
+        tz,
+    )
+    .await
+    {
+        Ok(BackfillOutcome::Completed { .. } | BackfillOutcome::AlreadyCurrent) => {
+            BackfillState::Complete
+        }
+        Ok(BackfillOutcome::DeferredLowQuota { .. }) => BackfillState::DeferredLowQuota,
+        Err(GitHubError::AuthRequired(msg)) => {
+            let has_cached = !deps
+                .store
+                .load_past_prs()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+                || !deps
+                    .store
+                    .load_snapshots()
+                    .await
+                    .unwrap_or_default()
+                    .is_empty();
+            if !has_cached {
+                let _ = writeln!(
+                    stderr,
+                    "Signed out. Run `gh auth login`. ({})",
+                    clean_single_line(&msg)
+                );
+                return CliExit::AuthRequired;
+            }
+            BackfillState::Idle
+        }
+        Err(GitHubError::Offline(_)) => {
+            offline = true;
+            BackfillState::Idle
+        }
+        Ok(BackfillOutcome::DeferredByBudget { .. }) | Err(_) => BackfillState::Idle,
+    };
+
+    let loaded = match compute_weekly_metrics_from_store(
+        &deps.store,
+        &config,
+        &viewer.login,
+        selected_week,
+        current_week,
+        now,
+        tz,
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+    };
+
+    let week_snap = WeekSnapshot::from_metrics(&loaded.metrics, backfill_state);
+
+    if write_report {
+        let facts =
+            build_weekly_report_facts(loaded.metrics, &loaded.prs, &viewer.login, &config, tz);
+        let generated = generate_weekly_report(
+            &facts,
+            config.agent.report,
+            deps.runner.as_ref(),
+            deps.agent_env.as_ref(),
+            &deps.cancel,
+        )
+        .await;
+        if deps.cancel.is_cancelled() {
+            return CliExit::Interrupted;
+        }
+        let reports_dir = match resolve_reports_dir_with_env(
+            None,
+            env.xdg_data_home.as_deref(),
+            env.home.as_deref(),
+        ) {
+            Ok(dir) => dir,
+            Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+        };
+        let saved = match save_weekly_report_local(
+            &reports_dir,
+            selected_week,
+            &generated.markdown,
+            generated.status,
+            &deps.store,
+            deps.clock.as_ref(),
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+        };
+        let report_snap = ReportSnapshot {
+            iso_week: selected_week.to_string(),
+            reminder_due: false,
+            provider: config.agent.report,
+            status: saved.status.clone(),
+            local_path: Some(saved.path.clone()),
+            can_open: true,
+        };
+        return render_week_cli_output(
+            &week_snap,
+            &report_snap,
+            Some(&saved),
+            generated.issues.len(),
+            generated.omitted_appended.len(),
+            offline,
+            false,
+            as_json,
+            stdout,
+            stderr,
+        );
+    }
+
+    let stored_report = deps
+        .store
+        .load_report(selected_week.to_string())
+        .await
+        .unwrap_or(None);
+    let report_snap = match stored_report {
+        Some(rec) => {
+            let status = match rec.state.as_str() {
+                "writing" => ReportStatus::Writing,
+                "draft" => ReportStatus::Draft,
+                "needs_review" => ReportStatus::NeedsReview,
+                "facts_only" => ReportStatus::FactsOnly,
+                other => ReportStatus::Failed {
+                    reason: clean_single_line(other),
+                },
+            };
+            let can_open = !matches!(status, ReportStatus::Absent | ReportStatus::Failed { .. });
+            ReportSnapshot {
+                iso_week: rec.iso_week,
+                reminder_due: false,
+                provider: config.agent.report,
+                status,
+                local_path: Some(PathBuf::from(rec.local_path)),
+                can_open,
+            }
+        }
+        None => ReportSnapshot {
+            iso_week: selected_week.to_string(),
+            reminder_due: false,
+            provider: config.agent.report,
+            status: ReportStatus::Absent,
+            local_path: None,
+            can_open: false,
+        },
+    };
+
+    render_week_cli_output(
+        &week_snap,
+        &report_snap,
+        None,
+        0,
+        0,
+        offline,
+        false,
+        as_json,
+        stdout,
+        stderr,
+    )
+}
+
+async fn run_week_demo_command(
+    raw_iso_week: Option<&str>,
+    write_report: bool,
+    as_json: bool,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> CliExit {
+    let current_demo = IsoWeek::parse(DEMO_ISO_WEEK).unwrap_or_else(|_| {
+        IsoWeek::new(2026, 51).unwrap_or_else(|_| {
+            // 2026-W51 is statically valid.
+            IsoWeek::from_timestamp_in_tz(jiff::Timestamp::UNIX_EPOCH, &TimeZone::UTC)
+        })
+    });
+    let selected_week = match validate_cli_iso_week(raw_iso_week, current_demo) {
+        Ok(week) => week,
+        Err(msg) => return CommandOutput::usage(msg).write_to(stdout, stderr),
+    };
+
+    let backend = DemoBackend::new();
+    let _ = backend
+        .dispatch(UserAction::LoadWeek {
+            iso_week: Some(selected_week.to_string()),
+        })
+        .await;
+    if write_report {
+        let _ = backend
+            .dispatch(UserAction::WriteReport {
+                iso_week: selected_week.to_string(),
+            })
+            .await;
+    }
+    let snap = backend.current_snapshot();
+    render_week_cli_output(
+        &snap.week,
+        &snap.report,
+        None,
+        0,
+        0,
+        false,
+        true,
+        as_json,
+        stdout,
+        stderr,
+    )
+}
+
+fn validate_cli_iso_week(raw: Option<&str>, current_week: IsoWeek) -> Result<IsoWeek, String> {
+    let Some(s) = raw else {
+        return Ok(current_week);
+    };
+    let clean = clean_single_line(s);
+    let parsed = IsoWeek::parse(&clean).map_err(|_| {
+        format!("Invalid ISO week {clean:?}; expected YYYY-WNN (for example 2026-W51).")
+    })?;
+    if parsed > current_week {
+        return Err(format!(
+            "Week {parsed} is in the future (current week is {current_week})."
+        ));
+    }
+    Ok(parsed)
+}
+
+fn report_status_plain_label(status: &ReportStatus) -> String {
+    match status {
+        ReportStatus::Absent => "Not written yet".to_owned(),
+        ReportStatus::Writing => "Writing locally".to_owned(),
+        ReportStatus::Draft => "Draft saved".to_owned(),
+        ReportStatus::NeedsReview => "Check marked claims".to_owned(),
+        ReportStatus::FactsOnly => "Agent unavailable. Facts saved.".to_owned(),
+        ReportStatus::Failed { reason } => format!("Failed: {}", clean_single_line(reason)),
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn render_week_cli_output(
+    week: &WeekSnapshot,
+    report: &ReportSnapshot,
+    saved: Option<&riposte_app::report::SavedReport>,
+    issues_count: usize,
+    omitted_appended_count: usize,
+    offline: bool,
+    demo: bool,
+    as_json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliExit {
+    let status_label = report_status_plain_label(&report.status);
+    let rounds_pct = if week.total_rounds == 0 {
+        0
+    } else {
+        (u64::from(week.handled_rounds) * 100 + u64::from(week.total_rounds) / 2)
+            / u64::from(week.total_rounds)
+    };
+    let prs_pct = if week.total_prs == 0 {
+        0
+    } else {
+        (u64::from(week.handled_prs) * 100 + u64::from(week.total_prs) / 2)
+            / u64::from(week.total_prs)
+    };
+
+    if as_json {
+        let payload = json!({
+            "demo": demo,
+            "offline": offline,
+            "iso_week": clean_single_line(&week.iso_week),
+            "date_range": clean_single_line(&week.date_range_label),
+            "backfill_state": week.backfill_state,
+            "team_merged_counts": week.team_merged_counts.iter().map(|(k, c)| json!({"team": clean_single_line(k), "merged": c})).collect::<Vec<_>>(),
+            "your_prs": {
+                "merged": week.merged_series,
+                "ready_to_merged": week.ready_to_merged_series,
+                "first_human_review": week.first_human_review_series,
+                "rounds": week.rounds_series,
+            },
+            "your_reviews": {
+                "given": week.reviews_given_series,
+                "response": week.review_response_series,
+            },
+            "agents_share": {
+                "handled_rounds": week.handled_rounds,
+                "total_rounds": week.total_rounds,
+                "rounds_percent": rounds_pct,
+                "handled_prs": week.handled_prs,
+                "total_prs": week.total_prs,
+                "prs_percent": prs_pct,
+                "interventions": week.interventions,
+                "providers": week.provider_shares.iter().map(|p| json!({
+                    "provider": p.provider.display_name(),
+                    "rounds": p.rounds,
+                    "distinct_prs": p.distinct_prs,
+                })).collect::<Vec<_>>(),
+            },
+            "stuck": week.stuck.iter().map(|s| json!({
+                "pr": s.pr_key.slug(),
+                "title": clean_single_line(&s.title),
+                "idle_secs": s.idle_secs,
+                "idle_age": format_compact_age(s.idle_secs),
+                "waiting": clean_single_line(&s.waiting_summary),
+            })).collect::<Vec<_>>(),
+            "report": {
+                "iso_week": clean_single_line(&report.iso_week),
+                "provider": report.provider.display_name(),
+                "status": report.status,
+                "status_label": status_label,
+                "local_path": report.local_path.as_ref().map(|p| clean_single_line(&p.to_string_lossy())),
+                "can_open": report.can_open,
+                "preserved_hand_edit": saved.map(|s| s.preserved_hand_edit),
+                "sha256_hex": saved.map(|s| s.sha256_hex.as_str()),
+                "issues_count": issues_count,
+                "omitted_appended_count": omitted_appended_count,
+            },
+        });
+        match serde_json::to_string_pretty(&payload) {
+            Ok(text) => {
+                let _ = writeln!(stdout, "{text}");
+                return CliExit::Ok;
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "{}", clean_single_line(&err.to_string()));
+                return CliExit::Error;
+            }
+        }
+    }
+
+    if offline {
+        let _ = writeln!(stdout, "Offline. Showing saved weekly numbers.");
+    }
+    if matches!(week.backfill_state, BackfillState::DeferredLowQuota) {
+        let _ = writeln!(
+            stdout,
+            "Historical backfill deferred while GitHub quota is below 1,000 points."
+        );
+    }
+
+    let _ = writeln!(
+        stdout,
+        "{}  {}",
+        clean_single_line(&week.iso_week),
+        clean_single_line(&week.date_range_label)
+    );
+    let _ = writeln!(stdout);
+    let _ = writeln!(stdout, "Your PRs");
+    let _ = writeln!(
+        stdout,
+        "  Merged              {:>5}  {}",
+        week.merged_series.latest_display.as_deref().unwrap_or("-"),
+        render_sparkline(&week.merged_series.samples, false),
+    );
+    if !week.team_merged_counts.is_empty() {
+        let teams_line: Vec<String> = week
+            .team_merged_counts
+            .iter()
+            .map(|(k, c)| format!("{} {c}", clean_single_line(k)))
+            .collect();
+        let _ = writeln!(stdout, "  {}", teams_line.join("   "));
+    }
+    for (label, series) in [
+        ("Ready to merged", &week.ready_to_merged_series),
+        ("First human review", &week.first_human_review_series),
+        ("Rounds", &week.rounds_series),
+    ] {
+        let trend_suffix = series
+            .trend
+            .map_or_else(String::new, |t| format!("  {}", t.label()));
+        let _ = writeln!(
+            stdout,
+            "  {label:<18}  {:>5}  {}{trend_suffix}",
+            series.latest_display.as_deref().unwrap_or("-"),
+            render_sparkline(&series.samples, false),
+        );
+    }
+
+    let _ = writeln!(stdout);
+    let _ = writeln!(stdout, "Your reviews");
+    let _ = writeln!(
+        stdout,
+        "  Given               {:>5}  {}",
+        week.reviews_given_series
+            .latest_display
+            .as_deref()
+            .unwrap_or("-"),
+        render_sparkline(&week.reviews_given_series.samples, false),
+    );
+    let resp_trend = week
+        .review_response_series
+        .trend
+        .map_or_else(String::new, |t| format!("  {}", t.label()));
+    let _ = writeln!(
+        stdout,
+        "  Response            {:>5}  {}{resp_trend}",
+        week.review_response_series
+            .latest_display
+            .as_deref()
+            .unwrap_or("-"),
+        render_sparkline(&week.review_response_series.samples, false),
+    );
+
+    let _ = writeln!(stdout);
+    let _ = writeln!(stdout, "Agents' share");
+    let _ = writeln!(
+        stdout,
+        "  Rounds              {}/{}  ({rounds_pct}%)",
+        week.handled_rounds, week.total_rounds
+    );
+    let _ = writeln!(
+        stdout,
+        "  PRs                 {}/{}  ({prs_pct}%)",
+        week.handled_prs, week.total_prs
+    );
+    let _ = writeln!(stdout, "  Called you in       {}", week.interventions);
+    for share in &week.provider_shares {
+        let _ = writeln!(
+            stdout,
+            "  {:<18}  {:>2} rounds   {:>2} PRs",
+            share.provider.display_name(),
+            share.rounds,
+            share.distinct_prs
+        );
+    }
+
+    if !week.stuck.is_empty() {
+        let _ = writeln!(stdout);
+        let _ = writeln!(stdout, "Stuck ({})", week.stuck.len());
+        for s in &week.stuck {
+            let _ = writeln!(
+                stdout,
+                "  {}  {}  ({})  {}",
+                s.pr_key.slug(),
+                clean_single_line(&s.title),
+                format_compact_age(s.idle_secs),
+                clean_single_line(&s.waiting_summary),
+            );
+        }
+    }
+
+    let _ = writeln!(stdout);
+    let _ = writeln!(
+        stdout,
+        "Report: {status_label} ({} · local only)",
+        report.provider.display_name()
+    );
+    if let Some(path) = &report.local_path {
+        let _ = writeln!(
+            stdout,
+            "Path: {}",
+            clean_single_line(&path.to_string_lossy())
+        );
+    }
+    if saved.is_some_and(|s| s.preserved_hand_edit) {
+        let _ = writeln!(
+            stdout,
+            "Preserved hand-edited report by saving a new versioned file."
+        );
+    }
+
+    CliExit::Ok
 }
 
 struct CachedCliBoard {
@@ -2598,6 +3177,34 @@ fn main() -> ExitCode {
             let backend = DemoBackend::new();
             let snap = backend.current_snapshot();
             render_list_snapshot(&snap, json, team.as_deref(), &mut stdout, &mut stderr)
+        }
+        Some(Command::Week {
+            iso_week,
+            report,
+            json,
+            demo: true,
+        }) => {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = writeln!(
+                        stderr,
+                        "failed to start async runtime: {}",
+                        clean_single_line(&err.to_string())
+                    );
+                    return CliExit::Error.into();
+                }
+            };
+            runtime.block_on(run_week_demo_command(
+                iso_week.as_deref(),
+                report,
+                json,
+                &mut stdout,
+                &mut stderr,
+            ))
         }
         Some(Command::Palette {
             action: PaletteAction::List { json, demo: true },
@@ -5124,5 +5731,97 @@ summary = "Squash WEB-311 into main."
         assert_eq!(pal_json.as_array().expect("palette rows").len(), 2);
         assert_eq!(pal_json[0]["group"], json!("Needs you"));
         assert_eq!(pal_json[1]["group"], json!("Needs you"));
+    }
+
+    #[tokio::test]
+    async fn week_cli_validates_iso_weeks_runs_demo_and_saves_hand_edit_safe_reports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\nreport = \"codex\"\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\n",
+        )
+        .expect("write cfg");
+        let now = "2026-12-18T15:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .expect("ts");
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path);
+        deps.viewer = Viewer::new("jonas");
+        let pr = riposte_core::pull::PullRequest {
+            key: PrKey::parse("acme/web-app#95").expect("key"),
+            title: "WEB-311 Shipped in week".to_owned(),
+            author: "jonas".to_owned(),
+            author_is_bot: false,
+            state: riposte_core::pull::PrLifecycleState::Merged,
+            created_at: now,
+            updated_at: now,
+            ready_at: Some(now),
+            merged_at: Some(now),
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned(),
+            head_pushed_at: Some(now),
+            checks: None,
+            mergeability: riposte_core::pull::Mergeability::Mergeable,
+            required_approvals: 1,
+            reviews: Vec::new(),
+            review_requests: Vec::new(),
+            resolved_threads: 0,
+            total_threads: 0,
+            timeline: Vec::new(),
+        };
+        reader.set_backfill_prs("acme", vec![pr]);
+        let env = CliEnv {
+            xdg_data_home: Some(dir.path().join("data").into_os_string()),
+            ..CliEnv::default()
+        };
+
+        // 1. Invalid and future ISO weeks exit cleanly with code 2.
+        let bad = run_cli_async(&["riposte", "week", "not-a-week", "--demo"], &env, &deps).await;
+        assert_eq!(bad.exit, CliExit::Usage);
+        let future = run_cli_async(&["riposte", "week", "2099-W01", "--demo"], &env, &deps).await;
+        assert_eq!(future.exit, CliExit::Usage);
+
+        // 2. Demo JSON outputs clean sanitized metrics matching docs/design.md#week.
+        let demo_json = run_cli_async(&["riposte", "week", "--demo", "--json"], &env, &deps).await;
+        assert_eq!(demo_json.exit, CliExit::Ok);
+        assert!(!demo_json.stdout.contains('\x1b'));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&demo_json.stdout).expect("valid week json");
+        assert_eq!(parsed["iso_week"], json!("2026-W51"));
+        assert_eq!(parsed["your_prs"]["merged"]["latest_display"], json!("6"));
+        assert_eq!(parsed["agents_share"]["rounds_percent"], json!(78));
+
+        // 3. Live `--report --json` runs backfill, saves 0600 local report, and preserves hand edits!
+        let r1 = run_cli_async(
+            &["riposte", "week", "2026-W51", "--report", "--json"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(r1.exit, CliExit::Ok);
+        let j1: serde_json::Value = serde_json::from_str(&r1.stdout).expect("valid report json");
+        assert_eq!(j1["report"]["status"]["kind"], json!("facts_only"));
+        let p1 = PathBuf::from(j1["report"]["local_path"].as_str().expect("local_path"));
+        assert!(p1.exists());
+
+        // Hand-edit saved file -> next `--report` writes `2026-W51-2.md`!
+        std::fs::write(&p1, "# Jonas hand edit\n").expect("hand edit");
+        let r2 = run_cli_async(
+            &["riposte", "week", "2026-W51", "--report", "--json"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(r2.exit, CliExit::Ok);
+        let j2: serde_json::Value = serde_json::from_str(&r2.stdout).expect("valid report json 2");
+        assert_eq!(j2["report"]["preserved_hand_edit"], json!(true));
+        let p2 = PathBuf::from(j2["report"]["local_path"].as_str().expect("local_path 2"));
+        assert!(p2.ends_with("2026-W51-2.md"));
+        assert_eq!(
+            std::fs::read_to_string(&p1).expect("read p1"),
+            "# Jonas hand edit\n"
+        );
     }
 }

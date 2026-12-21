@@ -30,7 +30,11 @@ use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     PrEvent, PrEventKind, PrKey, PrLifecycleState, PullRequest, ReviewVerdict, Viewer, count_rounds,
 };
-use riposte_core::week::{WorkingCalendar, WorkingSchedule};
+pub use riposte_core::week::TrendDirection;
+use riposte_core::week::{
+    IsoWeek, WeeklyMetricSeries, WeeklyMetrics, WorkingCalendar, WorkingSchedule,
+    is_report_reminder_due,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -53,11 +57,16 @@ use crate::flows::{
     fetch_pr_detail_for_workflow, resolve_viewer_budgeted,
 };
 use crate::github::{
-    DetailResponse, EventStreamSupport, GitHubError, GitHubReader, OverviewResponse,
-    RecentPrsResponse, RefreshEngine, RefreshOutcome, RefreshTrigger, ViewerResponse,
+    BackfillOutcome, BackfillResponse, DetailResponse, EventStreamSupport, GitHubError,
+    GitHubReader, OverviewResponse, RecentPrsResponse, RefreshEngine, RefreshOutcome,
+    RefreshTrigger, ViewerResponse, run_historical_backfill,
 };
 use crate::host::{HostCapabilities, HostError, TerminalHost};
 use crate::program::{BoxFuture, Clock, ProgramRunner, ProgramSpec};
+use crate::report::{
+    ReportError, SavedReport, build_weekly_report_facts, compute_weekly_metrics_from_store,
+    generate_weekly_report, open_saved_report, resolve_reports_dir, save_weekly_report_local,
+};
 use crate::store::{
     HoldDecision, HoldDecisionOutcome, HoldDecisionRejection, HoldDecisionRequest,
     QuestionAnswerOutcome, QuestionAnswerRejection, QuestionAnswerRequest, RefreshMetadata,
@@ -311,18 +320,6 @@ pub struct ActionStateSnapshot {
     pub last_outcome: Option<ActionOutcomeRecord>,
 }
 
-/// Trend direction paired with weekly flow metrics (`#17` handoff).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TrendDirection {
-    /// Statistically faster than baseline (>= 3 PRs and >= 20% improvement).
-    Faster,
-    /// Within baseline range.
-    Steady,
-    /// Statistically slower than baseline (>= 3 PRs and >= 20% regression).
-    Slower,
-}
-
 /// Eight-week ordered metric series (`docs/design.md#week`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricSeriesSnapshot {
@@ -336,6 +333,18 @@ pub struct MetricSeriesSnapshot {
     pub median_display: Option<String>,
     /// Optional trend label (`faster`, `steady`, `slower`).
     pub trend: Option<TrendDirection>,
+}
+
+impl From<&WeeklyMetricSeries> for MetricSeriesSnapshot {
+    fn from(s: &WeeklyMetricSeries) -> Self {
+        Self {
+            samples: s.samples,
+            latest_display: s.latest_display.clone(),
+            sample_size: s.sample_size,
+            median_display: s.median_display.clone(),
+            trend: s.trend,
+        }
+    }
 }
 
 /// Per-provider weekly participation counts in canonical picker order (`#17`).
@@ -424,7 +433,52 @@ pub struct WeekSnapshot {
 }
 
 impl WeekSnapshot {
-    /// Creates an empty baseline week snapshot for `iso_week` (populated fully by `#17`).
+    /// Builds a [`WeekSnapshot`] directly from pure [`WeeklyMetrics`] and the current
+    /// [`BackfillState`].
+    pub fn from_metrics(metrics: &WeeklyMetrics, backfill_state: BackfillState) -> Self {
+        Self {
+            iso_week: metrics.selected_week.to_string(),
+            date_range_label: metrics.date_range_label.clone(),
+            has_previous_week: metrics.has_previous_week,
+            has_next_week: metrics.has_next_week,
+            backfill_state,
+            team_merged_counts: metrics.team_merged_counts.clone(),
+            merged_series: MetricSeriesSnapshot::from(&metrics.merged_series),
+            ready_to_merged_series: MetricSeriesSnapshot::from(&metrics.ready_to_merged_series),
+            first_human_review_series: MetricSeriesSnapshot::from(
+                &metrics.first_human_review_series,
+            ),
+            rounds_series: MetricSeriesSnapshot::from(&metrics.rounds_series),
+            reviews_given_series: MetricSeriesSnapshot::from(&metrics.reviews_given_series),
+            review_response_series: MetricSeriesSnapshot::from(&metrics.review_response_series),
+            handled_rounds: metrics.handled_rounds,
+            total_rounds: metrics.total_rounds,
+            handled_prs: metrics.handled_prs,
+            total_prs: metrics.total_prs,
+            interventions: metrics.interventions,
+            provider_shares: metrics
+                .provider_shares
+                .iter()
+                .map(|p| ProviderWeekShare {
+                    provider: p.provider,
+                    rounds: p.rounds,
+                    distinct_prs: p.distinct_prs,
+                })
+                .collect(),
+            stuck: metrics
+                .stuck
+                .iter()
+                .map(|s| StuckPrSnapshot {
+                    pr_key: s.pr_key.clone(),
+                    title: s.title.clone(),
+                    idle_secs: s.idle_secs,
+                    waiting_summary: s.waiting_summary.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Creates an empty baseline week snapshot for `iso_week`.
     pub fn empty_for(iso_week: String, date_range_label: String, team_keys: &[String]) -> Self {
         Self {
             iso_week,
@@ -766,6 +820,8 @@ pub struct LiveBackendConfig {
     pub emit_terminal_escapes: bool,
     /// Maximum drain wait during [`UiBackend::shutdown`] (defaults to `2 s`).
     pub shutdown_flush_timeout: Duration,
+    /// Optional explicit reports directory override (defaults to `$XDG_DATA_HOME/riposte/reports`).
+    pub reports_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for LiveBackendConfig {
@@ -821,6 +877,7 @@ impl LiveBackendConfig {
             alerts_enabled: true,
             emit_terminal_escapes: true,
             shutdown_flush_timeout: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT,
+            reports_dir: None,
         }
     }
 }
@@ -923,6 +980,11 @@ struct ForcePrWaiter {
     reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
 }
 
+struct ReportWriteWaiter {
+    action_id: u64,
+    reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
+}
+
 enum ActorEvent {
     Readiness {
         readiness: Box<[ProviderReadiness; 4]>,
@@ -946,6 +1008,13 @@ enum ActorEvent {
         hold_id: String,
         revision: u64,
         result: Box<Result<crate::flows::HoldVerificationOutcome, FlowError>>,
+    },
+    Backfill {
+        result: Result<BackfillOutcome, GitHubError>,
+    },
+    ReportWritten {
+        iso_week: IsoWeek,
+        result: Result<SavedReport, ReportError>,
     },
 }
 
@@ -978,6 +1047,14 @@ impl GitHubReader for DynReader {
         since_date: &'a str,
     ) -> BoxFuture<'a, Result<RecentPrsResponse, GitHubError>> {
         self.0.fetch_recent_prs_90d(since_date)
+    }
+
+    fn fetch_backfill_prs<'a>(
+        &'a self,
+        owner: &'a str,
+        since_date: &'a str,
+    ) -> BoxFuture<'a, Result<BackfillResponse, GitHubError>> {
+        self.0.fetch_backfill_prs(owner, since_date)
     }
 
     fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
@@ -1027,7 +1104,7 @@ impl LiveBackend {
         let initial_meta = cfg.store.load_refresh_metadata().await?;
         let initial_viewer = restore_viewer_from_metadata(&cfg.initial_viewer, &initial_meta);
         let now = cfg.clock.now();
-        let initial_iso_week = current_iso_week(now, &cfg.time_zone);
+        let initial_iso_week = IsoWeek::from_timestamp_in_tz(now, &cfg.time_zone);
         let initial_readiness = baseline_provider_readiness(cfg.agent_env.as_ref());
 
         // Emit signed OSC 7577 resume metadata on interactive dashboard startup when enabled.
@@ -1106,6 +1183,12 @@ impl LiveBackend {
             last_quiet_active: false,
             last_tab_title: None,
             selected_iso_week: initial_iso_week,
+            reports_dir: cfg.reports_dir,
+            backfill_state: BackfillState::Idle,
+            backfill_in_flight: false,
+            writing_report_week: None,
+            cleared_reminder_weeks: BTreeSet::new(),
+            pending_report_waiter: None,
             last_data_version: initial_data_version,
             verified_hold_revisions: BTreeSet::new(),
             in_flight_hold_verifications: BTreeMap::new(),
@@ -1259,7 +1342,13 @@ struct LiveActor {
     last_alert: Option<CoalescedAlert>,
     last_quiet_active: bool,
     last_tab_title: Option<(usize, bool)>,
-    selected_iso_week: String,
+    selected_iso_week: IsoWeek,
+    reports_dir: Option<PathBuf>,
+    backfill_state: BackfillState,
+    backfill_in_flight: bool,
+    writing_report_week: Option<IsoWeek>,
+    cleared_reminder_weeks: BTreeSet<IsoWeek>,
+    pending_report_waiter: Option<ReportWriteWaiter>,
     last_data_version: u64,
     verified_hold_revisions: BTreeSet<(String, u64)>,
     in_flight_hold_verifications: BTreeMap<String, (u64, CancellationToken)>,
@@ -1291,7 +1380,8 @@ impl LiveActor {
                     .values()
                     .last()
                     .map(|w| w.action_id)
-            });
+            })
+            .or_else(|| self.pending_report_waiter.as_ref().map(|w| w.action_id));
     }
 
     fn spawn_readiness_probe_bg(&self, bg_tx: &mpsc::Sender<ActorEvent>) {
@@ -1384,11 +1474,18 @@ impl LiveActor {
                             for (_, waiter) in std::mem::take(&mut self.pending_force_pr_waiters) {
                                 let _ = waiter.reply.send(Err(BackendError::ShuttingDown));
                             }
+                            if let Some(waiter) = self.pending_report_waiter.take() {
+                                let _ = waiter.reply.send(Err(BackendError::ShuttingDown));
+                            }
                             // Drain any local commands already buffered before acknowledging shutdown.
                             while let Ok(buffered) = cmd_rx.try_recv() {
                                 match buffered {
                                     ActorCommand::Dispatch { action, reply: r } => {
-                                        if matches!(action, UserAction::Refresh { .. }) {
+                                        if matches!(
+                                            action,
+                                            UserAction::Refresh { .. }
+                                                | UserAction::WriteReport { .. }
+                                        ) {
                                             let _ = r.send(Err(BackendError::ShuttingDown));
                                         } else {
                                             self.handle_dispatch(action, r, &snapshot_tx, None)
@@ -1544,6 +1641,16 @@ impl LiveActor {
             return;
         }
 
+        if let UserAction::WriteReport { iso_week } = action {
+            let Some(tx) = bg_tx else {
+                let _ = reply.send(Err(BackendError::ShuttingDown));
+                return;
+            };
+            self.spawn_write_report(action_id, iso_week, reply, snapshot_tx, tx)
+                .await;
+            return;
+        }
+
         self.pending_action_id = Some(action_id);
 
         let result = match action {
@@ -1609,27 +1716,66 @@ impl LiveActor {
             UserAction::AnswerQuestion { request } => self.dispatch_answer_question(request).await,
             UserAction::DecideHold { request } => self.dispatch_decide_hold(request).await,
             UserAction::LoadWeek { iso_week } => {
-                self.selected_iso_week = iso_week
-                    .map(|w| clean_single_line(&w))
-                    .filter(|w| !w.is_empty())
-                    .unwrap_or_else(|| current_iso_week(self.clock.now(), &self.time_zone));
-                Ok(ActionOutcome::Accepted {
-                    message: format!("Loaded {}.", self.selected_iso_week),
-                })
+                let now = self.clock.now();
+                let current_week = IsoWeek::from_timestamp_in_tz(now, &self.time_zone);
+                let target_week = iso_week.map_or(Ok(current_week), |raw| {
+                    let clean = clean_single_line(&raw);
+                    if clean.is_empty() {
+                        Ok(current_week)
+                    } else {
+                        match IsoWeek::parse(&clean) {
+                            Ok(parsed) if parsed > current_week => {
+                                Err("Cannot navigate past the current week.".to_owned())
+                            }
+                            Ok(parsed) => Ok(parsed),
+                            Err(_) => {
+                                Err(format!("Invalid ISO week {clean:?}; expected YYYY-WNN."))
+                            }
+                        }
+                    }
+                });
+                match target_week {
+                    Ok(week) => {
+                        self.selected_iso_week = week;
+                        // Visiting Week clears the Friday afternoon reminder for the current week.
+                        self.cleared_reminder_weeks.insert(current_week);
+                        if self.auto_start_network_refresh
+                            && let Some(tx) = bg_tx
+                        {
+                            self.spawn_background_backfill(week, tx).await;
+                        }
+                        Ok(ActionOutcome::Accepted {
+                            message: format!("Loaded {week}."),
+                        })
+                    }
+                    Err(msg) => Ok(ActionOutcome::Refused { message: msg }),
+                }
             }
-            UserAction::WriteReport { iso_week } => Ok(ActionOutcome::Refused {
-                message: format!(
-                    "Weekly report drafting for {} is not yet enabled in this milestone.",
-                    clean_single_line(&iso_week)
-                ),
-            }),
-            UserAction::OpenReport { iso_week, path } => Ok(ActionOutcome::Refused {
-                message: format!(
-                    "No weekly report editor configured for {} ({}).",
-                    clean_single_line(&iso_week),
-                    clean_single_line(&path.to_string_lossy())
-                ),
-            }),
+            UserAction::WriteReport { .. } => Err(BackendError::ShuttingDown),
+            UserAction::OpenReport { iso_week, path } => {
+                match resolve_reports_dir(self.reports_dir.as_deref()) {
+                    Ok(reports_dir) => {
+                        match open_saved_report(
+                            &reports_dir,
+                            &path,
+                            self.runner.as_ref(),
+                            self.host.capabilities().platform,
+                        )
+                        .await
+                        {
+                            Ok(_) => Ok(ActionOutcome::FocusedExternal {
+                                message: format!("Opened {} report.", clean_single_line(&iso_week)),
+                            }),
+                            Err(err) => Ok(ActionOutcome::Refused {
+                                message: clean_single_line(&err.to_string()),
+                            }),
+                        }
+                    }
+                    Err(err) => Ok(ActionOutcome::Refused {
+                        message: clean_single_line(&err.to_string()),
+                    }),
+                }
+            }
         };
 
         self.update_pending_action_id();
@@ -2184,7 +2330,295 @@ impl LiveActor {
                     }
                 }
             }
+            ActorEvent::Backfill { result } => {
+                self.backfill_in_flight = false;
+                match result {
+                    Ok(BackfillOutcome::Completed { .. } | BackfillOutcome::AlreadyCurrent) => {
+                        self.backfill_state = BackfillState::Complete;
+                    }
+                    Ok(BackfillOutcome::DeferredLowQuota { .. }) => {
+                        self.backfill_state = BackfillState::DeferredLowQuota;
+                    }
+                    Ok(BackfillOutcome::DeferredByBudget { .. }) => {
+                        self.backfill_state = BackfillState::Idle;
+                    }
+                    Err(GitHubError::AuthRequired(_)) => {
+                        self.signed_out = true;
+                        self.backfill_state = BackfillState::Idle;
+                    }
+                    Err(err) => {
+                        debug!(error = %err, "historical week backfill failed; keeping cached metrics");
+                        self.backfill_state = BackfillState::Idle;
+                    }
+                }
+                if let Ok(ver) = self.store.data_version().await {
+                    self.last_data_version = ver;
+                }
+                if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await {
+                    let _ = snapshot_tx.send(Arc::new(snap));
+                }
+            }
+            ActorEvent::ReportWritten { iso_week, result } => {
+                self.writing_report_week = None;
+                let waiter = self.pending_report_waiter.take();
+                self.update_pending_action_id();
+
+                let outcome = match result {
+                    Ok(saved) => {
+                        let name = saved
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map_or_else(|| format!("{iso_week}.md"), clean_single_line);
+                        let msg = match saved.status {
+                            ReportStatus::Draft => format!("Draft saved ({name})."),
+                            ReportStatus::NeedsReview => format!("Check marked claims ({name})."),
+                            ReportStatus::FactsOnly => {
+                                format!("Agent unavailable. Facts saved ({name}).")
+                            }
+                            ReportStatus::Failed { reason } => reason,
+                            ReportStatus::Absent | ReportStatus::Writing => {
+                                format!("Saved {name}.")
+                            }
+                        };
+                        Ok(ActionOutcome::Accepted { message: msg })
+                    }
+                    Err(err) => Ok(ActionOutcome::Refused {
+                        message: clean_single_line(&err.to_string()),
+                    }),
+                };
+
+                if let Some(w) = waiter {
+                    let completed_at = self.clock.now();
+                    if let Ok(ref out) = outcome {
+                        let (kind, message) = out.record_kind_and_message();
+                        self.last_outcome = Some(ActionOutcomeRecord {
+                            action_id: w.action_id,
+                            kind,
+                            message,
+                            completed_at,
+                        });
+                    }
+                    if let Ok(ver) = self.store.data_version().await {
+                        self.last_data_version = ver;
+                    }
+                    if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await {
+                        let _ = snapshot_tx.send(Arc::new(snap));
+                    }
+                    let _ = w.reply.send(outcome);
+                } else if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await
+                {
+                    let _ = snapshot_tx.send(Arc::new(snap));
+                }
+            }
         }
+    }
+
+    async fn spawn_background_backfill(
+        &mut self,
+        selected_week: IsoWeek,
+        bg_tx: &mpsc::Sender<ActorEvent>,
+    ) {
+        if self.network_cancel.is_cancelled() || self.backfill_in_flight {
+            return;
+        }
+        let config = self.config_reloader.active_config().clone();
+        if config.owners.is_empty() {
+            return;
+        }
+        let rolling = selected_week.rolling_eight_weeks();
+        let window_start = rolling[0].start_timestamp(&self.time_zone);
+
+        // Skip spawning when every configured owner already covers the requested window.
+        let watermarks = self
+            .store
+            .load_all_backfill_watermarks()
+            .await
+            .unwrap_or_default();
+        let already_covered = config.owners.iter().all(|owner| {
+            watermarks.iter().any(|wm| {
+                wm.owner.eq_ignore_ascii_case(owner) && wm.backfilled_before <= window_start
+            })
+        });
+        if already_covered {
+            self.backfill_state = BackfillState::Complete;
+            return;
+        }
+
+        // Check low-quota guard eagerly so UI surfaces DeferredLowQuota immediately.
+        if let Ok(meta) = self.store.load_refresh_metadata().await
+            && RefreshEngine::<DynReader, DynClock>::should_defer_backfill(
+                meta.rate_limit_remaining,
+            )
+        {
+            self.backfill_state = BackfillState::DeferredLowQuota;
+            return;
+        }
+
+        self.backfill_in_flight = true;
+        self.backfill_state = BackfillState::Loading { estimated_secs: 18 };
+
+        let reader = self.reader.clone();
+        let store = self.store.clone();
+        let clock = self.clock.clone();
+        let tz = self.time_zone.clone();
+        let owners = config.owners;
+        let cancel = self.network_cancel.child_token();
+        let tx = bg_tx.clone();
+
+        tokio::spawn(async move {
+            let res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                r = run_historical_backfill(reader.as_ref(), &store, clock.as_ref(), &owners, window_start, &tz) => r,
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = tx.send(ActorEvent::Backfill { result: res }) => {}
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn spawn_write_report(
+        &mut self,
+        action_id: u64,
+        raw_iso_week: String,
+        reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
+        snapshot_tx: &watch::Sender<Arc<DashboardSnapshot>>,
+        bg_tx: &mpsc::Sender<ActorEvent>,
+    ) {
+        if self.network_cancel.is_cancelled() {
+            let _ = reply.send(Err(BackendError::ShuttingDown));
+            return;
+        }
+        let now = self.clock.now();
+        let current_week = IsoWeek::from_timestamp_in_tz(now, &self.time_zone);
+        let clean = clean_single_line(&raw_iso_week);
+        let target_week = match IsoWeek::parse(&clean) {
+            Ok(w) if w <= current_week => w,
+            Ok(_) => {
+                let outcome = ActionOutcome::Refused {
+                    message: "Cannot draft a weekly report for a future week.".to_owned(),
+                };
+                let (kind, message) = outcome.record_kind_and_message();
+                self.last_outcome = Some(ActionOutcomeRecord {
+                    action_id,
+                    kind,
+                    message,
+                    completed_at: now,
+                });
+                let _ = reply.send(Ok(outcome));
+                return;
+            }
+            Err(_) => {
+                let outcome = ActionOutcome::Refused {
+                    message: format!("Invalid ISO week {clean:?}; expected YYYY-WNN."),
+                };
+                let (kind, message) = outcome.record_kind_and_message();
+                self.last_outcome = Some(ActionOutcomeRecord {
+                    action_id,
+                    kind,
+                    message,
+                    completed_at: now,
+                });
+                let _ = reply.send(Ok(outcome));
+                return;
+            }
+        };
+
+        if self.writing_report_week.is_some() {
+            let _ = reply.send(Ok(ActionOutcome::Refused {
+                message: "Weekly report is already writing locally.".to_owned(),
+            }));
+            return;
+        }
+
+        let reports_dir = match resolve_reports_dir(self.reports_dir.as_deref()) {
+            Ok(dir) => dir,
+            Err(err) => {
+                let _ = reply.send(Ok(ActionOutcome::Refused {
+                    message: clean_single_line(&err.to_string()),
+                }));
+                return;
+            }
+        };
+
+        self.selected_iso_week = target_week;
+        self.writing_report_week = Some(target_week);
+        self.cleared_reminder_weeks.insert(current_week);
+        self.cleared_reminder_weeks.insert(target_week);
+        self.pending_report_waiter = Some(ReportWriteWaiter { action_id, reply });
+        self.update_pending_action_id();
+
+        // Publish `ReportStatus::Writing` immediately so the UI shows `"Writing locally"`.
+        if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await {
+            let _ = snapshot_tx.send(Arc::new(snap));
+        }
+
+        let store = self.store.clone();
+        let config = self.config_reloader.active_config().clone();
+        let viewer_login = self.viewer.login.clone();
+        let runner = self.runner.clone();
+        let agent_env = self.agent_env.clone();
+        let clock = self.clock.clone();
+        let tz = self.time_zone.clone();
+        let cancel = self.network_cancel.child_token();
+        let tx = bg_tx.clone();
+
+        tokio::spawn(async move {
+            let work_cancel = cancel.clone();
+            let work = async move {
+                let loaded = compute_weekly_metrics_from_store(
+                    &store,
+                    &config,
+                    &viewer_login,
+                    target_week,
+                    current_week,
+                    clock.now(),
+                    &tz,
+                )
+                .await?;
+                let facts = build_weekly_report_facts(
+                    loaded.metrics,
+                    &loaded.prs,
+                    &viewer_login,
+                    &config,
+                    &tz,
+                );
+                let generated = generate_weekly_report(
+                    &facts,
+                    config.agent.report,
+                    runner.as_ref(),
+                    agent_env.as_ref(),
+                    &work_cancel,
+                )
+                .await;
+                save_weekly_report_local(
+                    &reports_dir,
+                    target_week,
+                    &generated.markdown,
+                    generated.status,
+                    &store,
+                    clock.as_ref(),
+                )
+                .await
+            };
+            let res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                r = work => r,
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = tx.send(ActorEvent::ReportWritten {
+                    iso_week: target_week,
+                    result: res,
+                }) => {}
+            }
+        });
     }
 
     fn schedule_pending_hold_verifications(
@@ -2725,22 +3159,61 @@ impl LiveActor {
             self.last_tab_title = Some((needs_you_count, config.look.emoji));
         }
 
-        // Build Week and Report snapshots (reading cached report row if present).
+        // Build live Week and Report snapshots purely from SQLite raw tables (never derived
+        // caches), including holiday-aware last-working-day reminder state.
+        let current_week = IsoWeek::from_timestamp_in_tz(now, &self.time_zone);
+        let selected_week = self.selected_iso_week.min(current_week);
+        let loaded_week = compute_weekly_metrics_from_store(
+            &self.store,
+            config,
+            &self.viewer.login,
+            selected_week,
+            current_week,
+            now,
+            &self.time_zone,
+        )
+        .await?;
+
+        let effective_backfill = if self.backfill_in_flight {
+            BackfillState::Loading { estimated_secs: 18 }
+        } else if self.backfill_state == BackfillState::DeferredLowQuota {
+            BackfillState::DeferredLowQuota
+        } else if loaded_week.backfill_covers_window {
+            BackfillState::Complete
+        } else {
+            self.backfill_state
+        };
+        let week_snapshot = WeekSnapshot::from_metrics(&loaded_week.metrics, effective_backfill);
+
+        let selected_week_str = selected_week.to_string();
         let stored_report = self
             .store
-            .load_report(self.selected_iso_week.clone())
+            .load_report(selected_week_str.clone())
             .await
             .unwrap_or(None);
-        let report_snapshot = build_report_snapshot(
-            &self.selected_iso_week,
+        let current_week_report_exists = if selected_week == current_week {
+            stored_report.is_some()
+        } else {
+            self.store
+                .load_report(current_week.to_string())
+                .await
+                .unwrap_or(None)
+                .is_some()
+        };
+        let reminder_cleared = current_week_report_exists
+            || self.cleared_reminder_weeks.contains(&current_week)
+            || self.writing_report_week == Some(current_week);
+        let reminder_due = is_report_reminder_due(now, &calendar, reminder_cleared);
+
+        let mut report_snapshot = build_report_snapshot(
+            &selected_week_str,
             config.agent.report,
             stored_report.as_ref(),
+            reminder_due,
         );
-        let week_snapshot = WeekSnapshot::empty_for(
-            self.selected_iso_week.clone(),
-            self.selected_iso_week.clone(),
-            &config.team_keys(),
-        );
+        if self.writing_report_week == Some(selected_week) {
+            report_snapshot.status = ReportStatus::Writing;
+        }
 
         let has_cache =
             !stored_snapshots.is_empty() || refresh_meta.last_complete_refresh_at.is_some();
@@ -2957,11 +3430,12 @@ fn build_report_snapshot(
     iso_week: &str,
     provider: AgentProvider,
     stored: Option<&crate::store::StoredReport>,
+    reminder_due: bool,
 ) -> ReportSnapshot {
     let Some(report) = stored else {
         return ReportSnapshot {
             iso_week: iso_week.to_owned(),
-            reminder_due: false,
+            reminder_due,
             provider,
             status: ReportStatus::Absent,
             local_path: None,
@@ -2978,20 +3452,15 @@ fn build_report_snapshot(
         },
     };
     let path = PathBuf::from(&report.local_path);
+    let can_open = !matches!(status, ReportStatus::Absent | ReportStatus::Failed { .. });
     ReportSnapshot {
         iso_week: report.iso_week.clone(),
-        reminder_due: false,
+        reminder_due,
         provider,
         status,
         local_path: Some(path),
-        can_open: true,
+        can_open,
     }
-}
-
-fn current_iso_week(now: Timestamp, tz: &TimeZone) -> String {
-    let date = tz.to_datetime(now).date();
-    let iw = date.iso_week_date();
-    format!("{:04}-W{:02}", iw.year(), iw.week())
 }
 
 #[cfg(test)]
@@ -4609,6 +5078,137 @@ finish = "hold"
             item.title, "Fresh targeted title",
             "newer targeted detail must not be overwritten by the earlier full refresh"
         );
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_backend_handles_week_reminder_clearance_nonblocking_report_write_and_safe_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[agent]\nreport = \"codex\"\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\n",
+        )
+        .expect("write cfg");
+        let store = SqliteStore::open(dir.path().join("week-live.db"))
+            .await
+            .expect("open store");
+        let reports_dir = dir.path().join("reports");
+
+        // Friday 2026-12-18 14:30 UTC -> inside last-working-day 3h reminder window (14:00..17:00)!
+        let now = ts("2026-12-18T14:30:00Z");
+        let pr = PullRequest {
+            key: key("acme/web-app#95"),
+            title: "WEB-311 Shipped this week".to_owned(),
+            author: "jonas".to_owned(),
+            author_is_bot: false,
+            state: PrLifecycleState::Merged,
+            created_at: ts("2026-12-18T09:00:00Z"),
+            updated_at: ts("2026-12-18T12:00:00Z"),
+            ready_at: Some(ts("2026-12-18T09:00:00Z")),
+            merged_at: Some(ts("2026-12-18T12:00:00Z")),
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned(),
+            head_pushed_at: Some(ts("2026-12-18T11:00:00Z")),
+            checks: None,
+            mergeability: Mergeability::Mergeable,
+            required_approvals: 1,
+            reviews: Vec::new(),
+            review_requests: Vec::new(),
+            resolved_threads: 0,
+            total_threads: 0,
+            timeline: Vec::new(),
+        };
+        let _ = store
+            .upsert_past_prs_batch(vec![(pr, now)])
+            .await
+            .expect("seed past pr");
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let runner = Arc::new(QuietFakeRunner::default());
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader,
+            runner.clone(),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities {
+                platform: HostPlatform::MacOs,
+                ..HostCapabilities::default()
+            })),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+        cfg.reports_dir = Some(reports_dir.clone());
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let rx = backend.subscribe();
+
+        // 1. Friday 14:30 reminder MUST be due initially, and live Week metrics reflect merged PR!
+        {
+            let snap = rx.borrow().clone();
+            assert_eq!(snap.week.iso_week, "2026-W51");
+            assert_eq!(snap.week.merged_series.latest_display.as_deref(), Some("1"));
+            assert_eq!(snap.week.team_merged_counts, vec![("WEB".to_owned(), 1)]);
+            assert!(snap.report.reminder_due);
+            assert_eq!(snap.report.status, ReportStatus::Absent);
+        }
+
+        // 2. Visiting Week (`LoadWeek`) clears the Friday reminder!
+        let loaded = backend
+            .dispatch(UserAction::LoadWeek { iso_week: None })
+            .await
+            .expect("load week");
+        assert!(matches!(loaded, ActionOutcome::Accepted { .. }));
+        assert!(!rx.borrow().report.reminder_due);
+
+        // 3. Future week navigation is cleanly refused.
+        let future = backend
+            .dispatch(UserAction::LoadWeek {
+                iso_week: Some("2099-W01".to_owned()),
+            })
+            .await
+            .expect("future refused");
+        assert!(matches!(future, ActionOutcome::Refused { .. }));
+
+        // 4. WriteReport with Codex (`supports_print_report == false`) saves FactsOnly locally!
+        let wrote = backend
+            .dispatch(UserAction::WriteReport {
+                iso_week: "2026-W51".to_owned(),
+            })
+            .await
+            .expect("write report");
+        assert!(matches!(wrote, ActionOutcome::Accepted { .. }));
+        let saved_path = {
+            let snap = rx.borrow().clone();
+            assert_eq!(snap.report.status, ReportStatus::FactsOnly);
+            assert!(snap.report.can_open);
+            snap.report.local_path.clone().expect("saved local path")
+        };
+        assert!(saved_path.exists());
+
+        // 5. OpenReport rejects escaping traversal and opens valid local report cleanly!
+        let bad_open = backend
+            .dispatch(UserAction::OpenReport {
+                iso_week: "2026-W51".to_owned(),
+                path: reports_dir.join("..").join("config.toml"),
+            })
+            .await
+            .expect("bad open refused");
+        assert!(matches!(bad_open, ActionOutcome::Refused { .. }));
+
+        let ok_open = backend
+            .dispatch(UserAction::OpenReport {
+                iso_week: "2026-W51".to_owned(),
+                path: saved_path,
+            })
+            .await
+            .expect("valid open");
+        assert!(matches!(ok_open, ActionOutcome::FocusedExternal { .. }));
         backend.shutdown().await;
     }
 }

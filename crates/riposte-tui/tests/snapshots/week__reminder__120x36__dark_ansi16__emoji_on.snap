@@ -1,0 +1,120 @@
+---
+source: crates/riposte-tui/tests/golden_week.rs
+expression: content
+---
+meta: size=120x36 breakpoint=Wide mode=Ansi16Dark selected_bg=- cursor_reversed=true emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 | Time to draft your week.                                                                                               |
+01 |╭─ 🤺 Riposte   Week 51   14–20 Dec 2026 ───────────────────────────────── 3 need you    ← Older   Newer →    Esc Back ╮|
+02 |├────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
+03 |│ Time to draft your week.                                       │ Your reviews ────────────────────────────────────── │|
+04 |│                                                                │                                                     │|
+05 |│ Your PRs ───────────────────────────────────────────────────── │   Given          9     ▃▄▃█▃▆▄▇                     │|
+06 |│                                                                │   Response    1.4h     ▄▅▃█▄▃▂▁  faster             │|
+07 |│   Merged                  6     ▂▄▃▅▃█▄▆                       │                                                     │|
+08 |│   WEB 3   API 2   KIT 1                                        │                                                     │|
+09 |│                                                                │ Agents’ share ───────────────────────────────────── │|
+10 |│   Ready to merged      4.2h     ▅▆▄█▃▅▃▂  faster               │                                                     │|
+11 |│   First human review   1.1h     ▃▄█▃▂▃▂▂  steady               │   Rounds        14/18   78%                         │|
+12 |│   Rounds                1.5     ▄▃█▃▃▂▂▂  steady               │   PRs             5/6   83%                         │|
+13 |│                                                                │   Called you in     2                               │|
+14 |│   Medians in working hours                                     │                                                     │|
+15 |│                                                                │   Agent           Rounds     PRs                    │|
+16 |│ 🧊 Stuck  2 ────────────────────────────────────────────────── │   Claude               6       2                    │|
+17 |│                                                                │   Antigravity          4       1                    │|
+18 |│   API-390 Backfill ledger                                   6d │   Codex                3       1                    │|
+19 |│   Waiting for Jonas to review                                  │   Grok                 1       1                    │|
+20 |│                                                                │                                                     │|
+21 |│   WEB-303 Search filters                                    4d │                                                     │|
+22 |│   Checks running                                               │                                                     │|
+23 |│                                                                │                                                     │|
+24 |│                                                                │                                                     │|
+25 |│                                                                │                                                     │|
+26 |│                                                                │                                                     │|
+27 |│                                                                │                                                     │|
+28 |│                                                                │                                                     │|
+29 |│                                                                │                                                     │|
+30 |├────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────┤|
+31 |│ Report   Not written yet    [ r Write report ]    Claude · local only                                                │|
+32 |│ Shipped      Reviewed      Stuck      Next                                                                           │|
+33 |│ Time to draft your week.                                                                                             │|
+34 |├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤|
+35 |╰ ←→ Change week        Enter Write report        w Back        ? Help                                                 ╯|
+style_runs:
+00: [1..25:fg=i15 bg=- mod=-]
+01: [0..2:fg=i7 bg=- mod=-] [2..16:fg=i15 bg=- mod=-] [16..40:fg=i15 bg=- mod=U] [40..41:fg=i15 bg=- mod=-] [41..74:fg=i7 bg=- mod=-] [74..75:fg=i15 bg=- mod=-] [75..85:fg=i11 bg=- mod=B] [85..99:fg=i15 bg=- mod=-] [99..106:fg=i7 bg=- mod=-] [106..110:fg=i15 bg=- mod=-] [110..118:fg=i7 bg=- mod=-] [118..119:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+02: [0..120:fg=i7 bg=- mod=-]
+03: [0..1:fg=i7 bg=- mod=-] [2..26:fg=i15 bg=- mod=B] [65..66:fg=i7 bg=- mod=-] [67..79:fg=i15 bg=- mod=B] [79..118:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+04: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+05: [0..1:fg=i7 bg=- mod=-] [2..10:fg=i15 bg=- mod=B] [10..64:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..79:fg=i7 bg=- mod=-] [79..85:fg=i15 bg=- mod=B] [85..98:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+06: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..79:fg=i7 bg=- mod=-] [79..85:fg=i15 bg=- mod=B] [85..98:fg=i15 bg=- mod=-] [98..106:fg=i10 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+07: [0..1:fg=i7 bg=- mod=-] [2..23:fg=i7 bg=- mod=-] [23..29:fg=i15 bg=- mod=B] [29..42:fg=i15 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+08: [0..1:fg=i7 bg=- mod=-] [2..4:fg=i15 bg=- mod=-] [4..8:fg=i7 bg=- mod=-] [8..9:fg=i15 bg=- mod=-] [9..16:fg=i7 bg=- mod=-] [16..17:fg=i15 bg=- mod=-] [17..24:fg=i7 bg=- mod=-] [24..25:fg=i15 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+09: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..80:fg=i15 bg=- mod=B] [80..118:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+10: [0..1:fg=i7 bg=- mod=-] [2..23:fg=i7 bg=- mod=-] [23..29:fg=i15 bg=- mod=B] [29..42:fg=i15 bg=- mod=-] [42..50:fg=i10 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+11: [0..1:fg=i7 bg=- mod=-] [2..23:fg=i7 bg=- mod=-] [23..29:fg=i15 bg=- mod=B] [29..42:fg=i15 bg=- mod=-] [42..50:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..81:fg=i7 bg=- mod=-] [81..88:fg=i15 bg=- mod=B] [88..94:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+12: [0..1:fg=i7 bg=- mod=-] [2..23:fg=i7 bg=- mod=-] [23..29:fg=i15 bg=- mod=B] [29..42:fg=i15 bg=- mod=-] [42..50:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..81:fg=i7 bg=- mod=-] [81..88:fg=i15 bg=- mod=B] [88..94:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+13: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..84:fg=i7 bg=- mod=-] [84..88:fg=i15 bg=- mod=B] [119..120:fg=i7 bg=- mod=-]
+14: [0..1:fg=i7 bg=- mod=-] [2..28:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+15: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..99:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+16: [0..1:fg=i7 bg=- mod=-] [2..13:fg=i15 bg=- mod=B] [13..64:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..99:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+17: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..99:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+18: [0..1:fg=i7 bg=- mod=-] [2..62:fg=i15 bg=- mod=-] [62..64:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..99:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+19: [0..1:fg=i7 bg=- mod=-] [2..31:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..99:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+20: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+21: [0..1:fg=i7 bg=- mod=-] [2..62:fg=i15 bg=- mod=-] [62..64:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+22: [0..1:fg=i7 bg=- mod=-] [2..18:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+23: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+24: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+25: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+26: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+27: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+28: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+29: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+30: [0..120:fg=i7 bg=- mod=-]
+31: [0..1:fg=i7 bg=- mod=-] [2..11:fg=i15 bg=- mod=B] [11..26:fg=i7 bg=- mod=-] [26..30:fg=i15 bg=- mod=-] [30..48:fg=i15 bg=- mod=B] [48..58:fg=i15 bg=- mod=-] [58..71:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+32: [0..1:fg=i7 bg=- mod=-] [2..44:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+33: [0..1:fg=i7 bg=- mod=-] [2..26:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+34: [0..120:fg=i7 bg=- mod=-]
+35: [0..1:fg=i7 bg=- mod=-] [2..70:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+hit_rects:
+[0, 120) x [0, 1) Notice -> Notice { index: 0, exposure_id: None }
+[16, 25) x [1, 2) Board -> TeamTab { index: 0 }
+[27, 36) x [1, 2) Board -> TeamTab { index: 1 }
+[38, 47) x [1, 2) Board -> TeamTab { index: 2 }
+[49, 58) x [1, 2) Board -> TeamTab { index: 3 }
+[1, 65) x [4, 6) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 65) x [7, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 65) x [10, 12) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
+[1, 65) x [14, 16) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 65) x [17, 19) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[1, 65) x [21, 23) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 99 } }
+[1, 65) x [24, 26) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 72 } }
+[1, 65) x [28, 29) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 61 } }
+[1, 65) x [29, 30) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
+[1, 65) x [30, 31) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 94 } }
+[1, 65) x [31, 32) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
+[1, 65) x [32, 33) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 92 } }
+[4, 64) x [33, 34) Board -> ToggleDoneToday
+[67, 81) x [17, 18) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: GoAhead { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
+[84, 97) x [17, 18) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: NotYet { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
+[67, 79) x [25, 26) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: OpenAgent { session_id: "demo-sess-claude" } }
+[84, 98) x [25, 26) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: OpenBrowser }
+[67, 81) x [26, 27) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: StopSession { session_id: "demo-sess-claude" } }
+[2, 9) x [35, 36) Board -> FooterAction { action: Down }
+[13, 20) x [35, 36) Board -> FooterAction { action: NextTeam }
+[24, 37) x [35, 36) Board -> FooterAction { action: Details }
+[41, 51) x [35, 36) Board -> FooterAction { action: GoAhead }
+[55, 64) x [35, 36) Board -> FooterAction { action: NotYet }
+[68, 74) x [35, 36) Board -> FooterAction { action: Find }
+[78, 84) x [35, 36) Board -> FooterAction { action: Week }
+[88, 97) x [35, 36) Board -> FooterAction { action: Refresh }
+[101, 107) x [35, 36) Board -> FooterAction { action: Help }
+[111, 117) x [35, 36) Board -> FooterAction { action: Quit }
+[89, 96) x [1, 2) Overlay -> WeekOlder
+[110, 118) x [1, 2) Overlay -> ModalBack
+[30, 48) x [31, 32) Overlay -> WeekWriteReport
+[24, 42) x [35, 36) Overlay -> WeekWriteReport
+[50, 56) x [35, 36) Overlay -> ModalBack
+[64, 70) x [35, 36) Overlay -> FooterAction { action: Help }
