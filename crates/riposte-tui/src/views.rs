@@ -3803,68 +3803,282 @@ fn render_desktop_footer(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-struct PhoneCardMeasure {
+struct PhoneCardSlice {
+    card_idx: usize,
     group: AttentionGroup,
-    card_height: usize,
+    line_start: usize,
+    line_end: usize,
+    has_top_border: bool,
+    has_bottom_border: bool,
 }
 
-/// Returns the last card index visible on a phone list viewport of height `view_h` starting at
-/// `start_idx`, accounting for the top continuing group heading, card heights (border + lines),
-/// 1-row inert gaps, and group-change headings.
+impl PhoneCardSlice {
+    const fn height(self) -> usize {
+        self.line_end.saturating_sub(self.line_start)
+            + if self.has_top_border { 1 } else { 0 }
+            + if self.has_bottom_border { 1 } else { 0 }
+    }
+}
+
+/// Builds renderable phone card slices for `cards` in a viewport of height `view_h`.
+///
+/// Whole cards that fit alongside their 1-row group heading stay intact as a single bordered
+/// slice. Only an oversized card (whose bordered height exceeds `view_h - 1`) is split into
+/// consecutive continuation slices so every wrapped status line remains reachable via paging.
+fn build_phone_card_slices(
+    visible: &[&BoardItem],
+    cards: &[Vec<RenderedRowLine>],
+    view_h: usize,
+) -> Vec<PhoneCardSlice> {
+    let max_card_h = view_h.saturating_sub(1);
+    let mut slices = Vec::with_capacity(visible.len());
+
+    for (card_idx, (item, lines)) in visible.iter().zip(cards).enumerate() {
+        let total_lines = lines.len();
+        let full_h = total_lines + 2;
+        if full_h <= max_card_h || max_card_h == 0 {
+            slices.push(PhoneCardSlice {
+                card_idx,
+                group: item.group,
+                line_start: 0,
+                line_end: total_lines,
+                has_top_border: true,
+                has_bottom_border: true,
+            });
+            continue;
+        }
+
+        // Split oversized card into continuation slices fitting within `max_card_h`.
+        let mut cursor = 0usize;
+        while cursor < total_lines {
+            let is_first = cursor == 0;
+            let remaining = total_lines - cursor;
+            let top_rows = usize::from(is_first);
+            let avail_for_lines_and_bottom = max_card_h.saturating_sub(top_rows);
+            if remaining < avail_for_lines_and_bottom {
+                slices.push(PhoneCardSlice {
+                    card_idx,
+                    group: item.group,
+                    line_start: cursor,
+                    line_end: total_lines,
+                    has_top_border: is_first,
+                    has_bottom_border: true,
+                });
+                break;
+            }
+            let take = avail_for_lines_and_bottom.max(1).min(remaining);
+            let end = cursor + take;
+            let is_last_with_bottom = end == total_lines && take < avail_for_lines_and_bottom;
+            slices.push(PhoneCardSlice {
+                card_idx,
+                group: item.group,
+                line_start: cursor,
+                line_end: end,
+                has_top_border: is_first,
+                has_bottom_border: is_last_with_bottom,
+            });
+            cursor = end;
+            // If all content lines were consumed without room for the closing bottom border, emit
+            // one final continuation slice carrying the last line + closing border? Better: never
+            // leave a borderless last line by capping `take` when `end == total_lines`.
+            if cursor == total_lines && !is_last_with_bottom {
+                let rebalanced_start = slices.last_mut().and_then(|last| {
+                    if last.line_end - last.line_start > 1 {
+                        last.line_end -= 1;
+                        Some(last.line_end)
+                    } else {
+                        None
+                    }
+                });
+                slices.push(PhoneCardSlice {
+                    card_idx,
+                    group: item.group,
+                    line_start: rebalanced_start.unwrap_or(total_lines),
+                    line_end: total_lines,
+                    has_top_border: false,
+                    has_bottom_border: true,
+                });
+            }
+        }
+    }
+    slices
+}
+
+/// Returns the last slice index visible on a phone list viewport of height `view_h` starting at
+/// `start_slice`, accounting for the top continuing group heading, card slice heights, 1-row
+/// inert gaps between distinct cards, and group-change headings.
 fn phone_list_last_visible_from(
-    cards: &[PhoneCardMeasure],
-    start_idx: usize,
+    slices: &[PhoneCardSlice],
+    start_slice: usize,
     view_h: usize,
 ) -> usize {
-    if cards.is_empty() || start_idx >= cards.len() || view_h == 0 {
-        return start_idx.min(cards.len().saturating_sub(1));
+    if slices.is_empty() || start_slice >= slices.len() || view_h == 0 {
+        return start_slice.min(slices.len().saturating_sub(1));
     }
-    let mut used = 1 + cards[start_idx].card_height;
-    let mut last_vis = start_idx;
-    let mut last_group = cards[start_idx].group;
+    let first = slices[start_slice];
+    let mut used = 1 + first.height();
+    let mut last_vis = start_slice;
+    let mut last_group = first.group;
+    let mut last_card = first.card_idx;
 
-    for (idx, card) in cards.iter().enumerate().skip(start_idx + 1) {
+    for (idx, slice) in slices.iter().enumerate().skip(start_slice + 1) {
+        // Never render two continuation slices of the same oversized card together on one page.
+        if slice.card_idx == last_card {
+            break;
+        }
         let gap = 1usize;
-        let heading = usize::from(card.group != last_group);
-        let needed = gap + heading + card.card_height;
+        let heading = usize::from(slice.group != last_group);
+        let needed = gap + heading + slice.height();
         if used + needed > view_h {
             break;
         }
         used += needed;
         last_vis = idx;
-        last_group = card.group;
+        last_group = slice.group;
+        last_card = slice.card_idx;
     }
     last_vis
 }
 
-/// Resolves `(start_idx, max_scroll, page_step)` for the phone card list so `sel_idx` is always
-/// visible inside `view_h` and scrolling stays smoothly clamped.
+/// Resolves `(start_slice, max_scroll, page_step)` for the phone card list so `sel_card_idx` is
+/// always visible inside `view_h` while preserving intra-card continuation paging offsets.
 fn resolve_phone_list_scroll(
-    cards: &[PhoneCardMeasure],
+    slices: &[PhoneCardSlice],
     requested_scroll: usize,
-    sel_idx: usize,
+    sel_card_idx: usize,
     view_h: usize,
 ) -> (usize, usize, usize) {
-    if cards.is_empty() || view_h == 0 {
+    if slices.is_empty() || view_h == 0 {
         return (0, 0, 1);
     }
-    let last_idx = cards.len() - 1;
-    let max_scroll = (0..cards.len())
-        .find(|&s| phone_list_last_visible_from(cards, s, view_h) >= last_idx)
-        .unwrap_or(last_idx);
+    let last_slice = slices.len() - 1;
+    let max_scroll = (0..slices.len())
+        .find(|&s| phone_list_last_visible_from(slices, s, view_h) >= last_slice)
+        .unwrap_or(last_slice);
 
-    let sel = sel_idx.min(last_idx);
+    let sel_first = slices
+        .iter()
+        .position(|s| s.card_idx == sel_card_idx)
+        .unwrap_or(0);
+    let sel_last = slices
+        .iter()
+        .rposition(|s| s.card_idx == sel_card_idx)
+        .unwrap_or(sel_first);
+
     let mut scroll = requested_scroll.min(max_scroll);
-    if sel < scroll {
-        scroll = sel;
-    } else {
-        while phone_list_last_visible_from(cards, scroll, view_h) < sel && scroll < sel {
+    if scroll > sel_last {
+        scroll = sel_first.min(max_scroll);
+    } else if scroll < sel_first {
+        while phone_list_last_visible_from(slices, scroll, view_h) < sel_first
+            && scroll < sel_first.min(max_scroll)
+        {
             scroll += 1;
         }
     }
-    let last_vis = phone_list_last_visible_from(cards, scroll, view_h);
+    let last_vis = phone_list_last_visible_from(slices, scroll, view_h);
     let page_step = last_vis.saturating_sub(scroll).max(1);
     (scroll, max_scroll, page_step)
+}
+
+/// Returns the pull request key owning `target_scroll` in the phone card list.
+///
+/// Keeps selection on the same PR across intra-card continuation slices and advances selection
+/// when paging onto a different card.
+pub fn phone_list_pr_at_scroll(
+    snapshot: &DashboardSnapshot,
+    ctx: &ViewContext<'_>,
+    area: Rect,
+    target_scroll: usize,
+) -> Option<PrKey> {
+    let notices = collect_notices(snapshot, ctx.time_zone, ctx.theme.glyphs());
+    let has_pinned_auto = snapshot.config.auto_exposure.is_some();
+    let layout = compute_board_layout(area, notices.len(), has_pinned_auto, ctx.phone_surface);
+    if layout.breakpoint != LayoutBreakpoint::Narrow {
+        return None;
+    }
+    let (visible, _) =
+        visible_board_items(snapshot, ctx.active_team_index, ctx.done_today_expanded);
+    if visible.is_empty() {
+        return None;
+    }
+    let card_inner_w = usize::from(layout.list.width.saturating_sub(2));
+    let cards: Vec<Vec<RenderedRowLine>> = visible
+        .iter()
+        .map(|item| {
+            let selected = ctx.selected_pr == Some(&item.key);
+            if item.group == AttentionGroup::DoneToday {
+                vec![layout_done_pr_line(item, card_inner_w, selected, ctx.theme)]
+            } else {
+                layout_open_pr_lines(item, card_inner_w, selected, ctx.theme)
+            }
+        })
+        .collect();
+    let slices = build_phone_card_slices(&visible, &cards, usize::from(layout.list.height));
+    slices
+        .get(target_scroll)
+        .and_then(|slice| visible.get(slice.card_idx))
+        .map(|item| item.key.clone())
+}
+
+fn draw_phone_card_slice_frame(
+    buf: &mut Buffer,
+    rect: Rect,
+    has_top_border: bool,
+    has_bottom_border: bool,
+    style: Style,
+    theme: &Theme,
+) {
+    let g = theme.glyphs();
+    if rect.width < 2 || rect.height == 0 {
+        return;
+    }
+    if has_top_border && has_bottom_border {
+        draw_box(buf, rect, style, g);
+        return;
+    }
+    let mut y_start = rect.y;
+    let mut y_end = rect.bottom();
+    if has_top_border {
+        draw_horizontal_border(
+            buf,
+            rect.x,
+            rect.y,
+            rect.width,
+            g.top_left,
+            g.h_rule,
+            g.top_right,
+            style,
+            theme,
+        );
+        y_start = y_start.saturating_add(1);
+    }
+    if has_bottom_border && y_end > y_start {
+        let bottom_y = y_end - 1;
+        draw_horizontal_border(
+            buf,
+            rect.x,
+            bottom_y,
+            rect.width,
+            g.bottom_left,
+            g.h_rule,
+            g.bottom_right,
+            style,
+            theme,
+        );
+        y_end = bottom_y;
+    }
+    for y in y_start..y_end {
+        put_str_clipped(buf, rect.x, y, rect.right(), g.v_rule, style, theme);
+        put_str_clipped(
+            buf,
+            rect.right().saturating_sub(1),
+            y,
+            rect.right(),
+            g.v_rule,
+            style,
+            theme,
+        );
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4047,42 +4261,37 @@ fn render_phone_list_surface(
                 }
             })
             .collect();
-        let measures: Vec<PhoneCardMeasure> = visible
-            .iter()
-            .zip(&cards)
-            .map(|(item, lines)| PhoneCardMeasure {
-                group: item.group,
-                card_height: lines.len() + 2,
-            })
-            .collect();
+        let slices = build_phone_card_slices(&visible, &cards, usize::from(body.height));
 
         let sel_idx = ctx
             .selected_pr
             .and_then(|sel| visible.iter().position(|item| &item.key == sel))
             .unwrap_or(0);
-        let (start_idx, max_scroll, page_step) = resolve_phone_list_scroll(
-            &measures,
-            ctx.list_scroll,
-            sel_idx,
-            usize::from(body.height),
-        );
-        scroll_bounds.list_scroll = start_idx;
+        let (start_slice, max_scroll, page_step) =
+            resolve_phone_list_scroll(&slices, ctx.list_scroll, sel_idx, usize::from(body.height));
+        scroll_bounds.list_scroll = start_slice;
         scroll_bounds.max_list_scroll = max_scroll;
         scroll_bounds.list_page_step = page_step;
 
         let mut cur_y = body.y;
         let mut last_group: Option<AttentionGroup> = None;
+        let mut last_card_idx: Option<usize> = None;
 
-        for (i, (item, card_lines)) in visible.iter().zip(&cards).enumerate().skip(start_idx) {
+        for (slice_idx, slice) in slices.iter().enumerate().skip(start_slice) {
+            if slice_idx > start_slice && last_card_idx == Some(slice.card_idx) {
+                break;
+            }
+            let item = visible[slice.card_idx];
+            let card_lines = &cards[slice.card_idx];
             let selected = ctx.selected_pr == Some(&item.key);
-            let card_h = u16::try_from(card_lines.len() + 2).unwrap_or(4);
-            let needs_heading = last_group != Some(item.group);
+            let slice_h = u16::try_from(slice.height()).unwrap_or(u16::MAX);
+            let needs_heading = last_group != Some(slice.group);
             let heading_rows = u16::from(needs_heading);
             let remaining = body.bottom().saturating_sub(cur_y);
 
             // Move whole group heading + card to the next page if they cannot both fit
-            // (unless this is the very first card on the page).
-            if i > start_idx && heading_rows.saturating_add(card_h) > remaining {
+            // (unless this is the very first slice on the page).
+            if slice_idx > start_slice && heading_rows.saturating_add(slice_h) > remaining {
                 break;
             }
 
@@ -4090,27 +4299,32 @@ fn render_phone_list_surface(
                 if cur_y >= body.bottom() {
                     break;
                 }
-                let grp_count = if item.group == AttentionGroup::DoneToday {
+                let grp_count = if slice.group == AttentionGroup::DoneToday {
                     total_done_in_team
                 } else {
-                    visible.iter().filter(|it| it.group == item.group).count()
+                    visible.iter().filter(|it| it.group == slice.group).count()
                 };
                 draw_group_heading(
                     buf,
                     body.x + 1,
                     cur_y,
                     body.width.saturating_sub(2),
-                    item.group,
+                    slice.group,
                     grp_count,
                     theme,
                 );
                 cur_y += 1;
-                last_group = Some(item.group);
+                last_group = Some(slice.group);
             }
 
             let remaining_after_heading = body.bottom().saturating_sub(cur_y);
-            let draw_h = card_h.min(remaining_after_heading);
-            if draw_h < 3 {
+            let draw_h = slice_h.min(remaining_after_heading);
+            let min_draw_h = if slice.has_top_border && slice.has_bottom_border {
+                3
+            } else {
+                1
+            };
+            if draw_h < min_draw_h {
                 break;
             }
 
@@ -4120,10 +4334,27 @@ fn render_phone_list_surface(
             } else {
                 line_style
             };
-            draw_box(buf, card_rect, border_style, g);
-            let content_rows = usize::from(draw_h.saturating_sub(2));
-            for (line_idx, row_line) in card_lines.iter().take(content_rows).enumerate() {
-                let row_y = cur_y + 1 + u16::try_from(line_idx).unwrap_or(0);
+            draw_phone_card_slice_frame(
+                buf,
+                card_rect,
+                slice.has_top_border,
+                slice.has_bottom_border,
+                border_style,
+                theme,
+            );
+            let top_offset = u16::from(slice.has_top_border);
+            let bottom_rows = u16::from(slice.has_bottom_border);
+            let content_rows = usize::from(
+                draw_h
+                    .saturating_sub(top_offset)
+                    .saturating_sub(bottom_rows),
+            );
+            for (line_idx, row_line) in card_lines[slice.line_start..slice.line_end]
+                .iter()
+                .take(content_rows)
+                .enumerate()
+            {
+                let row_y = cur_y + top_offset + u16::try_from(line_idx).unwrap_or(0);
                 draw_row_line(
                     buf,
                     body.x + 1,
@@ -4133,7 +4364,7 @@ fn render_phone_list_surface(
                     theme,
                 );
             }
-            // Hit rect covers entire bordered card, NEVER the inert gap row below!
+            // Hit rect covers entire card slice, NEVER the inert gap row below!
             hit_map.push_clipped(
                 HitLayer::Board,
                 card_rect,
@@ -4143,7 +4374,8 @@ fn render_phone_list_surface(
                 },
             );
 
-            // Advance past card + 1 inert blank gap row.
+            last_card_idx = Some(slice.card_idx);
+            // Advance past card slice + 1 inert blank gap row (when another card follows).
             cur_y = cur_y.saturating_add(draw_h).saturating_add(1);
             if cur_y >= body.bottom() {
                 break;

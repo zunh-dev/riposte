@@ -79,6 +79,8 @@ pub struct UiState {
     pub hit_map: HitMap,
     /// Breakpoint active during the most recent render pass.
     pub last_breakpoint: LayoutBreakpoint,
+    /// Viewport area from the most recent render pass (used for phone list continuation paging).
+    last_area: ratatui::layout::Rect,
     /// Dirty flag gating rendering (ensuring 0 redraws while idle).
     pub dirty: bool,
     /// Request flag to exit the event loop cleanly.
@@ -115,6 +117,7 @@ impl UiState {
             time_zone,
             hit_map: HitMap::default(),
             last_breakpoint: LayoutBreakpoint::Wide,
+            last_area: ratatui::layout::Rect::default(),
             dirty: true,
             should_quit: false,
             render_count: 0,
@@ -252,8 +255,10 @@ impl UiState {
             theme: &self.theme,
             time_zone: &self.time_zone,
         };
+        let area = frame.area();
         let layout = render_dashboard(frame, snapshot, &ctx, &mut self.hit_map);
         self.last_breakpoint = layout.breakpoint;
+        self.last_area = area;
         let list_rendered = layout.breakpoint != LayoutBreakpoint::TooSmall
             && (layout.breakpoint != LayoutBreakpoint::Narrow
                 || self.phone_surface == PhoneSurface::List);
@@ -522,9 +527,28 @@ impl UiState {
                 self.list_scroll = next;
                 let (visible, _) =
                     visible_board_items(snapshot, self.active_team_index, self.done_today_expanded);
-                if let Some(target_item) = visible.get(next) {
-                    self.selected_pr = Some(target_item.key.clone());
-                    self.selected_was_done = target_item.group == AttentionGroup::DoneToday;
+                let ctx = ViewContext {
+                    active_team_index: self.active_team_index,
+                    selected_pr: self.selected_pr.as_ref(),
+                    focused_pane: self.focused_pane,
+                    phone_surface: self.phone_surface,
+                    list_scroll: self.list_scroll,
+                    details_scroll: self.details_scroll,
+                    done_today_expanded: self.done_today_expanded,
+                    theme: &self.theme,
+                    time_zone: &self.time_zone,
+                };
+                let target_key =
+                    crate::views::phone_list_pr_at_scroll(snapshot, &ctx, self.last_area, next)
+                        .or_else(|| visible.get(next).map(|item| item.key.clone()));
+                if let Some(target_key) = target_key
+                    && self.selected_pr.as_ref() != Some(&target_key)
+                {
+                    self.selected_was_done = visible
+                        .iter()
+                        .find(|item| item.key == target_key)
+                        .is_some_and(|item| item.group == AttentionGroup::DoneToday);
+                    self.selected_pr = Some(target_key);
                     self.reset_details_scroll();
                 }
                 self.dirty = true;
@@ -2103,5 +2127,94 @@ back = "left"
         );
         assert_eq!(stream_seq.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(shutdown_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn oversized_phone_card_pages_through_all_wrapped_status_lines_with_continuation_edges() {
+        let demo = DemoBackend::new();
+        let mut snap: DashboardSnapshot = (**demo.subscribe().borrow()).clone();
+
+        // Reproduce 38x16 with a 3-row pinned auto notice and a single PR carrying a 130-char
+        // stacked branch status so the bordered card exceeds the 7-row phone list body height.
+        snap.config.auto_exposure = Some(riposte_app::backend::AutoExposureSnapshot {
+            exposure_id: 1,
+            newly_exposed_teams: vec!["API".to_owned()],
+            newly_exposed_repos: Vec::new(),
+        });
+        let long_branch = format!(
+            "feature/{}-final-suffix-marker",
+            "stacked-segment-".repeat(7)
+        );
+        assert!(long_branch.len() >= 130);
+        snap.board.items.truncate(1);
+        snap.board.items[0].status_sentence = format!("Targets {long_branch} (stacked)");
+
+        let theme_input = ThemeInput::from_capabilities(dark_caps(), true);
+        let mut ui = UiState::new(theme_input, TimeZone::UTC);
+        ui.sync_with_snapshot(&snap);
+
+        let mut terminal = Terminal::new(TestBackend::new(38, 16)).expect("38x16 terminal");
+        let mut rendered_pages = Vec::new();
+        let mut seen_suffix = false;
+
+        // Render initial slice (page 0) and page down until reaching the end of the oversized card.
+        for step in 0..8usize {
+            let mut text = String::new();
+            terminal
+                .draw(|frame| {
+                    let _ = ui.render(frame, &snap);
+                    let buf = frame.buffer_mut();
+                    for y in 0..16 {
+                        for x in 0..38 {
+                            text.push_str(buf[(x, y)].symbol());
+                        }
+                        text.push('\n');
+                    }
+                })
+                .expect("draw");
+            if step == 0 {
+                assert!(
+                    ui.max_list_scroll > 0,
+                    "oversized phone card must report non-zero max_list_scroll (got 0)"
+                );
+            }
+            let body_compact: String = text
+                .lines()
+                .skip(6)
+                .take(7)
+                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .collect();
+            if body_compact.contains("final-suffix-marker") && body_compact.contains("(stacked)") {
+                seen_suffix = true;
+            }
+            rendered_pages.push(text);
+            if ui.list_scroll >= ui.max_list_scroll {
+                break;
+            }
+            let prev_scroll = ui.list_scroll;
+            let _ = ui.handle_key_event(
+                KeyEvent::new(CtKeyCode::PageDown, KeyModifiers::NONE),
+                &snap,
+            );
+            assert!(
+                ui.list_scroll > prev_scroll,
+                "PageDown must advance intra-card continuation slice"
+            );
+        }
+
+        assert!(
+            seen_suffix,
+            "every wrapped status line including final suffix must become visible across pages:\n{}",
+            rendered_pages.join("---\n")
+        );
+
+        // Paging back up returns cleanly to slice 0 (top of the card).
+        while ui.list_scroll > 0 {
+            let prev_scroll = ui.list_scroll;
+            let _ =
+                ui.handle_key_event(KeyEvent::new(CtKeyCode::PageUp, KeyModifiers::NONE), &snap);
+            assert!(ui.list_scroll < prev_scroll);
+        }
+        assert_eq!(ui.list_scroll, 0);
     }
 }
