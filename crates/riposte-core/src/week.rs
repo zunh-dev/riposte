@@ -6,9 +6,9 @@
 use std::fmt;
 
 use jiff::Timestamp;
-use jiff::civil::{Date, Weekday as JiffWeekday};
+use jiff::civil::{Date, Time, Weekday as JiffWeekday};
 use jiff::tz::TimeZone;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use thiserror::Error;
 
 /// Day of the week matching `[me].work_days` configuration entries.
@@ -76,12 +76,37 @@ pub enum WorkHoursError {
 }
 
 /// Daily local working-hours range within one calendar day (for example, `09:00-17:00`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct WorkHours {
     start_hour: u8,
     start_minute: u8,
     end_hour: u8,
     end_minute: u8,
+}
+
+impl<'de> Deserialize<'de> for WorkHours {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawWorkHours {
+            start_hour: u8,
+            start_minute: u8,
+            end_hour: u8,
+            end_minute: u8,
+        }
+
+        let raw = RawWorkHours::deserialize(deserializer)?;
+        Self::new(
+            raw.start_hour,
+            raw.start_minute,
+            raw.end_hour,
+            raw.end_minute,
+        )
+        .map_err(de::Error::custom)
+    }
 }
 
 impl WorkHours {
@@ -296,7 +321,8 @@ impl WorkingCalendar {
 }
 
 fn resolve_local_timestamp(tz: &TimeZone, date: Date, hour: u8, minute: u8) -> Option<Timestamp> {
-    let dt = date.at(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0);
+    let time = Time::new(i8::try_from(hour).ok()?, i8::try_from(minute).ok()?, 0, 0).ok()?;
+    let dt = date.to_datetime(time);
     tz.to_ambiguous_timestamp(dt).compatible().ok()
 }
 
@@ -451,5 +477,38 @@ mod tests {
         let json = serde_json::to_string(&schedule).expect("serialize schedule");
         let parsed: WorkingSchedule = serde_json::from_str(&json).expect("deserialize schedule");
         assert_eq!(parsed, schedule);
+    }
+
+    #[test]
+    fn deserializing_invalid_work_hours_returns_err_and_never_panics() {
+        let invalid_payloads = [
+            r#"{"start_hour":25,"start_minute":0,"end_hour":17,"end_minute":0}"#,
+            r#"{"start_hour":9,"start_minute":60,"end_hour":17,"end_minute":0}"#,
+            r#"{"start_hour":9,"start_minute":0,"end_hour":24,"end_minute":0}"#,
+            r#"{"start_hour":9,"start_minute":0,"end_hour":24,"end_minute":30}"#,
+            r#"{"start_hour":9,"start_minute":0,"end_hour":17,"end_minute":60}"#,
+            r#"{"start_hour":17,"start_minute":0,"end_hour":17,"end_minute":0}"#,
+            r#"{"start_hour":18,"start_minute":0,"end_hour":9,"end_minute":0}"#,
+        ];
+
+        for payload in invalid_payloads {
+            assert!(
+                serde_json::from_str::<WorkHours>(payload).is_err(),
+                "invalid WorkHours payload {payload} should fail deserialization"
+            );
+        }
+
+        // Invalid WorkHours inside a full WorkingSchedule also fails cleanly.
+        let bad_schedule = r#"{
+            "work_days": ["mon"],
+            "work_hours": {"start_hour": 25, "start_minute": 0, "end_hour": 17, "end_minute": 0},
+            "days_off": []
+        }"#;
+        assert!(serde_json::from_str::<WorkingSchedule>(bad_schedule).is_err());
+
+        // Fallible time helper returns None rather than panicking on out-of-range components.
+        let monday = Date::constant(2026, 12, 21);
+        assert_eq!(resolve_local_timestamp(&TimeZone::UTC, monday, 25, 0), None);
+        assert_eq!(resolve_local_timestamp(&TimeZone::UTC, monday, 9, 60), None);
     }
 }

@@ -14,8 +14,8 @@ use crate::clean::clean_single_line;
 use crate::pull::{
     Blocker, CheckRollup, Mergeability, PrEventKind, PrKey, PrLifecycleState, PullRequest,
     ReadinessItem, Review, ReviewProgress, ReviewRequest, ReviewVerdict, Viewer, blockers,
-    count_rounds, eligible_workflows, is_merge_ready, is_update_bot, primary_role, readiness_items,
-    review_progress, rollup_required_checks, summarize_reviews,
+    count_rounds, eligible_workflows, is_merge_ready, is_stacked_base, is_update_bot, primary_role,
+    readiness_items, review_progress, rollup_required_checks, summarize_reviews,
 };
 pub use crate::week::{
     Weekday, WorkHours, WorkingCalendar, WorkingSchedule, format_compact_age, format_duration_words,
@@ -89,6 +89,8 @@ pub enum AttentionReason {
     PackageUpdateReady,
     /// Required checks are currently running.
     ChecksRunning,
+    /// PR targets a non-default base branch (stacked PR).
+    StackedBase,
     /// PR is in draft state.
     Draft,
     /// Waiting for another reviewer to review.
@@ -600,6 +602,21 @@ fn classify_author_pr(pr: &PullRequest) -> Classification {
         };
     }
 
+    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+    if is_stacked_base(pr)
+        && reviews.changes_requested_by.is_empty()
+        && approval_count >= pr.required_approvals
+    {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::StackedBase,
+            status_sentence: format!("Targets {} (stacked)", clean_single_line(&pr.base_branch)),
+            waiting_actor: None,
+            wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
     waiting_for_review_classification(pr, None)
 }
 
@@ -783,7 +800,8 @@ fn classify_reviewer_waiting(
         };
     }
 
-    // 6. Approved and ready for author to merge, or waiting for additional reviewers.
+    // 6. Approved and ready for author to merge, stacked on a non-default base, or waiting for
+    //    additional reviewers.
     if is_merge_ready(pr) {
         return Classification {
             group: AttentionGroup::Waiting,
@@ -793,6 +811,24 @@ fn classify_reviewer_waiting(
             wait_started_at: viewer_review.map_or(pr.updated_at, |r| r.submitted_at),
             session_provider: None,
         };
+    }
+
+    if is_stacked_base(pr) {
+        let reviews = summarize_reviews(pr);
+        let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+        if reviews.changes_requested_by.is_empty() && approval_count >= pr.required_approvals {
+            return Classification {
+                group: AttentionGroup::Waiting,
+                reason: AttentionReason::StackedBase,
+                status_sentence: format!(
+                    "Targets {} (stacked)",
+                    clean_single_line(&pr.base_branch)
+                ),
+                waiting_actor: None,
+                wait_started_at: viewer_review.map_or(pr.updated_at, |r| r.submitted_at),
+                session_provider: None,
+            };
+        }
     }
 
     waiting_for_review_classification(pr, Some(viewer))
@@ -898,8 +934,7 @@ fn format_merged_sentence(
 ) -> String {
     let hhmm = calendar.format_local_hhmm(merged_at);
     let ready = pr.ready_at.unwrap_or(pr.created_at);
-    let elapsed_secs =
-        u64::try_from(merged_at.as_second().saturating_sub(ready.as_second())).unwrap_or(0);
+    let elapsed_secs = calendar.working_seconds_between(ready, merged_at);
     let elapsed_phrase = (elapsed_secs > 0).then(|| format_duration_words(elapsed_secs));
 
     let rounds_phrase = match rounds {
@@ -1722,10 +1757,10 @@ mod tests {
 
         let done: Vec<&BoardItem> = board.items_in_group(AttentionGroup::DoneToday).collect();
         assert_eq!(done[0].key.slug(), "acme/design-kit#66");
-        // 20:20Z = 15:20 EST
+        // Ready Saturday 10:20 EST -> merged Monday 15:20 EST = 6h20m working time (Mon 09:00-15:20).
         assert_eq!(
             done[0].status_sentence,
-            "Merged at 15:20 after 1 round and 2 days"
+            "Merged at 15:20 after 1 round and 6 hours"
         );
         assert_eq!(done[5].key.slug(), "acme/design-kit#61");
 
@@ -1851,5 +1886,110 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    #[test]
+    fn stacked_approved_pr_classifies_as_waiting_on_stacked_base_not_ready_to_merge() {
+        let viewer = Viewer::new("jonas");
+        let rules = teams();
+        let cal = WorkingCalendar::default_in(TimeZone::UTC);
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &rules,
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now: parse_ts("2026-12-21T15:00:00Z"),
+        };
+
+        let mut own_stacked = make_pr(
+            "acme/web-app#70",
+            "WEB-70 Stacked child",
+            "jonas",
+            "2026-12-21T10:00:00Z",
+        );
+        own_stacked.base_branch = "feat/parent".to_owned();
+        own_stacked.default_branch = "main".to_owned();
+        own_stacked.resolved_threads = 2;
+        own_stacked.total_threads = 2;
+        own_stacked.reviews.push(make_review(
+            "Mina",
+            ReviewVerdict::Approved,
+            "2026-12-21T13:00:00Z",
+        ));
+
+        let mut reviewed_stacked = make_pr(
+            "acme/api#71",
+            "API-71 Stacked teammate PR",
+            "Mina",
+            "2026-12-21T10:00:00Z",
+        );
+        reviewed_stacked.base_branch = "feat/base-api".to_owned();
+        reviewed_stacked.default_branch = "main".to_owned();
+        reviewed_stacked.reviews.push(make_review(
+            "jonas",
+            ReviewVerdict::Approved,
+            "2026-12-21T13:00:00Z",
+        ));
+
+        assert!(!is_merge_ready(&own_stacked));
+        assert!(!is_merge_ready(&reviewed_stacked));
+
+        let board = classify_board(&[own_stacked, reviewed_stacked], &[], &ctx);
+        assert_eq!(board.all_needs_you_count, 0);
+
+        let own_item = board
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/web-app#70")
+            .expect("own stacked PR present");
+        assert_eq!(own_item.group, AttentionGroup::Waiting);
+        assert_eq!(own_item.reason, AttentionReason::StackedBase);
+        assert_eq!(own_item.status_sentence, "Targets feat/parent (stacked)");
+        assert!(own_item.blockers.contains(&Blocker::StackedBase {
+            base_branch: "feat/parent".to_owned(),
+            default_branch: "main".to_owned(),
+        }));
+
+        let rev_item = board
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/api#71")
+            .expect("reviewed stacked PR present");
+        assert_eq!(rev_item.group, AttentionGroup::Waiting);
+        assert_eq!(rev_item.reason, AttentionReason::StackedBase);
+        assert_eq!(rev_item.status_sentence, "Targets feat/base-api (stacked)");
+    }
+
+    #[test]
+    fn merged_status_elapsed_time_excludes_weekends_and_nights() {
+        let viewer = Viewer::new("jonas");
+        let rules = teams();
+        let cal = WorkingCalendar::default_in(TimeZone::UTC);
+        // 2026-12-18 is Friday 16:00Z; 2026-12-21 is Monday 10:00Z (09:00-17:00 Mon-Fri => 2h).
+        let now = parse_ts("2026-12-21T11:00:00Z");
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &rules,
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+
+        let mut merged = make_pr(
+            "acme/web-app#88",
+            "WEB-88 Weekend span",
+            "jonas",
+            "2026-12-18T16:00:00Z",
+        );
+        merged.state = PrLifecycleState::Merged;
+        merged.ready_at = Some(parse_ts("2026-12-18T16:00:00Z"));
+        merged.merged_at = Some(parse_ts("2026-12-21T10:00:00Z"));
+
+        let board = classify_board(&[merged], &[], &ctx);
+        let done: Vec<&BoardItem> = board.items_in_group(AttentionGroup::DoneToday).collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].status_sentence, "Merged at 10:00 after 2 hours");
     }
 }

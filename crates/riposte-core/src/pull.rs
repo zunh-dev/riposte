@@ -684,10 +684,31 @@ pub struct SeenMarker {
     pub checks_failing: bool,
     /// Whether merge conflicts were already present at last inspection.
     pub conflicting: bool,
+    /// Whether the pull request was already merge-ready at last inspection.
+    #[serde(default)]
+    pub was_merge_ready: bool,
     /// Lifecycle state observed at last inspection.
     pub lifecycle_state: PrLifecycleState,
     /// Optional exact event IDs already reported.
     pub seen_event_ids: Vec<String>,
+}
+
+impl SeenMarker {
+    /// Captures a [`SeenMarker`] snapshot of `pr` as observed at `seen_at`.
+    pub fn from_pr(pr: &PullRequest, seen_at: Timestamp) -> Self {
+        let clean_head = clean_single_line(&pr.head_sha);
+        Self {
+            seen_at,
+            head_sha: (!clean_head.is_empty()).then_some(clean_head),
+            resolved_threads: pr.resolved_threads,
+            total_threads: pr.total_threads,
+            checks_failing: matches!(rollup_required_checks(pr), CheckRollup::Failed(_)),
+            conflicting: pr.mergeability == Mergeability::Conflicting,
+            was_merge_ready: is_merge_ready(pr),
+            lifecycle_state: pr.state,
+            seen_event_ids: pr.timeline.iter().map(|ev| ev.id.clone()).collect(),
+        }
+    }
 }
 
 /// Observable change reported by [`detect_news`].
@@ -942,6 +963,13 @@ pub(crate) fn rollup_required_checks(pr: &PullRequest) -> CheckRollup {
     CheckRollup::Passing
 }
 
+/// Returns `true` when `pr` targets a non-default base branch (a stacked pull request).
+pub fn is_stacked_base(pr: &PullRequest) -> bool {
+    let base = clean_single_line(&pr.base_branch);
+    let default = clean_single_line(&pr.default_branch);
+    !base.is_empty() && !default.is_empty() && base != default
+}
+
 /// Computes all active [`Blocker`]s preventing `pr` from being ready to merge.
 pub fn blockers(pr: &PullRequest) -> Vec<Blocker> {
     let mut out = Vec::new();
@@ -950,10 +978,7 @@ pub fn blockers(pr: &PullRequest) -> Vec<Blocker> {
         out.push(Blocker::Draft);
     }
 
-    if !pr.base_branch.is_empty()
-        && !pr.default_branch.is_empty()
-        && pr.base_branch != pr.default_branch
-    {
+    if is_stacked_base(pr) {
         out.push(Blocker::StackedBase {
             base_branch: clean_single_line(&pr.base_branch),
             default_branch: clean_single_line(&pr.default_branch),
@@ -1008,10 +1033,7 @@ pub fn readiness_items(pr: &PullRequest) -> Vec<ReadinessItem> {
         });
     }
 
-    if !pr.base_branch.is_empty()
-        && !pr.default_branch.is_empty()
-        && pr.base_branch != pr.default_branch
-    {
+    if is_stacked_base(pr) {
         items.push(ReadinessItem {
             state: ReadinessState::Pending,
             label: format!("Targets {} (stacked)", clean_single_line(&pr.base_branch)),
@@ -1106,10 +1128,11 @@ pub fn readiness_items(pr: &PullRequest) -> Vec<ReadinessItem> {
     items
 }
 
-/// Returns `true` when an open, non-draft PR has passing (or no) required checks, clean merge
-/// status, required approvals met, no active change requests, and zero unresolved review points.
-pub(crate) fn is_merge_ready(pr: &PullRequest) -> bool {
-    if pr.state != PrLifecycleState::Open {
+/// Returns `true` when an open, non-draft, non-stacked PR has passing (or no) required checks,
+/// clean merge status, required approvals met, no active change requests, and zero unresolved
+/// review points.
+pub fn is_merge_ready(pr: &PullRequest) -> bool {
+    if pr.state != PrLifecycleState::Open || is_stacked_base(pr) {
         return false;
     }
     let checks_ok = matches!(
@@ -1209,15 +1232,20 @@ pub fn first_human_review_at(pr: &PullRequest) -> Option<Timestamp> {
     }
 }
 
-/// Detects outstanding or newly arrived items on `pr` relevant to `role` since `seen`.
-pub fn detect_news(pr: &PullRequest, role: Role, seen: Option<&SeenMarker>) -> Vec<PrNews> {
+/// Detects outstanding or newly arrived items on `pr` relevant to `role` and `viewer` since `seen`.
+pub fn detect_news(
+    pr: &PullRequest,
+    role: Role,
+    viewer: &Viewer,
+    seen: Option<&SeenMarker>,
+) -> Vec<PrNews> {
     seen.map_or_else(
-        || detect_initial_news(pr, role),
-        |marker| detect_incremental_news(pr, role, marker),
+        || detect_initial_news(pr, role, viewer),
+        |marker| detect_incremental_news(pr, role, viewer, marker),
     )
 }
 
-fn detect_initial_news(pr: &PullRequest, role: Role) -> Vec<PrNews> {
+fn detect_initial_news(pr: &PullRequest, role: Role, viewer: &Viewer) -> Vec<PrNews> {
     let mut news = Vec::new();
     match pr.state {
         PrLifecycleState::Merged => {
@@ -1262,17 +1290,13 @@ fn detect_initial_news(pr: &PullRequest, role: Role) -> Vec<PrNews> {
             }
         }
         Role::Reviewer => {
-            if pr
-                .review_requests
-                .iter()
-                .any(|r| matches!(r, ReviewRequest::Direct { .. }))
-            {
+            if pr.review_requests.iter().any(|r| {
+                matches!(r, ReviewRequest::Direct { login, .. } if viewer.is_login(login))
+            }) {
                 news.push(PrNews::ReviewRequested { direct: true });
-            } else if pr
-                .review_requests
-                .iter()
-                .any(|r| matches!(r, ReviewRequest::Team { .. }))
-            {
+            } else if pr.review_requests.iter().any(|r| {
+                matches!(r, ReviewRequest::Team { team_slug, .. } if viewer.is_in_team(team_slug))
+            }) {
                 news.push(PrNews::ReviewRequested { direct: false });
             }
             if let CheckRollup::Failed(failed_checks) = check_rollup {
@@ -1301,6 +1325,7 @@ fn detect_initial_news(pr: &PullRequest, role: Role) -> Vec<PrNews> {
 fn collect_timeline_news(
     pr: &PullRequest,
     role: Role,
+    viewer: &Viewer,
     marker: &SeenMarker,
     news: &mut Vec<PrNews>,
 ) -> (bool, u32) {
@@ -1323,9 +1348,10 @@ fn collect_timeline_news(
                 };
                 if relevant {
                     saw_commit_event = true;
+                    let clean_author = clean_single_line(author);
                     news.push(PrNews::NewCommits {
-                        head_sha: sha.clone(),
-                        author: Some(clean_single_line(author)),
+                        head_sha: clean_single_line(sha),
+                        author: (!clean_author.is_empty()).then_some(clean_author),
                     });
                 }
             }
@@ -1353,11 +1379,15 @@ fn collect_timeline_news(
                     new_comment_count = new_comment_count.saturating_add(1);
                 }
             }
-            PrEventKind::ReviewRequested { target } if role == Role::Reviewer => {
-                news.push(PrNews::ReviewRequested {
-                    direct: matches!(target, ReviewTarget::User { .. }),
-                });
-            }
+            PrEventKind::ReviewRequested { target } if role == Role::Reviewer => match target {
+                ReviewTarget::User { login } if viewer.is_login(login) => {
+                    news.push(PrNews::ReviewRequested { direct: true });
+                }
+                ReviewTarget::Team { team_slug } if viewer.is_in_team(team_slug) => {
+                    news.push(PrNews::ReviewRequested { direct: false });
+                }
+                ReviewTarget::User { .. } | ReviewTarget::Team { .. } => {}
+            },
             PrEventKind::ReviewRequested { .. }
             | PrEventKind::ThreadResolved { .. }
             | PrEventKind::MarkedReadyForReview
@@ -1371,7 +1401,12 @@ fn collect_timeline_news(
     (saw_commit_event, new_comment_count)
 }
 
-fn detect_incremental_news(pr: &PullRequest, role: Role, marker: &SeenMarker) -> Vec<PrNews> {
+fn detect_incremental_news(
+    pr: &PullRequest,
+    role: Role,
+    viewer: &Viewer,
+    marker: &SeenMarker,
+) -> Vec<PrNews> {
     let mut news = Vec::new();
 
     if pr.state == PrLifecycleState::Merged && marker.lifecycle_state != PrLifecycleState::Merged {
@@ -1383,18 +1418,21 @@ fn detect_incremental_news(pr: &PullRequest, role: Role, marker: &SeenMarker) ->
         return news;
     }
 
-    let (saw_commit_event, new_comment_count) = collect_timeline_news(pr, role, marker, &mut news);
+    let (saw_commit_event, new_comment_count) =
+        collect_timeline_news(pr, role, viewer, marker, &mut news);
 
     // Detect head commit changes even when timeline events were omitted.
+    let clean_head = clean_single_line(&pr.head_sha);
     if !saw_commit_event
         && matches!(role, Role::Reviewer | Role::Lander)
+        && !clean_head.is_empty()
         && marker
             .head_sha
             .as_deref()
-            .is_some_and(|prev| prev != pr.head_sha)
+            .is_some_and(|prev| clean_single_line(prev) != clean_head)
     {
         news.push(PrNews::NewCommits {
-            head_sha: pr.head_sha.clone(),
+            head_sha: clean_head,
             author: None,
         });
     }
@@ -1418,7 +1456,8 @@ fn detect_incremental_news(pr: &PullRequest, role: Role, marker: &SeenMarker) ->
         news.push(PrNews::MergeConflicts);
     }
 
-    if matches!(role, Role::Author | Role::Lander) && is_merge_ready(pr) && !news.is_empty() {
+    if matches!(role, Role::Author | Role::Lander) && !marker.was_merge_ready && is_merge_ready(pr)
+    {
         news.push(PrNews::ReadyToMerge);
     }
 
@@ -1783,6 +1822,7 @@ mod tests {
     #[test]
     fn detect_news_reports_per_role_changes_since_seen_marker() {
         let mut pr = base_pr();
+        let viewer = Viewer::with_teams("jonas", vec!["acme/web".to_owned()]);
         let marker = SeenMarker {
             seen_at: ts(1_766_300_200),
             head_sha: Some("old-sha".to_owned()),
@@ -1790,6 +1830,7 @@ mod tests {
             total_threads: 0,
             checks_failing: false,
             conflicting: false,
+            was_merge_ready: false,
             lifecycle_state: PrLifecycleState::Open,
             seen_event_ids: vec![],
         };
@@ -1822,7 +1863,7 @@ mod tests {
             },
         ];
 
-        let author_news = detect_news(&pr, Role::Author, Some(&marker));
+        let author_news = detect_news(&pr, Role::Author, &viewer, Some(&marker));
         assert!(
             author_news
                 .iter()
@@ -1849,14 +1890,14 @@ mod tests {
                 .any(|n| matches!(n, PrNews::NewCommits { .. }))
         );
 
-        let reviewer_news = detect_news(&pr, Role::Reviewer, Some(&marker));
+        let reviewer_news = detect_news(&pr, Role::Reviewer, &viewer, Some(&marker));
         assert!(
             reviewer_news
                 .iter()
                 .any(|n| matches!(n, PrNews::NewCommits { .. }))
         );
 
-        let lander_news = detect_news(&pr, Role::Lander, Some(&marker));
+        let lander_news = detect_news(&pr, Role::Lander, &viewer, Some(&marker));
         assert!(
             lander_news
                 .iter()
@@ -1872,7 +1913,7 @@ mod tests {
         pr.state = PrLifecycleState::Merged;
         pr.merged_at = Some(ts(1_766_300_900));
         assert_eq!(
-            detect_news(&pr, Role::Author, Some(&marker)),
+            detect_news(&pr, Role::Author, &viewer, Some(&marker)),
             vec![PrNews::Merged {
                 at: Some(ts(1_766_300_900))
             }]
@@ -1999,6 +2040,7 @@ mod tests {
     #[test]
     fn detect_news_handles_initial_state_dedup_and_no_changes() {
         let mut pr = base_pr();
+        let viewer = Viewer::new("jonas");
         pr.reviews.push(Review {
             author: "Mina".to_owned(),
             verdict: ReviewVerdict::Approved,
@@ -2009,25 +2051,17 @@ mod tests {
 
         // Initial inspection of a ready PR reports ReadyToMerge to Author and Lander.
         assert_eq!(
-            detect_news(&pr, Role::Author, None),
+            detect_news(&pr, Role::Author, &viewer, None),
             vec![PrNews::ReadyToMerge]
         );
         assert_eq!(
-            detect_news(&pr, Role::Lander, None),
+            detect_news(&pr, Role::Lander, &viewer, None),
             vec![PrNews::ReadyToMerge]
         );
 
         // Unchanged marker produces zero news.
-        let marker = SeenMarker {
-            seen_at: ts(1_766_300_400),
-            head_sha: Some(pr.head_sha.clone()),
-            resolved_threads: 0,
-            total_threads: 0,
-            checks_failing: false,
-            conflicting: false,
-            lifecycle_state: PrLifecycleState::Open,
-            seen_event_ids: vec!["ev-1".to_owned()],
-        };
+        let mut marker = SeenMarker::from_pr(&pr, ts(1_766_300_400));
+        marker.seen_event_ids.push("ev-1".to_owned());
         pr.timeline.push(PrEvent {
             id: "ev-1".to_owned(),
             at: ts(1_766_300_500),
@@ -2037,15 +2071,235 @@ mod tests {
             },
         });
         assert_eq!(
-            detect_news(&pr, Role::Author, Some(&marker)),
+            detect_news(&pr, Role::Author, &viewer, Some(&marker)),
             Vec::<PrNews>::new()
         );
 
         // Closed transition reports Closed.
         pr.state = PrLifecycleState::Closed;
         assert_eq!(
-            detect_news(&pr, Role::Reviewer, Some(&marker)),
+            detect_news(&pr, Role::Reviewer, &viewer, Some(&marker)),
             vec![PrNews::Closed]
+        );
+    }
+
+    #[test]
+    fn stacked_pr_is_never_merge_ready_even_when_approved_and_green() {
+        let mut pr = base_pr();
+        pr.base_branch = "feat/parent".to_owned();
+        pr.default_branch = "main".to_owned();
+        pr.resolved_threads = 2;
+        pr.total_threads = 2;
+        pr.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(1_766_300_300),
+            is_bot: false,
+            commit_sha: Some(pr.head_sha.clone()),
+        });
+
+        assert!(is_stacked_base(&pr));
+        assert!(blockers(&pr).contains(&Blocker::StackedBase {
+            base_branch: "feat/parent".to_owned(),
+            default_branch: "main".to_owned(),
+        }));
+        assert!(!is_merge_ready(&pr));
+
+        let viewer = Viewer::new("jonas");
+        assert!(
+            !detect_news(&pr, Role::Author, &viewer, None).contains(&PrNews::ReadyToMerge),
+            "stacked PR must not emit ReadyToMerge news"
+        );
+    }
+
+    #[test]
+    fn readiness_news_fires_on_check_recovery_and_does_not_repeat_on_unrelated_comments() {
+        let viewer = Viewer::new("jonas");
+
+        // Case 1: Failing check turns green with zero new timeline events -> emits ReadyToMerge.
+        let mut pr = base_pr();
+        pr.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(1_766_300_100),
+            is_bot: false,
+            commit_sha: Some(pr.head_sha.clone()),
+        });
+        pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Failing)]);
+        let marker_not_ready = SeenMarker::from_pr(&pr, ts(1_766_300_200));
+        assert!(!marker_not_ready.was_merge_ready);
+
+        pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]);
+        assert_eq!(
+            detect_news(&pr, Role::Author, &viewer, Some(&marker_not_ready)),
+            vec![PrNews::ReadyToMerge]
+        );
+        assert_eq!(
+            detect_news(&pr, Role::Lander, &viewer, Some(&marker_not_ready)),
+            vec![PrNews::ReadyToMerge]
+        );
+
+        // Case 2: Already-ready PR receives an unrelated comment -> does NOT re-emit ReadyToMerge.
+        let marker_ready = SeenMarker::from_pr(&pr, ts(1_766_300_300));
+        assert!(marker_ready.was_merge_ready);
+        pr.timeline.push(PrEvent {
+            id: "ev-note".to_owned(),
+            at: ts(1_766_300_400),
+            kind: PrEventKind::CommentAdded {
+                author: "Aiko".to_owned(),
+                is_bot: false,
+            },
+        });
+        let news = detect_news(&pr, Role::Author, &viewer, Some(&marker_ready));
+        assert_eq!(news, vec![PrNews::NewComments { count: 1 }]);
+        assert!(!news.contains(&PrNews::ReadyToMerge));
+
+        // Legacy SeenMarker JSON without `was_merge_ready` defaults to false.
+        let legacy_json = r#"{
+            "seen_at": "2026-12-21T10:00:00Z",
+            "head_sha": null,
+            "resolved_threads": 0,
+            "total_threads": 0,
+            "checks_failing": false,
+            "conflicting": false,
+            "lifecycle_state": "open",
+            "seen_event_ids": []
+        }"#;
+        let parsed: SeenMarker = serde_json::from_str(legacy_json).expect("legacy SeenMarker");
+        assert!(!parsed.was_merge_ready);
+    }
+
+    #[test]
+    fn reviewer_news_filters_review_requests_to_viewer_or_viewer_teams() {
+        let mina = Viewer::with_teams("mina", vec!["acme/web".to_owned()]);
+
+        // Initial requests for another user (jonas) or another team (acme/api) do not alert mina.
+        let mut pr = base_pr();
+        pr.author = "aiko".to_owned();
+        pr.review_requests = vec![
+            ReviewRequest::Direct {
+                login: "jonas".to_owned(),
+                requested_at: Some(ts(1_766_300_100)),
+            },
+            ReviewRequest::Team {
+                team_slug: "acme/api".to_owned(),
+                requested_at: Some(ts(1_766_300_100)),
+            },
+        ];
+        assert_eq!(
+            detect_news(&pr, Role::Reviewer, &mina, None),
+            Vec::<PrNews>::new()
+        );
+
+        // Team request for mina's team triggers indirect review news.
+        pr.review_requests.push(ReviewRequest::Team {
+            team_slug: "ACME/WEB".to_owned(),
+            requested_at: Some(ts(1_766_300_150)),
+        });
+        assert_eq!(
+            detect_news(&pr, Role::Reviewer, &mina, None),
+            vec![PrNews::ReviewRequested { direct: false }]
+        );
+
+        // Direct request for mina takes precedence over team request.
+        pr.review_requests.push(ReviewRequest::Direct {
+            login: "Mina".to_owned(),
+            requested_at: Some(ts(1_766_300_160)),
+        });
+        assert_eq!(
+            detect_news(&pr, Role::Reviewer, &mina, None),
+            vec![PrNews::ReviewRequested { direct: true }]
+        );
+
+        // Incremental timeline review requests also filter strictly to mina / acme/web.
+        let marker = SeenMarker::from_pr(&pr, ts(1_766_300_200));
+        pr.timeline.push(PrEvent {
+            id: "req-other-user".to_owned(),
+            at: ts(1_766_300_300),
+            kind: PrEventKind::ReviewRequested {
+                target: ReviewTarget::User {
+                    login: "jonas".to_owned(),
+                },
+            },
+        });
+        pr.timeline.push(PrEvent {
+            id: "req-other-team".to_owned(),
+            at: ts(1_766_300_310),
+            kind: PrEventKind::ReviewRequested {
+                target: ReviewTarget::Team {
+                    team_slug: "acme/api".to_owned(),
+                },
+            },
+        });
+        assert_eq!(
+            detect_news(&pr, Role::Reviewer, &mina, Some(&marker)),
+            Vec::<PrNews>::new()
+        );
+
+        pr.timeline.push(PrEvent {
+            id: "req-mina-team".to_owned(),
+            at: ts(1_766_300_320),
+            kind: PrEventKind::ReviewRequested {
+                target: ReviewTarget::Team {
+                    team_slug: "acme/web".to_owned(),
+                },
+            },
+        });
+        pr.timeline.push(PrEvent {
+            id: "req-mina-direct".to_owned(),
+            at: ts(1_766_300_330),
+            kind: PrEventKind::ReviewRequested {
+                target: ReviewTarget::User {
+                    login: "Mina".to_owned(),
+                },
+            },
+        });
+        assert_eq!(
+            detect_news(&pr, Role::Reviewer, &mina, Some(&marker)),
+            vec![
+                PrNews::ReviewRequested { direct: false },
+                PrNews::ReviewRequested { direct: true },
+            ]
+        );
+    }
+
+    #[test]
+    fn detect_news_sanitizes_commit_shas_from_timeline_and_pr_head() {
+        let viewer = Viewer::new("mina");
+        let clean_sha = "628df8714c30bd291a2b315ddbe87dd5a2a3b841";
+        let hostile_sha = format!("\x1b[2J\u{202E}{clean_sha}\x1b[0m");
+
+        // Fallback path (no CommitPushed timeline event, raw pr.head_sha changed).
+        let mut pr_fallback = base_pr();
+        let marker = SeenMarker::from_pr(&pr_fallback, ts(1_766_300_200));
+        pr_fallback.head_sha = hostile_sha.clone();
+        let news_fallback = detect_news(&pr_fallback, Role::Reviewer, &viewer, Some(&marker));
+        assert_eq!(
+            news_fallback,
+            vec![PrNews::NewCommits {
+                head_sha: clean_sha.to_owned(),
+                author: None,
+            }]
+        );
+
+        // Timeline CommitPushed path.
+        let mut pr_timeline = base_pr();
+        let marker2 = SeenMarker::from_pr(&pr_timeline, ts(1_766_300_200));
+        pr_timeline.timeline.push(PrEvent {
+            id: "ev-push".to_owned(),
+            at: ts(1_766_300_300),
+            kind: PrEventKind::CommitPushed {
+                sha: hostile_sha,
+                author: "\x1b[31mJonas\x1b[0m".to_owned(),
+            },
+        });
+        let news_timeline = detect_news(&pr_timeline, Role::Reviewer, &viewer, Some(&marker2));
+        assert_eq!(
+            news_timeline,
+            vec![PrNews::NewCommits {
+                head_sha: clean_sha.to_owned(),
+                author: Some("Jonas".to_owned()),
+            }]
         );
     }
 }

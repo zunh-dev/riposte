@@ -14,6 +14,22 @@ use crate::pull::PrKey;
 /// Heartbeat age (in seconds) at or above which a `watch` or `hold` heartbeat is considered stale.
 pub const HEARTBEAT_STALE_AFTER_SECS: i64 = 90;
 
+/// Returns `true` when `sha` is a full 40-character lowercase ASCII hexadecimal Git commit SHA.
+pub const fn is_valid_full_sha(sha: &str) -> bool {
+    let bytes = sha.as_bytes();
+    if bytes.len() != 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Supported coding agent providers, ordered in canonical picker order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -274,9 +290,20 @@ impl QuestionRecord {
         matches!(self.state, QuestionState::Open)
     }
 
-    /// Returns `true` only if this record is open and matches the exact decision target.
+    /// Returns `true` when this question belongs to the given session and pull request.
+    pub fn belongs_to(&self, session_id: &str, pr_key: &PrKey) -> bool {
+        !clean_single_line(session_id).is_empty()
+            && self.session_id == session_id
+            && &self.pr_key == pr_key
+    }
+
+    /// Returns `true` only if this record is open, has a non-empty identity, and matches the exact
+    /// decision target.
     pub fn can_accept_answer(&self, id: &str, revision: u64, session_id: &str) -> bool {
         self.is_open()
+            && !clean_single_line(&self.id).is_empty()
+            && !clean_single_line(&self.session_id).is_empty()
+            && self.revision > 0
             && self.id == id
             && self.revision == revision
             && self.session_id == session_id
@@ -480,14 +507,156 @@ pub struct HoldRecord {
     pub heartbeat_at: Option<Timestamp>,
 }
 
+/// Validation error explaining why a [`HoldRecord`] cannot accept go-ahead confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HoldValidationError {
+    /// Hold is not in the `Open` state.
+    #[error("hold is not open")]
+    NotOpen,
+    /// Backend verification state does not permit confirmation.
+    #[error("hold is not verified against fresh evidence")]
+    NotVerified,
+    /// Hold identifier, session identifier, or revision is empty or zero.
+    #[error("hold identity (id, session_id, revision) is incomplete")]
+    IncompleteIdentity,
+    /// Supplied target identity does not match this hold record.
+    #[error("hold target identity does not match displayed record")]
+    IdentityMismatch,
+    /// Head commit SHA is missing or not a full 40-character lowercase hexadecimal SHA.
+    #[error("hold head SHA must be a 40-character lowercase hexadecimal commit SHA")]
+    InvalidHeadSha,
+    /// Expected head SHA does not match this hold's pinned commit SHA.
+    #[error("hold head SHA does not match expected commit SHA")]
+    HeadShaMismatch,
+    /// Readiness evidence is absent.
+    #[error("hold is missing readiness evidence")]
+    MissingReadinessEvidence,
+    /// Readiness evidence applies to a different or invalid commit SHA.
+    #[error("readiness evidence head SHA does not match hold head SHA")]
+    ReadinessEvidenceShaMismatch,
+    /// Readiness evidence is incomplete or reports failing, conflicting, or unready state.
+    #[error("readiness evidence is incomplete or not ready")]
+    ReadinessNotSatisfied,
+    /// Approval hold lacks any non-empty proposed review line.
+    #[error("approval hold requires at least one non-empty review line")]
+    MissingReviewLines,
+    /// Merge hold lacks a merge plan with non-empty base branch and summary.
+    #[error("merge hold requires a merge plan with non-empty base branch and summary")]
+    IncompleteMergePlan,
+}
+
 impl HoldRecord {
     /// Returns `true` when the hold is currently open.
     pub const fn is_open(&self) -> bool {
         matches!(self.state, HoldState::Open)
     }
 
-    /// Returns `true` only when the hold is open, verified against fresh evidence, and matches the
-    /// exact displayed identity, revision, session, and full commit SHA.
+    /// Returns `true` when this hold belongs to the given session and pull request.
+    pub fn belongs_to(&self, session_id: &str, pr_key: &PrKey) -> bool {
+        !clean_single_line(session_id).is_empty()
+            && self.session_id == session_id
+            && &self.pr_key == pr_key
+    }
+
+    /// Validates whether this hold record may accept a go-ahead confirmation for the exact displayed
+    /// identity, revision, session, and full 40-character lowercase hex commit SHA.
+    ///
+    /// # Errors
+    /// Returns [`HoldValidationError`] if the hold is not open or verified, has an incomplete or
+    /// mismatched identity, uses a malformed or mismatched SHA, lacks matching complete readiness
+    /// evidence, or is missing required action-specific plan fields.
+    pub fn validate_for_go(
+        &self,
+        expected_id: &str,
+        expected_revision: u64,
+        expected_session_id: &str,
+        expected_head_sha: &str,
+    ) -> Result<(), HoldValidationError> {
+        if !self.is_open() {
+            return Err(HoldValidationError::NotOpen);
+        }
+        if !self.verification.can_confirm() {
+            return Err(HoldValidationError::NotVerified);
+        }
+        if clean_single_line(&self.id).is_empty()
+            || clean_single_line(&self.session_id).is_empty()
+            || self.revision == 0
+        {
+            return Err(HoldValidationError::IncompleteIdentity);
+        }
+        if self.id != expected_id
+            || self.revision != expected_revision
+            || self.session_id != expected_session_id
+        {
+            return Err(HoldValidationError::IdentityMismatch);
+        }
+        if !is_valid_full_sha(&self.head_sha) || !is_valid_full_sha(expected_head_sha) {
+            return Err(HoldValidationError::InvalidHeadSha);
+        }
+        if self.head_sha != expected_head_sha {
+            return Err(HoldValidationError::HeadShaMismatch);
+        }
+
+        let Some(ev) = &self.readiness_evidence else {
+            return Err(HoldValidationError::MissingReadinessEvidence);
+        };
+        if !is_valid_full_sha(&ev.head_sha) || ev.head_sha != self.head_sha {
+            return Err(HoldValidationError::ReadinessEvidenceShaMismatch);
+        }
+        let has_approver = ev
+            .approvers
+            .iter()
+            .any(|approver| !clean_single_line(approver).is_empty());
+        let approvals_ok = match self.action_kind {
+            HoldActionKind::Merge => has_approver,
+            HoldActionKind::Approve | HoldActionKind::ApproveAndMerge => true,
+        };
+        if !ev.checks_passing
+            || !ev.mergeable_clean
+            || ev.unresolved_points > 0
+            || clean_single_line(&ev.checks_summary).is_empty()
+            || !approvals_ok
+        {
+            return Err(HoldValidationError::ReadinessNotSatisfied);
+        }
+
+        let has_review_lines = self
+            .review_lines
+            .iter()
+            .any(|line| !clean_single_line(line).is_empty());
+        let has_complete_merge_plan = self.merge_plan.as_ref().is_some_and(|plan| {
+            !clean_single_line(&plan.base_branch).is_empty()
+                && plan
+                    .summary
+                    .as_deref()
+                    .is_some_and(|summary| !clean_single_line(summary).is_empty())
+        });
+
+        match self.action_kind {
+            HoldActionKind::Approve => {
+                if !has_review_lines {
+                    return Err(HoldValidationError::MissingReviewLines);
+                }
+            }
+            HoldActionKind::Merge => {
+                if !has_complete_merge_plan {
+                    return Err(HoldValidationError::IncompleteMergePlan);
+                }
+            }
+            HoldActionKind::ApproveAndMerge => {
+                if !has_review_lines {
+                    return Err(HoldValidationError::MissingReviewLines);
+                }
+                if !has_complete_merge_plan {
+                    return Err(HoldValidationError::IncompleteMergePlan);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns `true` only when [`HoldRecord::validate_for_go`] succeeds.
     pub fn can_accept_go(
         &self,
         expected_id: &str,
@@ -495,12 +664,13 @@ impl HoldRecord {
         expected_session_id: &str,
         expected_head_sha: &str,
     ) -> bool {
-        self.is_open()
-            && self.verification.can_confirm()
-            && self.id == expected_id
-            && self.revision == expected_revision
-            && self.session_id == expected_session_id
-            && self.head_sha == expected_head_sha
+        self.validate_for_go(
+            expected_id,
+            expected_revision,
+            expected_session_id,
+            expected_head_sha,
+        )
+        .is_ok()
     }
 }
 
@@ -715,7 +885,12 @@ impl SessionSignal {
             Self::Question {
                 provider, prompt, ..
             } => {
-                format!("{} asks \u{2014} {prompt}", provider.display_name())
+                let cleaned = clean_single_line(prompt);
+                if cleaned.is_empty() {
+                    format!("{} asks", provider.display_name())
+                } else {
+                    format!("{} asks \u{2014} {cleaned}", provider.display_name())
+                }
             }
             Self::Hold {
                 provider,
@@ -763,6 +938,7 @@ pub fn resolve_session_signal(session: &AgentSessionState, now: Timestamp) -> Se
 
     if let Some(question) = &session.open_question
         && question.is_open()
+        && question.belongs_to(&session.session_id, &session.pr_key)
     {
         return SessionSignal::Question {
             provider: session.provider,
@@ -773,6 +949,7 @@ pub fn resolve_session_signal(session: &AgentSessionState, now: Timestamp) -> Se
 
     if let Some(hold) = &session.open_hold
         && hold.is_open()
+        && hold.belongs_to(&session.session_id, &session.pr_key)
         && !session.stopped
         && is_heartbeat_fresh(hold.heartbeat_at.or(session.heartbeat_at), now)
     {
@@ -786,9 +963,15 @@ pub fn resolve_session_signal(session: &AgentSessionState, now: Timestamp) -> Se
     if !session.stopped
         && let Some(activity) = &session.activity
     {
+        let sanitized_activity = match activity {
+            AgentActivity::Custom { text } => AgentActivity::Custom {
+                text: clean_single_line(text),
+            },
+            other => other.clone(),
+        };
         return SessionSignal::Active {
             provider: session.provider,
-            activity: activity.clone(),
+            activity: sanitized_activity,
             since: session.state_changed_at,
         };
     }
@@ -848,7 +1031,7 @@ mod tests {
             merge_plan: Some(MergePlan {
                 method: MergeMethod::Squash,
                 base_branch: "main".to_owned(),
-                summary: None,
+                summary: Some("Squash commit with release note summary.".to_owned()),
             }),
             impact: Some("Deploys web-app after merge".to_owned()),
             readiness_evidence: Some(HoldReadinessEvidence {
@@ -1143,5 +1326,250 @@ mod tests {
         assert_eq!(WorkflowKind::Fleche.display_name(), "Flèche");
         assert_eq!(WorkflowKind::Fleche.id(), "fleche");
         assert_eq!(FinishMode::default(), FinishMode::Hold);
+    }
+
+    #[test]
+    fn hold_validation_rejects_short_sha_missing_evidence_and_bad_identity() {
+        let now = ts(1_766_300_000);
+        let full_sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
+        let other_sha = "628df8714c30bd291a2b315ddbe87dd5a2a3b841";
+
+        // 1. Short or malformed SHA ("deadbeef", uppercase hex) is rejected even when matching.
+        assert!(is_valid_full_sha(full_sha));
+        assert!(!is_valid_full_sha("deadbeef"));
+        assert!(!is_valid_full_sha(
+            "3F9C2AB49786ADC0A21B56C0A556EA2193EB5D10"
+        ));
+        let mut short_sha_hold = sample_hold(now, HoldActionKind::Merge);
+        short_sha_hold.head_sha = "deadbeef".to_owned();
+        if let Some(ev) = &mut short_sha_hold.readiness_evidence {
+            ev.head_sha = "deadbeef".to_owned();
+        }
+        assert_eq!(
+            short_sha_hold.validate_for_go("hold-1", 2, "sess-1", "deadbeef"),
+            Err(HoldValidationError::InvalidHeadSha)
+        );
+        assert!(!short_sha_hold.can_accept_go("hold-1", 2, "sess-1", "deadbeef"));
+
+        // 2. Missing readiness evidence is rejected.
+        let mut no_evidence = sample_hold(now, HoldActionKind::Merge);
+        no_evidence.readiness_evidence = None;
+        assert_eq!(
+            no_evidence.validate_for_go("hold-1", 2, "sess-1", full_sha),
+            Err(HoldValidationError::MissingReadinessEvidence)
+        );
+        assert!(!no_evidence.can_accept_go("hold-1", 2, "sess-1", full_sha));
+
+        // 3. Mismatched readiness evidence SHA is rejected.
+        let mut mismatched_ev = sample_hold(now, HoldActionKind::Merge);
+        if let Some(ev) = &mut mismatched_ev.readiness_evidence {
+            ev.head_sha = other_sha.to_owned();
+        }
+        assert_eq!(
+            mismatched_ev.validate_for_go("hold-1", 2, "sess-1", full_sha),
+            Err(HoldValidationError::ReadinessEvidenceShaMismatch)
+        );
+
+        // 4. Incomplete or failing readiness evidence is rejected.
+        let mut failing_checks = sample_hold(now, HoldActionKind::Merge);
+        if let Some(ev) = &mut failing_checks.readiness_evidence {
+            ev.checks_passing = false;
+        }
+        assert_eq!(
+            failing_checks.validate_for_go("hold-1", 2, "sess-1", full_sha),
+            Err(HoldValidationError::ReadinessNotSatisfied)
+        );
+
+        let mut unmergeable = sample_hold(now, HoldActionKind::Merge);
+        if let Some(ev) = &mut unmergeable.readiness_evidence {
+            ev.mergeable_clean = false;
+        }
+        assert_eq!(
+            unmergeable.validate_for_go("hold-1", 2, "sess-1", full_sha),
+            Err(HoldValidationError::ReadinessNotSatisfied)
+        );
+
+        let mut unresolved = sample_hold(now, HoldActionKind::Merge);
+        if let Some(ev) = &mut unresolved.readiness_evidence {
+            ev.unresolved_points = 1;
+        }
+        assert_eq!(
+            unresolved.validate_for_go("hold-1", 2, "sess-1", full_sha),
+            Err(HoldValidationError::ReadinessNotSatisfied)
+        );
+
+        let mut no_approver_merge = sample_hold(now, HoldActionKind::Merge);
+        if let Some(ev) = &mut no_approver_merge.readiness_evidence {
+            ev.approvers.clear();
+        }
+        assert_eq!(
+            no_approver_merge.validate_for_go("hold-1", 2, "sess-1", full_sha),
+            Err(HoldValidationError::ReadinessNotSatisfied)
+        );
+
+        // 5. Empty id, empty session_id, or zero revision is rejected.
+        let mut empty_id = sample_hold(now, HoldActionKind::Merge);
+        empty_id.id = String::new();
+        assert_eq!(
+            empty_id.validate_for_go("", 2, "sess-1", full_sha),
+            Err(HoldValidationError::IncompleteIdentity)
+        );
+
+        let mut empty_session = sample_hold(now, HoldActionKind::Merge);
+        empty_session.session_id = "   ".to_owned();
+        assert_eq!(
+            empty_session.validate_for_go("hold-1", 2, "   ", full_sha),
+            Err(HoldValidationError::IncompleteIdentity)
+        );
+
+        let mut zero_rev = sample_hold(now, HoldActionKind::Merge);
+        zero_rev.revision = 0;
+        assert_eq!(
+            zero_rev.validate_for_go("hold-1", 0, "sess-1", full_sha),
+            Err(HoldValidationError::IncompleteIdentity)
+        );
+    }
+
+    #[test]
+    fn hold_validation_enforces_action_specific_plan_completeness() {
+        let now = ts(1_766_300_000);
+        let full_sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
+
+        // Approve and ApproveAndMerge do not require prior approvers (user is approving now).
+        let mut approve_no_prior = sample_hold(now, HoldActionKind::Approve);
+        approve_no_prior.merge_plan = None;
+        if let Some(ev) = &mut approve_no_prior.readiness_evidence {
+            ev.approvers.clear();
+        }
+        assert!(approve_no_prior.can_accept_go("hold-1", 2, "sess-1", full_sha));
+
+        let mut fleche_no_prior = sample_hold(now, HoldActionKind::ApproveAndMerge);
+        if let Some(ev) = &mut fleche_no_prior.readiness_evidence {
+            ev.approvers.clear();
+        }
+        assert!(fleche_no_prior.can_accept_go("hold-1", 2, "sess-1", full_sha));
+
+        // Empty or escape-only review lines rejected on Approve and ApproveAndMerge.
+        for kind in [HoldActionKind::Approve, HoldActionKind::ApproveAndMerge] {
+            let mut empty_review = sample_hold(now, kind);
+            empty_review.review_lines = vec!["\x1b[31m   \x1b[0m".to_owned()];
+            assert_eq!(
+                empty_review.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                Err(HoldValidationError::MissingReviewLines)
+            );
+            assert!(!empty_review.can_accept_go("hold-1", 2, "sess-1", full_sha));
+        }
+
+        // Missing or incomplete merge plan rejected on Merge and ApproveAndMerge.
+        for kind in [HoldActionKind::Merge, HoldActionKind::ApproveAndMerge] {
+            let mut no_plan = sample_hold(now, kind);
+            no_plan.merge_plan = None;
+            assert_eq!(
+                no_plan.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                Err(HoldValidationError::IncompleteMergePlan)
+            );
+
+            let mut missing_summary = sample_hold(now, kind);
+            if let Some(plan) = &mut missing_summary.merge_plan {
+                plan.summary = None;
+            }
+            assert_eq!(
+                missing_summary.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                Err(HoldValidationError::IncompleteMergePlan)
+            );
+
+            let mut blank_base = sample_hold(now, kind);
+            if let Some(plan) = &mut blank_base.merge_plan {
+                plan.base_branch = "  \x1b[2J  ".to_owned();
+            }
+            assert_eq!(
+                blank_base.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                Err(HoldValidationError::IncompleteMergePlan)
+            );
+        }
+    }
+
+    #[test]
+    fn session_signal_status_sentence_sanitizes_direct_and_deserialized_questions() {
+        let now = ts(1_766_300_000);
+        let hostile_prompt = "\x1b[2J\u{202E}Include \x1b]0;spoof\x07archives?\u{202C}\x1b[0m";
+
+        // Directly constructed SessionSignal::Question.
+        let direct = SessionSignal::Question {
+            provider: AgentProvider::Antigravity,
+            prompt: hostile_prompt.to_owned(),
+            since: now,
+        };
+        assert_eq!(
+            direct.status_sentence(),
+            "Antigravity asks \u{2014} Include archives?"
+        );
+
+        // Deserialized via serde JSON.
+        let json = serde_json::to_string(&direct).expect("serialize SessionSignal");
+        let deserialized: SessionSignal =
+            serde_json::from_str(&json).expect("deserialize SessionSignal");
+        let rendered = deserialized.status_sentence();
+        assert_eq!(rendered, "Antigravity asks \u{2014} Include archives?");
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{202E}'));
+
+        // Escape-only prompt omits dangling em-dash.
+        let blank_question = SessionSignal::Question {
+            provider: AgentProvider::Claude,
+            prompt: "\x1b[2J\u{202E}   ".to_owned(),
+            since: now,
+        };
+        assert_eq!(blank_question.status_sentence(), "Claude asks");
+    }
+
+    #[test]
+    fn resolve_session_signal_ignores_mismatched_session_or_pr_question_and_hold() {
+        let now = ts(1_766_300_000);
+        let other_pr = PrKey::parse("acme/api#121").expect("valid PrKey");
+
+        // Question from a different session_id is ignored.
+        let mut wrong_question_session = base_session(now);
+        wrong_question_session.activity = Some(AgentActivity::Reviewing);
+        let mut q_other_sess = sample_question(now);
+        q_other_sess.session_id = "sess-other".to_owned();
+        wrong_question_session.open_question = Some(q_other_sess);
+        assert_eq!(
+            resolve_session_signal(&wrong_question_session, now).status_sentence(),
+            "Claude is reviewing"
+        );
+
+        // Question for a different pr_key is ignored.
+        let mut wrong_question_pr = base_session(now);
+        wrong_question_pr.activity = Some(AgentActivity::Reviewing);
+        let mut q_other_pr = sample_question(now);
+        q_other_pr.pr_key = other_pr.clone();
+        wrong_question_pr.open_question = Some(q_other_pr);
+        assert_eq!(
+            resolve_session_signal(&wrong_question_pr, now).status_sentence(),
+            "Claude is reviewing"
+        );
+
+        // Hold from a different session_id is ignored.
+        let mut wrong_hold_session = base_session(now);
+        wrong_hold_session.watching = true;
+        let mut h_other_sess = sample_hold(now, HoldActionKind::Merge);
+        h_other_sess.session_id = "sess-other".to_owned();
+        wrong_hold_session.open_hold = Some(h_other_sess);
+        assert_eq!(
+            resolve_session_signal(&wrong_hold_session, now).status_sentence(),
+            "Claude is watching"
+        );
+
+        // Hold for a different pr_key is ignored.
+        let mut wrong_hold_pr = base_session(now);
+        wrong_hold_pr.watching = true;
+        let mut h_other_pr = sample_hold(now, HoldActionKind::Merge);
+        h_other_pr.pr_key = other_pr;
+        wrong_hold_pr.open_hold = Some(h_other_pr);
+        assert_eq!(
+            resolve_session_signal(&wrong_hold_pr, now).status_sentence(),
+            "Claude is watching"
+        );
     }
 }
