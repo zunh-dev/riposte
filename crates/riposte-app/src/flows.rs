@@ -709,13 +709,17 @@ async fn resolve_viewer_via_reader(
             Ok(ViewerResolve::Resolved(fetched))
         }
         Err(err) => {
-            // Only refund points when offline prevented reaching GitHub; for decode/auth/GraphQL
-            // errors where 1-2 queries may have executed, retain the conservative 2-pt cost so
-            // consumed quota is never undercounted.
-            let settled_cost = match &err {
-                GitHubError::Offline(_) => 0,
-                _ => 2,
-            };
+            // Only refund points when failure is guaranteed to precede transmission (`gh` missing,
+            // local input validation, or local read-only query guard). Offline errors include
+            // subprocess timeouts and connection resets that can occur after GitHub consumed quota,
+            // so retain the conservative 2-pt reservation for all potentially-transmitted errors.
+            let pre_transmission = matches!(
+                &err,
+                GitHubError::QueryRejected(_)
+                    | GitHubError::InvalidInput(_)
+                    | GitHubError::Program(crate::program::ProgramError::BinaryNotFound { .. })
+            );
+            let settled_cost = if pre_transmission { 0 } else { 2 };
             let _ = store
                 .reconcile_graphql_points(reservation.reservation_id, settled_cost)
                 .await;

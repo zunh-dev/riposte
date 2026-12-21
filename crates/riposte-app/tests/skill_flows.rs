@@ -3480,18 +3480,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_offline_viewer_failure_retains_reserved_graphql_points() {
+    async fn viewer_failure_retains_reserved_graphql_points_including_offline_timeouts() {
         let dir2 = tempfile::tempdir().expect("tempdir2");
         let store2 = SqliteStore::open(dir2.path().join("budget-err.db"))
             .await
             .expect("open store2");
         let now = ts(1_766_320_000);
         let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
-        let err_reader = FixtureReader::new(Viewer::new("aiko"));
-        err_reader.set_auth_error(true);
         let err_clock = TokioSyncedClock::new(now);
+
+        let auth_reader = FixtureReader::new(Viewer::new("aiko"));
+        auth_reader.set_auth_error(true);
         let _ = run_state(
-            &err_reader,
+            &auth_reader,
+            &store2,
+            &err_clock,
+            StateRequest {
+                pr_key: pr_key.clone(),
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect_err("auth error");
+        assert_eq!(store2.graphql_budget_used(now).await.expect("rolling"), 2);
+
+        // Offline/timeout/connection-reset errors can happen after GitHub consumed quota and must
+        // also retain the 2-point reservation instead of refunding to 0.
+        let offline_reader = FixtureReader::new(Viewer::new("aiko"));
+        offline_reader.set_offline_error(true);
+        let _ = run_state(
+            &offline_reader,
             &store2,
             &err_clock,
             StateRequest {
@@ -3503,11 +3524,8 @@ mod tests {
             },
         )
         .await
-        .expect_err("auth error");
-        assert!(
-            store2.graphql_budget_used(now).await.expect("rolling") >= 2,
-            "non-offline viewer failure must retain reserved points in rolling budget"
-        );
+        .expect_err("offline error");
+        assert_eq!(store2.graphql_budget_used(now).await.expect("rolling"), 4);
     }
 
     #[tokio::test]
