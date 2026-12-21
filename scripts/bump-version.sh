@@ -8,22 +8,56 @@ stop() {
   exit 1
 }
 
+nl='
+'
+cr=$(printf '\r')
+
 version=${1:-}
+case "$version" in
+  *"$nl"*|*"$cr"*) stop "Which version? For example: mise run version 0.4.0" ;;
+esac
 version=${version#v}
-printf '%s' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?' ||
+printf '%s\n' "$version" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?' ||
   stop "Which version? For example: mise run version 0.4.0"
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
 tmp=""
+backup_dir=""
+backup_complete=0
+committed=0
+
+restore_backups() {
+  if [ "$backup_complete" -eq 1 ] && [ "$committed" -eq 0 ] && [ -n "$backup_dir" ] && [ -d "$backup_dir" ]; then
+    for rel in Cargo.toml Cargo.lock scripts/install.sh skills/attack/SKILL.md skills/defend/SKILL.md skills/fleche/SKILL.md skills/riposte/SKILL.md; do
+      if [ -f "$backup_dir/$rel" ]; then
+        cp -p -- "$backup_dir/$rel" "$rel"
+      fi
+    done
+  fi
+}
+
 cleanup() {
+  restore_backups
   if [ -n "$tmp" ]; then
     rm -rf -- "$tmp"
   fi
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/riposte-bump.XXXXXX")
+backup_dir="$tmp/backup"
+mkdir -p "$backup_dir/scripts" "$backup_dir/skills/attack" "$backup_dir/skills/defend" "$backup_dir/skills/fleche" "$backup_dir/skills/riposte"
+
+for rel in Cargo.toml Cargo.lock scripts/install.sh skills/attack/SKILL.md skills/defend/SKILL.md skills/fleche/SKILL.md skills/riposte/SKILL.md; do
+  [ -f "$rel" ] || stop "missing expected file: $rel"
+  cp -p -- "$rel" "$backup_dir/$rel"
+done
+backup_complete=1
 
 awk -v ver="$version" '
   /^\[workspace\.package\]$/ { in_pkg = 1; print; next }
@@ -40,7 +74,6 @@ mv "$tmp/Cargo.toml" Cargo.toml
 
 for skill in attack defend fleche riposte; do
   path="skills/$skill/SKILL.md"
-  [ -f "$path" ] || stop "missing bundled skill: $path"
   awk -v ver="$version" '
     /^  riposte-version: ".*"$/ {
       print "  riposte-version: \"" ver "\""
@@ -67,4 +100,5 @@ mv "$tmp/install.sh" scripts/install.sh
 
 cargo check --workspace --offline >/dev/null 2>&1 || cargo check --workspace
 
+committed=1
 printf 'Bumped Riposte version to %s across Cargo.toml, Cargo.lock, skills/*/SKILL.md, and scripts/install.sh.\n' "$version"

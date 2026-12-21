@@ -77,10 +77,11 @@ jobs:
           fetch-depth: 0
       - name: Only what is on main gets released
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - name: Verify tag matches Cargo.toml workspace version
+      - name: Verify tag matches workspace, skills, and installer versions
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          expected="${TAG#v}"
           cargo_version=$(awk '
             /^\[workspace\.package\]$/ { in_pkg = 1; next }
             /^\[/ { in_pkg = 0 }
@@ -95,8 +96,35 @@ jobs:
             echo "Could not parse workspace version from Cargo.toml" >&2
             exit 1
           fi
-          if [ "$TAG" != "v$cargo_version" ]; then
+          if [ "$cargo_version" != "$expected" ]; then
             echo "Tag '$TAG' does not match Cargo.toml workspace version 'v$cargo_version'" >&2
+            exit 1
+          fi
+          for skill in attack defend fleche riposte; do
+            path="skills/$skill/SKILL.md"
+            skill_version=$(awk '
+              /^  riposte-version: ".*"$/ {
+                sub(/^  riposte-version: "/, "")
+                sub(/"$/, "")
+                print
+                exit
+              }
+            ' "$path")
+            if [ "$skill_version" != "$expected" ]; then
+              echo "$path riposte-version '$skill_version' does not match tag '$TAG'" >&2
+              exit 1
+            fi
+          done
+          installer_version=$(awk '
+            /^RIPOSTE_VERSION="\$\{RIPOSTE_VERSION:-[^}]+\}"$/ {
+              sub(/^RIPOSTE_VERSION="\$\{RIPOSTE_VERSION:-/, "")
+              sub(/\}"$/, "")
+              print
+              exit
+            }
+          ' scripts/install.sh)
+          if [ "$installer_version" != "$expected" ]; then
+            echo "scripts/install.sh default RIPOSTE_VERSION '$installer_version' does not match tag '$TAG'" >&2
             exit 1
           fi
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
