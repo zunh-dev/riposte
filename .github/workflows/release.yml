@@ -4,7 +4,17 @@ on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [.github/workflows/release.yml, Cargo.toml, Cargo.lock, mise.toml, mise.lock, rust-toolchain.toml]
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - mise.toml
+      - mise.lock
+      - rust-toolchain.toml
+      - scripts/install.sh
+      - scripts/release.sh
+      - scripts/bump-version.sh
+      - "docs/releases/**"
 
 permissions: {}
 
@@ -29,7 +39,11 @@ jobs:
         with:
           cache: false
       - run: mise run release-try
-      - run: ./target/release/riposte --version
+      - name: Smoke-test release binary (no-write)
+        run: |
+          ./target/release/riposte --version
+          ./target/release/riposte list --demo --json | python3 -m json.tool >/dev/null
+          ./target/release/riposte week --demo --json | python3 -m json.tool >/dev/null
       - name: A release needs exactly what is committed
         run: git diff --exit-code
 
@@ -63,10 +77,44 @@ jobs:
           fetch-depth: 0
       - name: Only what is on main gets released
         run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Verify tag matches Cargo.toml workspace version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cargo_version=$(awk '
+            /^\[workspace\.package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version = ".*"$/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$cargo_version" ]; then
+            echo "Could not parse workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$TAG" != "v$cargo_version" ]; then
+            echo "Tag '$TAG' does not match Cargo.toml workspace version 'v$cargo_version'" >&2
+            exit 1
+          fi
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
       - run: cargo build --release --locked --bin riposte
+      - name: Verify binary version and no-write demo smoke tests
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          expected="riposte ${TAG#v}"
+          actual=$(./target/release/riposte --version)
+          if [ "$actual" != "$expected" ]; then
+            echo "Binary version '$actual' does not match expected '$expected'" >&2
+            exit 1
+          fi
+          ./target/release/riposte list --demo --json | python3 -m json.tool >/dev/null
+          ./target/release/riposte week --demo --json | python3 -m json.tool >/dev/null
       - name: Package archive
         env:
           ARCHIVE: ${{ matrix.archive }}
@@ -99,5 +147,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          (cd dist && sha256sum riposte-*.tar.gz > checksums.txt)
-          gh release create "$TAG" dist/* --generate-notes --title "Riposte $TAG"
+          (cd dist && LC_ALL=C sha256sum riposte-*.tar.gz > checksums.txt)
+          count=$(wc -l < dist/checksums.txt | tr -d '[:space:]')
+          if [ "$count" -ne 4 ]; then
+            echo "Expected 4 checksums in dist/checksums.txt, got $count" >&2
+            cat dist/checksums.txt >&2
+            exit 1
+          fi
+
+          args=(--generate-notes)
+          case "$TAG" in
+            *-*) args+=(--prerelease) ;;
+          esac
+
+          title="Riposte $TAG"
+          notes_src="docs/releases/$TAG.md"
+          if [ -f "$notes_src" ]; then
+            first_line=$(head -n 1 "$notes_src")
+            case "$first_line" in
+              '# '*) title="${first_line#\# }" ;;
+            esac
+            notes_body=$(mktemp)
+            trap 'rm -f -- "$notes_body"' EXIT
+            awk '
+              NR == 1 && /^# / { next }
+              !seen && /^[[:space:]]*$/ { next }
+              { seen = 1; print }
+            ' "$notes_src" > "$notes_body"
+            args+=(--notes-file "$notes_body")
+          fi
+
+          gh release create "$TAG" dist/* --title "$title" "${args[@]}"

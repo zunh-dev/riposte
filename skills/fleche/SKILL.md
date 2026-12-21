@@ -2,7 +2,7 @@
 name: fleche
 description: Review a bot-authored package update (Renovate, Dependabot, or configured update bots), coordinate rebases, forbid self-approval after code fixes, and land via combined hold or auto finish.
 metadata:
-  riposte-version: "0.1.0-dev"
+  riposte-version: "0.4.0"
 ---
 
 # Flèche: Land a Bot-Authored Package Update

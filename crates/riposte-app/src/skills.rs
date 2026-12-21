@@ -2275,8 +2275,10 @@ mod tests {
 
         // 4. Hand-edit /defend directly without updating manifest -> HandEdited.
         let claude_defend = dir.path().join("home/.claude/skills/defend/SKILL.md");
-        let hand_edited_text = "---\nname: defend\nmetadata:\n  riposte-version: \"0.1.0-dev\"\n---\n\n# Custom user edit\n";
-        fs::write(&claude_defend, hand_edited_text).expect("write hand edit");
+        let hand_edited_text = format!(
+            "---\nname: defend\nmetadata:\n  riposte-version: \"{EMBEDDED_VERSION}\"\n---\n\n# Custom user edit\n"
+        );
+        fs::write(&claude_defend, &hand_edited_text).expect("write hand edit");
 
         // Version mismatch hint fires for Claude because /attack has version 0.0.9.
         let hint = skill_version_mismatch_hint(&env, AgentProvider::Claude).expect("mismatch hint");
@@ -2571,8 +2573,10 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let outside_secret = dir.path().join("outside-secret.md");
-        let secret_body = "---\nname: attack\nmetadata:\n  riposte-version: \"0.1.0-dev\"\n---\n\n# Untouched external file\n";
-        fs::write(&outside_secret, secret_body).expect("write outside");
+        let secret_body = format!(
+            "---\nname: attack\nmetadata:\n  riposte-version: \"{EMBEDDED_VERSION}\"\n---\n\n# Untouched external file\n"
+        );
+        fs::write(&outside_secret, &secret_body).expect("write outside");
 
         // 1. `--from` symlink escaping outside source dir MUST be rejected.
         let source_dir = dir.path().join("from-skills");
@@ -2582,7 +2586,7 @@ mod tests {
             if skill == SkillName::Attack {
                 symlink(&outside_secret, sub.join("SKILL.md")).expect("symlink attack");
             } else {
-                fs::write(sub.join("SKILL.md"), secret_body).expect("write regular");
+                fs::write(sub.join("SKILL.md"), &secret_body).expect("write regular");
             }
         }
         let src_err = load_skills_from_dir(&source_dir).expect_err("symlink source rejected");
@@ -2658,8 +2662,10 @@ mod tests {
         .expect("initial install");
 
         let attack_path = dir.path().join("home/.claude/skills/attack/SKILL.md");
-        let hand_v1 = "---\nname: attack\nmetadata:\n  riposte-version: \"0.1.0-dev\"\n---\n\n# Hand edit v1\n";
-        fs::write(&attack_path, hand_v1).expect("write hand edit");
+        let hand_v1 = format!(
+            "---\nname: attack\nmetadata:\n  riposte-version: \"{EMBEDDED_VERSION}\"\n---\n\n# Hand edit v1\n"
+        );
+        fs::write(&attack_path, &hand_v1).expect("write hand edit");
 
         // 1. Concurrent edit during confirmation MUST abort without overwriting the newer edit!
         let concurrent_text = "# Concurrent newer edit saved while prompt was open\n";

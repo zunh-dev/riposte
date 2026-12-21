@@ -2,7 +2,7 @@
 name: riposte
 description: Update Riposte's TOML configuration conversationally with minimal comment-preserving edits, version-matched docs lookup, strict finish-auto safeguards, and validation.
 metadata:
-  riposte-version: "0.1.0-dev"
+  riposte-version: "0.4.0"
 ---
 
 # Riposte: Safely Update Riposte Configuration

@@ -80,20 +80,25 @@ run = [
 ]
 
 [tasks.audit]
-description = "Check Rust advisories, licenses, bans, secrets, and GitHub Actions security"
+description = "Check Rust advisories, licenses, bans, secrets, shell scripts, and GitHub Actions security"
 run = [
   "cargo deny check",
   "gitleaks git --no-banner --redact",
+  "shellcheck scripts/*.sh",
   "actionlint",
   "zizmor --offline .github",
 ]
+
+[tasks.version]
+description = "Bump workspace, skills, and installer version: mise run version 0.4.0"
+run = "scripts/bump-version.sh"
 
 [tasks.release-try]
 description = "Build a release binary without publishing"
 run = "cargo build --release --locked --bin riposte"
 
 [tasks.release]
-description = "Release what is on main: mise run release 0.1.0"
+description = "Release what is on main: mise run release 0.4.0"
 run = "scripts/release.sh"
 
 [tasks.outdated]
