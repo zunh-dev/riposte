@@ -1,0 +1,2039 @@
+//! First-run read-only discovery, comment-preserving symlink-safe configuration setup
+//! (`riposte setup`), and comprehensive environment, multi-agent, configuration, repository,
+//! auto-finish, and skill diagnostics (`riposte doctor`).
+//!
+//! All external edges are injectable (`GitHubReader`, `ProgramRunner`, `AgentEnvProbe`, `Clock`)
+//! so both CLI commands and future UI frontends stay deterministic and testable offline.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use jiff::SignedDuration;
+use jiff::tz::TimeZone;
+use riposte_core::agent::{AgentProvider, FinishMode};
+use riposte_core::clean::{clean_multiline, clean_single_line};
+use riposte_core::pull::{PrKey, is_valid_github_owner};
+use toml_edit::{Array, DocumentMut, Value as TomlValue};
+
+use crate::agent::{
+    AgentEnvProbe, GrokAdapter, PROBE_COMMAND_TIMEOUT, ProviderReadiness, ProviderReadinessState,
+    REX_BUNDLED_MACOS_PATH, RexSessionInfo, adapter_for, list_rex_sessions, probe_all_providers,
+};
+use crate::config::{Config, ConfigError, RepoConfig, TeamConfig, expand_tilde};
+use crate::flows::FlowError;
+use crate::github::{GitHubError, GitHubReader, RecentPrSummary};
+use crate::program::{Clock, ProgramRunner, ProgramSpec};
+use crate::skills::{
+    EMBEDDED_VERSION, ProviderSkillSummary, SkillInstallState, inspect_provider_skills,
+    load_embedded_skills,
+};
+
+const DISCOVERY_LOOKBACK_DAYS: i64 = 90;
+const MAX_CLONE_SCAN_DEPTH: usize = 3;
+const DEFAULT_SCAN_ROOTS: [&str; 4] = ["code", "dev", "src", "projects"];
+const SKIP_SCAN_DIRS: [&str; 8] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "vendor",
+    "dist",
+    "build",
+];
+
+// ---------------------------------------------------------------------------
+// 1. riposte setup — Read-only discovery, TOML generation, symlink-safe append
+// ---------------------------------------------------------------------------
+
+/// A local Git clone discovered on disk mapped to a validated GitHub `owner/repo` slug.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredClone {
+    /// Validated `owner/repo` slug parsed from `origin`.
+    pub repo_slug: String,
+    /// Absolute local directory path.
+    pub absolute_path: PathBuf,
+    /// Portable TOML folder string (`~/...` when inside `$HOME`).
+    pub config_folder: String,
+    /// `true` for a primary Git clone (`.git` directory), `false` for a secondary worktree.
+    pub is_primary_clone: bool,
+}
+
+/// Team key prefix inferred from recent pull request titles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredTeam {
+    /// Uppercase issue-key prefix (for example `"WEB"`, `"API"`, `"KIT"`).
+    pub key: String,
+    /// Sorted repository slugs where this prefix appeared.
+    pub repos: Vec<String>,
+}
+
+/// All strictly read-only facts gathered by [`discover_setup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupDiscovery {
+    /// Inferred GitHub owners (organizations or users).
+    pub owners: Vec<String>,
+    /// Inferred teams from PR title issue keys.
+    pub teams: Vec<DiscoveredTeam>,
+    /// Unique `owner/repo` slugs seen in recent PRs over the last 90 days.
+    pub active_repos: Vec<String>,
+    /// Local Git clones discovered under scan roots.
+    pub local_clones: Vec<DiscoveredClone>,
+    /// Coding agent CLIs found on `PATH` in canonical picker order.
+    pub installed_agents: Vec<AgentProvider>,
+    /// Proposed `[agent].default` provider (first installed, defaulting to Claude).
+    pub proposed_default_agent: AgentProvider,
+    /// Existing Rex sessions discovered via `rex ls`, if Rex is available.
+    pub rex_sessions: Vec<RexSessionInfo>,
+    /// Non-fatal warnings collected during discovery (for example offline GitHub lookup).
+    pub warnings: Vec<String>,
+}
+
+/// Request options for [`discover_setup`].
+#[derive(Debug, Clone, Default)]
+pub struct SetupDiscoveryRequest {
+    /// Explicit local directories to scan for Git clones (defaults to `~/code`, `~/dev`, `~/src`,
+    /// `~/projects` when empty).
+    pub scan_dirs: Vec<PathBuf>,
+}
+
+/// Proposed configuration write plan produced by [`build_setup_plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupPlan {
+    /// Target `config.toml` path (may be a symlink).
+    pub config_path: PathBuf,
+    /// `true` when `config_path` already existed and will be appended cleanly.
+    pub is_existing: bool,
+    /// `true` when `config_path` is a symbolic link whose target will be updated in place.
+    pub is_symlink: bool,
+    /// Resolved target path written to disk (identical to `config_path` for regular files).
+    pub resolved_target_path: PathBuf,
+    /// Human-readable preview of the proposed fresh file or minimal append block.
+    pub preview: String,
+    /// Complete resulting TOML validated via [`Config::parse_str`].
+    pub final_content: String,
+    /// Newly added `owners`.
+    pub added_owners: Vec<String>,
+    /// Newly added `[[team]]` entries.
+    pub added_teams: Vec<TeamConfig>,
+    /// Newly added `[[repo]]` entries.
+    pub added_repos: Vec<RepoConfig>,
+    /// `true` when saving will create or modify the configuration file.
+    pub has_changes: bool,
+    /// Underlying read-only discovery facts.
+    pub discovery: SetupDiscovery,
+}
+
+/// Runs strictly read-only auto-discovery across GitHub (last 90 days), local Git clones,
+/// installed agent CLIs, and Rex sessions.
+///
+/// # Errors
+/// Returns [`FlowError::AuthRequired`] (exit 3) when `gh` authentication is required. Non-auth
+/// GitHub or Rex probe errors degrade cleanly into [`SetupDiscovery::warnings`].
+pub async fn discover_setup(
+    reader: &dyn GitHubReader,
+    runner: &dyn ProgramRunner,
+    env: &dyn AgentEnvProbe,
+    clock: &dyn Clock,
+    request: &SetupDiscoveryRequest,
+) -> Result<SetupDiscovery, FlowError> {
+    let mut warnings = Vec::new();
+
+    // 1. Recent PRs over the last 90 days (strictly read-only).
+    let lookback = SignedDuration::from_hours(DISCOVERY_LOOKBACK_DAYS * 24);
+    let since_ts = clock
+        .now()
+        .checked_sub(lookback)
+        .unwrap_or_else(|_| clock.now());
+    let since_zoned = TimeZone::UTC.to_datetime(since_ts);
+    let since_date = format!(
+        "{:04}-{:02}-{:02}",
+        since_zoned.year(),
+        since_zoned.month(),
+        since_zoned.day()
+    );
+
+    let recent_prs = match reader.fetch_recent_prs_90d(&since_date).await {
+        Ok(resp) => resp.items,
+        Err(GitHubError::AuthRequired(msg)) => return Err(FlowError::AuthRequired(msg)),
+        Err(err) => {
+            warnings.push(format!(
+                "Could not query recent GitHub pull requests: {}",
+                clean_single_line(&err.to_string())
+            ));
+            Vec::new()
+        }
+    };
+
+    let (mut owners, teams, active_repos) = infer_from_recent_prs(&recent_prs);
+
+    // 2. Local Git clones.
+    let home = env.home_dir();
+    let scan_roots = if request.scan_dirs.is_empty() {
+        home.as_ref().map_or_else(Vec::new, |h| {
+            DEFAULT_SCAN_ROOTS
+                .iter()
+                .map(|sub| h.join(sub))
+                .filter(|dir| dir.is_dir())
+                .collect()
+        })
+    } else {
+        request.scan_dirs.clone()
+    };
+    let local_clones = scan_local_git_clones(&scan_roots, home.as_deref(), runner).await;
+
+    // If GitHub was offline or returned zero recent PRs, infer owners from local GitHub clones.
+    if owners.is_empty() {
+        let mut clone_owners = BTreeSet::new();
+        for clone in &local_clones {
+            if let Some((owner, _)) = clone.repo_slug.split_once('/')
+                && is_valid_github_owner(owner)
+            {
+                clone_owners.insert(owner.to_owned());
+            }
+        }
+        owners.extend(clone_owners);
+    }
+
+    // 3. Installed coding agent CLIs in canonical picker order.
+    let installed_agents: Vec<AgentProvider> = AgentProvider::ALL
+        .into_iter()
+        .filter(|provider| env.has_binary_on_path(provider.binary_name()))
+        .collect();
+    let proposed_default_agent = installed_agents
+        .first()
+        .copied()
+        .unwrap_or(AgentProvider::Claude);
+
+    // 4. Available Rex sessions (best-effort when Rex is installed).
+    let rex_sessions = if let Some(rex_bin) = env.resolve_rex_binary() {
+        list_rex_sessions(runner, &rex_bin)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    Ok(SetupDiscovery {
+        owners,
+        teams,
+        active_repos,
+        local_clones,
+        installed_agents,
+        proposed_default_agent,
+        rex_sessions,
+        warnings,
+    })
+}
+
+fn infer_from_recent_prs(
+    prs: &[RecentPrSummary],
+) -> (Vec<String>, Vec<DiscoveredTeam>, Vec<String>) {
+    let mut owner_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut team_repos: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut active_repos: BTreeSet<String> = BTreeSet::new();
+
+    for pr in prs {
+        let owner = pr.key.owner();
+        if is_valid_github_owner(owner) {
+            *owner_counts.entry(owner.to_owned()).or_insert(0) += 1;
+        }
+        let slug = pr.key.repo_slug();
+        active_repos.insert(slug.clone());
+
+        if let Some(team_key) = extract_title_team_key(&pr.title) {
+            team_repos.entry(team_key).or_default().insert(slug);
+        }
+    }
+
+    // Order owners by frequency descending, then alphabetically for determinism.
+    let mut owner_vec: Vec<(String, usize)> = owner_counts.into_iter().collect();
+    owner_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let owners = owner_vec.into_iter().map(|(owner, _)| owner).collect();
+
+    let teams = team_repos
+        .into_iter()
+        .map(|(key, repos)| DiscoveredTeam {
+            key,
+            repos: repos.into_iter().collect(),
+        })
+        .collect();
+
+    (owners, teams, active_repos.into_iter().collect())
+}
+
+/// Extracts an uppercase issue-key prefix (such as `WEB` from `WEB-311 Mark months` or
+/// `[API-408] Export history`).
+pub fn extract_title_team_key(title: &str) -> Option<String> {
+    let cleaned = clean_single_line(title);
+    let candidate = cleaned.trim_start_matches(['[', '(']);
+    let (prefix, after_dash) = candidate.split_once('-')?;
+    if !(2..=10).contains(&prefix.len()) {
+        return None;
+    }
+    let bytes = prefix.as_bytes();
+    if !bytes[0].is_ascii_uppercase()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digit_count = after_dash.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_count == 0 {
+        return None;
+    }
+    let valid_boundary = after_dash
+        .as_bytes()
+        .get(digit_count)
+        .is_none_or(|b| matches!(b, b' ' | b':' | b']' | b')' | b'/' | b','));
+    valid_boundary.then(|| prefix.to_owned())
+}
+
+/// Parses a GitHub `origin` remote URL (SSH or HTTPS) into a validated `owner/repo` slug.
+pub fn parse_github_remote_url(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim();
+    let rest = trimmed
+        .strip_prefix("git@github.com:")
+        .or_else(|| trimmed.strip_prefix("https://github.com/"))
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))?;
+    let trimmed_slash = rest.trim_end_matches('/');
+    let without_git = trimmed_slash.strip_suffix(".git").unwrap_or(trimmed_slash);
+    let mut parts = without_git.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let key = PrKey::new(owner, repo, 1).ok()?;
+    Some(key.repo_slug())
+}
+
+async fn scan_local_git_clones(
+    roots: &[PathBuf],
+    home: Option<&Path>,
+    runner: &dyn ProgramRunner,
+) -> Vec<DiscoveredClone> {
+    let mut repo_dirs: Vec<(PathBuf, bool)> = Vec::new();
+    for root in roots {
+        if root.is_dir() {
+            walk_git_dirs(root, 0, &mut repo_dirs);
+        }
+    }
+
+    let mut by_slug: BTreeMap<String, DiscoveredClone> = BTreeMap::new();
+    for (dir, is_primary) in repo_dirs {
+        let remote =
+            read_origin_from_git_config(&dir).or(read_origin_via_git_cli(&dir, runner).await);
+        let Some(remote_url) = remote else {
+            continue;
+        };
+        let Some(repo_slug) = parse_github_remote_url(&remote_url) else {
+            continue;
+        };
+        let config_folder = format_portable_folder(&dir, home);
+        let candidate = DiscoveredClone {
+            repo_slug: repo_slug.clone(),
+            absolute_path: dir,
+            config_folder,
+            is_primary_clone: is_primary,
+        };
+        let replace = match by_slug.get(&repo_slug) {
+            None => true,
+            Some(existing) => !existing.is_primary_clone && candidate.is_primary_clone,
+        };
+        if replace {
+            by_slug.insert(repo_slug, candidate);
+        }
+    }
+
+    by_slug.into_values().collect()
+}
+
+fn walk_git_dirs(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, bool)>) {
+    let git_entry = dir.join(".git");
+    if git_entry.exists() {
+        out.push((dir.to_path_buf(), git_entry.is_dir()));
+        return;
+    }
+    if depth >= MAX_CLONE_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_dir() || file_type.is_symlink() {
+                return None;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_str()?;
+            if name_str.starts_with('.') || SKIP_SCAN_DIRS.contains(&name_str) {
+                return None;
+            }
+            Some(entry.path())
+        })
+        .collect();
+    subdirs.sort();
+    for sub in subdirs {
+        walk_git_dirs(&sub, depth + 1, out);
+    }
+}
+
+fn read_origin_from_git_config(repo_dir: &Path) -> Option<String> {
+    let config_path = repo_dir.join(".git").join("config");
+    let raw = fs::read_to_string(config_path).ok()?;
+    let mut in_origin = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_origin = trimmed.eq_ignore_ascii_case("[remote \"origin\"]");
+            continue;
+        }
+        if in_origin
+            && let Some((key, val)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let url = val.trim();
+            if !url.is_empty() {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    None
+}
+
+async fn read_origin_via_git_cli(repo_dir: &Path, runner: &dyn ProgramRunner) -> Option<String> {
+    let spec = ProgramSpec::new("git")
+        .args([
+            "-C",
+            &repo_dir.to_string_lossy(),
+            "remote",
+            "get-url",
+            "origin",
+        ])
+        .timeout(Some(Duration::from_secs(3)));
+    let output = runner.run(&spec).await.ok()?;
+    if !output.success() {
+        return None;
+    }
+    let url = clean_single_line(&output.stdout_lossy());
+    (!url.is_empty()).then_some(url)
+}
+
+fn format_portable_folder(dir: &Path, home: Option<&Path>) -> String {
+    if let Some(home_dir) = home
+        && let Ok(rel) = dir.strip_prefix(home_dir)
+        && !rel.as_os_str().is_empty()
+    {
+        return format!("~/{}", rel.to_string_lossy());
+    }
+    dir.to_string_lossy().into_owned()
+}
+
+fn propose_rex_session_for_repo(
+    repo_slug: &str,
+    teams: &[DiscoveredTeam],
+    rex_sessions: &[RexSessionInfo],
+) -> Option<String> {
+    let default_name = repo_slug.split_once('/').map_or(repo_slug, |(_, r)| r);
+    // Exact case-insensitive match to default repo name needs no explicit override unless casing differs.
+    if let Some(exact) = rex_sessions
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(default_name))
+    {
+        if exact.name == default_name {
+            return None;
+        }
+        return Some(exact.name.clone());
+    }
+    // Check `owner-repo` or team-key match (for example session `api` or `WEB` for a team repo).
+    let dashed = repo_slug.replace('/', "-");
+    if let Some(found) = rex_sessions
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(&dashed))
+    {
+        return Some(found.name.clone());
+    }
+    for team in teams {
+        if team.repos.iter().any(|r| r.eq_ignore_ascii_case(repo_slug))
+            && let Some(found) = rex_sessions
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case(&team.key))
+        {
+            return Some(found.name.clone());
+        }
+    }
+    None
+}
+
+/// Builds a validated [`SetupPlan`] for either a brand-new `config.toml` or a comment-preserving
+/// append to an existing `config.toml` (following symlinks transparently).
+///
+/// # Errors
+/// Returns [`FlowError`] if an existing configuration file is unreadable or invalid, if no owners
+/// could be discovered for a brand-new file, or if the generated TOML fails validation.
+pub fn build_setup_plan(
+    config_path: &Path,
+    discovery: SetupDiscovery,
+) -> Result<SetupPlan, FlowError> {
+    let symlink_meta = fs::symlink_metadata(config_path).ok();
+    let is_symlink = symlink_meta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink());
+    let is_existing = config_path.exists();
+    let resolved_target_path = if is_symlink {
+        fs::canonicalize(config_path).unwrap_or_else(|_| {
+            fs::read_link(config_path).map_or_else(
+                |_| config_path.to_path_buf(),
+                |link| {
+                    if link.is_absolute() {
+                        link
+                    } else {
+                        config_path
+                            .parent()
+                            .map_or_else(|| link.clone(), |p| p.join(&link))
+                    }
+                },
+            )
+        })
+    } else {
+        config_path.to_path_buf()
+    };
+
+    if !is_existing {
+        return build_fresh_setup_plan(config_path, resolved_target_path, is_symlink, discovery);
+    }
+
+    build_append_setup_plan(config_path, resolved_target_path, is_symlink, discovery)
+}
+
+fn build_fresh_setup_plan(
+    config_path: &Path,
+    resolved_target_path: PathBuf,
+    is_symlink: bool,
+    discovery: SetupDiscovery,
+) -> Result<SetupPlan, FlowError> {
+    if discovery.owners.is_empty() {
+        return Err(FlowError::Runtime(
+            "No GitHub owners were discovered from recent PRs or local clones. Create config.toml with owners = [\"acme\"] or run `gh auth login` first.".to_owned(),
+        ));
+    }
+
+    let owner_set: BTreeSet<String> = discovery
+        .owners
+        .iter()
+        .map(|o| o.to_ascii_lowercase())
+        .collect();
+
+    let added_teams: Vec<TeamConfig> = discovery
+        .teams
+        .iter()
+        .map(|t| TeamConfig {
+            key: t.key.clone(),
+            repos: t.repos.clone(),
+            finish: FinishMode::Hold,
+            agent: None,
+        })
+        .collect();
+
+    let added_repos: Vec<RepoConfig> = discovery
+        .local_clones
+        .iter()
+        .filter(|clone| {
+            clone
+                .repo_slug
+                .split_once('/')
+                .is_some_and(|(o, _)| owner_set.contains(&o.to_ascii_lowercase()))
+        })
+        .map(|clone| {
+            let default_rex = clone
+                .repo_slug
+                .split_once('/')
+                .map_or_else(|| clone.repo_slug.clone(), |(_, r)| r.to_owned());
+            let rex_session = propose_rex_session_for_repo(
+                &clone.repo_slug,
+                &discovery.teams,
+                &discovery.rex_sessions,
+            )
+            .unwrap_or(default_rex);
+            RepoConfig {
+                name: clone.repo_slug.clone(),
+                folder: clone.config_folder.clone(),
+                rex_session,
+                agent: None,
+            }
+        })
+        .collect();
+
+    let mut toml = String::new();
+    let _ = writeln!(toml, "# Generated by riposte setup");
+    let _ = writeln!(
+        toml,
+        "owners = {}",
+        format_toml_string_array(&discovery.owners)
+    );
+    let _ = writeln!(toml);
+    let _ = writeln!(toml, "[agent]");
+    let _ = writeln!(
+        toml,
+        "default = {}",
+        format_toml_string(discovery.proposed_default_agent.id())
+    );
+
+    for team in &added_teams {
+        let _ = writeln!(toml);
+        write_team_block(&mut toml, team);
+    }
+
+    for repo in &added_repos {
+        let _ = writeln!(toml);
+        write_repo_block(&mut toml, repo);
+    }
+
+    // Validate generated TOML before ever previewing or saving.
+    Config::parse_str(&toml, config_path)
+        .map_err(|err| FlowError::Runtime(format!("generated invalid config: {err}")))?;
+
+    let added_owners = discovery.owners.clone();
+    Ok(SetupPlan {
+        config_path: config_path.to_path_buf(),
+        is_existing: false,
+        is_symlink,
+        resolved_target_path,
+        preview: toml.clone(),
+        final_content: toml,
+        added_owners,
+        added_teams,
+        added_repos,
+        has_changes: true,
+        discovery,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_append_setup_plan(
+    config_path: &Path,
+    resolved_target_path: PathBuf,
+    is_symlink: bool,
+    discovery: SetupDiscovery,
+) -> Result<SetupPlan, FlowError> {
+    let existing_raw = fs::read_to_string(config_path)?;
+    let existing_cfg = Config::parse_str(&existing_raw, config_path)
+        .map_err(|err| FlowError::Runtime(clean_multiline(&err.to_string())))?;
+
+    let added_owners: Vec<String> = discovery
+        .owners
+        .iter()
+        .filter(|owner| {
+            !existing_cfg
+                .owners
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(owner))
+        })
+        .cloned()
+        .collect();
+
+    let mut combined_owners: BTreeSet<String> = existing_cfg
+        .owners
+        .iter()
+        .map(|o| o.to_ascii_lowercase())
+        .collect();
+    for owner in &added_owners {
+        combined_owners.insert(owner.to_ascii_lowercase());
+    }
+
+    let added_teams: Vec<TeamConfig> = discovery
+        .teams
+        .iter()
+        .filter(|t| existing_cfg.team_by_key(&t.key).is_none())
+        .map(|t| TeamConfig {
+            key: t.key.clone(),
+            repos: t.repos.clone(),
+            finish: FinishMode::Hold,
+            agent: None,
+        })
+        .collect();
+
+    let added_repos: Vec<RepoConfig> = discovery
+        .local_clones
+        .iter()
+        .filter(|clone| {
+            clone
+                .repo_slug
+                .split_once('/')
+                .is_some_and(|(o, _)| combined_owners.contains(&o.to_ascii_lowercase()))
+                && !existing_cfg
+                    .repos
+                    .iter()
+                    .any(|r| r.name.eq_ignore_ascii_case(&clone.repo_slug))
+        })
+        .map(|clone| {
+            let default_rex = clone
+                .repo_slug
+                .split_once('/')
+                .map_or_else(|| clone.repo_slug.clone(), |(_, r)| r.to_owned());
+            let rex_session = propose_rex_session_for_repo(
+                &clone.repo_slug,
+                &discovery.teams,
+                &discovery.rex_sessions,
+            )
+            .unwrap_or(default_rex);
+            RepoConfig {
+                name: clone.repo_slug.clone(),
+                folder: clone.config_folder.clone(),
+                rex_session,
+                agent: None,
+            }
+        })
+        .collect();
+
+    let has_changes =
+        !added_owners.is_empty() || !added_teams.is_empty() || !added_repos.is_empty();
+    if !has_changes {
+        return Ok(SetupPlan {
+            config_path: config_path.to_path_buf(),
+            is_existing: true,
+            is_symlink,
+            resolved_target_path,
+            preview: String::new(),
+            final_content: existing_raw,
+            added_owners,
+            added_teams,
+            added_repos,
+            has_changes: false,
+            discovery,
+        });
+    }
+
+    // Preserve existing lines and comments verbatim: only touch `owners` via toml_edit if new
+    // owners were found; otherwise start from `existing_raw` untouched and append missing blocks.
+    let mut base_content = if added_owners.is_empty() {
+        existing_raw
+    } else {
+        let mut doc = existing_raw.parse::<DocumentMut>().map_err(|err| {
+            FlowError::Runtime(format!(
+                "could not preserve TOML comments while updating owners: {}",
+                clean_single_line(&err.to_string())
+            ))
+        })?;
+        if let Some(owners_arr) = doc.get_mut("owners").and_then(|item| item.as_array_mut()) {
+            for owner in &added_owners {
+                owners_arr.push(owner.as_str());
+            }
+        } else {
+            let mut arr = Array::new();
+            for owner in &existing_cfg.owners {
+                arr.push(owner.as_str());
+            }
+            for owner in &added_owners {
+                arr.push(owner.as_str());
+            }
+            doc["owners"] = toml_edit::value(arr);
+        }
+        doc.to_string()
+    };
+
+    let mut append_block = String::new();
+    for team in &added_teams {
+        if !append_block.is_empty() {
+            append_block.push('\n');
+        }
+        write_team_block(&mut append_block, team);
+    }
+    for repo in &added_repos {
+        if !append_block.is_empty() {
+            append_block.push('\n');
+        }
+        write_repo_block(&mut append_block, repo);
+    }
+
+    if !append_block.is_empty() {
+        if !base_content.ends_with('\n') {
+            base_content.push('\n');
+        }
+        if !base_content.ends_with("\n\n") {
+            base_content.push('\n');
+        }
+        base_content.push_str(&append_block);
+    }
+
+    // Validate the full resulting configuration before previewing or saving.
+    Config::parse_str(&base_content, config_path)
+        .map_err(|err| FlowError::Runtime(format!("merged config failed validation: {err}")))?;
+
+    let mut preview = String::new();
+    if !added_owners.is_empty() {
+        let _ = writeln!(
+            preview,
+            "# Add to owners: {}",
+            format_toml_string_array(&added_owners)
+        );
+    }
+    if !append_block.is_empty() {
+        if !preview.is_empty() {
+            preview.push('\n');
+        }
+        preview.push_str(&append_block);
+    }
+
+    Ok(SetupPlan {
+        config_path: config_path.to_path_buf(),
+        is_existing: true,
+        is_symlink,
+        resolved_target_path,
+        preview,
+        final_content: base_content,
+        added_owners,
+        added_teams,
+        added_repos,
+        has_changes: true,
+        discovery,
+    })
+}
+
+fn write_team_block(out: &mut String, team: &TeamConfig) {
+    let _ = writeln!(out, "[[team]]");
+    let _ = writeln!(out, "key = {}", format_toml_string(&team.key));
+    if !team.repos.is_empty() {
+        let _ = writeln!(out, "repos = {}", format_toml_string_array(&team.repos));
+    }
+    let _ = writeln!(out, "finish = {}", format_toml_string(team.finish.as_str()));
+}
+
+fn write_repo_block(out: &mut String, repo: &RepoConfig) {
+    let _ = writeln!(out, "[[repo]]");
+    let _ = writeln!(out, "name = {}", format_toml_string(&repo.name));
+    let _ = writeln!(out, "folder = {}", format_toml_string(&repo.folder));
+    let default_rex = repo
+        .name
+        .split_once('/')
+        .map_or(repo.name.as_str(), |(_, r)| r);
+    if repo.rex_session != default_rex {
+        let _ = writeln!(
+            out,
+            "rex_session = {}",
+            format_toml_string(&repo.rex_session)
+        );
+    }
+}
+
+fn format_toml_string(raw: &str) -> String {
+    TomlValue::from(raw).to_string()
+}
+
+fn format_toml_string_array(values: &[String]) -> String {
+    let mut arr = Array::new();
+    for val in values {
+        arr.push(val.as_str());
+    }
+    TomlValue::Array(arr).to_string()
+}
+
+/// Applies a validated [`SetupPlan`] to disk, following symlinks without breaking them and using
+/// user-only permissions (`0700` new parent dirs, `0600` new config files) on Unix.
+///
+/// # Errors
+/// Returns [`FlowError`] if validation fails or disk I/O fails.
+pub fn apply_setup_plan(plan: &SetupPlan) -> Result<(), FlowError> {
+    if !plan.has_changes {
+        return Ok(());
+    }
+
+    // Re-verify TOML validity right before writing.
+    Config::parse_str(&plan.final_content, &plan.config_path)
+        .map_err(|err| FlowError::Runtime(format!("refusing to write invalid config: {err}")))?;
+
+    let target = if plan.is_symlink {
+        &plan.resolved_target_path
+    } else {
+        &plan.config_path
+    };
+
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        create_config_dirs_0700(parent)?;
+    }
+
+    if plan.is_existing {
+        // Write directly through the resolved target so dotfile symlinks stay intact.
+        fs::write(target, plan.final_content.as_bytes())?;
+    } else {
+        write_new_config_file_0600(target, plan.final_content.as_bytes())?;
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_config_dirs_0700(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_config_dirs_0700(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+#[cfg(unix)]
+fn write_new_config_file_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[cfg(not(unix))]
+fn write_new_config_file_0600(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::write(path, bytes)
+}
+
+/// Formats a sanitized preview of [`SetupPlan`] for display prior to confirmation.
+pub fn format_setup_preview(plan: &SetupPlan) -> String {
+    let mut out = String::new();
+    for warning in &plan.discovery.warnings {
+        let _ = writeln!(out, "Warning: {}", clean_single_line(warning));
+    }
+
+    let path_str = clean_single_line(&plan.config_path.to_string_lossy());
+    if !plan.has_changes {
+        let _ = writeln!(
+            out,
+            "Configuration at {path_str} is already up to date; nothing to add."
+        );
+        return out;
+    }
+
+    if plan.is_existing {
+        let symlink_note = if plan.is_symlink {
+            format!(
+                " (following symlink to {})",
+                clean_single_line(&plan.resolved_target_path.to_string_lossy())
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "Proposed additions to {path_str}{symlink_note} (existing lines and comments stay untouched):"
+        );
+    } else {
+        let _ = writeln!(out, "Proposed configuration for {path_str}:");
+    }
+
+    let _ = writeln!(out, "---");
+    out.push_str(&plan.preview);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let _ = writeln!(out, "---");
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. riposte doctor — Comprehensive workstation, agent, config, and skill checks
+// ---------------------------------------------------------------------------
+
+/// Severity of an individual check in [`DoctorReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoctorSeverity {
+    /// Check passed cleanly.
+    Ok,
+    /// Informational note (optional integration absent or fallback active).
+    Info,
+    /// High-visibility warning (such as `finish = "auto"` or hand-edited skills).
+    Warning,
+    /// Blocking problem causing `riposte doctor` to return exit code `1` (or `3` for `gh` auth).
+    Blocking,
+}
+
+/// Single diagnostic check produced by [`run_doctor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCheck {
+    /// Logical group (`gh`, `git`, `rex`, `agent`, `config`, `repo`, `auto`, `skills`).
+    pub category: String,
+    /// Concise check label.
+    pub name: String,
+    /// Outcome severity.
+    pub severity: DoctorSeverity,
+    /// Sanitized plain-English explanation.
+    pub detail: String,
+    /// Optional exact remediation command.
+    pub remedy: Option<String>,
+}
+
+/// Complete diagnostic checklist returned by [`run_doctor`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorReport {
+    /// Ordered diagnostic items.
+    pub checks: Vec<DoctorCheck>,
+    /// `true` when GitHub CLI sign-in (`gh auth login`) is required (maps to exit code `3`).
+    pub auth_required: bool,
+    /// Teams configured with `finish = "auto"` alongside their repository slugs.
+    pub auto_scopes: Vec<(String, Vec<String>)>,
+    /// Readiness probe results for all four coding agent providers in canonical picker order.
+    pub provider_readiness: [ProviderReadiness; 4],
+}
+
+impl DoctorReport {
+    /// Deterministic CLI exit code (`3` if `gh` sign-in required, `1` on blocking failure, else `0`).
+    pub fn exit_code(&self) -> u8 {
+        if self.auth_required {
+            3
+        } else {
+            u8::from(
+                self.checks
+                    .iter()
+                    .any(|c| c.severity == DoctorSeverity::Blocking),
+            )
+        }
+    }
+
+    /// Returns `true` when zero blocking checks failed and `gh` is signed in.
+    pub fn is_healthy(&self) -> bool {
+        self.exit_code() == 0
+    }
+}
+
+/// Runs all `riposte doctor` checks using injectable `runner` and `env`.
+#[allow(clippy::too_many_lines)]
+pub async fn run_doctor(
+    config_path: &Path,
+    runner: &dyn ProgramRunner,
+    env: &dyn AgentEnvProbe,
+) -> DoctorReport {
+    let mut checks = Vec::new();
+    let mut auth_required = false;
+
+    // 1. gh binary & `gh auth status`
+    if env.has_binary_on_path("gh") {
+        let auth_spec = ProgramSpec::new("gh")
+            .args(["auth", "status"])
+            .timeout(Some(PROBE_COMMAND_TIMEOUT));
+        match runner.run(&auth_spec).await {
+            Ok(out) if out.success() => {
+                checks.push(DoctorCheck {
+                    category: "gh".to_owned(),
+                    name: "GitHub CLI (gh)".to_owned(),
+                    severity: DoctorSeverity::Ok,
+                    detail: "gh installed and signed in".to_owned(),
+                    remedy: None,
+                });
+            }
+            Ok(out) => {
+                auth_required = true;
+                let msg = clean_single_line(&out.stderr_lossy());
+                let detail = if msg.is_empty() {
+                    "gh is not signed in".to_owned()
+                } else {
+                    format!("gh is not signed in ({msg})")
+                };
+                checks.push(DoctorCheck {
+                    category: "gh".to_owned(),
+                    name: "GitHub CLI (gh)".to_owned(),
+                    severity: DoctorSeverity::Blocking,
+                    detail,
+                    remedy: Some("Run `gh auth login`".to_owned()),
+                });
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    category: "gh".to_owned(),
+                    name: "GitHub CLI (gh)".to_owned(),
+                    severity: DoctorSeverity::Blocking,
+                    detail: format!(
+                        "failed to check gh auth status: {}",
+                        clean_single_line(&err.to_string())
+                    ),
+                    remedy: Some("Run `gh auth status` or `gh auth login`".to_owned()),
+                });
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            category: "gh".to_owned(),
+            name: "GitHub CLI (gh)".to_owned(),
+            severity: DoctorSeverity::Blocking,
+            detail: "gh binary not found on PATH".to_owned(),
+            remedy: Some("Install GitHub CLI (gh) and run `gh auth login`".to_owned()),
+        });
+    }
+
+    // 2. git binary
+    if env.has_binary_on_path("git") {
+        checks.push(DoctorCheck {
+            category: "git".to_owned(),
+            name: "Git".to_owned(),
+            severity: DoctorSeverity::Ok,
+            detail: "git found on PATH".to_owned(),
+            remedy: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            category: "git".to_owned(),
+            name: "Git".to_owned(),
+            severity: DoctorSeverity::Blocking,
+            detail: "git binary not found on PATH".to_owned(),
+            remedy: Some("Install git and ensure it is on PATH".to_owned()),
+        });
+    }
+
+    // 3. Rex binary (PATH + bundled macOS path) & REX_BLOCK
+    let rex_bin = env.resolve_rex_binary();
+    let in_rex = env.in_rex();
+    match &rex_bin {
+        Some(path) => {
+            let source = if path == REX_BUNDLED_MACOS_PATH {
+                "bundled Rex.app helper"
+            } else {
+                "PATH"
+            };
+            let block_note = if in_rex {
+                "running inside Rex (REX_BLOCK set)"
+            } else {
+                "outside Rex session (REX_BLOCK unset)"
+            };
+            checks.push(DoctorCheck {
+                category: "rex".to_owned(),
+                name: "Rex".to_owned(),
+                severity: DoctorSeverity::Ok,
+                detail: format!("rex found via {source}; {block_note}"),
+                remedy: None,
+            });
+        }
+        None => {
+            checks.push(DoctorCheck {
+                category: "rex".to_owned(),
+                name: "Rex".to_owned(),
+                severity: DoctorSeverity::Info,
+                detail: "rex not found on PATH or bundled macOS path (standard terminal mode)"
+                    .to_owned(),
+                remedy: None,
+            });
+        }
+    }
+
+    // 4. Configuration validity + auto_scopes + local repo folders
+    let mut auto_scopes: Vec<(String, Vec<String>)> = Vec::new();
+    let loaded_config = if config_path.exists() {
+        match Config::load_from_path(config_path) {
+            Ok(cfg) => {
+                checks.push(DoctorCheck {
+                    category: "config".to_owned(),
+                    name: "Configuration".to_owned(),
+                    severity: DoctorSeverity::Ok,
+                    detail: format!(
+                        "valid ({}, {} owner(s), {} team(s), {} repo(s))",
+                        clean_single_line(&config_path.to_string_lossy()),
+                        cfg.owners.len(),
+                        cfg.teams.len(),
+                        cfg.repos.len()
+                    ),
+                    remedy: None,
+                });
+                Some(cfg)
+            }
+            Err(ConfigError::Invalid(diag)) => {
+                checks.push(DoctorCheck {
+                    category: "config".to_owned(),
+                    name: "Configuration".to_owned(),
+                    severity: DoctorSeverity::Blocking,
+                    detail: clean_multiline(&diag.to_string()),
+                    remedy: Some(format!(
+                        "Fix line {} in {} and re-run `riposte config check`",
+                        diag.line,
+                        clean_single_line(&diag.file.to_string_lossy())
+                    )),
+                });
+                None
+            }
+            Err(err) => {
+                checks.push(DoctorCheck {
+                    category: "config".to_owned(),
+                    name: "Configuration".to_owned(),
+                    severity: DoctorSeverity::Blocking,
+                    detail: clean_single_line(&err.to_string()),
+                    remedy: Some(
+                        "Verify file permissions and run `riposte config check`".to_owned(),
+                    ),
+                });
+                None
+            }
+        }
+    } else {
+        checks.push(DoctorCheck {
+            category: "config".to_owned(),
+            name: "Configuration".to_owned(),
+            severity: DoctorSeverity::Blocking,
+            detail: format!(
+                "{} does not exist",
+                clean_single_line(&config_path.to_string_lossy())
+            ),
+            remedy: Some("Run `riposte setup` to create config.toml".to_owned()),
+        });
+        None
+    };
+
+    if let Some(cfg) = &loaded_config {
+        // High-visibility highlight of every team/repo with finish = "auto".
+        for team in cfg.auto_teams() {
+            auto_scopes.push((team.key.clone(), team.repos.clone()));
+            let repos_text = if team.repos.is_empty() {
+                "title-matched PRs".to_owned()
+            } else {
+                team.repos
+                    .iter()
+                    .map(|r| clean_single_line(r))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            checks.push(DoctorCheck {
+                category: "auto".to_owned(),
+                name: format!("Auto finish: team {}", clean_single_line(&team.key)),
+                severity: DoctorSeverity::Warning,
+                detail: format!(
+                    "finish = \"auto\" is active for team {} ({repos_text}); agents can approve or merge without asking",
+                    clean_single_line(&team.key)
+                ),
+                remedy: Some("Change finish = \"hold\" in config.toml if you want go-ahead prompts".to_owned()),
+            });
+        }
+
+        // Local [[repo]] folder & git repository verification.
+        let home = env.home_dir();
+        for repo in &cfg.repos {
+            let expanded = expand_tilde(&repo.folder, home.as_deref());
+            let clean_repo = clean_single_line(&repo.name);
+            let clean_dir = clean_single_line(&expanded.to_string_lossy());
+            if !env.is_dir(&expanded) {
+                checks.push(DoctorCheck {
+                    category: "repo".to_owned(),
+                    name: format!("Repo {clean_repo}"),
+                    severity: DoctorSeverity::Blocking,
+                    detail: format!("folder {clean_dir} does not exist"),
+                    remedy: Some(format!(
+                        "Update [[repo]] folder for {clean_repo} or run `riposte setup`"
+                    )),
+                });
+            } else if !is_git_repository(&expanded, runner).await {
+                checks.push(DoctorCheck {
+                    category: "repo".to_owned(),
+                    name: format!("Repo {clean_repo}"),
+                    severity: DoctorSeverity::Blocking,
+                    detail: format!("{clean_dir} exists but is not a Git repository"),
+                    remedy: Some(format!(
+                        "Point [[repo]] for {clean_repo} at a valid Git checkout"
+                    )),
+                });
+            } else {
+                checks.push(DoctorCheck {
+                    category: "repo".to_owned(),
+                    name: format!("Repo {clean_repo}"),
+                    severity: DoctorSeverity::Ok,
+                    detail: format!("Git checkout verified at {clean_dir}"),
+                    remedy: None,
+                });
+            }
+        }
+    }
+
+    // 5. Inspect embedded skills across all 4 providers once, then probe all 4 agent CLIs.
+    let skill_env = env.skill_env();
+    let embedded_assets = load_embedded_skills();
+    let skill_summaries: Vec<ProviderSkillSummary> = AgentProvider::ALL
+        .into_iter()
+        .filter_map(|p| inspect_provider_skills(&skill_env, p, &embedded_assets).ok())
+        .collect();
+
+    let provider_readiness = probe_all_providers(runner, env, Some(&skill_summaries)).await;
+    let referenced_agents: BTreeSet<AgentProvider> =
+        loaded_config.as_ref().map_or_else(BTreeSet::new, |cfg| {
+            cfg.referenced_agents().into_iter().collect()
+        });
+
+    let any_installed = provider_readiness
+        .iter()
+        .any(|p| !matches!(p.state, ProviderReadinessState::MissingBinary));
+    if !any_installed {
+        checks.push(DoctorCheck {
+            category: "agent".to_owned(),
+            name: "Coding agents".to_owned(),
+            severity: DoctorSeverity::Blocking,
+            detail: "no supported coding agent CLI (claude, agy, codex, grok) found on PATH"
+                .to_owned(),
+            remedy: Some("Install at least one of claude, agy, codex, or grok".to_owned()),
+        });
+    }
+
+    for readiness in &provider_readiness {
+        let provider = readiness.provider;
+        let is_configured = referenced_agents.contains(&provider);
+        let print_note = if readiness.capabilities.supports_print_report {
+            "tool-free print report: supported"
+        } else {
+            "tool-free print report: facts-only fallback"
+        };
+        let extra_note = if provider == AgentProvider::Grok {
+            let inspect_note = if matches!(readiness.state, ProviderReadinessState::MissingBinary) {
+                ""
+            } else if run_grok_inspect_health(runner).await {
+                "; inspect ok"
+            } else {
+                "; inspect unavailable"
+            };
+            if readiness.capabilities.has_native_background {
+                format!("; grok persist: enabled (tmux found){inspect_note}")
+            } else {
+                format!(
+                    "; grok persist: unavailable (tmux not on PATH; Rex/resume fallback){inspect_note}"
+                )
+            }
+        } else {
+            String::new()
+        };
+
+        let (severity, detail, remedy) = match &readiness.state {
+            ProviderReadinessState::Ready => (
+                DoctorSeverity::Ok,
+                format!("{} ready ({print_note}{extra_note})", readiness.binary),
+                None,
+            ),
+            ProviderReadinessState::MissingBinary => (
+                if is_configured {
+                    DoctorSeverity::Blocking
+                } else {
+                    DoctorSeverity::Info
+                },
+                format!("{} not found on PATH ({print_note})", readiness.binary),
+                is_configured.then(|| readiness.remedy.clone()),
+            ),
+            ProviderReadinessState::NotSignedIn => (
+                if is_configured {
+                    DoctorSeverity::Blocking
+                } else {
+                    DoctorSeverity::Warning
+                },
+                format!(
+                    "{} installed but not signed in ({print_note}{extra_note})",
+                    readiness.binary
+                ),
+                Some(readiness.remedy.clone()),
+            ),
+            ProviderReadinessState::SkillsMissing => (
+                if is_configured {
+                    DoctorSeverity::Blocking
+                } else {
+                    DoctorSeverity::Warning
+                },
+                format!(
+                    "{} installed and signed in, but Riposte skills are missing ({print_note}{extra_note})",
+                    readiness.binary
+                ),
+                Some(format!(
+                    "Run `riposte skills install --agent {}`",
+                    provider.id()
+                )),
+            ),
+            ProviderReadinessState::SkillsMismatch {
+                installed_version,
+                expected_version,
+            } => (
+                if is_configured {
+                    DoctorSeverity::Blocking
+                } else {
+                    DoctorSeverity::Warning
+                },
+                format!(
+                    "{} skills version {installed_version} != riposte {expected_version} ({print_note}{extra_note})",
+                    readiness.binary
+                ),
+                Some(format!(
+                    "Run `riposte skills install --agent {}`",
+                    provider.id()
+                )),
+            ),
+        };
+
+        checks.push(DoctorCheck {
+            category: "agent".to_owned(),
+            name: format!("Agent {}", provider.display_name()),
+            severity,
+            detail,
+            remedy,
+        });
+
+        // Dedicated skill alignment entry for installed or configured providers.
+        if (!matches!(readiness.state, ProviderReadinessState::MissingBinary) || is_configured)
+            && let Some(summary) = skill_summaries.iter().find(|s| s.provider == provider)
+        {
+            let hand_edited_count = summary
+                .files
+                .iter()
+                .filter(|f| matches!(f.state, SkillInstallState::HandEdited { .. }))
+                .count();
+            let (skill_sev, skill_detail, skill_remedy) = if let Some((inst, exp)) =
+                summary.version_mismatch()
+            {
+                (
+                    if is_configured {
+                        DoctorSeverity::Blocking
+                    } else {
+                        DoctorSeverity::Warning
+                    },
+                    format!("skills mismatch ({inst} != {exp})"),
+                    Some(format!(
+                        "Run `riposte skills install --agent {}`",
+                        provider.id()
+                    )),
+                )
+            } else if summary.has_missing_skills() {
+                (
+                    if is_configured {
+                        DoctorSeverity::Blocking
+                    } else {
+                        DoctorSeverity::Warning
+                    },
+                    format!("{} skill(s) not installed", summary.missing_skills().len()),
+                    Some(format!(
+                        "Run `riposte skills install --agent {}`",
+                        provider.id()
+                    )),
+                )
+            } else if hand_edited_count > 0 {
+                (
+                    DoctorSeverity::Warning,
+                    format!(
+                        "skills aligned to v{EMBEDDED_VERSION} ({hand_edited_count} hand-edited file(s))"
+                    ),
+                    Some("Run `riposte skills status` to review local edits".to_owned()),
+                )
+            } else {
+                (
+                    DoctorSeverity::Ok,
+                    format!(
+                        "skills aligned to v{EMBEDDED_VERSION} ({} target dir(s))",
+                        adapter_for(provider).skill_dirs(&skill_env).len()
+                    ),
+                    None,
+                )
+            };
+
+            checks.push(DoctorCheck {
+                category: "skills".to_owned(),
+                name: format!("Skills ({})", provider.display_name()),
+                severity: skill_sev,
+                detail: skill_detail,
+                remedy: skill_remedy,
+            });
+        }
+    }
+
+    DoctorReport {
+        checks,
+        auth_required,
+        auto_scopes,
+        provider_readiness,
+    }
+}
+
+async fn is_git_repository(folder: &Path, runner: &dyn ProgramRunner) -> bool {
+    if folder.join(".git").exists() {
+        return true;
+    }
+    let spec = ProgramSpec::new("git")
+        .args(["-C", &folder.to_string_lossy(), "rev-parse", "--git-dir"])
+        .timeout(Some(Duration::from_secs(3)));
+    runner.run(&spec).await.is_ok_and(|out| out.success())
+}
+
+async fn run_grok_inspect_health(runner: &dyn ProgramRunner) -> bool {
+    let spec = GrokAdapter::build_inspect_spec(None);
+    runner.run(&spec).await.is_ok_and(|out| out.success())
+}
+
+/// Formats [`DoctorReport`] as a crisp, sanitized, actionable checklist.
+pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Riposte doctor (v{EMBEDDED_VERSION}):");
+
+    if !report.auto_scopes.is_empty() {
+        let labels: Vec<String> = report
+            .auto_scopes
+            .iter()
+            .map(|(team, repos)| {
+                if repos.is_empty() {
+                    clean_single_line(team)
+                } else {
+                    format!(
+                        "{} ({})",
+                        clean_single_line(team),
+                        repos
+                            .iter()
+                            .map(|r| clean_single_line(r))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "! WARNING: finish = \"auto\" enabled for {} (agents can approve or merge without asking).",
+            labels.join("; ")
+        );
+    }
+
+    for check in &report.checks {
+        let glyph = match check.severity {
+            DoctorSeverity::Ok => "\u{2713}",
+            DoctorSeverity::Info => "\u{25CB}",
+            DoctorSeverity::Warning => "!",
+            DoctorSeverity::Blocking => "\u{2717}",
+        };
+        let _ = writeln!(
+            out,
+            "  {glyph} {}: {}",
+            clean_single_line(&check.name),
+            clean_multiline(&check.detail)
+        );
+        if let Some(remedy) = &check.remedy {
+            let _ = writeln!(out, "      Fix: {}", clean_single_line(remedy));
+        }
+    }
+
+    let blocking_count = report
+        .checks
+        .iter()
+        .filter(|c| c.severity == DoctorSeverity::Blocking)
+        .count();
+    if report.auth_required {
+        let _ = writeln!(
+            out,
+            "Status: GitHub sign-in required (run `gh auth login`)."
+        );
+    } else if blocking_count > 0 {
+        let _ = writeln!(out, "Status: {blocking_count} blocking issue(s) found.");
+    } else {
+        let _ = writeln!(out, "Status: Healthy.");
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use jiff::Timestamp;
+    use riposte_core::pull::Viewer;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::github::FixtureReader;
+    use crate::program::{FakeClock, ProgramError, ProgramOutput, ProgramStream};
+    use crate::skills::{SkillEnv, install_skills};
+
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct TestEnv {
+        home: Option<PathBuf>,
+        xdg_data_home: Option<PathBuf>,
+        dirs: BTreeSet<PathBuf>,
+        executables: BTreeSet<PathBuf>,
+        binaries: BTreeSet<String>,
+        vars: BTreeMap<String, String>,
+    }
+
+    impl AgentEnvProbe for TestEnv {
+        fn home_dir(&self) -> Option<PathBuf> {
+            self.home.clone()
+        }
+
+        fn codex_home(&self) -> Option<PathBuf> {
+            None
+        }
+
+        fn xdg_data_home(&self) -> Option<PathBuf> {
+            self.xdg_data_home.clone()
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            self.dirs.contains(path) || path.is_dir()
+        }
+
+        fn is_executable_file(&self, path: &Path) -> bool {
+            self.executables.contains(path)
+        }
+
+        fn has_binary_on_path(&self, binary: &str) -> bool {
+            self.binaries.contains(binary)
+        }
+
+        fn env_var(&self, key: &str) -> Option<String> {
+            self.vars.get(key).cloned()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct TestRunner {
+        responses: Mutex<BTreeMap<(String, Vec<String>), ProgramOutput>>,
+    }
+
+    impl TestRunner {
+        fn set(&self, prog: &str, args: &[&str], status: i32, stdout: &str, stderr: &str) {
+            if let Ok(mut map) = self.responses.lock() {
+                map.insert(
+                    (
+                        prog.to_owned(),
+                        args.iter().map(|s| (*s).to_owned()).collect(),
+                    ),
+                    ProgramOutput {
+                        status_code: status,
+                        stdout: stdout.as_bytes().to_vec(),
+                        stderr: stderr.as_bytes().to_vec(),
+                    },
+                );
+            }
+        }
+    }
+
+    impl ProgramRunner for TestRunner {
+        fn run<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> crate::program::BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            Box::pin(async move {
+                if let Ok(map) = self.responses.lock()
+                    && let Some(out) = map.get(&(spec.program.clone(), spec.args.clone()))
+                {
+                    return Ok(out.clone());
+                }
+                Ok(ProgramOutput {
+                    status_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            })
+        }
+
+        fn run_cancellable<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+            _cancel: &'a CancellationToken,
+        ) -> crate::program::BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.run(spec)
+        }
+
+        fn spawn_stream(&self, spec: &ProgramSpec) -> Result<ProgramStream, ProgramError> {
+            Err(ProgramError::BinaryNotFound {
+                program: spec.program.clone(),
+            })
+        }
+
+        fn run_interactive_handoff<'a>(
+            &'a self,
+            _spec: &'a ProgramSpec,
+        ) -> crate::program::BoxFuture<'a, Result<i32, ProgramError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    fn make_fake_git_repo(path: &Path, remote_url: &str) {
+        let git_dir = path.join(".git");
+        fs::create_dir_all(&git_dir).expect("mkdir .git");
+        fs::write(
+            git_dir.join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = {remote_url}\n"
+            ),
+        )
+        .expect("write git config");
+    }
+
+    #[test]
+    fn parses_github_remotes_and_title_team_keys() {
+        assert_eq!(
+            parse_github_remote_url("git@github.com:acme/web-app.git").as_deref(),
+            Some("acme/web-app")
+        );
+        assert_eq!(
+            parse_github_remote_url("https://github.com/acme/api.git").as_deref(),
+            Some("acme/api")
+        );
+        assert_eq!(
+            parse_github_remote_url("ssh://git@github.com/acme/design-kit").as_deref(),
+            Some("acme/design-kit")
+        );
+        assert!(parse_github_remote_url("https://gitlab.example/acme/api.git").is_none());
+
+        assert_eq!(
+            extract_title_team_key("WEB-311 Mark months held").as_deref(),
+            Some("WEB")
+        );
+        assert_eq!(
+            extract_title_team_key("[API-408] Export history").as_deref(),
+            Some("API")
+        );
+        assert!(extract_title_team_key("Update tokens to 4.2.1").is_none());
+    }
+
+    #[tokio::test]
+    async fn setup_fresh_discovery_and_comment_preserving_symlink_append() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let code_dir = home.join("code");
+        make_fake_git_repo(&code_dir.join("web-app"), "git@github.com:acme/web-app.git");
+        make_fake_git_repo(&code_dir.join("api"), "https://github.com/acme/api.git");
+
+        let reader = FixtureReader::new(Viewer::new("Mina"));
+        reader.set_recent_prs(vec![
+            RecentPrSummary {
+                key: PrKey::parse("acme/web-app#95").expect("key"),
+                title: "WEB-311 Mark months held".to_owned(),
+                author: "Mina".to_owned(),
+                author_is_bot: false,
+            },
+            RecentPrSummary {
+                key: PrKey::parse("acme/api#118").expect("key"),
+                title: "API-402 Retry webhook".to_owned(),
+                author: "Jonas".to_owned(),
+                author_is_bot: false,
+            },
+        ]);
+
+        let env = TestEnv {
+            home: Some(home.clone()),
+            binaries: BTreeSet::from(["codex".to_owned(), "rex".to_owned()]),
+            ..TestEnv::default()
+        };
+        let runner = TestRunner::default();
+        runner.set(
+            "rex",
+            &["ls", "--json"],
+            0,
+            "[{\"id\":\"r-1\",\"name\":\"API\"}]",
+            "",
+        );
+        let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+
+        // 1. Fresh setup
+        let discovery = discover_setup(
+            &reader,
+            &runner,
+            &env,
+            &clock,
+            &SetupDiscoveryRequest::default(),
+        )
+        .await
+        .expect("discover");
+        assert_eq!(discovery.owners, vec!["acme"]);
+        assert_eq!(discovery.proposed_default_agent, AgentProvider::Codex);
+        assert_eq!(discovery.local_clones.len(), 2);
+
+        let fresh_path = dir.path().join("fresh/config.toml");
+        let fresh_plan = build_setup_plan(&fresh_path, discovery.clone()).expect("fresh plan");
+        assert!(fresh_plan.has_changes);
+        assert!(fresh_plan.final_content.contains("default = \"codex\""));
+        assert!(fresh_plan.final_content.contains("finish = \"hold\""));
+        assert!(!fresh_plan.final_content.contains("finish = \"auto\""));
+        assert!(fresh_plan.final_content.contains("rex_session = \"API\""));
+
+        apply_setup_plan(&fresh_plan).expect("apply fresh");
+        assert!(fresh_path.is_file());
+        let parsed = Config::load_from_path(&fresh_path).expect("valid fresh config");
+        assert_eq!(parsed.teams.len(), 2);
+        assert_eq!(parsed.repos.len(), 2);
+
+        // 2. Re-run setup through a real symlink pointing at a commented dotfile!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let dotfiles_target = dir.path().join("dotfiles/riposte.toml");
+            fs::create_dir_all(dotfiles_target.parent().expect("parent")).expect("mkdir");
+            let original = "# Personal Riposte dotfiles header\nowners = [\"acme\"] # keep comment\n\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\nfinish = \"hold\"\n\n[[repo]]\nname = \"acme/web-app\"\nfolder = \"~/code/web-app\"\n";
+            fs::write(&dotfiles_target, original).expect("write dotfile");
+
+            let symlink_cfg = dir.path().join("xdg/riposte/config.toml");
+            fs::create_dir_all(symlink_cfg.parent().expect("parent")).expect("mkdir xdg");
+            symlink(&dotfiles_target, &symlink_cfg).expect("create symlink");
+
+            let append_plan = build_setup_plan(&symlink_cfg, discovery).expect("append plan");
+            assert!(append_plan.is_existing);
+            assert!(append_plan.is_symlink);
+            assert!(append_plan.has_changes);
+            assert_eq!(append_plan.added_teams.len(), 1);
+            assert_eq!(append_plan.added_teams[0].key, "API");
+            assert_eq!(append_plan.added_repos.len(), 1);
+            assert_eq!(append_plan.added_repos[0].name, "acme/api");
+
+            apply_setup_plan(&append_plan).expect("apply symlink append");
+
+            // Symlink MUST remain a symlink (never replaced by a regular file)!
+            assert!(
+                fs::symlink_metadata(&symlink_cfg)
+                    .expect("meta")
+                    .file_type()
+                    .is_symlink()
+            );
+            let updated_target = fs::read_to_string(&dotfiles_target).expect("read dotfile");
+            assert!(updated_target.starts_with(original));
+            assert!(updated_target.contains("# Personal Riposte dotfiles header"));
+            assert!(updated_target.contains("# keep comment"));
+            assert!(updated_target.contains("key = \"API\""));
+            assert!(updated_target.contains("name = \"acme/api\""));
+            let reloaded = Config::load_from_path(&symlink_cfg).expect("valid merged config");
+            assert_eq!(reloaded.teams.len(), 2);
+            assert_eq!(reloaded.repos.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_detects_healthy_signed_out_auto_missing_folder_invalid_config_and_mismatched_skills()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let repo_dir = home.join("code/api");
+        make_fake_git_repo(&repo_dir, "git@github.com:acme/api.git");
+
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+owners = ["acme"]
+
+[agent]
+default = "claude"
+
+[[team]]
+key = "API"
+repos = ["acme/api"]
+finish = "auto"
+
+[[repo]]
+name = "acme/api"
+folder = "~/code/api"
+"#,
+        )
+        .expect("write config");
+
+        let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        let _ = install_skills(
+            &skill_env,
+            &[AgentProvider::Claude],
+            &load_embedded_skills(),
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install skills");
+
+        let env = TestEnv {
+            home: Some(home.clone()),
+            xdg_data_home: Some(data.clone()),
+            dirs: BTreeSet::from([repo_dir.clone()]),
+            executables: BTreeSet::from([PathBuf::from(REX_BUNDLED_MACOS_PATH)]),
+            binaries: BTreeSet::from(["gh".to_owned(), "git".to_owned(), "claude".to_owned()]),
+            vars: BTreeMap::from([("REX_BLOCK".to_owned(), "blk-1".to_owned())]),
+        };
+        let runner = TestRunner::default();
+        runner.set("gh", &["auth", "status"], 0, "Logged in", "");
+        runner.set("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+
+        // 1. Healthy (with auto team warning highlighted, still exit 0!).
+        let healthy = run_doctor(&cfg_path, &runner, &env).await;
+        assert_eq!(healthy.exit_code(), 0);
+        assert_eq!(healthy.auto_scopes.len(), 1);
+        let text = format_doctor_report(&healthy);
+        assert!(text.contains("finish = \"auto\""));
+        assert!(text.contains("API"));
+        assert!(text.contains("bundled Rex.app helper"));
+
+        // 2. Signed-out gh -> exit 3!
+        runner.set("gh", &["auth", "status"], 1, "", "You are not logged in");
+        let signed_out = run_doctor(&cfg_path, &runner, &env).await;
+        assert_eq!(signed_out.exit_code(), 3);
+        assert!(format_doctor_report(&signed_out).contains("gh auth login"));
+        runner.set("gh", &["auth", "status"], 0, "Logged in", "");
+
+        // 3. Mismatched skills -> exit 1!
+        fs::write(
+            home.join(".claude/skills/attack/SKILL.md"),
+            "---\nname: attack\nmetadata:\n  riposte-version: \"0.0.9\"\n---\n\n# Old\n",
+        )
+        .expect("corrupt version");
+        let mismatch = run_doctor(&cfg_path, &runner, &env).await;
+        assert_eq!(mismatch.exit_code(), 1);
+        assert!(format_doctor_report(&mismatch).contains("0.0.9"));
+
+        // 4. Invalid config -> exit 1 with line & Levenshtein hint!
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[me]\nrespond_witin = \"8h\"\n",
+        )
+        .expect("write typo");
+        let invalid = run_doctor(&cfg_path, &runner, &env).await;
+        assert_eq!(invalid.exit_code(), 1);
+        let invalid_text = format_doctor_report(&invalid);
+        assert!(invalid_text.contains("line 3"));
+        assert!(invalid_text.contains("respond_within"));
+    }
+
+    #[tokio::test]
+    async fn doctor_detects_missing_repo_folder_missing_binaries_and_grok_tmux_gating() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let non_git_dir = home.join("code/plain-folder");
+        fs::create_dir_all(&non_git_dir).expect("mkdir plain");
+
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+owners = ["acme"]
+
+[agent]
+default = "grok"
+
+[[repo]]
+name = "acme/api"
+folder = "~/code/missing-api"
+
+[[repo]]
+name = "acme/web-app"
+folder = "~/code/plain-folder"
+"#,
+        )
+        .expect("write config");
+
+        let env = TestEnv {
+            home: Some(home.clone()),
+            xdg_data_home: Some(data.clone()),
+            dirs: BTreeSet::from([non_git_dir.clone()]),
+            binaries: BTreeSet::from(["gh".to_owned(), "grok".to_owned()]),
+            ..TestEnv::default()
+        };
+        let runner = TestRunner::default();
+        runner.set("gh", &["auth", "status"], 0, "Logged in", "");
+        runner.set(
+            "grok",
+            &["whoami", "--format", "json"],
+            0,
+            "{\"authenticated\":true}",
+            "",
+        );
+        runner.set("grok", &["inspect", "--json"], 0, "{}", "");
+        runner.set(
+            "git",
+            &[
+                "-C",
+                &non_git_dir.to_string_lossy(),
+                "rev-parse",
+                "--git-dir",
+            ],
+            128,
+            "",
+            "not a git repository",
+        );
+
+        let report = run_doctor(&cfg_path, &runner, &env).await;
+        assert_eq!(report.exit_code(), 1);
+        let text = format_doctor_report(&report);
+        assert!(text.contains("git binary not found on PATH"));
+        assert!(text.contains("missing-api"));
+        assert!(text.contains("not a Git repository"));
+        assert!(text.contains("tmux not on PATH"));
+        assert!(text.contains("facts-only fallback"));
+        assert!(text.contains("inspect ok"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_sets_0700_0600_on_fresh_config_and_appends_new_owners_preserving_comments() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fresh_path = dir.path().join("secure/riposte/config.toml");
+        let discovery = SetupDiscovery {
+            owners: vec!["acme".to_owned()],
+            teams: vec![],
+            active_repos: vec![],
+            local_clones: vec![],
+            installed_agents: vec![AgentProvider::Claude],
+            proposed_default_agent: AgentProvider::Claude,
+            rex_sessions: vec![],
+            warnings: vec![],
+        };
+        let fresh = build_setup_plan(&fresh_path, discovery).expect("fresh plan");
+        apply_setup_plan(&fresh).expect("apply fresh");
+
+        assert_eq!(
+            fs::metadata(fresh_path.parent().expect("parent"))
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&fresh_path)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        // Existing config with comments gets a second owner appended without losing comments.
+        let existing_path = dir.path().join("existing.toml");
+        fs::write(
+            &existing_path,
+            "# Top comment\nowners = [\"acme\"] # inline comment\n",
+        )
+        .expect("write existing");
+        let second_discovery = SetupDiscovery {
+            owners: vec!["acme".to_owned(), "acme-labs".to_owned()],
+            teams: vec![],
+            active_repos: vec![],
+            local_clones: vec![],
+            installed_agents: vec![AgentProvider::Claude],
+            proposed_default_agent: AgentProvider::Claude,
+            rex_sessions: vec![],
+            warnings: vec![],
+        };
+        let append_plan = build_setup_plan(&existing_path, second_discovery).expect("append");
+        assert_eq!(append_plan.added_owners, vec!["acme-labs"]);
+        apply_setup_plan(&append_plan).expect("apply append");
+        let updated = fs::read_to_string(&existing_path).expect("read updated");
+        assert!(updated.contains("# Top comment"));
+        assert!(updated.contains("# inline comment"));
+        let reloaded = Config::load_from_path(&existing_path).expect("valid merged config");
+        assert_eq!(reloaded.owners, vec!["acme", "acme-labs"]);
+    }
+}

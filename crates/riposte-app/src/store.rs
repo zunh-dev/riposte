@@ -629,6 +629,28 @@ pub enum SettleQuestionOutcome {
     PrMismatch,
 }
 
+/// Outcome of atomically stopping a specific linked session in [`SqliteStore::stop_session_matching`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopSessionStoreOutcome {
+    /// Target session matched `(session_id, pr_key)` while active, was marked stopped, and any
+    /// open holds or questions belonging to it were closed cleanly.
+    Stopped {
+        /// Number of open or undispatched holds marked `Gone`.
+        closed_holds: usize,
+        /// Number of open or answered questions marked `Settled`.
+        settled_questions: usize,
+    },
+    /// Target session was already stopped (for example replaced by a newer session).
+    AlreadyStopped,
+    /// Target session identifier does not exist.
+    NotFound,
+    /// Target session belongs to a different pull request.
+    PrMismatch {
+        /// Actual pull request owning this session ID.
+        actual_pr: String,
+    },
+}
+
 /// Counts of local workflow records cleaned up by [`SqliteStore::finish_workflow_for_pr`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DoneCleanupSummary {
@@ -939,6 +961,39 @@ impl SqliteStore {
     pub async fn load_sessions(&self) -> Result<Vec<StoredSession>, StoreError> {
         self.call(|reply| StoreRequest::LoadSessions { reply })
             .await
+    }
+
+    /// Loads a single linked session by its stable local `session_id`, if present.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_session(
+        &self,
+        session_id: String,
+    ) -> Result<Option<StoredSession>, StoreError> {
+        self.call(|reply| StoreRequest::LoadSession { session_id, reply })
+            .await
+    }
+
+    /// Atomically stops a specific active session verifying both `session_id` and `pr_key` inside
+    /// `BEGIN IMMEDIATE`, closing its open holds and settling its open questions without affecting
+    /// any replacement session for the same pull request.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn stop_session_matching(
+        &self,
+        session_id: String,
+        pr_key: PrKey,
+        now: Timestamp,
+    ) -> Result<StopSessionStoreOutcome, StoreError> {
+        self.call(|reply| StoreRequest::StopSessionMatching {
+            session_id,
+            pr_key,
+            now,
+            reply,
+        })
+        .await
     }
 
     /// Refreshes a session's process heartbeat timestamp (and optionally updates its `watching`
@@ -1474,6 +1529,16 @@ enum StoreRequest {
     },
     LoadSessions {
         reply: oneshot::Sender<Result<Vec<StoredSession>, StoreError>>,
+    },
+    LoadSession {
+        session_id: String,
+        reply: oneshot::Sender<Result<Option<StoredSession>, StoreError>>,
+    },
+    StopSessionMatching {
+        session_id: String,
+        pr_key: PrKey,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<StopSessionStoreOutcome, StoreError>>,
     },
     UpdateSessionHeartbeat {
         session_id: String,
@@ -2116,6 +2181,21 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 let _ = reply.send(handle_load_sessions(&conn));
                 false
             }
+            StoreRequest::LoadSession { session_id, reply } => {
+                let _ = reply.send(handle_load_session(&conn, &session_id));
+                false
+            }
+            StoreRequest::StopSessionMatching {
+                session_id,
+                pr_key,
+                now,
+                reply,
+            } => {
+                let res = handle_stop_session_matching(&mut conn, &session_id, &pr_key, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
             StoreRequest::UpdateSessionHeartbeat {
                 session_id,
                 watching,
@@ -2737,6 +2817,75 @@ fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Resu
     )?;
     tx.commit()?;
     Ok(())
+}
+
+fn handle_load_session(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<StoredSession>, StoreError> {
+    let sessions = handle_load_sessions(conn)?;
+    Ok(sessions.into_iter().find(|s| s.session_id == session_id))
+}
+
+fn handle_stop_session_matching(
+    conn: &mut Connection,
+    session_id: &str,
+    pr_key: &PrKey,
+    now: Timestamp,
+) -> Result<StopSessionStoreOutcome, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let slug = pr_key.slug();
+    let existing: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT pr_key, stopped FROM sessions WHERE session_id = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    let Some((actual_pr, stopped_flag)) = existing else {
+        return Ok(StopSessionStoreOutcome::NotFound);
+    };
+    if actual_pr != slug {
+        return Ok(StopSessionStoreOutcome::PrMismatch { actual_pr });
+    }
+    if stopped_flag != 0 {
+        return Ok(StopSessionStoreOutcome::AlreadyStopped);
+    }
+
+    let now_nanos = ts_to_nanos(now)?;
+    tx.execute(
+        "UPDATE sessions
+         SET stopped = 1, watching = 0, activity_json = NULL,
+             state_changed_at = ?1, updated_at = ?1
+         WHERE session_id = ?2 AND pr_key = ?3 AND stopped = 0",
+        params![now_nanos, session_id, slug],
+    )?;
+
+    let gone_state = serde_json::to_string(&HoldState::Gone {
+        reason: Some("Session stopped".to_owned()),
+    })?;
+    let settled_state = serde_json::to_string(&QuestionState::Settled)?;
+
+    let closed_holds = tx.execute(
+        "UPDATE holds
+         SET state_kind = 'gone', state_json = ?1, updated_at = ?2
+         WHERE session_id = ?3 AND pr_key = ?4
+               AND state_kind IN ('open', 'approved') AND dispatched_at IS NULL",
+        params![gone_state, now_nanos, session_id, slug],
+    )?;
+    let settled_questions = tx.execute(
+        "UPDATE questions
+         SET state_kind = 'settled', state_json = ?1, updated_at = ?2
+         WHERE session_id = ?3 AND pr_key = ?4 AND state_kind IN ('open', 'answered')",
+        params![settled_state, now_nanos, session_id, slug],
+    )?;
+
+    tx.commit()?;
+    Ok(StopSessionStoreOutcome::Stopped {
+        closed_holds,
+        settled_questions,
+    })
 }
 
 fn handle_load_sessions(conn: &Connection) -> Result<Vec<StoredSession>, StoreError> {

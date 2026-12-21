@@ -48,6 +48,13 @@ use crate::store::{
     classify_readiness_fingerprint_diff,
 };
 
+pub use crate::setup_doctor::{
+    DiscoveredClone, DiscoveredTeam, DoctorCheck, DoctorReport, DoctorSeverity, SetupDiscovery,
+    SetupDiscoveryRequest, SetupPlan, apply_setup_plan, build_setup_plan, discover_setup,
+    extract_title_team_key, format_doctor_report, format_setup_preview, parse_github_remote_url,
+    run_doctor,
+};
+
 /// Heartbeat interval emitted into SQLite while `watch` or `hold` waits (`30 s`).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
