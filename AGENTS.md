@@ -16,6 +16,14 @@ A personal Rust terminal dashboard and CLI workflow engine for managing pull req
 
 Each fact has one home. Link to it instead of duplicating it.
 
+## AI harness setup
+
+This repository is configured universally for **Claude Code**, **OpenAI Codex**, **Antigravity**, and **Grok Build**:
+
+- **Instructions:** `AGENTS.md` is the single source of truth (`CLAUDE.md` delegates via `@AGENTS.md`). Never duplicate project rules into harness-specific files.
+- **Project skills:** `.agents/skills/` is the single source of truth for OpenSpec and repository skills, symlinked into `.claude/skills/` and `.grok/skills/` so every harness discovers them natively.
+- **OpenSpec commands:** Use `/openspec-propose`, `/openspec-apply-change`, and `/openspec-archive-change` (or `$openspec-*` in Codex).
+
 ## Working here
 
 - Run `mise run check` before considering any work done. Run `mise run audit` after changing dependencies, `mise.toml`, or `.github/` workflows.

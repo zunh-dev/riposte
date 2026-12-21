@@ -28,6 +28,19 @@ Without mise, install Rust `1.100.0` (matching [`rust-toolchain.toml`](rust-tool
 | `mise run update` | Updates Cargo and mise dependencies, refreshes `mise.lock`, and re-runs `check` and `audit` |
 | `mise run release-try` | Builds the release binary locally without publishing |
 
+## AI harness compatibility
+
+Development in this repository works uniformly across **Claude Code**, **OpenAI Codex**, **Antigravity**, and **Grok Build**:
+
+| Harness | Project instructions | Project skills | OpenSpec invocation |
+|---|---|---|---|
+| **Claude Code** | `CLAUDE.md` (`@AGENTS.md`) | `.claude/skills/` → `.agents/skills/` | `/openspec-propose`, `/openspec-apply-change`, `/openspec-archive-change` |
+| **OpenAI Codex** | `AGENTS.md` | `.agents/skills/` | `$openspec-propose`, `$openspec-apply-change`, `$openspec-archive-change` |
+| **Antigravity** | `AGENTS.md` | `.agents/skills/` | `/openspec-propose`, `/openspec-apply-change`, `/openspec-archive-change` |
+| **Grok Build** | `AGENTS.md` *(requires folder trust)* | `.grok/skills/` → `.agents/skills/` | `/openspec-propose`, `/openspec-apply-change`, `/openspec-archive-change` |
+
+To refresh project-scoped OpenSpec skills after upgrading `@fission-ai/openspec`, run `mise exec -- openspec update`.
+
 ## From issue to release
 
 1. **Issue:** Describes the user outcome or prove-first assumption (see [`docs/roadmap.md`](docs/roadmap.md)).
