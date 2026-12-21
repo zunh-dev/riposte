@@ -10,8 +10,21 @@ authors.workspace = true
 publish = false
 
 [dependencies]
-riposte-app = { workspace = true }
-riposte-core = { workspace = true }
+crossterm.workspace = true
+futures-core.workspace = true
+jiff.workspace = true
+ratatui.workspace = true
+riposte-app.workspace = true
+riposte-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

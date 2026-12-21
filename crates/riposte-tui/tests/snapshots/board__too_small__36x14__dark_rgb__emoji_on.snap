@@ -1,0 +1,37 @@
+---
+source: crates/riposte-tui/tests/golden_baseline.rs
+expression: content
+---
+meta: size=36x14 breakpoint=TooSmall mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 |╭──────────────────────────────────╮|
+01 |│                                  │|
+02 |│                                  │|
+03 |│                                  │|
+04 |│                                  │|
+05 |│                                  │|
+06 |│                                  │|
+07 |│        Resize to 38 × 16.        │|
+08 |│                                  │|
+09 |│                                  │|
+10 |│                                  │|
+11 |│                                  │|
+12 |│                                  │|
+13 |╰──────────────────────────────────╯|
+style_runs:
+00: [0..36:fg=#A3ACBA bg=- mod=-]
+01: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+02: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+03: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [9..27:fg=#EBEDF2 bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+10: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [35..36:fg=#A3ACBA bg=- mod=-]
+13: [0..36:fg=#A3ACBA bg=- mod=-]
+hit_rects:

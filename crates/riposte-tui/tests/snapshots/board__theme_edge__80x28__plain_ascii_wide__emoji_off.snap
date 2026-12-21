@@ -1,0 +1,88 @@
+---
+source: crates/riposte-tui/tests/golden_baseline.rs
+expression: content
+---
+meta: size=80x28 breakpoint=Medium mode=NoColor selected_bg=- cursor_reversed=true emoji=false ambiguous_wide=true
+cursor: none
+rows:
+00 |+- Riposte    All (3)    WEB (1)    API (1)    KIT (1) ------------ Up to date +|
+01 |+-------------=======----------------------------------------------------------+|
+02 || Needs you  3 --------------------------------------------------------------- ||
+03 || > WEB-311 Mark months held                           #### 3/3   Overdue . 9h ||
+04 ||   Claude holds for approval and merge                            web-app #95 ||
+05 ||   API-408 Export history                                      ##.. 1/2   45m ||
+06 ||   Antigravity asks - Include archives?                        Mina  api #121 ||
+07 ||   Update tokens to 4.2.1                                                 18m ||
+08 ||   Package update ready                                        design-kit #64 ||
+09 || With agent  2 -------------------------------------------------------------- ||
+10 ||   API-402 Retry webhook                                       ###. 3/4   15m ||
+11 ||   Codex is checking fixes                                     Aiko  api #118 ||
+12 ||   WEB-319 Date picker                                         #### 2/2   10m ||
+13 ||   Grok is watching                                               web-app #98 ||
+14 |+- Details ------------------------------------------------------------ List v +|
+15 || WEB-311 Mark months held                           acme/web-app#95 . 3f9c2ab ||
+16 || Claude . author . hold                                                       ||
+17 ||                                                                              ||
+18 || + Checks passing   + Approved by mina   + Clean   + 3/3 resolved             ||
+19 ||                                                                              ||
+20 || Claude holds for approval and merge . Squash into main . Deploys web-app af~ ||
+21 || 14:10  Approved by Mina               13:35  You pushed 3f9c2ab              ||
+22 ||                                                                              ||
+23 || [ g Go ahead ]   [ n Not yet ]  t Open agent  o Open browser  x Stop session ||
+24 ||                                                                              ||
+25 ||                                                                              ||
+26 |+------------------------------------------------------------------------------+|
+27 |+ ^v Move  <> Team  Space Details  / Find  w Week  r Refresh  ? Help  q Quit   +|
+style_runs:
+00: [0..2:fg=- bg=- mod=D] [3..10:fg=- bg=- mod=B] [14..21:fg=- bg=- mod=B] [29..32:fg=- bg=- mod=B] [40..43:fg=- bg=- mod=B] [51..54:fg=- bg=- mod=B] [55..67:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+01: [0..14:fg=- bg=- mod=D] [14..21:fg=- bg=- mod=B] [21..80:fg=- bg=- mod=D]
+02: [0..1:fg=- bg=- mod=D] [1..15:fg=- bg=- mod=B] [15..78:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+03: [0..1:fg=- bg=- mod=D] [2..3:fg=- bg=- mod=R] [4..28:fg=- bg=- mod=B] [55..59:fg=- bg=- mod=B] [66..78:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+04: [0..1:fg=- bg=- mod=D] [4..10:fg=- bg=- mod=B] [75..78:fg=- bg=- mod=U] [79..80:fg=- bg=- mod=D]
+05: [0..1:fg=- bg=- mod=D] [64..66:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+06: [0..1:fg=- bg=- mod=D] [4..15:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+07: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+08: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+09: [0..1:fg=- bg=- mod=D] [1..16:fg=- bg=- mod=B] [16..78:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+10: [0..1:fg=- bg=- mod=D] [64..67:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+11: [0..1:fg=- bg=- mod=D] [4..9:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+12: [0..1:fg=- bg=- mod=D] [64..68:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+13: [0..1:fg=- bg=- mod=D] [4..8:fg=- bg=- mod=B] [75..78:fg=- bg=- mod=U] [79..80:fg=- bg=- mod=D]
+14: [0..2:fg=- bg=- mod=D] [11..71:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+15: [0..1:fg=- bg=- mod=D] [2..26:fg=- bg=- mod=B] [53..78:fg=- bg=- mod=U] [79..80:fg=- bg=- mod=D]
+16: [0..1:fg=- bg=- mod=D] [2..8:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+17: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+18: [0..1:fg=- bg=- mod=D] [2..4:fg=- bg=- mod=B] [21..23:fg=- bg=- mod=B] [42..44:fg=- bg=- mod=B] [52..54:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+19: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+20: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+21: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+22: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+23: [0..1:fg=- bg=- mod=D] [2..16:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+24: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+25: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+26: [0..80:fg=- bg=- mod=D]
+27: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+hit_rects:
+[13, 22) x [0, 1) Board -> TeamTab { index: 0 }
+[24, 33) x [0, 1) Board -> TeamTab { index: 1 }
+[35, 44) x [0, 1) Board -> TeamTab { index: 2 }
+[46, 55) x [0, 1) Board -> TeamTab { index: 3 }
+[1, 79) x [3, 5) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 79) x [5, 7) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 79) x [7, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
+[1, 79) x [10, 12) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 79) x [12, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[2, 11) x [14, 15) Board -> FocusDetails
+[2, 16) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: GoAhead { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
+[19, 32) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: NotYet { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
+[34, 46) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: OpenAgent { session_id: "demo-sess-claude" } }
+[48, 62) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: OpenBrowser }
+[64, 78) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: StopSession { session_id: "demo-sess-claude" } }
+[2, 9) x [27, 28) Board -> FooterAction { action: Down }
+[11, 18) x [27, 28) Board -> FooterAction { action: NextTeam }
+[20, 33) x [27, 28) Board -> FooterAction { action: Details }
+[35, 41) x [27, 28) Board -> FooterAction { action: Find }
+[43, 49) x [27, 28) Board -> FooterAction { action: Week }
+[51, 60) x [27, 28) Board -> FooterAction { action: Refresh }
+[62, 68) x [27, 28) Board -> FooterAction { action: Help }
+[70, 76) x [27, 28) Board -> FooterAction { action: Quit }

@@ -1,0 +1,50 @@
+---
+source: crates/riposte-tui/tests/golden_baseline.rs
+expression: content
+---
+meta: size=38x16 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 |╭─ 🤺 Riposte ─────────── Up to date ╮|
+01 |│ All (3)  WEB (1)  API (1)  KIT (1) │|
+02 |├─━━━━━━━────────────────────────────┤|
+03 |│ 🔔 Needs you  3 ────────────────── │|
+04 |╭────────────────────────────────────╮|
+05 |│ ▸ WEB-311 Mar…  3/3   Overdue · 9h │|
+06 |│   Claude holds for approval    #95 │|
+07 |│   and merge                        │|
+08 |╰────────────────────────────────────╯|
+09 |│                                    │|
+10 |│                                    │|
+11 |│                                    │|
+12 |│                                    │|
+13 |├────────────────────────────────────┤|
+14 |│ ▲ more    Find     Menu    ▼ more  │|
+15 |╰────────────────────────────────────╯|
+style_runs:
+00: [0..2:fg=#A3ACBA bg=- mod=-] [2..14:fg=#EBEDF2 bg=- mod=B] [14..25:fg=#A3ACBA bg=- mod=-] [25..37:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+01: [0..1:fg=#A3ACBA bg=- mod=-] [2..6:fg=#EBEDF2 bg=- mod=B] [6..9:fg=#FFD270 bg=- mod=B] [9..11:fg=#EBEDF2 bg=- mod=-] [11..15:fg=#B5BDCA bg=- mod=-] [15..18:fg=#FFD270 bg=- mod=-] [18..20:fg=#EBEDF2 bg=- mod=-] [20..24:fg=#B5BDCA bg=- mod=-] [24..27:fg=#FFD270 bg=- mod=-] [27..29:fg=#EBEDF2 bg=- mod=-] [29..33:fg=#B5BDCA bg=- mod=-] [33..36:fg=#FFD270 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+02: [0..2:fg=#A3ACBA bg=- mod=-] [2..9:fg=#EBEDF2 bg=- mod=B] [9..38:fg=#A3ACBA bg=- mod=-]
+03: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#FFD270 bg=- mod=B] [18..36:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+04: [0..38:fg=#EBEDF2 bg=- mod=-]
+05: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..16:fg=#EBEDF2 bg=#2E2F3E mod=B] [16..18:fg=- bg=#2E2F3E mod=-] [18..24:fg=#B5BDCA bg=#2E2F3E mod=-] [24..36:fg=#FF928D bg=#2E2F3E mod=-] [36..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
+06: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..10:fg=#98BEFF bg=#2E2F3E mod=-] [10..29:fg=#B5BDCA bg=#2E2F3E mod=-] [29..33:fg=- bg=#2E2F3E mod=-] [33..36:fg=#68DBDE bg=#2E2F3E mod=-] [36..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
+07: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..13:fg=#B5BDCA bg=#2E2F3E mod=-] [13..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
+08: [0..38:fg=#EBEDF2 bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+10: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+13: [0..38:fg=#A3ACBA bg=- mod=-]
+14: [0..1:fg=#A3ACBA bg=- mod=-] [2..8:fg=#EBEDF2 bg=- mod=-] [12..16:fg=#EBEDF2 bg=- mod=-] [21..25:fg=#EBEDF2 bg=- mod=-] [29..35:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+15: [0..38:fg=#A3ACBA bg=- mod=-]
+hit_rects:
+[1, 10) x [1, 2) Board -> TeamTab { index: 0 }
+[10, 19) x [1, 2) Board -> TeamTab { index: 1 }
+[19, 28) x [1, 2) Board -> TeamTab { index: 2 }
+[28, 37) x [1, 2) Board -> TeamTab { index: 3 }
+[0, 38) x [4, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 10) x [13, 16) Board -> PhonePageUp
+[10, 19) x [13, 16) Board -> PhoneFind
+[19, 28) x [13, 16) Board -> PhoneMenu
+[28, 37) x [13, 16) Board -> PhonePageDown
