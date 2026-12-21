@@ -54,7 +54,7 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 | **0.3 TUI Dashboard** | Astra 6.3 TUI UI/UX overhaul (`#19`) followed by responsive Ratatui dashboard (desktop + Rex phone), `--demo` mode, alerts, Rex integration, hold/question dialogs, `list` | Verified at 120/80/42 cols in dark/light/`NO_COLOR`, Rex (macOS + phone), and 2+ terminals |
 | **0.4 The Week & Reports** | Working-hours metrics, 8-week trends, GitHub history backfill, fact-checked multi-agent weekly reports | Week view + `riposte week` verified across DST and all configured agents |
 | **0.5 TUI Dogfooding & Polish** | Post-daily-use refinement pass based on real workflows across macOS, Linux, Rex desktop/phone, and all four coding agents | Real-world friction resolved and locked with updated golden snapshot tests |
-| **1.0 Public Release** | Cross-platform release packaging (macOS & Linux Intel/ARM), checksums, docs polish, performance benchmark gates | Tagged signed release passing full `check`, `audit`, and clean install test |
+| **1.0 Public Release** | Cross-platform release packaging (macOS Apple Silicon & Linux x86_64/ARM64), checksums, docs polish, performance benchmark gates | Tagged signed release passing full `check`, `audit`, and clean install test |
 | **GUI (Future Workstream)** | Separate product, design (ChatGPT Astra 6.3 research), and tech (Rust GUI framework selection, e.g. Rune) specs + desktop client | Independent spec approval prior to creating `crates/riposte-gui` |
 
 ## Initial issue backlog

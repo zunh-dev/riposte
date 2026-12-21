@@ -326,7 +326,7 @@ Startup and frame-render budgets are enforced by automated benchmarks before 1.0
 - **`mise run check`** (every push & PR): `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo shear`, `taplo fmt --check && taplo check`, `cargo nextest`, `cargo test --doc`, `cargo build --workspace --locked`, `openspec validate --all --strict --no-interactive`, `typos`, `markdownlint-cli2`, and offline `lychee`.
 - **`mise run audit`** (daily + dependency/workflow PRs): `cargo deny check`, `gitleaks`, `actionlint`, `shellcheck`, and `zizmor --offline .github`.
 - **Dependency updates:** Renovate opens one grouped weekly PR respecting the 3-day release cooldown, with immediate vulnerability PRs.
-- **Releases:** `mise run release <version>` verifies `main` is green, pushes a signed tag, and GitHub Actions builds macOS (ARM64, Intel) and Linux (x86_64, ARM64) archives without caches plus `checksums.txt`.
+- **Releases:** `mise run release <version>` verifies `main` is green, pushes a signed tag, and GitHub Actions builds macOS (Apple Silicon) and Linux (x86_64, ARM64) archives without caches plus `checksums.txt`.
 
 ## Prove first
 

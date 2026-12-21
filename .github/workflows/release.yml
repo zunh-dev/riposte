@@ -24,15 +24,9 @@ concurrency:
 
 jobs:
   try:
-    name: Try (${{ matrix.os }})
+    name: Try
     if: github.event_name == 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-24.04
-          - macos-15-intel
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -64,9 +58,6 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
             archive: riposte-darwin-arm64.tar.gz
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: riposte-darwin-amd64.tar.gz
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: riposte-linux-amd64.tar.gz
@@ -185,8 +176,8 @@ jobs:
         run: |
           (cd dist && LC_ALL=C sha256sum riposte-*.tar.gz > checksums.txt)
           count=$(wc -l < dist/checksums.txt | tr -d '[:space:]')
-          if [ "$count" -ne 4 ]; then
-            echo "Expected 4 checksums in dist/checksums.txt, got $count" >&2
+          if [ "$count" -ne 3 ]; then
+            echo "Expected 3 checksums in dist/checksums.txt, got $count" >&2
             cat dist/checksums.txt >&2
             exit 1
           fi

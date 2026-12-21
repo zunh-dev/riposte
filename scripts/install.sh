@@ -72,7 +72,7 @@ case "$raw_os" in
   Darwin) os="darwin" ;;
   Linux)  os="linux" ;;
   *)
-    stop "unsupported OS '$raw_os'. Prebuilt binaries support macOS (arm64, amd64) and Linux (amd64, arm64, glibc)."
+    stop "unsupported OS '$raw_os'. Prebuilt binaries support macOS (Apple Silicon / arm64) and Linux (amd64, arm64, glibc)."
     ;;
 esac
 
@@ -84,6 +84,10 @@ case "$raw_arch" in
     stop "unsupported CPU architecture '$raw_arch'. Prebuilt binaries support arm64 and amd64."
     ;;
 esac
+
+if [ "$os" = "darwin" ] && [ "$arch" = "amd64" ]; then
+  stop "prebuilt macOS binaries require Apple Silicon (arm64). Build from source with Cargo if needed."
+fi
 
 if [ "$os" = "linux" ] && command -v ldd >/dev/null 2>&1; then
   if ldd --version 2>&1 | grep -qi musl; then

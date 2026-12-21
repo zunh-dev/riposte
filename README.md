@@ -15,7 +15,7 @@
 
 ## Install
 
-**The CLI and dashboard are ready to use.** This pre-1.0 release includes binaries for macOS (Apple silicon and Intel) and Linux (x86_64 and ARM64, glibc).
+**The CLI and dashboard are ready to use.** This pre-1.0 release includes binaries for macOS (Apple Silicon) and Linux (x86_64 and ARM64, glibc).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zunhdev/riposte/v0.4.1/scripts/install.sh | sh
@@ -30,8 +30,7 @@ Download `checksums.txt` and **one** archive from [Riposte v0.4.1](https://githu
 
 | Platform | Archive |
 |---|---|
-| macOS · Apple silicon | `riposte-darwin-arm64.tar.gz` |
-| macOS · Intel | `riposte-darwin-amd64.tar.gz` |
+| macOS · Apple Silicon | `riposte-darwin-arm64.tar.gz` |
 | Linux · x86_64 | `riposte-linux-amd64.tar.gz` |
 | Linux · ARM64 | `riposte-linux-arm64.tar.gz` |
 
