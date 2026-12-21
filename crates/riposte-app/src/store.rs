@@ -1,1 +1,3330 @@
-//! Local SQLite persistence in WAL mode, versioned migrations, and cross-process change detection.
+//! Local SQLite persistence in WAL mode, versioned embedded migrations, dedicated OS-thread actor,
+//! atomic decision acceptance, rolling GraphQL budget ledger, and cross-process change detection.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use jiff::Timestamp;
+use riposte_core::agent::{
+    AgentActivity, AgentProvider, AgentSessionState, FinishMode, HoldActionKind,
+    HoldReadinessEvidence, HoldRecord, HoldState, HoldValidationError, HoldVerification, MergePlan,
+    QuestionAnswer, QuestionOption, QuestionRecord, QuestionState, Role, StaleReason,
+    TerminalPrompt, is_valid_full_sha,
+};
+use riposte_core::clean::{clean_multiline, clean_single_line};
+use riposte_core::pull::{PrEvent, PrKey, PrLifecycleState, PullRequest, SeenMarker};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+use tracing::debug;
+
+/// Rolling window length (60 minutes) for the shared GraphQL cost ledger.
+pub const GRAPHQL_BUDGET_WINDOW_SECS: i64 = 3_600;
+
+/// Rolling 60-minute reserved+spent threshold at which stale PR re-reads pause.
+pub const GRAPHQL_STALE_PAUSE_THRESHOLD: u32 = 400;
+
+/// Rolling 60-minute soft cap above which non-essential GraphQL refreshes defer.
+pub const GRAPHQL_SOFT_CAP: u32 = 500;
+
+const ACTOR_CHANNEL_CAPACITY: usize = 256;
+const BUSY_TIMEOUT_MS: u32 = 5_000;
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+/// Alias matching the trait/handle naming in `docs/architecture.md`.
+pub type StoreHandle = SqliteStore;
+
+/// Error returned when resolving local data or SQLite database paths.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum StorePathError {
+    /// Neither `XDG_DATA_HOME` nor a home directory could be determined.
+    #[error("could not determine data directory: neither XDG_DATA_HOME nor HOME is set")]
+    MissingHomeDir,
+}
+
+/// Resolves the default SQLite database path following XDG conventions:
+/// 1. Explicit `override_path`, if supplied.
+/// 2. `$XDG_DATA_HOME/riposte/riposte.db`, if `XDG_DATA_HOME` is set and non-empty.
+/// 3. `~/.local/share/riposte/riposte.db`.
+///
+/// # Errors
+/// Returns [`StorePathError::MissingHomeDir`] if neither `XDG_DATA_HOME` nor a home directory is
+/// available.
+pub fn resolve_db_path(override_path: Option<&Path>) -> Result<PathBuf, StorePathError> {
+    let xdg = std::env::var_os("XDG_DATA_HOME");
+    let home =
+        std::env::var_os("HOME").or_else(|| std::env::home_dir().map(PathBuf::into_os_string));
+    resolve_db_path_with_env(override_path, xdg.as_deref(), home.as_deref())
+}
+
+/// Deterministic, environment-injected variant of [`resolve_db_path`].
+///
+/// # Errors
+/// Returns [`StorePathError::MissingHomeDir`] when no path can be derived.
+pub fn resolve_db_path_with_env(
+    override_path: Option<&Path>,
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, StorePathError> {
+    if let Some(explicit) = override_path {
+        return Ok(explicit.to_path_buf());
+    }
+    if let Some(xdg) = xdg_data_home
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg).join("riposte").join("riposte.db"));
+    }
+    if let Some(home_dir) = home
+        && !home_dir.is_empty()
+    {
+        return Ok(PathBuf::from(home_dir)
+            .join(".local")
+            .join("share")
+            .join("riposte")
+            .join("riposte.db"));
+    }
+    Err(StorePathError::MissingHomeDir)
+}
+
+/// Error returned by [`SqliteStore`] operations.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// Failed to resolve database path.
+    #[error(transparent)]
+    Path(#[from] StorePathError),
+    /// Filesystem I/O or permission error.
+    #[error("local store I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// SQLite engine error.
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// JSON serialization or deserialization error for a structured column.
+    #[error("store JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Stored value failed domain validation or conversion.
+    #[error("corrupted or invalid stored record: {0}")]
+    CorruptData(String),
+    /// Dedicated SQLite actor thread exited before responding.
+    #[error("local store worker thread is no longer running")]
+    WorkerClosed,
+}
+
+/// Sanitized pull request snapshot persisted in `snapshots` (never contains comment bodies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSnapshot {
+    /// Sanitized pull request metadata.
+    pub pr: PullRequest,
+    /// Canonical overview fingerprint used by the two-step refresh engine.
+    pub overview_fingerprint: String,
+    /// Timestamp when this snapshot row was last written.
+    pub updated_at: Timestamp,
+    /// Timestamp when the full detail query last refreshed this PR (`None` if overview-only).
+    pub detail_refreshed_at: Option<Timestamp>,
+}
+
+/// Refresh freshness and GitHub rate-limit status persisted in `refreshed`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshMetadata {
+    /// Timestamp of the last completed refresh cycle.
+    pub last_complete_refresh_at: Option<Timestamp>,
+    /// Last reported GitHub GraphQL remaining points.
+    pub rate_limit_remaining: Option<u32>,
+    /// Last reported GitHub GraphQL quota reset timestamp.
+    pub rate_limit_reset_at: Option<Timestamp>,
+    /// Timestamp when Riposte first lost connectivity, cleared on next successful read.
+    pub offline_since: Option<Timestamp>,
+}
+
+/// Persisted linked coding agent session row (`sessions`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSession {
+    /// Stable local session identifier.
+    pub session_id: String,
+    /// Linked pull request identifier.
+    pub pr_key: PrKey,
+    /// Coding agent provider.
+    pub provider: AgentProvider,
+    /// Role executed by this session.
+    pub role: Role,
+    /// Effective finish mode (`hold` or `auto`).
+    pub finish_mode: FinishMode,
+    /// Optional provider-native external session/conversation ID.
+    pub external_session_id: Option<String>,
+    /// Optional Rex pane/block ID (`REX_BLOCK`).
+    pub rex_block_id: Option<String>,
+    /// Current non-idle agent activity, if any.
+    pub activity: Option<AgentActivity>,
+    /// Whether `riposte watch` is active on this session.
+    pub watching: bool,
+    /// Terminal permission or sign-in prompt if blocked.
+    pub terminal_prompt: Option<TerminalPrompt>,
+    /// Explicit stopped flag.
+    pub stopped: bool,
+    /// Most recent 30 s process heartbeat.
+    pub heartbeat_at: Option<Timestamp>,
+    /// Timestamp when the current session state began.
+    pub state_changed_at: Timestamp,
+    /// Row creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+}
+
+impl StoredSession {
+    /// Combines this persisted session with its latest open question and hold into a pure
+    /// [`AgentSessionState`] for `riposte-core::board`.
+    pub fn into_agent_state(
+        self,
+        open_question: Option<QuestionRecord>,
+        open_hold: Option<HoldRecord>,
+    ) -> AgentSessionState {
+        AgentSessionState {
+            provider: self.provider,
+            session_id: self.session_id,
+            pr_key: self.pr_key,
+            role: self.role,
+            finish_mode: self.finish_mode,
+            activity: self.activity,
+            heartbeat_at: self.heartbeat_at,
+            watching: self.watching,
+            terminal_prompt: self.terminal_prompt,
+            stopped: self.stopped,
+            open_question,
+            open_hold,
+            state_changed_at: self.state_changed_at,
+        }
+    }
+}
+
+/// User decision submitted against a displayed commit-pinned hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldDecision {
+    /// Confirm go-ahead for the exact verified hold revision and full commit SHA.
+    Go,
+    /// Defer the hold with an optional plain-English note.
+    NotYet {
+        /// Optional user note explaining why not yet.
+        note: Option<String>,
+    },
+}
+
+/// Conditional decision target for [`SqliteStore::decide_hold`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldDecisionRequest {
+    /// Opaque stable hold identifier displayed to the user.
+    pub hold_id: String,
+    /// Exact hold revision displayed to the user.
+    pub revision: u64,
+    /// Owning local session identifier.
+    pub session_id: String,
+    /// Linked pull request key.
+    pub pr_key: PrKey,
+    /// Full 40-character lowercase hex commit SHA displayed to the user.
+    pub head_sha: String,
+    /// Go-ahead or Not-yet choice.
+    pub decision: HoldDecision,
+}
+
+/// Reason a conditional hold decision was atomically rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HoldDecisionRejection {
+    /// Hold record does not exist.
+    #[error("hold record not found")]
+    NotFound,
+    /// Pull request key did not match the stored hold.
+    #[error("hold pull request does not match target")]
+    PrMismatch,
+    /// Hold revision was already replaced or superseded.
+    #[error("hold revision {expected} is stale (current revision is {actual})")]
+    RevisionMismatch {
+        /// Revision targeted by the caller.
+        expected: u64,
+        /// Revision currently stored for this hold.
+        actual: u64,
+    },
+    /// Hold failed core go-ahead validation (closed, unverified, SHA mismatch, missing evidence, or
+    /// incomplete plan).
+    #[error("{0}")]
+    Validation(#[from] HoldValidationError),
+}
+
+/// Result of an atomic [`SqliteStore::decide_hold`] attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldDecisionOutcome {
+    /// Decision was atomically persisted against the exact open revision.
+    Accepted(Box<HoldRecord>),
+    /// Decision was rejected without mutating the hold.
+    Rejected(HoldDecisionRejection),
+}
+
+/// Conditional answer target for [`SqliteStore::answer_question`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionAnswerRequest {
+    /// Opaque stable question identifier.
+    pub question_id: String,
+    /// Exact question revision displayed to the user.
+    pub revision: u64,
+    /// Owning local session identifier.
+    pub session_id: String,
+    /// Selected option, custom reply, or delegation.
+    pub answer: QuestionAnswer,
+}
+
+/// Reason a conditional question answer was atomically rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum QuestionAnswerRejection {
+    /// Question record does not exist.
+    #[error("question record not found")]
+    NotFound,
+    /// Question was already answered or settled by another window or agent.
+    #[error("question was already answered or settled")]
+    AlreadyClosed,
+    /// Question revision or session identity did not match.
+    #[error("question revision or session identity is stale")]
+    StaleIdentity,
+    /// Chosen option ID does not exist on this question revision.
+    #[error("selected option {0:?} is not valid for this question")]
+    InvalidOption(String),
+    /// Custom reply text was empty after sanitization.
+    #[error("custom reply text cannot be empty")]
+    EmptyReply,
+}
+
+/// Result of an atomic [`SqliteStore::answer_question`] attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionAnswerOutcome {
+    /// Answer was atomically recorded against the exact open revision.
+    Accepted(Box<QuestionRecord>),
+    /// Answer was rejected without modifying the stored question.
+    Rejected(QuestionAnswerRejection),
+}
+
+/// Historical raw timeline event persisted in `stories` (never comment bodies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredStoryEvent {
+    /// Linked pull request key.
+    pub pr_key: PrKey,
+    /// Raw domain event (who, what, when).
+    pub event: PrEvent,
+}
+
+/// Historical backfill watermark persisted in `past`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillWatermark {
+    /// GitHub owner whose history was backfilled.
+    pub owner: String,
+    /// Earliest timestamp already fetched for this owner.
+    pub backfilled_before: Timestamp,
+    /// Last watermark update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Weekly report metadata and SHA-256 checksum persisted in `reports`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredReport {
+    /// ISO week key (for example, `"2026-W51"`).
+    pub iso_week: String,
+    /// Local report Markdown file path.
+    pub local_path: String,
+    /// SHA-256 hex digest protecting manual edits.
+    pub sha256_hex: String,
+    /// Report lifecycle state (`draft`, `needs_review`, `facts_only`, etc.).
+    pub state: String,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Active deduplicated alert persisted in `alerted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredAlert {
+    /// Stable alert deduplication key.
+    pub dedup_key: String,
+    /// Timestamp when the alert condition became active.
+    pub active_since: Timestamp,
+}
+
+/// Successful GraphQL point reservation from [`SqliteStore::reserve_graphql_points`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetReservation {
+    /// Row identifier to pass into [`SqliteStore::reconcile_graphql_points`].
+    pub reservation_id: i64,
+    /// Worst-case estimated points reserved prior to spawning `gh`.
+    pub estimated_cost: u32,
+    /// Total rolling 60-minute reserved+spent points including this reservation.
+    pub rolling_used_after: u32,
+}
+
+/// Decision returned by the atomic rolling 60-minute GraphQL budget ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetDecision {
+    /// Points reserved atomically; caller may proceed and MUST reconcile afterwards.
+    Reserved(BudgetReservation),
+    /// Stale PR re-reads are paused at or above 400 rolling points/hour.
+    PausedStale {
+        /// Current rolling 60-minute points.
+        rolling_used: u32,
+        /// Threshold (`400`).
+        threshold: u32,
+    },
+    /// Non-essential refresh deferred because reservation would exceed 500 rolling points/hour.
+    DeferredCap {
+        /// Current rolling 60-minute points.
+        rolling_used: u32,
+        /// Requested estimated cost.
+        estimated_cost: u32,
+        /// Soft cap (`500`).
+        cap: u32,
+    },
+}
+
+/// Cheaply cloneable async handle to the dedicated single-threaded SQLite WAL actor.
+#[derive(Debug, Clone)]
+pub struct SqliteStore {
+    tx: mpsc::Sender<StoreRequest>,
+    path: PathBuf,
+}
+
+impl SqliteStore {
+    /// Opens (or creates) the SQLite WAL database at `path` inside a dedicated OS thread, applies
+    /// `0700`/`0600` permissions on Unix, sets `WAL`, `busy_timeout`, `synchronous`, and
+    /// `foreign_keys` PRAGMAs, and runs embedded forward-only migrations.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if permissions, SQLite open, PRAGMA setup, or migrations fail.
+    pub async fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let db_path = path.into();
+        let worker_path = db_path.clone();
+        let (tx, rx) = mpsc::channel(ACTOR_CHANNEL_CAPACITY);
+        let (init_tx, init_rx) = oneshot::channel();
+
+        std::thread::Builder::new()
+            .name("riposte-sqlite".to_owned())
+            .spawn(move || match open_and_migrate_connection(&worker_path) {
+                Ok(conn) => {
+                    let _ = init_tx.send(Ok(()));
+                    run_actor_loop(conn, &worker_path, rx);
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                }
+            })?;
+
+        match init_rx.await {
+            Ok(Ok(())) => Ok(Self { tx, path: db_path }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(StoreError::WorkerClosed),
+        }
+    }
+
+    /// Database file path managed by this store.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads `PRAGMA data_version` for sub-millisecond cross-process change detection.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the query fails or the worker has closed.
+    pub async fn data_version(&self) -> Result<u64, StoreError> {
+        self.call(|reply| StoreRequest::DataVersion { reply }).await
+    }
+
+    /// Reads currently applied schema migration version (`schema_migrations`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if the query fails or the worker has closed.
+    pub async fn schema_version(&self) -> Result<i64, StoreError> {
+        self.call(|reply| StoreRequest::SchemaVersion { reply })
+            .await
+    }
+
+    /// Inserts or updates a sanitized pull request snapshot (never storing comment bodies).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn upsert_snapshot(&self, snapshot: StoredSnapshot) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::UpsertSnapshot {
+            snapshot: Box::new(snapshot),
+            reply,
+        })
+        .await
+    }
+
+    /// Loads all persisted pull request snapshots ordered by PR key.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_snapshots(&self) -> Result<Vec<StoredSnapshot>, StoreError> {
+        self.call(|reply| StoreRequest::LoadSnapshots { reply })
+            .await
+    }
+
+    /// Deletes snapshots for pull requests no longer tracked by the active overview.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn delete_snapshots_except(&self, keep: Vec<PrKey>) -> Result<usize, StoreError> {
+        self.call(|reply| StoreRequest::DeleteSnapshotsExcept { keep, reply })
+            .await
+    }
+
+    /// Updates global refresh timestamp, rate-limit status, and offline status.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn save_refresh_metadata(&self, meta: RefreshMetadata) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::SaveRefreshMetadata { meta, reply })
+            .await
+    }
+
+    /// Reads global refresh timestamp, rate-limit status, and offline status.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn load_refresh_metadata(&self) -> Result<RefreshMetadata, StoreError> {
+        self.call(|reply| StoreRequest::LoadRefreshMetadata { reply })
+            .await
+    }
+
+    /// Saves a per-PR, per-role [`SeenMarker`] including `was_merge_ready`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn upsert_seen(
+        &self,
+        pr_key: PrKey,
+        role: Role,
+        marker: SeenMarker,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::UpsertSeen {
+            pr_key,
+            role,
+            marker: Box::new(marker),
+            reply,
+        })
+        .await
+    }
+
+    /// Loads a per-PR, per-role [`SeenMarker`], if recorded.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_seen(
+        &self,
+        pr_key: PrKey,
+        role: Role,
+    ) -> Result<Option<SeenMarker>, StoreError> {
+        self.call(|reply| StoreRequest::LoadSeen {
+            pr_key,
+            role,
+            reply,
+        })
+        .await
+    }
+
+    /// Clears all per-role seen markers for `pr_key` (called on `riposte done`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn clear_seen(&self, pr_key: PrKey) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::ClearSeen { pr_key, reply })
+            .await
+    }
+
+    /// Inserts or updates a linked coding agent session.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn upsert_session(&self, session: StoredSession) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::UpsertSession {
+            session: Box::new(session),
+            reply,
+        })
+        .await
+    }
+
+    /// Loads all linked sessions ordered by `updated_at` descending.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_sessions(&self) -> Result<Vec<StoredSession>, StoreError> {
+        self.call(|reply| StoreRequest::LoadSessions { reply })
+            .await
+    }
+
+    /// Atomically replaces any prior open hold for `hold.session_id` (marking prior open holds
+    /// superseded) and inserts the new hold with a strictly higher monotonic revision.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn upsert_hold_replacing_open(
+        &self,
+        hold: HoldRecord,
+        now: Timestamp,
+    ) -> Result<HoldRecord, StoreError> {
+        self.call(|reply| StoreRequest::UpsertHoldReplacingOpen {
+            hold: Box::new(hold),
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Updates backend verification and optional readiness evidence for an open, non-superseded
+    /// hold revision.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn update_hold_verification(
+        &self,
+        hold_id: String,
+        revision: u64,
+        verification: HoldVerification,
+        readiness_evidence: Option<HoldReadinessEvidence>,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::UpdateHoldVerification {
+            hold_id,
+            revision,
+            verification,
+            readiness_evidence: readiness_evidence.map(Box::new),
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Loads a hold record by opaque identifier.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_hold(&self, hold_id: String) -> Result<Option<HoldRecord>, StoreError> {
+        self.call(|reply| StoreRequest::LoadHold { hold_id, reply })
+            .await
+    }
+
+    /// Loads all currently open holds.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_open_holds(&self) -> Result<Vec<HoldRecord>, StoreError> {
+        self.call(|reply| StoreRequest::LoadOpenHolds { reply })
+            .await
+    }
+
+    /// Atomically validates and records a `Go` or `NotYet` decision against the exact displayed
+    /// open hold revision, session, pull request, and full commit SHA.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn decide_hold(
+        &self,
+        request: HoldDecisionRequest,
+        now: Timestamp,
+    ) -> Result<HoldDecisionOutcome, StoreError> {
+        self.call(|reply| StoreRequest::DecideHold {
+            request: Box::new(request),
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Atomically replaces any prior open question for `question.session_id` (marking prior open
+    /// questions settled) and inserts the new open question with a strictly higher revision.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn upsert_question_replacing_open(
+        &self,
+        question: QuestionRecord,
+        now: Timestamp,
+    ) -> Result<QuestionRecord, StoreError> {
+        self.call(|reply| StoreRequest::UpsertQuestionReplacingOpen {
+            question: Box::new(question),
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Loads a question record by opaque identifier.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_question(
+        &self,
+        question_id: String,
+    ) -> Result<Option<QuestionRecord>, StoreError> {
+        self.call(|reply| StoreRequest::LoadQuestion { question_id, reply })
+            .await
+    }
+
+    /// Atomically accepts an answer for an open question strictly once, validating identifier,
+    /// revision, session, and answer payload inside `BEGIN IMMEDIATE`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn answer_question(
+        &self,
+        request: QuestionAnswerRequest,
+        now: Timestamp,
+    ) -> Result<QuestionAnswerOutcome, StoreError> {
+        self.call(|reply| StoreRequest::AnswerQuestion {
+            request: Box::new(request),
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Records a raw historical PR event in `stories` (idempotent by event ID).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn insert_story_event(&self, story: StoredStoryEvent) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::InsertStoryEvent {
+            story: Box::new(story),
+            reply,
+        })
+        .await
+    }
+
+    /// Loads historical timeline events for `pr_key` ordered oldest to newest.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_story_events(&self, pr_key: PrKey) -> Result<Vec<PrEvent>, StoreError> {
+        self.call(|reply| StoreRequest::LoadStoryEvents { pr_key, reply })
+            .await
+    }
+
+    /// Saves historical backfill watermark for an owner (`past`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn upsert_backfill_watermark(
+        &self,
+        watermark: BackfillWatermark,
+    ) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::UpsertBackfillWatermark { watermark, reply })
+            .await
+    }
+
+    /// Loads historical backfill watermark for an owner (`past`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn load_backfill_watermark(
+        &self,
+        owner: String,
+    ) -> Result<Option<BackfillWatermark>, StoreError> {
+        self.call(|reply| StoreRequest::LoadBackfillWatermark { owner, reply })
+            .await
+    }
+
+    /// Saves weekly report metadata and SHA-256 checksum (`reports`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn upsert_report(&self, report: StoredReport) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::UpsertReport { report, reply })
+            .await
+    }
+
+    /// Loads weekly report metadata by ISO week (`reports`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn load_report(&self, iso_week: String) -> Result<Option<StoredReport>, StoreError> {
+        self.call(|reply| StoreRequest::LoadReport { iso_week, reply })
+            .await
+    }
+
+    /// Records an active deduplicated alert (`alerted`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn upsert_alert(&self, alert: StoredAlert) -> Result<(), StoreError> {
+        self.call(|reply| StoreRequest::UpsertAlert { alert, reply })
+            .await
+    }
+
+    /// Loads all active alerts (`alerted`).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn load_alerts(&self) -> Result<Vec<StoredAlert>, StoreError> {
+        self.call(|reply| StoreRequest::LoadAlerts { reply }).await
+    }
+
+    /// Atomically prunes rolling 60-minute budget entries, enforces the 400-point stale-reread
+    /// pause and 500-point non-essential soft cap, always permits explicit hold-verification reads,
+    /// and reserves `estimated_cost` points before calling `gh`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn reserve_graphql_points(
+        &self,
+        now: Timestamp,
+        estimated_cost: u32,
+        is_hold_verification: bool,
+        is_stale_reread: bool,
+    ) -> Result<BudgetDecision, StoreError> {
+        self.call(|reply| StoreRequest::ReserveGraphqlPoints {
+            now,
+            estimated_cost,
+            is_hold_verification,
+            is_stale_reread,
+            reply,
+        })
+        .await
+    }
+
+    /// Reconciles an earlier [`BudgetReservation`] to the reported `rateLimit.cost` (or `0` when a
+    /// request fails before hitting GitHub).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn reconcile_graphql_points(
+        &self,
+        reservation_id: i64,
+        actual_cost: u32,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::ReconcileGraphqlPoints {
+            reservation_id,
+            actual_cost,
+            reply,
+        })
+        .await
+    }
+
+    /// Returns total reserved and actual points currently inside the rolling 60-minute window.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn graphql_budget_used(&self, now: Timestamp) -> Result<u32, StoreError> {
+        self.call(|reply| StoreRequest::GraphqlBudgetUsed { now, reply })
+            .await
+    }
+
+    async fn call<T, F>(&self, make_req: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(oneshot::Sender<Result<T, StoreError>>) -> StoreRequest,
+    {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(make_req(reply_tx))
+            .await
+            .map_err(|_| StoreError::WorkerClosed)?;
+        reply_rx.await.map_err(|_| StoreError::WorkerClosed)?
+    }
+}
+
+enum StoreRequest {
+    DataVersion {
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
+    SchemaVersion {
+        reply: oneshot::Sender<Result<i64, StoreError>>,
+    },
+    UpsertSnapshot {
+        snapshot: Box<StoredSnapshot>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    LoadSnapshots {
+        reply: oneshot::Sender<Result<Vec<StoredSnapshot>, StoreError>>,
+    },
+    DeleteSnapshotsExcept {
+        keep: Vec<PrKey>,
+        reply: oneshot::Sender<Result<usize, StoreError>>,
+    },
+    SaveRefreshMetadata {
+        meta: RefreshMetadata,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    LoadRefreshMetadata {
+        reply: oneshot::Sender<Result<RefreshMetadata, StoreError>>,
+    },
+    UpsertSeen {
+        pr_key: PrKey,
+        role: Role,
+        marker: Box<SeenMarker>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    LoadSeen {
+        pr_key: PrKey,
+        role: Role,
+        reply: oneshot::Sender<Result<Option<SeenMarker>, StoreError>>,
+    },
+    ClearSeen {
+        pr_key: PrKey,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    UpsertSession {
+        session: Box<StoredSession>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    LoadSessions {
+        reply: oneshot::Sender<Result<Vec<StoredSession>, StoreError>>,
+    },
+    UpsertHoldReplacingOpen {
+        hold: Box<HoldRecord>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<HoldRecord, StoreError>>,
+    },
+    UpdateHoldVerification {
+        hold_id: String,
+        revision: u64,
+        verification: HoldVerification,
+        readiness_evidence: Option<Box<HoldReadinessEvidence>>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    LoadHold {
+        hold_id: String,
+        reply: oneshot::Sender<Result<Option<HoldRecord>, StoreError>>,
+    },
+    LoadOpenHolds {
+        reply: oneshot::Sender<Result<Vec<HoldRecord>, StoreError>>,
+    },
+    DecideHold {
+        request: Box<HoldDecisionRequest>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<HoldDecisionOutcome, StoreError>>,
+    },
+    UpsertQuestionReplacingOpen {
+        question: Box<QuestionRecord>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<QuestionRecord, StoreError>>,
+    },
+    LoadQuestion {
+        question_id: String,
+        reply: oneshot::Sender<Result<Option<QuestionRecord>, StoreError>>,
+    },
+    AnswerQuestion {
+        request: Box<QuestionAnswerRequest>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<QuestionAnswerOutcome, StoreError>>,
+    },
+    InsertStoryEvent {
+        story: Box<StoredStoryEvent>,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    LoadStoryEvents {
+        pr_key: PrKey,
+        reply: oneshot::Sender<Result<Vec<PrEvent>, StoreError>>,
+    },
+    UpsertBackfillWatermark {
+        watermark: BackfillWatermark,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    LoadBackfillWatermark {
+        owner: String,
+        reply: oneshot::Sender<Result<Option<BackfillWatermark>, StoreError>>,
+    },
+    UpsertReport {
+        report: StoredReport,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    LoadReport {
+        iso_week: String,
+        reply: oneshot::Sender<Result<Option<StoredReport>, StoreError>>,
+    },
+    UpsertAlert {
+        alert: StoredAlert,
+        reply: oneshot::Sender<Result<(), StoreError>>,
+    },
+    LoadAlerts {
+        reply: oneshot::Sender<Result<Vec<StoredAlert>, StoreError>>,
+    },
+    ReserveGraphqlPoints {
+        now: Timestamp,
+        estimated_cost: u32,
+        is_hold_verification: bool,
+        is_stale_reread: bool,
+        reply: oneshot::Sender<Result<BudgetDecision, StoreError>>,
+    },
+    ReconcileGraphqlPoints {
+        reservation_id: i64,
+        actual_cost: u32,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    GraphqlBudgetUsed {
+        now: Timestamp,
+        reply: oneshot::Sender<Result<u32, StoreError>>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Embedded forward-only SQL migrations
+// ---------------------------------------------------------------------------
+
+struct Migration {
+    version: i64,
+    name: &'static str,
+    sql: &'static str,
+}
+
+const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "0001_initial_schema",
+    sql: r"
+CREATE TABLE snapshots (
+    pr_key TEXT PRIMARY KEY,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    pr_json TEXT NOT NULL,
+    overview_fingerprint TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    detail_refreshed_at INTEGER
+);
+CREATE INDEX idx_snapshots_detail_refreshed ON snapshots (detail_refreshed_at);
+
+CREATE TABLE refreshed (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    last_complete_refresh_at INTEGER,
+    rate_limit_remaining INTEGER,
+    rate_limit_reset_at INTEGER,
+    offline_since INTEGER
+);
+
+CREATE TABLE seen (
+    pr_key TEXT NOT NULL,
+    role TEXT NOT NULL,
+    seen_at INTEGER NOT NULL,
+    head_sha TEXT,
+    resolved_threads INTEGER NOT NULL,
+    total_threads INTEGER NOT NULL,
+    checks_failing INTEGER NOT NULL,
+    conflicting INTEGER NOT NULL,
+    was_merge_ready INTEGER NOT NULL,
+    lifecycle_state TEXT NOT NULL,
+    seen_event_ids_json TEXT NOT NULL,
+    PRIMARY KEY (pr_key, role)
+);
+
+CREATE TABLE sessions (
+    session_id TEXT PRIMARY KEY,
+    pr_key TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    role TEXT NOT NULL,
+    finish_mode TEXT NOT NULL,
+    external_session_id TEXT,
+    rex_block_id TEXT,
+    activity_json TEXT,
+    watching INTEGER NOT NULL,
+    terminal_prompt TEXT,
+    stopped INTEGER NOT NULL,
+    heartbeat_at INTEGER,
+    state_changed_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_sessions_pr_key ON sessions (pr_key);
+
+CREATE TABLE holds (
+    id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    pr_key TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    action_kind TEXT NOT NULL,
+    review_lines_json TEXT NOT NULL,
+    merge_plan_json TEXT,
+    impact TEXT,
+    readiness_evidence_json TEXT,
+    state_kind TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    verification_json TEXT NOT NULL,
+    heartbeat_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_holds_session_state ON holds (session_id, state_kind);
+CREATE INDEX idx_holds_pr_key ON holds (pr_key);
+
+CREATE TABLE questions (
+    id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    pr_key TEXT NOT NULL,
+    state_kind TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    context TEXT,
+    options_json TEXT NOT NULL,
+    independent_work TEXT,
+    answer_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_questions_session_state ON questions (session_id, state_kind);
+CREATE INDEX idx_questions_pr_key ON questions (pr_key);
+
+CREATE TABLE stories (
+    event_id TEXT PRIMARY KEY,
+    pr_key TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    event_json TEXT NOT NULL
+);
+CREATE INDEX idx_stories_pr_occurred ON stories (pr_key, occurred_at);
+
+CREATE TABLE past (
+    owner TEXT PRIMARY KEY,
+    backfilled_before INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE reports (
+    iso_week TEXT PRIMARY KEY,
+    local_path TEXT NOT NULL,
+    sha256_hex TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE alerted (
+    dedup_key TEXT PRIMARY KEY,
+    active_since INTEGER NOT NULL
+);
+
+CREATE TABLE graphql_budget (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recorded_at INTEGER NOT NULL,
+    reserved_points INTEGER NOT NULL,
+    actual_points INTEGER,
+    is_hold_verification INTEGER NOT NULL
+);
+CREATE INDEX idx_graphql_budget_recorded ON graphql_budget (recorded_at);
+",
+}];
+
+// ---------------------------------------------------------------------------
+// Dedicated SQLite worker implementation
+// ---------------------------------------------------------------------------
+
+fn open_and_migrate_connection(db_path: &Path) -> Result<Connection, StoreError> {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+        enforce_dir_mode_0700(parent)?;
+    }
+
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let mut conn = Connection::open_with_flags(db_path, flags)?;
+
+    // Configure busy_timeout first so journal_mode and migration transactions wait cleanly.
+    conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
+    let journal_mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::CorruptData(format!(
+            "expected SQLite WAL journal_mode, got {journal_mode:?}"
+        )));
+    }
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+
+    apply_migrations(&mut conn)?;
+    enforce_db_and_sidecar_mode_0600(db_path)?;
+    Ok(conn)
+}
+
+fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+        );",
+    )?;
+    tx.commit()?;
+
+    for migration in MIGRATIONS {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let already_applied: bool = tx
+            .query_row(
+                "SELECT 1 FROM schema_migrations WHERE version = ?1",
+                params![migration.version],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+
+        if !already_applied {
+            tx.execute_batch(migration.sql)?;
+            let now_nanos = ts_to_nanos(Timestamp::now())?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                params![migration.version, migration.name, now_nanos],
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_dir_mode_0700(dir: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_dir_mode_0700(_dir: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn enforce_db_and_sidecar_mode_0600(db_path: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+
+    for candidate in [db_path, Path::new(&wal), Path::new(&shm)] {
+        if candidate.exists() {
+            fs::set_permissions(candidate, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn enforce_db_and_sidecar_mode_0600(_db_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+fn ts_to_nanos(ts: Timestamp) -> Result<i64, StoreError> {
+    i64::try_from(ts.as_nanosecond()).map_err(|_| {
+        StoreError::CorruptData(format!("timestamp out of i64 nanosecond range: {ts}"))
+    })
+}
+
+fn nanos_to_ts(nanos: i64) -> Result<Timestamp, StoreError> {
+    Timestamp::from_nanosecond(i128::from(nanos))
+        .map_err(|err| StoreError::CorruptData(format!("invalid timestamp nanos {nanos}: {err}")))
+}
+
+fn opt_ts_to_nanos(ts: Option<Timestamp>) -> Result<Option<i64>, StoreError> {
+    ts.map(ts_to_nanos).transpose()
+}
+
+fn opt_nanos_to_ts(nanos: Option<i64>) -> Result<Option<Timestamp>, StoreError> {
+    nanos.map(nanos_to_ts).transpose()
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<StoreRequest>) {
+    while let Some(request) = rx.blocking_recv() {
+        let did_write = match request {
+            StoreRequest::DataVersion { reply } => {
+                let _ = reply.send(query_data_version(&conn));
+                false
+            }
+            StoreRequest::SchemaVersion { reply } => {
+                let _ = reply.send(query_schema_version(&conn));
+                false
+            }
+            StoreRequest::UpsertSnapshot { snapshot, reply } => {
+                let res = handle_upsert_snapshot(&mut conn, &snapshot);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadSnapshots { reply } => {
+                let _ = reply.send(handle_load_snapshots(&conn));
+                false
+            }
+            StoreRequest::DeleteSnapshotsExcept { keep, reply } => {
+                let res = handle_delete_snapshots_except(&mut conn, &keep);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::SaveRefreshMetadata { meta, reply } => {
+                let res = handle_save_refresh_metadata(&mut conn, &meta);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadRefreshMetadata { reply } => {
+                let _ = reply.send(handle_load_refresh_metadata(&conn));
+                false
+            }
+            StoreRequest::UpsertSeen {
+                pr_key,
+                role,
+                marker,
+                reply,
+            } => {
+                let res = handle_upsert_seen(&mut conn, &pr_key, role, &marker);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadSeen {
+                pr_key,
+                role,
+                reply,
+            } => {
+                let _ = reply.send(handle_load_seen(&conn, &pr_key, role));
+                false
+            }
+            StoreRequest::ClearSeen { pr_key, reply } => {
+                let res = handle_clear_seen(&mut conn, &pr_key);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::UpsertSession { session, reply } => {
+                let res = handle_upsert_session(&mut conn, &session);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadSessions { reply } => {
+                let _ = reply.send(handle_load_sessions(&conn));
+                false
+            }
+            StoreRequest::UpsertHoldReplacingOpen { hold, now, reply } => {
+                let res = handle_upsert_hold_replacing_open(&mut conn, *hold, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::UpdateHoldVerification {
+                hold_id,
+                revision,
+                verification,
+                readiness_evidence,
+                now,
+                reply,
+            } => {
+                let res = handle_update_hold_verification(
+                    &mut conn,
+                    &hold_id,
+                    revision,
+                    &verification,
+                    readiness_evidence.as_deref(),
+                    now,
+                );
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadHold { hold_id, reply } => {
+                let _ = reply.send(handle_load_hold(&conn, &hold_id));
+                false
+            }
+            StoreRequest::LoadOpenHolds { reply } => {
+                let _ = reply.send(handle_load_open_holds(&conn));
+                false
+            }
+            StoreRequest::DecideHold {
+                request,
+                now,
+                reply,
+            } => {
+                let res = handle_decide_hold(&mut conn, &request, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::UpsertQuestionReplacingOpen {
+                question,
+                now,
+                reply,
+            } => {
+                let res = handle_upsert_question_replacing_open(&mut conn, *question, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadQuestion { question_id, reply } => {
+                let _ = reply.send(handle_load_question(&conn, &question_id));
+                false
+            }
+            StoreRequest::AnswerQuestion {
+                request,
+                now,
+                reply,
+            } => {
+                let res = handle_answer_question(&mut conn, &request, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::InsertStoryEvent { story, reply } => {
+                let res = handle_insert_story_event(&mut conn, &story);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadStoryEvents { pr_key, reply } => {
+                let _ = reply.send(handle_load_story_events(&conn, &pr_key));
+                false
+            }
+            StoreRequest::UpsertBackfillWatermark { watermark, reply } => {
+                let res = handle_upsert_backfill_watermark(&mut conn, &watermark);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadBackfillWatermark { owner, reply } => {
+                let _ = reply.send(handle_load_backfill_watermark(&conn, &owner));
+                false
+            }
+            StoreRequest::UpsertReport { report, reply } => {
+                let res = handle_upsert_report(&mut conn, &report);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadReport { iso_week, reply } => {
+                let _ = reply.send(handle_load_report(&conn, &iso_week));
+                false
+            }
+            StoreRequest::UpsertAlert { alert, reply } => {
+                let res = handle_upsert_alert(&mut conn, &alert);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::LoadAlerts { reply } => {
+                let _ = reply.send(handle_load_alerts(&conn));
+                false
+            }
+            StoreRequest::ReserveGraphqlPoints {
+                now,
+                estimated_cost,
+                is_hold_verification,
+                is_stale_reread,
+                reply,
+            } => {
+                let res = handle_reserve_graphql_points(
+                    &mut conn,
+                    now,
+                    estimated_cost,
+                    is_hold_verification,
+                    is_stale_reread,
+                );
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::ReconcileGraphqlPoints {
+                reservation_id,
+                actual_cost,
+                reply,
+            } => {
+                let res = handle_reconcile_graphql_points(&mut conn, reservation_id, actual_cost);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::GraphqlBudgetUsed { now, reply } => {
+                let _ = reply.send(handle_graphql_budget_used(&conn, now));
+                false
+            }
+        };
+
+        if did_write && let Err(err) = enforce_db_and_sidecar_mode_0600(db_path) {
+            debug!(error = %err, "failed to tighten SQLite sidecar permissions after write");
+        }
+    }
+}
+
+fn query_data_version(conn: &Connection) -> Result<u64, StoreError> {
+    let raw: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+    u64::try_from(raw)
+        .map_err(|_| StoreError::CorruptData(format!("negative PRAGMA data_version: {raw}")))
+}
+
+fn query_schema_version(conn: &Connection) -> Result<i64, StoreError> {
+    let version: Option<i64> =
+        conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+            row.get(0)
+        })?;
+    Ok(version.unwrap_or(0))
+}
+
+fn handle_upsert_snapshot(conn: &mut Connection, snap: &StoredSnapshot) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let pr_json = serde_json::to_string(&snap.pr)?;
+    let number = i64::try_from(snap.pr.key.number())
+        .map_err(|_| StoreError::CorruptData("PR number exceeds i64".to_owned()))?;
+    tx.execute(
+        "INSERT INTO snapshots (pr_key, owner, repo, number, pr_json, overview_fingerprint, updated_at, detail_refreshed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(pr_key) DO UPDATE SET
+            pr_json = excluded.pr_json,
+            overview_fingerprint = excluded.overview_fingerprint,
+            updated_at = excluded.updated_at,
+            detail_refreshed_at = excluded.detail_refreshed_at",
+        params![
+            snap.pr.key.slug(),
+            snap.pr.key.owner(),
+            snap.pr.key.repo(),
+            number,
+            pr_json,
+            snap.overview_fingerprint,
+            ts_to_nanos(snap.updated_at)?,
+            opt_ts_to_nanos(snap.detail_refreshed_at)?,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_load_snapshots(conn: &Connection) -> Result<Vec<StoredSnapshot>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT pr_json, overview_fingerprint, updated_at, detail_refreshed_at
+         FROM snapshots
+         ORDER BY owner ASC, repo ASC, number ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (pr_json, overview_fingerprint, updated_nanos, detail_nanos) = row?;
+        let pr: PullRequest = serde_json::from_str(&pr_json)?;
+        out.push(StoredSnapshot {
+            pr,
+            overview_fingerprint,
+            updated_at: nanos_to_ts(updated_nanos)?,
+            detail_refreshed_at: opt_nanos_to_ts(detail_nanos)?,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_delete_snapshots_except(
+    conn: &mut Connection,
+    keep: &[PrKey],
+) -> Result<usize, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let keep_slugs: std::collections::BTreeSet<String> = keep.iter().map(PrKey::slug).collect();
+    let existing: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT pr_key FROM snapshots")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut deleted = 0usize;
+    for slug in existing {
+        if !keep_slugs.contains(&slug) {
+            deleted += tx.execute("DELETE FROM snapshots WHERE pr_key = ?1", params![slug])?;
+        }
+    }
+    tx.commit()?;
+    Ok(deleted)
+}
+
+fn handle_save_refresh_metadata(
+    conn: &mut Connection,
+    meta: &RefreshMetadata,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO refreshed (singleton, last_complete_refresh_at, rate_limit_remaining, rate_limit_reset_at, offline_since)
+         VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT(singleton) DO UPDATE SET
+            last_complete_refresh_at = excluded.last_complete_refresh_at,
+            rate_limit_remaining = excluded.rate_limit_remaining,
+            rate_limit_reset_at = excluded.rate_limit_reset_at,
+            offline_since = excluded.offline_since",
+        params![
+            opt_ts_to_nanos(meta.last_complete_refresh_at)?,
+            meta.rate_limit_remaining.map(i64::from),
+            opt_ts_to_nanos(meta.rate_limit_reset_at)?,
+            opt_ts_to_nanos(meta.offline_since)?,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_load_refresh_metadata(conn: &Connection) -> Result<RefreshMetadata, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT last_complete_refresh_at, rate_limit_remaining, rate_limit_reset_at, offline_since
+             FROM refreshed WHERE singleton = 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((last_refresh, remaining, reset_at, offline_since)) = row else {
+        return Ok(RefreshMetadata::default());
+    };
+    let rate_limit_remaining = remaining
+        .map(|v| {
+            u32::try_from(v)
+                .map_err(|_| StoreError::CorruptData(format!("invalid rate_limit_remaining: {v}")))
+        })
+        .transpose()?;
+
+    Ok(RefreshMetadata {
+        last_complete_refresh_at: opt_nanos_to_ts(last_refresh)?,
+        rate_limit_remaining,
+        rate_limit_reset_at: opt_nanos_to_ts(reset_at)?,
+        offline_since: opt_nanos_to_ts(offline_since)?,
+    })
+}
+
+fn handle_upsert_seen(
+    conn: &mut Connection,
+    pr_key: &PrKey,
+    role: Role,
+    marker: &SeenMarker,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let lifecycle_json = serde_json::to_string(&marker.lifecycle_state)?;
+    let events_json = serde_json::to_string(&marker.seen_event_ids)?;
+    tx.execute(
+        "INSERT INTO seen (pr_key, role, seen_at, head_sha, resolved_threads, total_threads,
+                           checks_failing, conflicting, was_merge_ready, lifecycle_state, seen_event_ids_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(pr_key, role) DO UPDATE SET
+            seen_at = excluded.seen_at,
+            head_sha = excluded.head_sha,
+            resolved_threads = excluded.resolved_threads,
+            total_threads = excluded.total_threads,
+            checks_failing = excluded.checks_failing,
+            conflicting = excluded.conflicting,
+            was_merge_ready = excluded.was_merge_ready,
+            lifecycle_state = excluded.lifecycle_state,
+            seen_event_ids_json = excluded.seen_event_ids_json",
+        params![
+            pr_key.slug(),
+            role.as_str(),
+            ts_to_nanos(marker.seen_at)?,
+            marker.head_sha,
+            i64::from(marker.resolved_threads),
+            i64::from(marker.total_threads),
+            i64::from(marker.checks_failing),
+            i64::from(marker.conflicting),
+            i64::from(marker.was_merge_ready),
+            lifecycle_json,
+            events_json,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_load_seen(
+    conn: &Connection,
+    pr_key: &PrKey,
+    role: Role,
+) -> Result<Option<SeenMarker>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT seen_at, head_sha, resolved_threads, total_threads, checks_failing,
+                    conflicting, was_merge_ready, lifecycle_state, seen_event_ids_json
+             FROM seen WHERE pr_key = ?1 AND role = ?2",
+            params![pr_key.slug(), role.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        seen_at,
+        head_sha,
+        resolved,
+        total,
+        checks_failing,
+        conflicting,
+        was_merge_ready,
+        lifecycle_json,
+        events_json,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some(SeenMarker {
+        seen_at: nanos_to_ts(seen_at)?,
+        head_sha,
+        resolved_threads: u32::try_from(resolved).map_err(|_| {
+            StoreError::CorruptData(format!("invalid resolved_threads: {resolved}"))
+        })?,
+        total_threads: u32::try_from(total)
+            .map_err(|_| StoreError::CorruptData(format!("invalid total_threads: {total}")))?,
+        checks_failing: checks_failing != 0,
+        conflicting: conflicting != 0,
+        was_merge_ready: was_merge_ready != 0,
+        lifecycle_state: serde_json::from_str::<PrLifecycleState>(&lifecycle_json)?,
+        seen_event_ids: serde_json::from_str::<Vec<String>>(&events_json)?,
+    }))
+}
+
+fn handle_clear_seen(conn: &mut Connection, pr_key: &PrKey) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM seen WHERE pr_key = ?1", params![pr_key.slug()])?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let activity_json = session
+        .activity
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let prompt_json = session
+        .terminal_prompt
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+
+    tx.execute(
+        "INSERT INTO sessions (session_id, pr_key, provider, role, finish_mode,
+                               external_session_id, rex_block_id, activity_json, watching,
+                               terminal_prompt, stopped, heartbeat_at, state_changed_at,
+                               created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(session_id) DO UPDATE SET
+            pr_key = excluded.pr_key,
+            provider = excluded.provider,
+            role = excluded.role,
+            finish_mode = excluded.finish_mode,
+            external_session_id = excluded.external_session_id,
+            rex_block_id = excluded.rex_block_id,
+            activity_json = excluded.activity_json,
+            watching = excluded.watching,
+            terminal_prompt = excluded.terminal_prompt,
+            stopped = excluded.stopped,
+            heartbeat_at = excluded.heartbeat_at,
+            state_changed_at = excluded.state_changed_at,
+            updated_at = excluded.updated_at",
+        params![
+            session.session_id,
+            session.pr_key.slug(),
+            session.provider.id(),
+            session.role.as_str(),
+            session.finish_mode.as_str(),
+            session.external_session_id,
+            session.rex_block_id,
+            activity_json,
+            i64::from(session.watching),
+            prompt_json,
+            i64::from(session.stopped),
+            opt_ts_to_nanos(session.heartbeat_at)?,
+            ts_to_nanos(session.state_changed_at)?,
+            ts_to_nanos(session.created_at)?,
+            ts_to_nanos(session.updated_at)?,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_load_sessions(conn: &Connection) -> Result<Vec<StoredSession>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
+                rex_block_id, activity_json, watching, terminal_prompt, stopped,
+                heartbeat_at, state_changed_at, created_at, updated_at
+         FROM sessions
+         ORDER BY updated_at DESC, session_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, Option<String>>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, Option<i64>>(11)?,
+            r.get::<_, i64>(12)?,
+            r.get::<_, i64>(13)?,
+            r.get::<_, i64>(14)?,
+        ))
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        let (
+            session_id,
+            pr_key_s,
+            provider_s,
+            role_s,
+            finish_s,
+            external_session_id,
+            rex_block_id,
+            activity_json,
+            watching,
+            prompt_json,
+            stopped,
+            heartbeat_at,
+            state_changed_at,
+            created_at,
+            updated_at,
+        ) = row?;
+
+        let pr_key = PrKey::parse(&pr_key_s)
+            .map_err(|err| StoreError::CorruptData(format!("invalid session pr_key: {err}")))?;
+        let provider = AgentProvider::from_str(&provider_s)
+            .map_err(|err| StoreError::CorruptData(format!("invalid session provider: {err}")))?;
+        let role = parse_role_str(&role_s)?;
+        let finish_mode = parse_finish_str(&finish_s)?;
+        let activity = activity_json
+            .as_deref()
+            .map(serde_json::from_str::<AgentActivity>)
+            .transpose()?;
+        let terminal_prompt = prompt_json
+            .as_deref()
+            .map(serde_json::from_str::<TerminalPrompt>)
+            .transpose()?;
+
+        out.push(StoredSession {
+            session_id,
+            pr_key,
+            provider,
+            role,
+            finish_mode,
+            external_session_id,
+            rex_block_id,
+            activity,
+            watching: watching != 0,
+            terminal_prompt,
+            stopped: stopped != 0,
+            heartbeat_at: opt_nanos_to_ts(heartbeat_at)?,
+            state_changed_at: nanos_to_ts(state_changed_at)?,
+            created_at: nanos_to_ts(created_at)?,
+            updated_at: nanos_to_ts(updated_at)?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_role_str(s: &str) -> Result<Role, StoreError> {
+    match s {
+        "author" => Ok(Role::Author),
+        "reviewer" => Ok(Role::Reviewer),
+        "lander" => Ok(Role::Lander),
+        other => Err(StoreError::CorruptData(format!("unknown role {other:?}"))),
+    }
+}
+
+fn parse_finish_str(s: &str) -> Result<FinishMode, StoreError> {
+    match s {
+        "hold" => Ok(FinishMode::Hold),
+        "auto" => Ok(FinishMode::Auto),
+        other => Err(StoreError::CorruptData(format!(
+            "unknown finish mode {other:?}"
+        ))),
+    }
+}
+
+const fn hold_state_kind(state: &HoldState) -> &'static str {
+    match state {
+        HoldState::Open => "open",
+        HoldState::Approved => "approved",
+        HoldState::Deferred { .. } => "deferred",
+        HoldState::Stale { .. } => "stale",
+        HoldState::Gone { .. } => "gone",
+    }
+}
+
+const fn question_state_kind(state: QuestionState) -> &'static str {
+    match state {
+        QuestionState::Open => "open",
+        QuestionState::Answered => "answered",
+        QuestionState::Settled => "settled",
+    }
+}
+
+fn handle_upsert_hold_replacing_open(
+    conn: &mut Connection,
+    mut hold: HoldRecord,
+    now: Timestamp,
+) -> Result<HoldRecord, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+
+    let max_rev: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(revision), 0) FROM holds WHERE session_id = ?1",
+        params![hold.session_id],
+        |r| r.get(0),
+    )?;
+    let min_next = u64::try_from(max_rev).unwrap_or(0).saturating_add(1);
+    hold.revision = hold.revision.max(min_next);
+
+    let superseded_state = serde_json::to_string(&HoldState::Stale {
+        reason: StaleReason::PlanChanged,
+    })?;
+    let superseded_ver = serde_json::to_string(&HoldVerification::Superseded {
+        reason: StaleReason::PlanChanged,
+    })?;
+    tx.execute(
+        "UPDATE holds
+         SET state_kind = 'stale', state_json = ?1, verification_json = ?2, updated_at = ?3
+         WHERE session_id = ?4 AND state_kind = 'open'",
+        params![superseded_state, superseded_ver, now_nanos, hold.session_id],
+    )?;
+
+    let rev_i64 = i64::try_from(hold.revision)
+        .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
+    let action_kind_json = serde_json::to_string(&hold.action_kind)?;
+    let review_lines_json = serde_json::to_string(&hold.review_lines)?;
+    let merge_plan_json = hold
+        .merge_plan
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let readiness_json = hold
+        .readiness_evidence
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let state_json = serde_json::to_string(&hold.state)?;
+    let verification_json = serde_json::to_string(&hold.verification)?;
+
+    tx.execute(
+        "INSERT INTO holds (id, revision, session_id, pr_key, head_sha, action_kind,
+                            review_lines_json, merge_plan_json, impact, readiness_evidence_json,
+                            state_kind, state_json, verification_json, heartbeat_at,
+                            created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ON CONFLICT(id) DO UPDATE SET
+            revision = excluded.revision,
+            session_id = excluded.session_id,
+            pr_key = excluded.pr_key,
+            head_sha = excluded.head_sha,
+            action_kind = excluded.action_kind,
+            review_lines_json = excluded.review_lines_json,
+            merge_plan_json = excluded.merge_plan_json,
+            impact = excluded.impact,
+            readiness_evidence_json = excluded.readiness_evidence_json,
+            state_kind = excluded.state_kind,
+            state_json = excluded.state_json,
+            verification_json = excluded.verification_json,
+            heartbeat_at = excluded.heartbeat_at,
+            updated_at = excluded.updated_at",
+        params![
+            hold.id,
+            rev_i64,
+            hold.session_id,
+            hold.pr_key.slug(),
+            hold.head_sha,
+            action_kind_json,
+            review_lines_json,
+            merge_plan_json,
+            hold.impact,
+            readiness_json,
+            hold_state_kind(&hold.state),
+            state_json,
+            verification_json,
+            opt_ts_to_nanos(hold.heartbeat_at)?,
+            ts_to_nanos(hold.created_at)?,
+            now_nanos,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(hold)
+}
+
+fn handle_update_hold_verification(
+    conn: &mut Connection,
+    hold_id: &str,
+    revision: u64,
+    verification: &HoldVerification,
+    readiness_evidence: Option<&HoldReadinessEvidence>,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(existing) = load_hold_tx(&tx, hold_id)? else {
+        return Ok(false);
+    };
+    if !existing.is_open() || existing.revision != revision || existing.verification.is_superseded()
+    {
+        return Ok(false);
+    }
+
+    let ver_json = serde_json::to_string(verification)?;
+    let rev_i64 = i64::try_from(revision)
+        .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
+    let now_nanos = ts_to_nanos(now)?;
+
+    let updated = if let Some(ev) = readiness_evidence {
+        let ev_json = serde_json::to_string(ev)?;
+        tx.execute(
+            "UPDATE holds
+             SET verification_json = ?1, readiness_evidence_json = ?2, updated_at = ?3
+             WHERE id = ?4 AND revision = ?5 AND state_kind = 'open'",
+            params![ver_json, ev_json, now_nanos, hold_id, rev_i64],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE holds
+             SET verification_json = ?1, updated_at = ?2
+             WHERE id = ?3 AND revision = ?4 AND state_kind = 'open'",
+            params![ver_json, now_nanos, hold_id, rev_i64],
+        )?
+    };
+
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+fn decode_hold_row(row: &rusqlite::Row<'_>) -> Result<HoldRecord, StoreError> {
+    let id: String = row.get(0)?;
+    let revision_i64: i64 = row.get(1)?;
+    let session_id: String = row.get(2)?;
+    let pr_key_s: String = row.get(3)?;
+    let head_sha: String = row.get(4)?;
+    let action_kind_json: String = row.get(5)?;
+    let review_lines_json: String = row.get(6)?;
+    let merge_plan_json: Option<String> = row.get(7)?;
+    let impact: Option<String> = row.get(8)?;
+    let readiness_json: Option<String> = row.get(9)?;
+    let state_json: String = row.get(10)?;
+    let verification_json: String = row.get(11)?;
+    let heartbeat_nanos: Option<i64> = row.get(12)?;
+    let created_nanos: i64 = row.get(13)?;
+
+    let revision = u64::try_from(revision_i64)
+        .map_err(|_| StoreError::CorruptData(format!("invalid hold revision {revision_i64}")))?;
+    let pr_key = PrKey::parse(&pr_key_s)
+        .map_err(|err| StoreError::CorruptData(format!("invalid hold pr_key: {err}")))?;
+    let action_kind: HoldActionKind = serde_json::from_str(&action_kind_json)?;
+    let review_lines: Vec<String> = serde_json::from_str(&review_lines_json)?;
+    let merge_plan: Option<MergePlan> = merge_plan_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    let readiness_evidence: Option<HoldReadinessEvidence> = readiness_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+    let state: HoldState = serde_json::from_str(&state_json)?;
+    let verification: HoldVerification = serde_json::from_str(&verification_json)?;
+
+    Ok(HoldRecord {
+        id,
+        revision,
+        session_id,
+        pr_key,
+        head_sha,
+        action_kind,
+        review_lines,
+        merge_plan,
+        impact,
+        readiness_evidence,
+        state,
+        verification,
+        created_at: nanos_to_ts(created_nanos)?,
+        heartbeat_at: opt_nanos_to_ts(heartbeat_nanos)?,
+    })
+}
+
+fn load_hold_tx(conn: &Connection, hold_id: &str) -> Result<Option<HoldRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, revision, session_id, pr_key, head_sha, action_kind, review_lines_json,
+                merge_plan_json, impact, readiness_evidence_json, state_json, verification_json,
+                heartbeat_at, created_at
+         FROM holds WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query(params![hold_id])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(decode_hold_row(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn handle_load_hold(conn: &Connection, hold_id: &str) -> Result<Option<HoldRecord>, StoreError> {
+    load_hold_tx(conn, hold_id)
+}
+
+fn handle_load_open_holds(conn: &Connection) -> Result<Vec<HoldRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, revision, session_id, pr_key, head_sha, action_kind, review_lines_json,
+                merge_plan_json, impact, readiness_evidence_json, state_json, verification_json,
+                heartbeat_at, created_at
+         FROM holds WHERE state_kind = 'open'
+         ORDER BY created_at ASC, id ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(decode_hold_row(row)?);
+    }
+    Ok(out)
+}
+
+fn handle_decide_hold(
+    conn: &mut Connection,
+    req: &HoldDecisionRequest,
+    now: Timestamp,
+) -> Result<HoldDecisionOutcome, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut record) = load_hold_tx(&tx, &req.hold_id)? else {
+        return Ok(HoldDecisionOutcome::Rejected(
+            HoldDecisionRejection::NotFound,
+        ));
+    };
+
+    if record.pr_key != req.pr_key {
+        return Ok(HoldDecisionOutcome::Rejected(
+            HoldDecisionRejection::PrMismatch,
+        ));
+    }
+    if record.revision != req.revision {
+        return Ok(HoldDecisionOutcome::Rejected(
+            HoldDecisionRejection::RevisionMismatch {
+                expected: req.revision,
+                actual: record.revision,
+            },
+        ));
+    }
+
+    let next_state = match &req.decision {
+        HoldDecision::Go => {
+            if let Err(err) =
+                record.validate_for_go(&req.hold_id, req.revision, &req.session_id, &req.head_sha)
+            {
+                return Ok(HoldDecisionOutcome::Rejected(
+                    HoldDecisionRejection::Validation(err),
+                ));
+            }
+            HoldState::Approved
+        }
+        HoldDecision::NotYet { note } => {
+            if !record.is_open() {
+                return Ok(HoldDecisionOutcome::Rejected(
+                    HoldDecisionRejection::Validation(HoldValidationError::NotOpen),
+                ));
+            }
+            if record.session_id != req.session_id {
+                return Ok(HoldDecisionOutcome::Rejected(
+                    HoldDecisionRejection::Validation(HoldValidationError::IdentityMismatch),
+                ));
+            }
+            if !is_valid_full_sha(&record.head_sha) || !is_valid_full_sha(&req.head_sha) {
+                return Ok(HoldDecisionOutcome::Rejected(
+                    HoldDecisionRejection::Validation(HoldValidationError::InvalidHeadSha),
+                ));
+            }
+            if record.head_sha != req.head_sha {
+                return Ok(HoldDecisionOutcome::Rejected(
+                    HoldDecisionRejection::Validation(HoldValidationError::HeadShaMismatch),
+                ));
+            }
+            let cleaned_note = note
+                .as_deref()
+                .map(clean_multiline)
+                .filter(|s| !clean_single_line(s).is_empty());
+            HoldState::Deferred { note: cleaned_note }
+        }
+    };
+
+    let state_kind = hold_state_kind(&next_state);
+    let state_json = serde_json::to_string(&next_state)?;
+    let rev_i64 = i64::try_from(req.revision)
+        .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
+    let updated = tx.execute(
+        "UPDATE holds
+         SET state_kind = ?1, state_json = ?2, updated_at = ?3
+         WHERE id = ?4 AND revision = ?5 AND session_id = ?6 AND pr_key = ?7
+               AND head_sha = ?8 AND state_kind = 'open'",
+        params![
+            state_kind,
+            state_json,
+            ts_to_nanos(now)?,
+            req.hold_id,
+            rev_i64,
+            req.session_id,
+            req.pr_key.slug(),
+            req.head_sha,
+        ],
+    )?;
+
+    if updated != 1 {
+        return Ok(HoldDecisionOutcome::Rejected(
+            HoldDecisionRejection::Validation(HoldValidationError::NotOpen),
+        ));
+    }
+
+    tx.commit()?;
+    record.state = next_state;
+    Ok(HoldDecisionOutcome::Accepted(Box::new(record)))
+}
+
+fn handle_upsert_question_replacing_open(
+    conn: &mut Connection,
+    mut question: QuestionRecord,
+    now: Timestamp,
+) -> Result<QuestionRecord, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+
+    let max_rev: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(revision), 0) FROM questions WHERE session_id = ?1",
+        params![question.session_id],
+        |r| r.get(0),
+    )?;
+    let min_next = u64::try_from(max_rev).unwrap_or(0).saturating_add(1);
+    question.revision = question.revision.max(min_next);
+
+    let settled_json = serde_json::to_string(&QuestionState::Settled)?;
+    tx.execute(
+        "UPDATE questions
+         SET state_kind = 'settled', state_json = ?1, updated_at = ?2
+         WHERE session_id = ?3 AND state_kind = 'open'",
+        params![settled_json, now_nanos, question.session_id],
+    )?;
+
+    let rev_i64 = i64::try_from(question.revision)
+        .map_err(|_| StoreError::CorruptData("question revision exceeds i64".to_owned()))?;
+    let state_json = serde_json::to_string(&question.state)?;
+    let options_json = serde_json::to_string(&question.options)?;
+    let answer_json = question
+        .answer
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+
+    tx.execute(
+        "INSERT INTO questions (id, revision, session_id, pr_key, state_kind, state_json, prompt,
+                                context, options_json, independent_work, answer_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            revision = excluded.revision,
+            session_id = excluded.session_id,
+            pr_key = excluded.pr_key,
+            state_kind = excluded.state_kind,
+            state_json = excluded.state_json,
+            prompt = excluded.prompt,
+            context = excluded.context,
+            options_json = excluded.options_json,
+            independent_work = excluded.independent_work,
+            answer_json = excluded.answer_json,
+            updated_at = excluded.updated_at",
+        params![
+            question.id,
+            rev_i64,
+            question.session_id,
+            question.pr_key.slug(),
+            question_state_kind(question.state),
+            state_json,
+            question.prompt,
+            question.context,
+            options_json,
+            question.independent_work,
+            answer_json,
+            ts_to_nanos(question.created_at)?,
+            now_nanos,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(question)
+}
+
+fn decode_question_row(row: &rusqlite::Row<'_>) -> Result<QuestionRecord, StoreError> {
+    let id: String = row.get(0)?;
+    let revision_i64: i64 = row.get(1)?;
+    let session_id: String = row.get(2)?;
+    let pr_key_s: String = row.get(3)?;
+    let state_json: String = row.get(4)?;
+    let prompt: String = row.get(5)?;
+    let context: Option<String> = row.get(6)?;
+    let options_json: String = row.get(7)?;
+    let independent_work: Option<String> = row.get(8)?;
+    let answer_json: Option<String> = row.get(9)?;
+    let created_nanos: i64 = row.get(10)?;
+
+    let revision = u64::try_from(revision_i64).map_err(|_| {
+        StoreError::CorruptData(format!("invalid question revision {revision_i64}"))
+    })?;
+    let pr_key = PrKey::parse(&pr_key_s)
+        .map_err(|err| StoreError::CorruptData(format!("invalid question pr_key: {err}")))?;
+    let state: QuestionState = serde_json::from_str(&state_json)?;
+    let options: Vec<QuestionOption> = serde_json::from_str(&options_json)?;
+    let answer: Option<QuestionAnswer> = answer_json
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()?;
+
+    Ok(QuestionRecord {
+        id,
+        revision,
+        session_id,
+        pr_key,
+        state,
+        prompt,
+        context,
+        options,
+        independent_work,
+        answer,
+        created_at: nanos_to_ts(created_nanos)?,
+    })
+}
+
+fn load_question_tx(
+    conn: &Connection,
+    question_id: &str,
+) -> Result<Option<QuestionRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, revision, session_id, pr_key, state_json, prompt, context, options_json,
+                independent_work, answer_json, created_at
+         FROM questions WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query(params![question_id])?;
+    if let Some(row) = rows.next()? {
+        Ok(Some(decode_question_row(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn handle_load_question(
+    conn: &Connection,
+    question_id: &str,
+) -> Result<Option<QuestionRecord>, StoreError> {
+    load_question_tx(conn, question_id)
+}
+
+fn handle_answer_question(
+    conn: &mut Connection,
+    req: &QuestionAnswerRequest,
+    now: Timestamp,
+) -> Result<QuestionAnswerOutcome, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut record) = load_question_tx(&tx, &req.question_id)? else {
+        return Ok(QuestionAnswerOutcome::Rejected(
+            QuestionAnswerRejection::NotFound,
+        ));
+    };
+
+    if !record.is_open() {
+        return Ok(QuestionAnswerOutcome::Rejected(
+            QuestionAnswerRejection::AlreadyClosed,
+        ));
+    }
+    if !record.can_accept_answer(&req.question_id, req.revision, &req.session_id) {
+        return Ok(QuestionAnswerOutcome::Rejected(
+            QuestionAnswerRejection::StaleIdentity,
+        ));
+    }
+
+    let cleaned_answer = match &req.answer {
+        QuestionAnswer::Option { option_id } => {
+            if !record.options.iter().any(|opt| &opt.id == option_id) {
+                return Ok(QuestionAnswerOutcome::Rejected(
+                    QuestionAnswerRejection::InvalidOption(option_id.clone()),
+                ));
+            }
+            QuestionAnswer::Option {
+                option_id: option_id.clone(),
+            }
+        }
+        QuestionAnswer::CustomReply { text } => {
+            let cleaned = clean_multiline(text);
+            if clean_single_line(&cleaned).is_empty() {
+                return Ok(QuestionAnswerOutcome::Rejected(
+                    QuestionAnswerRejection::EmptyReply,
+                ));
+            }
+            QuestionAnswer::CustomReply { text: cleaned }
+        }
+        QuestionAnswer::Delegated => QuestionAnswer::Delegated,
+    };
+
+    let state_json = serde_json::to_string(&QuestionState::Answered)?;
+    let answer_json = serde_json::to_string(&cleaned_answer)?;
+    let rev_i64 = i64::try_from(req.revision)
+        .map_err(|_| StoreError::CorruptData("question revision exceeds i64".to_owned()))?;
+    let updated = tx.execute(
+        "UPDATE questions
+         SET state_kind = 'answered', state_json = ?1, answer_json = ?2, updated_at = ?3
+         WHERE id = ?4 AND revision = ?5 AND session_id = ?6 AND state_kind = 'open'",
+        params![
+            state_json,
+            answer_json,
+            ts_to_nanos(now)?,
+            req.question_id,
+            rev_i64,
+            req.session_id,
+        ],
+    )?;
+
+    if updated != 1 {
+        return Ok(QuestionAnswerOutcome::Rejected(
+            QuestionAnswerRejection::AlreadyClosed,
+        ));
+    }
+
+    tx.commit()?;
+    record.state = QuestionState::Answered;
+    record.answer = Some(cleaned_answer);
+    Ok(QuestionAnswerOutcome::Accepted(Box::new(record)))
+}
+
+fn handle_insert_story_event(
+    conn: &mut Connection,
+    story: &StoredStoryEvent,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let event_json = serde_json::to_string(&story.event)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO stories (event_id, pr_key, occurred_at, event_json)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            story.event.id,
+            story.pr_key.slug(),
+            ts_to_nanos(story.event.at)?,
+            event_json,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_load_story_events(conn: &Connection, pr_key: &PrKey) -> Result<Vec<PrEvent>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT event_json FROM stories WHERE pr_key = ?1 ORDER BY occurred_at ASC, event_id ASC",
+    )?;
+    let rows = stmt.query_map(params![pr_key.slug()], |r| r.get::<_, String>(0))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let json = row?;
+        out.push(serde_json::from_str::<PrEvent>(&json)?);
+    }
+    Ok(out)
+}
+
+fn handle_upsert_backfill_watermark(
+    conn: &mut Connection,
+    wm: &BackfillWatermark,
+) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO past (owner, backfilled_before, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(owner) DO UPDATE SET
+            backfilled_before = excluded.backfilled_before,
+            updated_at = excluded.updated_at",
+        params![
+            wm.owner,
+            ts_to_nanos(wm.backfilled_before)?,
+            ts_to_nanos(wm.updated_at)?,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_load_backfill_watermark(
+    conn: &Connection,
+    owner: &str,
+) -> Result<Option<BackfillWatermark>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT owner, backfilled_before, updated_at FROM past WHERE owner = ?1",
+            params![owner],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((owner, before, updated)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(BackfillWatermark {
+        owner,
+        backfilled_before: nanos_to_ts(before)?,
+        updated_at: nanos_to_ts(updated)?,
+    }))
+}
+
+fn handle_upsert_report(conn: &mut Connection, report: &StoredReport) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO reports (iso_week, local_path, sha256_hex, state, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(iso_week) DO UPDATE SET
+            local_path = excluded.local_path,
+            sha256_hex = excluded.sha256_hex,
+            state = excluded.state,
+            updated_at = excluded.updated_at",
+        params![
+            report.iso_week,
+            report.local_path,
+            report.sha256_hex,
+            report.state,
+            ts_to_nanos(report.created_at)?,
+            ts_to_nanos(report.updated_at)?,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_load_report(
+    conn: &Connection,
+    iso_week: &str,
+) -> Result<Option<StoredReport>, StoreError> {
+    let row = conn
+        .query_row(
+            "SELECT iso_week, local_path, sha256_hex, state, created_at, updated_at
+             FROM reports WHERE iso_week = ?1",
+            params![iso_week],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((iso_week, local_path, sha256_hex, state, created, updated)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(StoredReport {
+        iso_week,
+        local_path,
+        sha256_hex,
+        state,
+        created_at: nanos_to_ts(created)?,
+        updated_at: nanos_to_ts(updated)?,
+    }))
+}
+
+fn handle_upsert_alert(conn: &mut Connection, alert: &StoredAlert) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO alerted (dedup_key, active_since)
+         VALUES (?1, ?2)
+         ON CONFLICT(dedup_key) DO UPDATE SET active_since = excluded.active_since",
+        params![alert.dedup_key, ts_to_nanos(alert.active_since)?],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn handle_load_alerts(conn: &Connection) -> Result<Vec<StoredAlert>, StoreError> {
+    let mut stmt =
+        conn.prepare("SELECT dedup_key, active_since FROM alerted ORDER BY active_since ASC")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (dedup_key, active_since) = row?;
+        out.push(StoredAlert {
+            dedup_key,
+            active_since: nanos_to_ts(active_since)?,
+        });
+    }
+    Ok(out)
+}
+
+fn handle_reserve_graphql_points(
+    conn: &mut Connection,
+    now: Timestamp,
+    estimated_cost: u32,
+    is_hold_verification: bool,
+    is_stale_reread: bool,
+) -> Result<BudgetDecision, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+    let cutoff_nanos = now_nanos.saturating_sub(GRAPHQL_BUDGET_WINDOW_SECS * NANOS_PER_SEC);
+
+    tx.execute(
+        "DELETE FROM graphql_budget WHERE recorded_at < ?1",
+        params![cutoff_nanos],
+    )?;
+
+    let used_i64: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(COALESCE(actual_points, reserved_points)), 0) FROM graphql_budget",
+        [],
+        |r| r.get(0),
+    )?;
+    let rolling_used = u32::try_from(used_i64)
+        .map_err(|_| StoreError::CorruptData(format!("invalid graphql_budget sum: {used_i64}")))?;
+
+    if !is_hold_verification {
+        if is_stale_reread && rolling_used >= GRAPHQL_STALE_PAUSE_THRESHOLD {
+            tx.commit()?;
+            return Ok(BudgetDecision::PausedStale {
+                rolling_used,
+                threshold: GRAPHQL_STALE_PAUSE_THRESHOLD,
+            });
+        }
+        if rolling_used.saturating_add(estimated_cost) > GRAPHQL_SOFT_CAP {
+            tx.commit()?;
+            return Ok(BudgetDecision::DeferredCap {
+                rolling_used,
+                estimated_cost,
+                cap: GRAPHQL_SOFT_CAP,
+            });
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO graphql_budget (recorded_at, reserved_points, actual_points, is_hold_verification)
+         VALUES (?1, ?2, NULL, ?3)",
+        params![now_nanos, i64::from(estimated_cost), i64::from(is_hold_verification)],
+    )?;
+    let reservation_id = tx.last_insert_rowid();
+    tx.commit()?;
+
+    Ok(BudgetDecision::Reserved(BudgetReservation {
+        reservation_id,
+        estimated_cost,
+        rolling_used_after: rolling_used.saturating_add(estimated_cost),
+    }))
+}
+
+fn handle_reconcile_graphql_points(
+    conn: &mut Connection,
+    reservation_id: i64,
+    actual_cost: u32,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let updated = tx.execute(
+        "UPDATE graphql_budget SET actual_points = ?1 WHERE id = ?2",
+        params![i64::from(actual_cost), reservation_id],
+    )?;
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+fn handle_graphql_budget_used(conn: &Connection, now: Timestamp) -> Result<u32, StoreError> {
+    let now_nanos = ts_to_nanos(now)?;
+    let cutoff_nanos = now_nanos.saturating_sub(GRAPHQL_BUDGET_WINDOW_SECS * NANOS_PER_SEC);
+    let used_i64: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(COALESCE(actual_points, reserved_points)), 0)
+         FROM graphql_budget WHERE recorded_at >= ?1",
+        params![cutoff_nanos],
+        |r| r.get(0),
+    )?;
+    u32::try_from(used_i64)
+        .map_err(|_| StoreError::CorruptData(format!("invalid graphql_budget sum: {used_i64}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use riposte_core::agent::MergeMethod;
+    use riposte_core::pull::{CheckConclusion, CheckStatus, Mergeability, PrEventKind};
+
+    use super::*;
+
+    fn ts(seconds: i64) -> Timestamp {
+        Timestamp::from_second(seconds).expect("valid timestamp")
+    }
+
+    fn full_sha() -> String {
+        "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned()
+    }
+
+    fn sample_pr(slug: &str) -> PullRequest {
+        PullRequest {
+            key: PrKey::parse(slug).expect("valid PrKey"),
+            title: "WEB-311 Mark months held".to_owned(),
+            author: "jonas".to_owned(),
+            author_is_bot: false,
+            state: PrLifecycleState::Open,
+            created_at: ts(1_766_300_000),
+            updated_at: ts(1_766_300_600),
+            ready_at: Some(ts(1_766_300_000)),
+            merged_at: None,
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: full_sha(),
+            head_pushed_at: Some(ts(1_766_300_000)),
+            checks: Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]),
+            mergeability: Mergeability::Mergeable,
+            required_approvals: 1,
+            reviews: vec![],
+            review_requests: vec![],
+            resolved_threads: 3,
+            total_threads: 3,
+            timeline: vec![],
+        }
+    }
+
+    fn sample_hold(id: &str, session_id: &str, pr_key: PrKey, now: Timestamp) -> HoldRecord {
+        HoldRecord {
+            id: id.to_owned(),
+            revision: 1,
+            session_id: session_id.to_owned(),
+            pr_key,
+            head_sha: full_sha(),
+            action_kind: HoldActionKind::ApproveAndMerge,
+            review_lines: vec!["Checked release notes and lockfile.".to_owned()],
+            merge_plan: Some(MergePlan {
+                method: MergeMethod::Squash,
+                base_branch: "main".to_owned(),
+                summary: Some("Squash package update into main".to_owned()),
+            }),
+            impact: Some("Updates tokens to 4.2.1".to_owned()),
+            readiness_evidence: Some(HoldReadinessEvidence {
+                head_sha: full_sha(),
+                checks_summary: "Required checks passing".to_owned(),
+                checks_passing: true,
+                approvers: vec!["Mina".to_owned()],
+                unresolved_points: 0,
+                mergeable_clean: true,
+            }),
+            state: HoldState::Open,
+            verification: HoldVerification::Verified,
+            created_at: now,
+            heartbeat_at: Some(now),
+        }
+    }
+
+    fn sample_question(
+        id: &str,
+        session_id: &str,
+        pr_key: PrKey,
+        now: Timestamp,
+    ) -> QuestionRecord {
+        QuestionRecord {
+            id: id.to_owned(),
+            revision: 1,
+            session_id: session_id.to_owned(),
+            pr_key,
+            state: QuestionState::Open,
+            prompt: "Include archives?".to_owned(),
+            context: Some("Two integrations depend on the current format.".to_owned()),
+            options: vec![
+                QuestionOption {
+                    id: "opt-1".to_owned(),
+                    label: "Leave them out".to_owned(),
+                    explanation: Some("Keeps both integrations working.".to_owned()),
+                    recommended: true,
+                },
+                QuestionOption {
+                    id: "opt-2".to_owned(),
+                    label: "Include them".to_owned(),
+                    explanation: Some("Matches Mina's request.".to_owned()),
+                    recommended: false,
+                },
+            ],
+            independent_work: Some("Antigravity is testing the export.".to_owned()),
+            answer: None,
+            created_at: now,
+        }
+    }
+
+    #[test]
+    fn xdg_data_path_resolution_honors_override_xdg_and_home() {
+        let explicit = Path::new("/var/riposte/custom.db");
+        assert_eq!(
+            resolve_db_path_with_env(
+                Some(explicit),
+                Some(OsStr::new("/xdg-data")),
+                Some(OsStr::new("/home/mina"))
+            )
+            .expect("explicit"),
+            explicit
+        );
+        assert_eq!(
+            resolve_db_path_with_env(
+                None,
+                Some(OsStr::new("/xdg-data")),
+                Some(OsStr::new("/home/mina"))
+            )
+            .expect("xdg"),
+            PathBuf::from("/xdg-data/riposte/riposte.db")
+        );
+        assert_eq!(
+            resolve_db_path_with_env(None, None, Some(OsStr::new("/home/mina"))).expect("home"),
+            PathBuf::from("/home/mina/.local/share/riposte/riposte.db")
+        );
+        assert!(resolve_db_path_with_env(None, None, None).is_err());
+    }
+
+    #[cfg(unix)]
+    fn assert_strict_unix_permissions(data_dir: &Path, db_path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(data_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(db_path).expect("db meta").permissions().mode() & 0o777,
+            0o600
+        );
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            if Path::new(&sidecar).exists() {
+                assert_eq!(
+                    fs::metadata(&sidecar)
+                        .expect("sidecar meta")
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    async fn seed_all_tables(store: &SqliteStore, pr: &PullRequest, now: Timestamp) -> SeenMarker {
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: pr.clone(),
+                overview_fingerprint: "fp-1".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("upsert snapshot");
+        let marker = SeenMarker::from_pr(pr, now);
+        store
+            .upsert_seen(pr.key.clone(), Role::Author, marker.clone())
+            .await
+            .expect("upsert seen");
+        store
+            .save_refresh_metadata(RefreshMetadata {
+                last_complete_refresh_at: Some(now),
+                rate_limit_remaining: Some(4_850),
+                rate_limit_reset_at: Some(ts(1_766_303_600)),
+                offline_since: None,
+            })
+            .await
+            .expect("save refresh metadata");
+        store
+            .insert_story_event(StoredStoryEvent {
+                pr_key: pr.key.clone(),
+                event: PrEvent {
+                    id: "ev-1".to_owned(),
+                    at: now,
+                    kind: PrEventKind::CommitPushed {
+                        sha: full_sha(),
+                        author: "jonas".to_owned(),
+                    },
+                },
+            })
+            .await
+            .expect("insert story");
+        store
+            .upsert_backfill_watermark(BackfillWatermark {
+                owner: "acme".to_owned(),
+                backfilled_before: ts(1_760_000_000),
+                updated_at: now,
+            })
+            .await
+            .expect("watermark");
+        store
+            .upsert_report(StoredReport {
+                iso_week: "2026-W51".to_owned(),
+                local_path: "/home/mina/.local/share/riposte/reports/2026-W51.md".to_owned(),
+                sha256_hex: "a".repeat(64),
+                state: "draft".to_owned(),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("report");
+        store
+            .upsert_alert(StoredAlert {
+                dedup_key: "acme/web-app#95:hold".to_owned(),
+                active_since: now,
+            })
+            .await
+            .expect("alert");
+        marker
+    }
+
+    #[tokio::test]
+    async fn permissions_migrations_and_round_trips_work_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("riposte");
+        let db_path = data_dir.join("riposte.db");
+
+        let store = SqliteStore::open(&db_path).await.expect("open store");
+        assert_eq!(store.schema_version().await.expect("schema version"), 1);
+
+        let now = ts(1_766_300_000);
+        let pr = sample_pr("acme/web-app#95");
+        let marker = seed_all_tables(&store, &pr, now).await;
+
+        #[cfg(unix)]
+        assert_strict_unix_permissions(&data_dir, &db_path);
+
+        drop(store);
+        let reopened = SqliteStore::open(&db_path).await.expect("reopen store");
+        assert_eq!(reopened.schema_version().await.expect("schema version"), 1);
+        assert_eq!(reopened.load_snapshots().await.expect("snapshots").len(), 1);
+        assert_eq!(
+            reopened
+                .load_seen(pr.key.clone(), Role::Author)
+                .await
+                .expect("seen"),
+            Some(marker)
+        );
+        assert_eq!(
+            reopened
+                .load_refresh_metadata()
+                .await
+                .expect("meta")
+                .rate_limit_remaining,
+            Some(4_850)
+        );
+        assert_eq!(
+            reopened
+                .load_story_events(pr.key)
+                .await
+                .expect("stories")
+                .len(),
+            1
+        );
+        assert!(
+            reopened
+                .load_backfill_watermark("acme".to_owned())
+                .await
+                .expect("wm")
+                .is_some()
+        );
+        assert!(
+            reopened
+                .load_report("2026-W51".to_owned())
+                .await
+                .expect("report")
+                .is_some()
+        );
+        assert_eq!(reopened.load_alerts().await.expect("alerts").len(), 1);
+    }
+
+    fn go_req(hold_id: &str, revision: u64, pr_key: PrKey) -> HoldDecisionRequest {
+        HoldDecisionRequest {
+            hold_id: hold_id.to_owned(),
+            revision,
+            session_id: "sess-grok".to_owned(),
+            pr_key,
+            head_sha: full_sha(),
+            decision: HoldDecision::Go,
+        }
+    }
+
+    #[tokio::test]
+    async fn hold_replacement_at_same_sha_rejects_old_revision_and_keeps_parts_distinct() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let pr_key = PrKey::parse("acme/design-kit#64").expect("valid key");
+
+        let h1 = store
+            .upsert_hold_replacing_open(
+                sample_hold("hold-1", "sess-grok", pr_key.clone(), now),
+                now,
+            )
+            .await
+            .expect("insert rev 1");
+        assert_eq!(h1.revision, 1);
+
+        // Replace with rev 2 at the EXACT SAME head SHA -> old rev 1 is rejected.
+        let mut h2_in = sample_hold(
+            "hold-2",
+            "sess-grok",
+            pr_key.clone(),
+            ts(now.as_second() + 5),
+        );
+        h2_in.review_lines = vec!["Updated review note for tokens 4.2.1.".to_owned()];
+        let h2 = store
+            .upsert_hold_replacing_open(h2_in, ts(now.as_second() + 5))
+            .await
+            .expect("insert rev 2");
+        assert_eq!(h2.revision, 2);
+        assert!(matches!(
+            store
+                .decide_hold(
+                    go_req("hold-1", 1, pr_key.clone()),
+                    ts(now.as_second() + 10)
+                )
+                .await
+                .expect("decide old"),
+            HoldDecisionOutcome::Rejected(_)
+        ));
+
+        let ok_out = store
+            .decide_hold(
+                go_req("hold-2", 2, pr_key.clone()),
+                ts(now.as_second() + 15),
+            )
+            .await
+            .expect("decide rev 2");
+        let HoldDecisionOutcome::Accepted(approved) = ok_out else {
+            assert!(matches!(ok_out, HoldDecisionOutcome::Accepted(_)));
+            return;
+        };
+        assert_eq!(approved.state, HoldState::Approved);
+        assert_eq!(
+            approved.review_lines,
+            vec!["Updated review note for tokens 4.2.1."]
+        );
+        assert_eq!(
+            approved.merge_plan.as_ref().map(|p| p.base_branch.as_str()),
+            Some("main")
+        );
+        assert!(matches!(
+            store
+                .decide_hold(go_req("hold-2", 2, pr_key), ts(now.as_second() + 16))
+                .await
+                .expect("duplicate decide"),
+            HoldDecisionOutcome::Rejected(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn unverified_hold_blocks_go_until_verified() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let pr_key = PrKey::parse("acme/design-kit#64").expect("valid key");
+
+        let mut h = sample_hold("hold-lag", "sess-grok", pr_key.clone(), now);
+        h.verification = HoldVerification::CacheLag;
+        let saved = store
+            .upsert_hold_replacing_open(h, now)
+            .await
+            .expect("insert unverified hold");
+        assert_eq!(
+            store
+                .decide_hold(
+                    go_req("hold-lag", saved.revision, pr_key.clone()),
+                    ts(now.as_second() + 1)
+                )
+                .await
+                .expect("decide cache_lag"),
+            HoldDecisionOutcome::Rejected(HoldDecisionRejection::Validation(
+                HoldValidationError::NotVerified
+            ))
+        );
+        assert!(
+            store
+                .update_hold_verification(
+                    "hold-lag".to_owned(),
+                    saved.revision,
+                    HoldVerification::Verified,
+                    None,
+                    ts(now.as_second() + 2),
+                )
+                .await
+                .expect("verify hold")
+        );
+        assert!(matches!(
+            store
+                .decide_hold(
+                    go_req("hold-lag", saved.revision, pr_key),
+                    ts(now.as_second() + 3)
+                )
+                .await
+                .expect("decide verified"),
+            HoldDecisionOutcome::Accepted(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn replacing_hold_with_same_id_bumps_revision_and_rejects_old_revision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let pr_key = PrKey::parse("acme/design-kit#64").expect("valid key");
+
+        let h1 = store
+            .upsert_hold_replacing_open(
+                sample_hold("hold-same", "sess-grok", pr_key.clone(), now),
+                now,
+            )
+            .await
+            .expect("insert rev 1");
+        let h2 = store
+            .upsert_hold_replacing_open(
+                sample_hold(
+                    "hold-same",
+                    "sess-grok",
+                    pr_key.clone(),
+                    ts(now.as_second() + 1),
+                ),
+                ts(now.as_second() + 1),
+            )
+            .await
+            .expect("replace same id -> rev 2");
+        assert!(h2.revision > h1.revision);
+        assert_eq!(
+            store
+                .decide_hold(
+                    go_req("hold-same", h1.revision, pr_key),
+                    ts(now.as_second() + 2)
+                )
+                .await
+                .expect("old rev rejected"),
+            HoldDecisionOutcome::Rejected(HoldDecisionRejection::RevisionMismatch {
+                expected: h1.revision,
+                actual: h2.revision,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_question_answers_from_two_windows_accept_strictly_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("riposte.db");
+        let win1 = SqliteStore::open(&db_path).await.expect("open window 1");
+        let win2 = SqliteStore::open(&db_path).await.expect("open window 2");
+
+        let now = ts(1_766_300_000);
+        let pr_key = PrKey::parse("acme/api#121").expect("valid key");
+        let q = win1
+            .upsert_question_replacing_open(sample_question("q-1", "sess-agy", pr_key, now), now)
+            .await
+            .expect("insert question");
+
+        let req1 = QuestionAnswerRequest {
+            question_id: q.id.clone(),
+            revision: q.revision,
+            session_id: q.session_id.clone(),
+            answer: QuestionAnswer::Option {
+                option_id: "opt-1".to_owned(),
+            },
+        };
+        let req2 = QuestionAnswerRequest {
+            question_id: q.id.clone(),
+            revision: q.revision,
+            session_id: q.session_id.clone(),
+            answer: QuestionAnswer::Option {
+                option_id: "opt-2".to_owned(),
+            },
+        };
+
+        let (r1, r2) = tokio::join!(
+            win1.answer_question(req1, ts(now.as_second() + 1)),
+            win2.answer_question(req2, ts(now.as_second() + 1))
+        );
+        let o1 = r1.expect("win1 no sql error");
+        let o2 = r2.expect("win2 no sql error");
+
+        let accepted_count = usize::from(matches!(o1, QuestionAnswerOutcome::Accepted(_)))
+            + usize::from(matches!(o2, QuestionAnswerOutcome::Accepted(_)));
+        let rejected_count = usize::from(matches!(
+            o1,
+            QuestionAnswerOutcome::Rejected(QuestionAnswerRejection::AlreadyClosed)
+        )) + usize::from(matches!(
+            o2,
+            QuestionAnswerOutcome::Rejected(QuestionAnswerRejection::AlreadyClosed)
+        ));
+        assert_eq!(accepted_count, 1, "strictly one window must succeed");
+        assert_eq!(
+            rejected_count, 1,
+            "second window must receive AlreadyClosed"
+        );
+    }
+
+    #[tokio::test]
+    async fn graphql_budget_enforces_400_stale_pause_500_cap_hold_exception_and_expiry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+
+        // Reserve 398 points -> stale re-read still allowed (bringing to 400).
+        let r0 = store
+            .reserve_graphql_points(t0, 398, false, false)
+            .await
+            .expect("reserve 398");
+        assert!(matches!(r0, BudgetDecision::Reserved(_)));
+
+        let r_stale_ok = store
+            .reserve_graphql_points(t0, 2, false, true)
+            .await
+            .expect("stale below 400 ok");
+        assert!(matches!(r_stale_ok, BudgetDecision::Reserved(_)));
+
+        // At 400 points, stale re-reads MUST pause.
+        let r_stale_paused = store
+            .reserve_graphql_points(t0, 2, false, true)
+            .await
+            .expect("stale at 400");
+        assert_eq!(
+            r_stale_paused,
+            BudgetDecision::PausedStale {
+                rolling_used: 400,
+                threshold: 400,
+            }
+        );
+
+        // Changed-PR / overview reads still allowed up to 500.
+        let r_cap = store
+            .reserve_graphql_points(t0, 100, false, false)
+            .await
+            .expect("up to 500 ok");
+        let BudgetDecision::Reserved(cap_res) = r_cap else {
+            assert!(matches!(r_cap, BudgetDecision::Reserved(_)));
+            return;
+        };
+        assert_eq!(cap_res.rolling_used_after, 500);
+
+        // Exceeding 500 defers non-essential reads.
+        let r_deferred = store
+            .reserve_graphql_points(t0, 1, false, false)
+            .await
+            .expect("over 500 defers");
+        assert_eq!(
+            r_deferred,
+            BudgetDecision::DeferredCap {
+                rolling_used: 500,
+                estimated_cost: 1,
+                cap: 500,
+            }
+        );
+
+        // Explicit hold-verification read ALWAYS succeeds and reconciles cleanly.
+        let r_hold = store
+            .reserve_graphql_points(t0, 2, true, false)
+            .await
+            .expect("hold always allowed");
+        let BudgetDecision::Reserved(hold_res) = r_hold else {
+            assert!(matches!(r_hold, BudgetDecision::Reserved(_)));
+            return;
+        };
+        assert_eq!(hold_res.rolling_used_after, 502);
+        assert!(
+            store
+                .reconcile_graphql_points(hold_res.reservation_id, 1)
+                .await
+                .expect("reconcile")
+        );
+        assert_eq!(store.graphql_budget_used(t0).await.expect("used"), 501);
+
+        // 61 minutes later, old entries prune cleanly.
+        let t_later = ts(t0.as_second() + 3_660);
+        let r_fresh = store
+            .reserve_graphql_points(t_later, 2, false, true)
+            .await
+            .expect("fresh window");
+        let BudgetDecision::Reserved(fresh_res) = r_fresh else {
+            assert!(matches!(r_fresh, BudgetDecision::Reserved(_)));
+            return;
+        };
+        assert_eq!(fresh_res.rolling_used_after, 2);
+    }
+
+    #[tokio::test]
+    async fn cross_connection_data_version_and_concurrent_wal_writes_never_lose_data() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("riposte.db");
+
+        let observer = SqliteStore::open(&db_path).await.expect("open observer");
+        let v_before = observer.data_version().await.expect("initial data_version");
+
+        // Spawn 6 independent connections (each on its own OS thread actor) writing 20 events each.
+        let mut handles = Vec::new();
+        for worker_idx in 0..6u32 {
+            let path_clone = db_path.clone();
+            handles.push(tokio::spawn(async move {
+                let writer = SqliteStore::open(&path_clone).await.expect("open writer");
+                let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+                for seq in 0..20u32 {
+                    let event_id = format!("w{worker_idx}-ev{seq}");
+                    let at = ts(1_766_300_000 + i64::from(worker_idx * 100 + seq));
+                    writer
+                        .insert_story_event(StoredStoryEvent {
+                            pr_key: pr_key.clone(),
+                            event: PrEvent {
+                                id: event_id,
+                                at,
+                                kind: PrEventKind::CommitPushed {
+                                    sha: full_sha(),
+                                    author: "jonas".to_owned(),
+                                },
+                            },
+                        })
+                        .await
+                        .expect("concurrent WAL insert must never fail with SQLITE_BUSY");
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.await.expect("worker task finished");
+        }
+
+        let v_after = observer.data_version().await.expect("updated data_version");
+        assert!(
+            v_after > v_before,
+            "PRAGMA data_version must advance after external commits ({v_before} -> {v_after})"
+        );
+
+        let events = observer
+            .load_story_events(PrKey::parse("acme/web-app#95").expect("valid key"))
+            .await
+            .expect("load all events");
+        assert_eq!(
+            events.len(),
+            120,
+            "zero writes may be lost under concurrency"
+        );
+    }
+}

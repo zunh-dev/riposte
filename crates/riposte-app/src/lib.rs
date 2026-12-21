@@ -4,8 +4,6 @@
 //! backend boundary in this crate, keeping business logic, persistence, multi-agent adapters,
 //! and read-only GitHub access decoupled from presentation.
 
-use riposte_core as _;
-
 pub mod agent;
 pub mod backend;
 pub mod config;

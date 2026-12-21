@@ -1,0 +1,62 @@
+# Spec Delta
+
+## Purpose
+
+Executes external programs through one shell-free boundary, enforces read-only GitHub GraphQL access, and keeps cached pull request snapshots fresh within strict hourly point budgets.
+
+## ADDED Requirements
+
+### Requirement: Single argv-only subprocess execution boundary
+
+The system MUST spawn external programs solely through explicit executable and argument arrays without invoking a shell, terminate streaming child processes when dropped, enforce explicit timeouts on request-response commands, and support an injectable clock for deterministic timing.
+
+#### Scenario: Command timeout and missing binary return typed errors without shell interpolation
+
+- **WHEN** a command exceeds its timeout or references a non-existent executable or argument containing shell metacharacters
+- **THEN** execution never invokes a shell, terminates timed-out commands, and returns a structured timeout or binary-not-found error
+
+### Requirement: Strict read-only GraphQL query guard
+
+The system MUST lex every GraphQL document skipping `#` comments, double-quoted strings with escapes, and triple-quoted block strings, and MUST reject any `mutation` or `subscription` operation before contacting GitHub while permitting read-only `query` operations and anonymous query shorthand.
+
+#### Scenario: Mutations and subscriptions are rejected while comments and strings are allowed
+
+- **WHEN** a GraphQL document contains `mutation { ... }`, `subscription { ... }`, or `query A {} mutation B {}`
+- **THEN** the read-only guard rejects the document
+- **AND** a query containing the word `mutation` only inside a `#` comment, quoted string, or triple-quoted block string is accepted
+
+### Requirement: Read-only GitHub CLI integration and error classification
+
+The system MUST invoke `gh api graphql` strictly with guarded read-only queries, parse GraphQL `rateLimit` cost, remaining points, and reset timestamp, classify missing or expired GitHub credentials distinctly as authentication-required (exit code 3), and distinguish network offline and rate-limit failures cleanly.
+
+#### Scenario: Unauthenticated GitHub CLI maps to auth-required classification
+
+- **WHEN** `gh api graphql` exits non-zero reporting missing login or expired authentication token
+- **THEN** the reader returns an authentication-required error distinct from generic offline or rate-limit errors
+
+### Requirement: Two-step overview and incremental batched detail refresh
+
+The system MUST run a 4-bucket aliased overview query (authored, review-requested, reviewed, and bot pull requests) filtered to configured owners and update bots without comment bodies, then fetch incremental details batched up to 4 pull requests per query for changed fingerprints plus up to 4 stale pull requests detailed at least 5 minutes earlier, sanitizing all external text before caching.
+
+#### Scenario: Changed and stale pull requests batch up to 4 per detail query without storing comments
+
+- **WHEN** 6 pull requests require detail refreshes (changed fingerprints and stale entries aged at least 5 minutes)
+- **THEN** the engine issues 2 batched detail queries (4 then 2 pull requests), sanitizes titles, authors, branches, and check names, and persists snapshots with zero comment bodies
+
+### Requirement: Refresh cadence, coalescing, budget, and rate-limit backoff
+
+The system MUST refresh every 60 seconds while focused and every 5 minutes while unfocused, coalesce immediate refreshes to a 5-second minimum interval except per-revision hold verifications, reserve and reconcile worst-case points against the rolling 60-minute budget ledger, back off when remaining GitHub quota falls below 500 points, and defer historical backfill below 1,000 remaining points.
+
+#### Scenario: Coalescing, rolling budget, and low-quota thresholds govern refresh execution
+
+- **WHEN** an immediate refresh is requested within 5 seconds of the prior refresh, or remaining GitHub quota drops below 500 or 1,000 points
+- **THEN** duplicate non-hold refreshes coalesce, hold-verification reads bypass the non-hold cooldown per revision, quota below 500 backs off refresh cadence, and quota below 1,000 sets backfill deferral
+
+### Requirement: Immediate cached startup and event-stream fallback
+
+The system MUST load sanitized cached pull request snapshots and the last complete refresh timestamp immediately on startup without hitting the network, and MUST probe optional event-stream support cleanly, defaulting to 90-second read-only polling when `gh event listen` is unavailable.
+
+#### Scenario: Startup serves cached snapshots offline and falls back to 90-second polling
+
+- **WHEN** Riposte starts with previously stored snapshots and no verified event-stream extension is installed
+- **THEN** cached snapshots and last refresh time load immediately without invoking `gh`, and event-stream detection falls back to 90-second polling

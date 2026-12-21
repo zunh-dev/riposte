@@ -14,9 +14,13 @@ name = "riposte"
 path = "src/main.rs"
 
 [dependencies]
-riposte-app = { workspace = true }
-riposte-core = { workspace = true }
-riposte-tui = { workspace = true }
+clap.workspace = true
+riposte-app.workspace = true
+riposte-core.workspace = true
+riposte-tui.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

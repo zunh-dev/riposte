@@ -1,0 +1,96 @@
+# configuration Specification
+
+## Purpose
+
+Loads, validates, live-reloads, and inspects Riposte's TOML configuration with span-accurate spelling diagnostics, safe context-scoped keybindings, automatic-finish exposure tracking, and CLI commands.
+
+## Requirements
+
+### Requirement: XDG-aware configuration path resolution
+
+The system MUST resolve the configuration file path to `$XDG_CONFIG_HOME/riposte/config.toml` when `XDG_CONFIG_HOME` is set and non-empty, or `~/.config/riposte/config.toml` otherwise, and MUST accept an explicit path override when supplied.
+
+#### Scenario: XDG configuration home takes precedence over home directory
+
+- **WHEN** `XDG_CONFIG_HOME` is set to `/tmp/custom-config`
+- **THEN** configuration path resolution returns `/tmp/custom-config/riposte/config.toml`
+
+#### Scenario: Explicit override replaces default resolution
+
+- **WHEN** a caller supplies an explicit configuration file path
+- **THEN** configuration loading and `riposte config path` use that exact path
+
+### Requirement: Configuration schema and sensible defaults
+
+The system MUST require a non-empty `owners` list of valid GitHub owners and apply documented defaults for `update_bots` (`[]`), `[agent]` (`default = "claude"`, `report` inheriting `default`, supporting `claude`, `antigravity`, `codex`, `grok`), `[me]` (Monday–Friday, `09:00-17:00`, `8h` response target, `days_off = []`), `[alerts]` (`notify = true`, `sound = true`, `phone = false`, optional quiet window), and `[look]` (`emoji = true`, `motion = true`).
+
+#### Scenario: Minimal configuration parses with documented defaults
+
+- **WHEN** a configuration contains only `owners = ["acme"]`
+- **THEN** validation succeeds with default agent `claude`, Monday–Friday `09:00-17:00` working hours, `8h` response target, notifications and sound enabled, phone alerts disabled, and emoji and motion enabled
+
+#### Scenario: Complete documented example parses cleanly
+
+- **WHEN** the complete TOML example in `docs/configuration.md` is parsed
+- **THEN** validation succeeds with all teams, repositories, quiet hours crossing midnight, and key overrides preserved
+
+### Requirement: Team and repository mappings with agent precedence
+
+The system MUST validate unique `[[team]]` keys (defaulting `finish` to `"hold"` and allowing `"auto"`) and unique `[[repo]]` `owner/repo` entries whose `folder` starts with `/` or `~/` and whose `rex_session` defaults to the repository name, and MUST resolve agent precedence as explicit override, then repository, then team, then `[agent].default`.
+
+#### Scenario: Repository agent overrides team and default agents
+
+- **WHEN** `[agent].default` is `claude`, team `API` sets `agent = "codex"`, and repository `acme/api` sets `agent = "grok"`
+- **THEN** launching without an explicit agent resolves to `grok` for `acme/api`, while an explicit override wins over all configured levels
+
+#### Scenario: Invalid repository folder or duplicate team key is rejected
+
+- **WHEN** a `[[repo]]` folder is a relative path such as `code/web-app` or two `[[team]]` entries share key `WEB`
+- **THEN** configuration validation fails with the file path and 1-based line number of the offending entry
+
+### Requirement: Span-accurate diagnostics with spelling suggestions
+
+The system MUST never silently ignore invalid settings or unknown keys, and MUST report the configuration file path, exact 1-based line number, clear reason, and closest valid key suggestion for unknown settings at top-level or nested tables.
+
+#### Scenario: Unknown nested key reports exact line and suggestion
+
+- **WHEN** `config.toml` has `respond_witin = "8h"` on line 8 under `[me]`
+- **THEN** validation fails citing the file path, line 8, unknown setting `me.respond_witin`, and suggestion `Did you mean "respond_within"?`
+
+### Requirement: Context-scoped custom keybinding validation
+
+The system MUST expose the effective keymap per focus context, replace an action's defaults when overridden under `[keys]`, accept single case-sensitive characters or supported named keys, allow shared keys across mutually exclusive contexts, and reject duplicate bindings within any focus context including collisions with retained defaults.
+
+#### Scenario: Replacing a default frees the old key while collisions fail
+
+- **WHEN** `[keys]` sets `browser = "b"`
+- **THEN** `browser` binds to `b` and `o` is freed on the board
+- **AND** when `[keys]` binds `browser = "q"` colliding with board `quit`, validation fails
+
+### Requirement: Text-entry and Enter-key safety invariants
+
+The system MUST reserve physical `enter` exclusively for `main`, `send`, `apply_filter`, and `write_report` (rejecting `go_ahead`, `confirm`, `confirm_stop`, `start_auto`, `fleche_auto`, and all other actions), and MUST require named non-printable keys (never single characters or `space`) for every action active in Editor or Search including `back`, `send`, `apply_filter`, `previous_result`, `next_result`, `page_up`, and `page_down`.
+
+#### Scenario: Dangerous Enter bindings and printable editor bindings are rejected
+
+- **WHEN** `[keys]` binds `go_ahead = "enter"`, `confirm = "enter"`, `back = "z"`, or `send = "space"`
+- **THEN** configuration validation rejects each binding with a clear diagnostic message
+
+### Requirement: Live reload and automatic-finish exposure tracking
+
+The system MUST detect configuration file changes within 1 second, keep the last valid configuration alongside structured reload error details when an edit is invalid, and compute newly exposed `finish = "auto"` teams and repositories on each valid reload with a monotonically increasing exposure identity so acknowledging an earlier warning cannot clear a later exposure.
+
+#### Scenario: Invalid reload preserves last valid config and new auto exposure gets fresh identity
+
+- **WHEN** an invalid edit is saved over a valid configuration
+- **THEN** the reloader retains the previous valid configuration and surfaces file, line, message, and suggestion details
+- **AND** when a later valid reload adds `finish = "auto"` to team `WEB` after an earlier `API` exposure was acknowledged, a new higher exposure identity is emitted listing `WEB`
+
+### Requirement: Configuration CLI subcommands
+
+The system MUST provide `riposte config docs` to output embedded configuration documentation, `riposte config path` to print the resolved configuration path, and `riposte config check` to validate syntax, unknown keys, keybindings, local repository folders, and configured agent binaries while highlighting any `finish = "auto"` teams.
+
+#### Scenario: Config CLI commands print documentation, path, and validation checks
+
+- **WHEN** a user runs `riposte config docs`, `riposte config path`, or `riposte config check`
+- **THEN** `docs` outputs the embedded configuration reference, `path` outputs the resolved path, and `check` exits 0 on valid setups (highlighting `auto` teams) or non-zero with line-numbered diagnostics on errors
