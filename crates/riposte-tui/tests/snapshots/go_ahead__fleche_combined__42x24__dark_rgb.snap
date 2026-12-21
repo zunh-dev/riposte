@@ -8,51 +8,51 @@ rows:
 00 |╭─ Confirm approval and merge ───────────╮|
 01 |│   ← Back       ▲ more        ▼ more    │|
 02 |├────────────────────────────────────────┤|
-03 |│ Claude · Approve as you and squash     │|
-04 |│ into main                              │|
-05 |│ Approves as you and squashes onto main │|
-06 |│                                        │|
-07 |│ Commit                                 │|
-08 |│3f9c2ab49786adc0a21b56c0a556ea2193eb5d10│|
-09 |│                                        │|
-10 |│ ✓ Required checks passing              │|
-11 |│ ✓ Approved by Mina                     │|
-12 |│                                        │|
-13 |│ Review to post                         │|
-14 |│ Dependency bump passes all checks and  │|
-15 |│ changelog has zero breaking changes.   │|
-16 |│                                        │|
-17 |│ Merge plan                             │|
-18 |│ Squash bot update commit and           │|
-19 |│ auto-delete source branch.             │|
-20 |│                                        │|
-21 |│ Only Claude will act on this commit.   │|
-22 |│                                        │|
+03 |│ acme/web-app#95                        │|
+04 |│ Claude · Approve as you and squash     │|
+05 |│ into main                              │|
+06 |│ Approves as you and squashes onto main │|
+07 |│                                        │|
+08 |│ Commit                                 │|
+09 |│3f9c2ab49786adc0a21b56c0a556ea2193eb5d10│|
+10 |│                                        │|
+11 |│ ✓ Required checks passing              │|
+12 |│ ✓ Approved by Mina                     │|
+13 |│                                        │|
+14 |│ Review to post                         │|
+15 |│ Dependency bump passes all checks and  │|
+16 |│ changelog has zero breaking changes.   │|
+17 |│                                        │|
+18 |│ Merge plan                             │|
+19 |│ Squash bot update commit and           │|
+20 |│ auto-delete source branch.             │|
+21 |│                                        │|
+22 |│ Only Claude will act on this commit.   │|
 23 |│                                        │|
 style_runs:
 00: [0..2:fg=#A3ACBA bg=- mod=-] [2..30:fg=#EBEDF2 bg=- mod=B] [30..42:fg=#A3ACBA bg=- mod=-]
 01: [0..1:fg=#A3ACBA bg=- mod=-] [4..10:fg=#EBEDF2 bg=- mod=-] [17..23:fg=#B5BDCA bg=- mod=-] [31..37:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 02: [0..42:fg=#A3ACBA bg=- mod=-]
-03: [0..1:fg=#A3ACBA bg=- mod=-] [2..36:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-04: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-05: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-06: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-07: [0..1:fg=#A3ACBA bg=- mod=-] [2..8:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-08: [0..1:fg=#A3ACBA bg=- mod=-] [1..41:fg=#EBEDF2 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
-09: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-10: [0..1:fg=#A3ACBA bg=- mod=-] [2..27:fg=#76D89B bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-11: [0..1:fg=#A3ACBA bg=- mod=-] [2..20:fg=#76D89B bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-12: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-13: [0..1:fg=#A3ACBA bg=- mod=-] [2..16:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-14: [0..1:fg=#A3ACBA bg=- mod=-] [2..39:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-15: [0..1:fg=#A3ACBA bg=- mod=-] [2..38:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-16: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-17: [0..1:fg=#A3ACBA bg=- mod=-] [2..12:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-18: [0..1:fg=#A3ACBA bg=- mod=-] [2..30:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-19: [0..1:fg=#A3ACBA bg=- mod=-] [2..28:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-20: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-21: [0..1:fg=#A3ACBA bg=- mod=-] [2..38:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-22: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+03: [0..1:fg=#A3ACBA bg=- mod=-] [2..17:fg=#EBEDF2 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [2..36:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [2..8:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [1..41:fg=#EBEDF2 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+10: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [2..27:fg=#76D89B bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [2..20:fg=#76D89B bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+13: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+14: [0..1:fg=#A3ACBA bg=- mod=-] [2..16:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+15: [0..1:fg=#A3ACBA bg=- mod=-] [2..39:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+16: [0..1:fg=#A3ACBA bg=- mod=-] [2..38:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+17: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+18: [0..1:fg=#A3ACBA bg=- mod=-] [2..12:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+19: [0..1:fg=#A3ACBA bg=- mod=-] [2..30:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+20: [0..1:fg=#A3ACBA bg=- mod=-] [2..28:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+21: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+22: [0..1:fg=#A3ACBA bg=- mod=-] [2..38:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 23: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 hit_rects:
 [1, 14) x [0, 3) Overlay -> ModalBack

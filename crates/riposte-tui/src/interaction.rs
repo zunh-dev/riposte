@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use ratatui::layout::Rect;
 use riposte_core::agent::{
-    AgentProvider, HoldRecord, HoldVerification, QuestionRecord, TerminalPrompt,
+    AgentProvider, HoldReadinessEvidence, HoldRecord, HoldVerification, QuestionRecord,
+    TerminalPrompt,
 };
 use riposte_core::board::{AttentionGroup, BoardItem};
 use riposte_core::clean::{clean_multiline, clean_single_line};
@@ -380,6 +381,10 @@ pub struct NotYetModalState {
     pub session_id: String,
     /// Exact viewed full 40-char commit SHA.
     pub head_sha: String,
+    /// Current backend verification state for this exact viewed hold.
+    pub verification: HoldVerification,
+    /// Snapshot of readiness evidence captured when opening (or verifying) this hold.
+    pub readiness_evidence: Option<HoldReadinessEvidence>,
     /// Frozen reason if the hold changed or ended while open (draft preserved, never auto-closed).
     pub frozen_reason: Option<String>,
     /// Active custom note editor (`r Write note`).
@@ -408,6 +413,9 @@ pub struct SearchModalState {
     pub prior_selected_pr: Option<PrKey>,
     /// Live preview selection navigated with `↑`/`↓` without leaving the query field.
     pub preview_selected_pr: Option<PrKey>,
+    /// Requests scrolling the Find viewport to reveal `preview_selected_pr` on the next render
+    /// (set on keyboard `↑`/`↓` preview movement; cleared after render or manual paging).
+    pub reveal_preview: bool,
 }
 
 /// State of the dynamic Keybinding Help modal/sheet.
@@ -632,6 +640,9 @@ pub enum PointerActivation {
 #[derive(Debug, Clone, Default)]
 pub struct PointerTracker {
     capture: Option<PointerCapture>,
+    /// Prevents the release of a cancelled press/drag gesture from firing as a standalone tap on
+    /// tap-only hosts.
+    suppress_next_up: bool,
     last_hit_map: Vec<HitRect>,
     last_surface: Option<SurfaceSignature>,
     changed_rects: Vec<ChangedRectEntry>,
@@ -644,9 +655,14 @@ impl PointerTracker {
         self.capture.as_ref()
     }
 
-    /// Discards any in-flight pointer capture (on resize, scroll, drag-out, or modal push/pop).
+    /// Discards any in-flight pointer capture (on resize, scroll, drag, or modal push/pop).
+    ///
+    /// When an active press capture was cancelled, marks the upcoming `Up` event as suppressed so
+    /// a tap-only host never reinterprets the release of a cancelled press as a fresh tap.
     pub fn cancel_capture(&mut self) {
-        self.capture = None;
+        if self.capture.take().is_some() {
+            self.suppress_next_up = true;
+        }
     }
 
     /// Updates layout-change history after rendering a frame at monotonic instant `now`.
@@ -673,6 +689,7 @@ impl PointerTracker {
             });
             if !still_identical {
                 self.capture = None;
+                self.suppress_next_up = true;
             }
         }
 
@@ -723,8 +740,12 @@ impl PointerTracker {
         self.prune_expired(now);
         let Some(hit) = hit_map.hit_test(col, row) else {
             self.capture = None;
+            // A press on empty space is still a press gesture: never reinterpret its release as a
+            // standalone tap on tap-only hosts.
+            self.suppress_next_up = true;
             return;
         };
+        self.suppress_next_up = false;
         self.capture = Some(PointerCapture {
             layer: hit.layer,
             target: hit.target.clone(),
@@ -734,31 +755,22 @@ impl PointerTracker {
         });
     }
 
-    /// Handles pointer drag at `(col, row)`, cancelling capture if the pointer leaves the captured
-    /// rectangle or target.
-    pub fn on_drag(&mut self, col: u16, row: u16, hit_map: &HitMap) {
-        let Some(cap) = &self.capture else {
-            return;
-        };
-        if !rect_contains(cap.rect, col, row) {
-            self.capture = None;
-            return;
-        }
-        let same_target = hit_map
-            .hit_test(col, row)
-            .is_some_and(|hit| hit.layer == cap.layer && hit.target == cap.target);
-        if !same_target {
-            self.capture = None;
-        }
+    /// Handles any pointer drag event, cancelling active capture unconditionally even if the drag
+    /// stays inside the same button rectangle and suppressing the subsequent `Up` event.
+    pub fn on_drag(&mut self, _col: u16, _row: u16, _hit_map: &HitMap) {
+        self.capture = None;
+        self.suppress_next_up = true;
     }
 
     /// Handles left-button release at `(col, row)`.
     ///
+    /// - If a prior press capture was cancelled (by drag, scroll, resize, or target change), the
+    ///   release is ignored and never reinterpreted as a standalone tap.
     /// - If a matching `PointerCapture` exists: activates ONLY when released over the exact same
     ///   `(layer, target)` and passing both the 500 ms cross-layer double-tap guard and 500 ms
     ///   layout-shift stability guard.
-    /// - If `tap_only_host == true` and no prior `Down` was captured: normalizes a standalone
-    ///   tap-only release event to one activation subject to the exact same safety guards.
+    /// - If `tap_only_host == true` and no prior `Down` was captured (nor suppressed): normalizes
+    ///   a standalone tap-only release event to one activation subject to the exact same guards.
     pub fn on_release(
         &mut self,
         col: u16,
@@ -768,7 +780,11 @@ impl PointerTracker {
         tap_only_host: bool,
     ) -> PointerActivation {
         self.prune_expired(now);
+        let suppressed = std::mem::take(&mut self.suppress_next_up);
         let captured = self.capture.take();
+        if suppressed {
+            return PointerActivation::Ignored;
+        }
 
         let hit = match captured {
             Some(cap) => {
@@ -801,6 +817,7 @@ impl PointerTracker {
         now: Instant,
     ) -> PointerActivation {
         self.capture = None;
+        self.suppress_next_up = false;
         self.prune_expired(now);
         let Some(hit) = hit_map.hit_test(col, row).cloned() else {
             return PointerActivation::Ignored;
@@ -906,6 +923,21 @@ impl MotionHighlightTracker {
         had
     }
 
+    /// Clears active highlights and discards the rendered-list baseline while the PR list is
+    /// hidden (phone Details/History, full-surface phone modal, or `TooSmall`), preventing hidden
+    /// group moves from triggering or repeatedly restarting motion highlight timers.
+    ///
+    /// Returns `true` if any active highlight was cleared.
+    pub fn clear_hidden(&mut self) -> bool {
+        let had = !self.highlights.is_empty();
+        self.highlights.clear();
+        self.last_rendered_groups.clear();
+        self.has_baseline = false;
+        self.has_rendered = false;
+        self.suppress_next_diff = false;
+        had
+    }
+
     /// Records the exact PRs and groups rendered on screen in the latest list viewport so offscreen
     /// group moves are strictly skipped.
     pub fn record_rendered_prs(&mut self, rendered: &[(PrKey, AttentionGroup)]) {
@@ -923,6 +955,9 @@ impl MotionHighlightTracker {
     /// Compares current visible PR groups against the prior rendered baseline and starts (or
     /// restarts) 1,000 ms highlights for already-visible PRs that moved groups.
     ///
+    /// Updates stored baseline entries for observed keys as transitions are processed so a single
+    /// group change can never be rediscovered on subsequent timer-driven syncs.
+    ///
     /// Returns `true` if highlights visibly changed.
     pub fn update_from_visible(
         &mut self,
@@ -935,20 +970,29 @@ impl MotionHighlightTracker {
         if !motion_enabled {
             changed |= self.clear_all();
             self.suppress_next_diff = false;
-            if !self.has_rendered {
+            if self.has_rendered {
+                for (key, new_group) in visible_groups {
+                    if let Some(old_group) = self.last_rendered_groups.get_mut(key) {
+                        *old_group = *new_group;
+                    }
+                }
+            } else {
                 self.replace_baseline(visible_groups);
             }
             return changed;
         }
 
-        if self.has_baseline && !self.suppress_next_diff {
+        if self.has_baseline {
             for (key, new_group) in visible_groups {
-                if let Some(&old_group) = self.last_rendered_groups.get(key)
-                    && old_group != *new_group
+                if let Some(old_group) = self.last_rendered_groups.get_mut(key)
+                    && *old_group != *new_group
                 {
-                    let deadline = now + MOTION_HIGHLIGHT_DURATION;
-                    self.highlights.insert(key.clone(), deadline);
-                    changed = true;
+                    *old_group = *new_group;
+                    if !self.suppress_next_diff {
+                        let deadline = now + MOTION_HIGHLIGHT_DURATION;
+                        self.highlights.insert(key.clone(), deadline);
+                        changed = true;
+                    }
                 }
             }
         }

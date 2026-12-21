@@ -15,6 +15,8 @@ use crossterm::event::{
     MouseEvent, MouseEventKind,
 };
 use futures_core::Stream;
+use jiff::Span;
+use jiff::civil::{ISOWeekDate, Weekday};
 use jiff::tz::TimeZone;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
@@ -45,7 +47,7 @@ use crate::interaction::{
 };
 use crate::terminal::{
     CrosstermOps, TerminalGuard, TerminalOps, TuiError, clear_without_cursor_query,
-    install_panic_hook, suspend_for_handoff,
+    emit_osc8_links, install_panic_hook, suspend_for_handoff,
 };
 use crate::theme::{Theme, ThemeInput};
 use crate::views::{
@@ -70,8 +72,24 @@ pub enum PendingEffect {
 
 struct CompletedDispatch {
     id: u64,
+    target_key: InFlightActionKey,
     action: UserAction,
     result: Result<ActionOutcome, BackendError>,
+}
+
+/// Detects whether tap-only pointer normalization should be enabled from an injectable environment
+/// reader (`RIPOSTE_TAP_ONLY=1|true`, case-insensitive).
+pub fn detect_tap_only_with_env<F>(mut get_var: F) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    get_var("RIPOSTE_TAP_ONLY")
+        .is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
+
+/// Detects tap-only host mode from the live process environment (`RIPOSTE_TAP_ONLY`).
+pub fn detect_tap_only_from_env() -> bool {
+    detect_tap_only_with_env(|key| std::env::var(key).ok())
 }
 
 // ---------------------------------------------------------------------------
@@ -214,6 +232,12 @@ impl UiState {
         }
     }
 
+    /// Returns `true` when the currently selected pull request was already in `Done today` when
+    /// selected (so snapshot refreshes do not treat it as newly merged).
+    pub const fn selected_was_done(&self) -> bool {
+        self.selected_was_done
+    }
+
     /// Synchronizes team bounds, theme emoji flag, motion highlights, open modal invalidation,
     /// and stable `PrKey` selection against `snapshot` at the current Tokio instant.
     pub fn sync_with_snapshot(&mut self, snapshot: &DashboardSnapshot) {
@@ -254,17 +278,7 @@ impl UiState {
             self.done_today_expanded,
             active_filter,
         );
-
-        let visible_groups: Vec<(PrKey, AttentionGroup)> = visible
-            .iter()
-            .map(|item| (item.key.clone(), item.group))
-            .collect();
-        if self
-            .motion
-            .update_from_visible(&visible_groups, snapshot.config.motion, now)
-        {
-            self.dirty = true;
-        }
+        self.sync_motion_with_visible(&visible, snapshot.config.motion, now);
 
         let visible_open = |key: &PrKey| -> bool {
             visible
@@ -521,8 +535,12 @@ impl UiState {
                     if ny.frozen_reason.is_some() {
                         continue;
                     }
-                    let detail = snapshot.pr_details.get(&ny.pr_key);
-                    let session_alive = detail.and_then(|d| d.session.as_ref()).is_some_and(|s| {
+                    let Some(detail) = snapshot.pr_details.get(&ny.pr_key) else {
+                        ny.frozen_reason = Some(StaleReason::PlanChanged.sentence().to_owned());
+                        self.dirty = true;
+                        continue;
+                    };
+                    let session_alive = detail.session.as_ref().is_some_and(|s| {
                         s.session.session_id == ny.session_id && !s.session.stopped
                     });
                     if !session_alive {
@@ -530,31 +548,85 @@ impl UiState {
                         self.dirty = true;
                         continue;
                     }
-                    let same_open_hold =
-                        detail.and_then(|d| d.open_hold.as_ref()).is_some_and(|h| {
-                            h.is_open()
-                                && h.id == ny.hold_id
-                                && h.revision == ny.revision
-                                && h.session_id == ny.session_id
-                                && h.head_sha == ny.head_sha
-                                && !h.verification.is_superseded()
-                        });
-                    if !same_open_hold {
-                        let sha_changed = detail.is_some_and(|d| {
-                            let s = clean_single_line(&d.pull_request.head_sha);
-                            !s.is_empty() && s != ny.head_sha
-                        });
-                        ny.frozen_reason = Some(
-                            if sha_changed {
-                                StaleReason::NewCommit {
-                                    latest_head_sha: None,
-                                }
-                                .sentence()
-                            } else {
-                                StaleReason::PlanChanged.sentence()
+                    let pr_sha = clean_single_line(&detail.pull_request.head_sha);
+                    let Some(live_hold) = &detail.open_hold else {
+                        let sentence = if !pr_sha.is_empty() && pr_sha != ny.head_sha {
+                            StaleReason::NewCommit {
+                                latest_head_sha: Some(pr_sha),
                             }
+                            .sentence()
+                        } else {
+                            StaleReason::PlanChanged.sentence()
+                        };
+                        ny.frozen_reason = Some(sentence.to_owned());
+                        self.dirty = true;
+                        continue;
+                    };
+
+                    // Replacement or commit SHA mismatch -> freeze NotYet (preserving any draft!).
+                    let same_hold_identity =
+                        (
+                            live_hold.id.as_str(),
+                            live_hold.revision,
+                            live_hold.session_id.as_str(),
+                        ) == (ny.hold_id.as_str(), ny.revision, ny.session_id.as_str());
+                    let sha_changed = live_hold.head_sha != ny.head_sha
+                        || (!pr_sha.is_empty() && pr_sha != ny.head_sha);
+                    if !same_hold_identity || sha_changed {
+                        let sentence = if sha_changed {
+                            StaleReason::NewCommit {
+                                latest_head_sha: None,
+                            }
+                            .sentence()
+                        } else {
+                            StaleReason::PlanChanged.sentence()
+                        };
+                        ny.frozen_reason = Some(sentence.to_owned());
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    let live_ver = detail
+                        .hold_verification
+                        .as_ref()
+                        .unwrap_or(&live_hold.verification);
+                    if let HoldVerification::Superseded { reason } = live_ver {
+                        ny.frozen_reason = Some(reason.sentence().to_owned());
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    if !live_hold.is_open() {
+                        let sentence = match &live_hold.state {
+                            HoldState::Stale { reason } => reason.sentence(),
+                            _ => StaleReason::PlanChanged.sentence(),
+                        };
+                        ny.frozen_reason = Some(sentence.to_owned());
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    // If already verified and readiness evidence changed on the same hold -> freeze!
+                    if ny.verification.can_confirm()
+                        && live_hold.readiness_evidence != ny.readiness_evidence
+                    {
+                        ny.frozen_reason = Some(
+                            classify_evidence_change(
+                                ny.readiness_evidence.as_ref(),
+                                live_hold.readiness_evidence.as_ref(),
+                            )
+                            .sentence()
                             .to_owned(),
                         );
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    if ny.verification != *live_ver
+                        || ny.readiness_evidence != live_hold.readiness_evidence
+                    {
+                        ny.verification = live_ver.clone();
+                        ny.readiness_evidence = live_hold.readiness_evidence.clone();
                         self.dirty = true;
                     }
                 }
@@ -712,6 +784,8 @@ impl UiState {
             self.list_page_step = layout.scroll.list_page_step.max(1);
             self.list_bounds_valid = true;
             self.motion.record_rendered_prs(&res.rendered_list_prs);
+        } else {
+            let _ = self.motion.clear_hidden();
         }
         if details_rendered {
             self.details_scroll = layout.scroll.details_scroll;
@@ -745,6 +819,9 @@ impl UiState {
                                 .map(|e| e.exposure_id) =>
                 {
                     nt.seen_auto_scopes_end = true;
+                }
+                ModalKind::Search(sr) => {
+                    sr.reveal_preview = false;
                 }
                 _ => {}
             }
@@ -864,7 +941,7 @@ impl UiState {
                 self.pointer.on_press(col, row, &self.hit_map, now);
                 None
             }
-            MouseEventKind::Drag(MouseButton::Left) => {
+            MouseEventKind::Drag(_) => {
                 self.pointer.on_drag(col, row, &self.hit_map);
                 None
             }
@@ -922,6 +999,9 @@ impl UiState {
 
     fn handle_wheel_scroll(&mut self, col: u16, row: u16, delta: isize) {
         if let Some(top) = self.modal_stack.last_mut() {
+            if let ModalKind::Search(sr) = &mut top.kind {
+                sr.reveal_preview = false;
+            }
             if top.scroll_by(delta) {
                 self.dirty = true;
             }
@@ -1069,19 +1149,11 @@ impl UiState {
                 None
             }
             HitTarget::ModalPageUp => {
-                if let Some(top) = self.modal_stack.last_mut()
-                    && top.page(false)
-                {
-                    self.dirty = true;
-                }
+                self.page_top_modal(false);
                 None
             }
             HitTarget::ModalPageDown => {
-                if let Some(top) = self.modal_stack.last_mut()
-                    && top.page(true)
-                {
-                    self.dirty = true;
-                }
+                self.page_top_modal(true);
                 None
             }
             HitTarget::ModalOption { index } => self.handle_modal_option(index, snapshot, now),
@@ -1169,10 +1241,10 @@ impl UiState {
                 }
             }
             HitTarget::WeekOlder => Some(PendingEffect::Dispatch(UserAction::LoadWeek {
-                iso_week: Some(step_iso_week(&snapshot.week.iso_week, -1)),
+                iso_week: Some(shift_iso_week(&snapshot.week.iso_week, -1)),
             })),
             HitTarget::WeekNewer => Some(PendingEffect::Dispatch(UserAction::LoadWeek {
-                iso_week: Some(step_iso_week(&snapshot.week.iso_week, 1)),
+                iso_week: Some(shift_iso_week(&snapshot.week.iso_week, 1)),
             })),
             HitTarget::WeekWriteReport => Some(PendingEffect::Dispatch(UserAction::WriteReport {
                 iso_week: snapshot.week.iso_week.clone(),
@@ -1208,11 +1280,14 @@ impl UiState {
             return None;
         }
 
-        // Ctrl-C always exits cleanly even on a too-small terminal.
+        // Ctrl-C always routes through graceful Quit (enforcing the 2 s decision flush window even
+        // on a too-small terminal).
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, CtKeyCode::Char('c' | 'C'))
         {
-            self.should_quit = true;
+            if key.kind != KeyEventKind::Repeat {
+                self.request_quit(now);
+            }
             return None;
         }
 
@@ -1576,11 +1651,11 @@ impl UiState {
                     }
                     KeyAction::PreviousWeek => {
                         Some(PendingEffect::Dispatch(UserAction::LoadWeek {
-                            iso_week: Some(step_iso_week(&snapshot.week.iso_week, -1)),
+                            iso_week: Some(shift_iso_week(&snapshot.week.iso_week, -1)),
                         }))
                     }
                     KeyAction::NextWeek => Some(PendingEffect::Dispatch(UserAction::LoadWeek {
-                        iso_week: Some(step_iso_week(&snapshot.week.iso_week, 1)),
+                        iso_week: Some(shift_iso_week(&snapshot.week.iso_week, 1)),
                     })),
                     KeyAction::WriteReport => {
                         Some(PendingEffect::Dispatch(UserAction::WriteReport {
@@ -2353,6 +2428,38 @@ impl UiState {
             .session
             .as_ref()
             .map_or(detail.next_launch.provider, |s| s.session.provider);
+        let verification = detail
+            .hold_verification
+            .clone()
+            .unwrap_or_else(|| hold.verification.clone());
+        let pr_sha = clean_single_line(&detail.pull_request.head_sha);
+        let session_alive = detail
+            .session
+            .as_ref()
+            .is_some_and(|s| s.session.session_id == hold.session_id && !s.session.stopped);
+
+        let frozen_reason = if !session_alive {
+            Some(StaleReason::SessionEnded.sentence().to_owned())
+        } else if let HoldVerification::Superseded { reason } = &verification {
+            Some(reason.sentence().to_owned())
+        } else if !pr_sha.is_empty() && pr_sha != hold.head_sha {
+            Some(
+                StaleReason::NewCommit {
+                    latest_head_sha: Some(pr_sha),
+                }
+                .sentence()
+                .to_owned(),
+            )
+        } else if !hold.is_open() {
+            let sentence = match &hold.state {
+                HoldState::Stale { reason } => reason.sentence(),
+                _ => StaleReason::PlanChanged.sentence(),
+            };
+            Some(sentence.to_owned())
+        } else {
+            None
+        };
+
         self.push_modal(ModalKind::NotYet(NotYetModalState {
             pr_key,
             provider,
@@ -2360,7 +2467,9 @@ impl UiState {
             revision: hold.revision,
             session_id: hold.session_id.clone(),
             head_sha: hold.head_sha.clone(),
-            frozen_reason: None,
+            verification,
+            readiness_evidence: hold.readiness_evidence.clone(),
+            frozen_reason,
             editor: None,
         }));
     }
@@ -2441,6 +2550,7 @@ impl UiState {
             prior_query,
             prior_selected_pr: self.selected_pr.clone(),
             preview_selected_pr: preview_selected,
+            reveal_preview: false,
         }));
     }
 
@@ -2886,6 +2996,7 @@ impl UiState {
         let next_key = matches[next].key.clone();
         if sr.preview_selected_pr.as_ref() != Some(&next_key) {
             sr.preview_selected_pr = Some(next_key);
+            sr.reveal_preview = true;
             self.dirty = true;
         }
     }
@@ -2906,7 +3017,7 @@ impl UiState {
         self.focused_pane = FocusedPane::List;
         self.phone_surface = PhoneSurface::List;
         if let Some(preview) = sr.preview_selected_pr {
-            self.selected_pr = Some(preview);
+            self.select_pr_key(&preview, snapshot);
         }
         self.sync_with_snapshot_mode(snapshot, true, now);
         self.dirty = true;
@@ -3055,6 +3166,10 @@ impl UiState {
     /// Allocates an [`InFlightActionKey`] for `action` and registers it in `in_flight`.
     /// Returns `None` if an identical action is already in flight (deduplicating duplicate submits).
     pub fn begin_dispatch(&mut self, action: &UserAction) -> Option<u64> {
+        self.begin_dispatch_tagged(action).map(|(id, _)| id)
+    }
+
+    fn begin_dispatch_tagged(&mut self, action: &UserAction) -> Option<(u64, InFlightActionKey)> {
         let key = match action {
             UserAction::AnswerQuestion { request } => InFlightActionKey::AnswerQuestion {
                 question_id: request.question_id.clone(),
@@ -3081,13 +3196,12 @@ impl UiState {
                 InFlightActionKey::Other(seq)
             }
         };
-        let id = self.in_flight.begin(key)?;
+        let id = self.in_flight.begin(key.clone())?;
         self.dirty = true;
-        Some(id)
+        Some((id, key))
     }
 
     /// Applies the completed outcome of an async `UserAction` dispatch at `now`.
-    #[allow(clippy::too_many_lines)]
     pub fn complete_dispatch(
         &mut self,
         id: u64,
@@ -3096,68 +3210,41 @@ impl UiState {
         snapshot: &DashboardSnapshot,
         now: Instant,
     ) -> Option<riposte_app::program::ProgramSpec> {
-        let (_key, can_complete_quit) = self.in_flight.finish(id);
+        self.complete_dispatch_with_key(id, None, action, result, snapshot, now)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn complete_dispatch_with_key(
+        &mut self,
+        id: u64,
+        tagged_key: Option<&InFlightActionKey>,
+        action: &UserAction,
+        result: Result<ActionOutcome, BackendError>,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<riposte_app::program::ProgramSpec> {
+        let (finished_key, can_complete_quit) = self.in_flight.finish(id);
+        let target_key = finished_key.as_ref().or(tagged_key);
         let mut handoff_spec = None;
 
         match result {
             Ok(ActionOutcome::Accepted { message }) => {
-                // Close the corresponding modal ONLY if it still targets this exact action!
-                match action {
-                    UserAction::AnswerQuestion { request } => {
-                        let matches_top = match self.modal_stack.last().map(|m| &m.kind) {
-                            Some(ModalKind::Question(QuestionModalState {
-                                question: Some(q),
-                                ..
-                            })) => {
-                                let same_id = q.id == request.question_id;
-                                let same_rev = q.revision == request.revision;
-                                same_id && same_rev
-                            }
-                            _ => false,
-                        };
-                        if matches_top {
-                            self.pop_modal(snapshot, now);
-                        }
-                    }
-                    UserAction::DecideHold { request } => {
-                        let matches_top = matches!(
-                            self.modal_stack.last().map(|m| &m.kind),
-                            Some(ModalKind::GoAhead(ga)) if ga.hold.id == request.hold_id && ga.hold.revision == request.revision
-                        ) || matches!(
-                            self.modal_stack.last().map(|m| &m.kind),
-                            Some(ModalKind::NotYet(ny)) if ny.hold_id == request.hold_id && ny.revision == request.revision
-                        );
-                        if matches_top {
-                            self.pop_modal(snapshot, now);
-                        }
-                    }
-                    UserAction::StopSession { target } => {
-                        if matches!(
-                            self.modal_stack.last().map(|m| &m.kind),
-                            Some(ModalKind::Stop(st)) if st.session_id == target.session_id
-                        ) {
-                            self.pop_modal(snapshot, now);
-                        }
-                    }
-                    UserAction::StartWorkflow { pr_key, .. } => {
-                        // Clear transient picker override ONLY on successful launch!
-                        if self
-                            .picker_override
-                            .as_ref()
-                            .is_some_and(|(k, _)| k == pr_key)
-                        {
-                            self.picker_override = None;
-                        }
-                    }
-                    UserAction::AcknowledgeAutoExposure { exposure_id } => {
-                        if matches!(
-                            self.modal_stack.last().map(|m| &m.kind),
-                            Some(ModalKind::Notices(nt)) if nt.seen_exposure_id == Some(*exposure_id)
-                        ) {
-                            self.pop_modal(snapshot, now);
-                        }
-                    }
-                    _ => {}
+                // Close the top modal ONLY if it still targets this exact action identity!
+                if self
+                    .modal_stack
+                    .last()
+                    .is_some_and(|top| modal_matches_action(&top.kind, action, target_key))
+                {
+                    self.pop_modal(snapshot, now);
+                }
+                if let UserAction::StartWorkflow { pr_key, .. } = action
+                    && self
+                        .picker_override
+                        .as_ref()
+                        .is_some_and(|(k, _)| k == pr_key)
+                {
+                    // Clear transient picker override ONLY on successful launch!
+                    self.picker_override = None;
                 }
                 // Silence noisy focus/refresh acknowledgements if needed, show actionable feedback.
                 if !matches!(action, UserAction::SetFocused { .. }) {
@@ -3179,9 +3266,13 @@ impl UiState {
                 self.show_feedback(message, now);
             }
             Ok(ActionOutcome::Stale { message }) => {
-                // Freeze open modal in place (NEVER auto-close!).
-                if let Some(top) = self.modal_stack.last_mut() {
-                    match &mut top.kind {
+                // Freeze ONLY an open modal whose exact target identity matches this action
+                // (never auto-close, and never freeze an unrelated modal opened after dismissal!).
+                for frame in &mut self.modal_stack {
+                    if !modal_matches_action(&frame.kind, action, target_key) {
+                        continue;
+                    }
+                    match &mut frame.kind {
                         ModalKind::Question(q) => q.frozen_reason = Some(message.clone()),
                         ModalKind::GoAhead(ga) => {
                             ga.frozen = Some(FrozenHoldInfo {
@@ -3213,6 +3304,34 @@ impl UiState {
 
     // --- Scroll, selection, team, and title helpers ---
 
+    fn sync_motion_with_visible(
+        &mut self,
+        visible: &[&riposte_core::board::BoardItem],
+        motion_enabled: bool,
+        now: Instant,
+    ) {
+        if self.is_list_visible() {
+            let visible_groups: Vec<(PrKey, AttentionGroup)> = visible
+                .iter()
+                .map(|item| (item.key.clone(), item.group))
+                .collect();
+            if self
+                .motion
+                .update_from_visible(&visible_groups, motion_enabled, now)
+            {
+                self.dirty = true;
+            }
+        } else if self.motion.clear_hidden() {
+            self.dirty = true;
+        }
+    }
+
+    fn is_list_visible(&self) -> bool {
+        self.last_breakpoint != LayoutBreakpoint::TooSmall
+            && (self.last_breakpoint != LayoutBreakpoint::Narrow
+                || (self.phone_surface == PhoneSurface::List && self.modal_stack.is_empty()))
+    }
+
     const fn reset_details_scroll(&mut self) {
         self.details_scroll = 0;
         self.details_next_page = None;
@@ -3221,23 +3340,30 @@ impl UiState {
     }
 
     fn scroll_top_modal(&mut self, delta: isize) {
-        if let Some(top) = self.modal_stack.last_mut()
-            && top.scroll_by(delta)
-        {
-            self.dirty = true;
+        if let Some(top) = self.modal_stack.last_mut() {
+            if let ModalKind::Search(sr) = &mut top.kind {
+                sr.reveal_preview = false;
+            }
+            if top.scroll_by(delta) {
+                self.dirty = true;
+            }
         }
     }
 
     fn page_top_modal(&mut self, forward: bool) {
-        if let Some(top) = self.modal_stack.last_mut()
-            && top.page(forward)
-        {
-            self.dirty = true;
+        if let Some(top) = self.modal_stack.last_mut() {
+            if let ModalKind::Search(sr) = &mut top.kind {
+                sr.reveal_preview = false;
+            }
+            if top.page(forward) {
+                self.dirty = true;
+            }
         }
     }
 
     fn select_pr_key(&mut self, pr_key: &PrKey, snapshot: &DashboardSnapshot) {
-        if self.selected_pr.as_ref() != Some(pr_key) {
+        let changed = self.selected_pr.as_ref() != Some(pr_key);
+        if changed {
             self.selected_pr = Some(pr_key.clone());
             self.selected_was_done = snapshot
                 .board
@@ -3246,13 +3372,14 @@ impl UiState {
                 .find(|it| &it.key == pr_key)
                 .is_some_and(|it| it.group == AttentionGroup::DoneToday);
             self.reset_details_scroll();
-            if self
-                .picker_override
-                .as_ref()
-                .is_some_and(|(k, _)| k != pr_key)
-            {
-                self.picker_override = None;
-            }
+            self.dirty = true;
+        }
+        if self
+            .picker_override
+            .as_ref()
+            .is_some_and(|(k, _)| k != pr_key)
+        {
+            self.picker_override = None;
             self.dirty = true;
         }
     }
@@ -3506,22 +3633,112 @@ fn classify_evidence_change(
     StaleReason::PlanChanged
 }
 
-fn step_iso_week(current: &str, delta: i32) -> String {
+/// Returns `true` strictly when `modal` targets the exact same resource identity as `action`
+/// (and its optional tagged `InFlightActionKey`), preventing late async outcomes from freezing or
+/// closing an unrelated dialog.
+fn modal_matches_action(
+    modal: &ModalKind,
+    action: &UserAction,
+    target_key: Option<&InFlightActionKey>,
+) -> bool {
+    match (modal, action) {
+        (
+            ModalKind::Question(QuestionModalState {
+                question: Some(q), ..
+            }),
+            UserAction::AnswerQuestion { request },
+        ) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::AnswerQuestion {
+                        question_id,
+                        revision,
+                    } if *question_id == request.question_id && *revision == request.revision
+                )
+            });
+            key_ok
+                && q.id == request.question_id
+                && q.revision == request.revision
+                && q.session_id == request.session_id
+        }
+        (ModalKind::GoAhead(ga), UserAction::DecideHold { request }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::DecideHold { hold_id, revision }
+                        if *hold_id == request.hold_id && *revision == request.revision
+                )
+            });
+            key_ok
+                && ga.hold.id == request.hold_id
+                && ga.hold.revision == request.revision
+                && ga.hold.session_id == request.session_id
+                && ga.pr_key == request.pr_key
+                && ga.hold.head_sha == request.head_sha
+        }
+        (ModalKind::NotYet(ny), UserAction::DecideHold { request }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::DecideHold { hold_id, revision }
+                        if *hold_id == request.hold_id && *revision == request.revision
+                )
+            });
+            key_ok
+                && ny.hold_id == request.hold_id
+                && ny.revision == request.revision
+                && ny.session_id == request.session_id
+                && ny.pr_key == request.pr_key
+                && ny.head_sha == request.head_sha
+        }
+        (ModalKind::Stop(st), UserAction::StopSession { target }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::StopSession { session_id }
+                        if *session_id == target.session_id
+                )
+            });
+            key_ok && st.session_id == target.session_id && st.pr_key == target.pr_key
+        }
+        (ModalKind::Notices(nt), UserAction::AcknowledgeAutoExposure { exposure_id }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::AcknowledgeAutoExposure { exposure_id: k_id }
+                        if k_id == exposure_id
+                )
+            });
+            key_ok && nt.seen_exposure_id == Some(*exposure_id)
+        }
+        _ => false,
+    }
+}
+
+/// Shifts an ISO 8601 week string (`YYYY-Www`) by `delta` weeks using exact ISO week-date calendar
+/// arithmetic so 53-week years such as `2026-W53` navigate accurately.
+pub fn shift_iso_week(current: &str, delta: i32) -> String {
     let Some((year_s, week_s)) = current.split_once("-W") else {
         return current.to_owned();
     };
-    let (Ok(mut year), Ok(mut week)) = (year_s.parse::<i32>(), week_s.parse::<i32>()) else {
+    let (Ok(year), Ok(week)) = (year_s.parse::<i16>(), week_s.parse::<i8>()) else {
         return current.to_owned();
     };
-    week += delta;
-    if week < 1 {
-        year -= 1;
-        week = 52;
-    } else if week > 52 {
-        year += 1;
-        week = 1;
-    }
-    format!("{year:04}-W{week:02}")
+    let Ok(iso_week) = ISOWeekDate::new(year, week, Weekday::Monday) else {
+        return current.to_owned();
+    };
+    let Some(days) = i64::from(delta).checked_mul(7) else {
+        return current.to_owned();
+    };
+    let Ok(span) = Span::new().try_days(days) else {
+        return current.to_owned();
+    };
+    let Ok(next_date) = iso_week.date().checked_add(span) else {
+        return current.to_owned();
+    };
+    let next_iso = next_date.iso_week_date();
+    format!("{:04}-W{:02}", next_iso.year(), next_iso.week())
 }
 
 fn pick_surviving_neighbor<F, G, H>(
@@ -3669,7 +3886,9 @@ impl TuiApp {
     ) -> Self {
         let initial_emoji = backend.subscribe().borrow().config.emoji;
         let theme_input = ThemeInput::from_capabilities_with_env(capabilities, initial_emoji);
-        Self::with_theme_input(backend, host, runner, theme_input, time_zone)
+        let mut app = Self::with_theme_input(backend, host, runner, theme_input, time_zone);
+        app.state.tap_only_host = detect_tap_only_from_env();
+        app
     }
 
     /// Constructs a [`TuiApp`] with an explicit [`ThemeInput`] (deterministic for offline tests).
@@ -3755,17 +3974,14 @@ impl TuiApp {
                     })
                     .map_err(|err| io::Error::other(err.to_string()))?;
 
-                // Emit OSC 8 PR hyperlinks strictly on verified hosts using PrKey::github_url()!
+                // Emit OSC 8 PR hyperlinks strictly on verified hosts using PrKey::github_url(),
+                // clipped to each span's rendered width with cursor position/visibility restored!
                 if self.host.capabilities().osc8_hyperlinks {
-                    for link in &self.state.last_osc8_links {
-                        let _ = guard.ops_mut().emit_osc8_link(
-                            link.col,
-                            link.row,
-                            &link.pr_key,
-                            &link.label,
-                            link.style,
-                        );
-                    }
+                    let _ = emit_osc8_links(
+                        guard.ops_mut(),
+                        &self.state.last_osc8_links,
+                        self.state.last_cursor,
+                    );
                 }
 
                 self.state.dirty = false;
@@ -3786,8 +4002,9 @@ impl TuiApp {
                 Some(completed) = self.dispatch_rx.recv() => {
                     let now = Instant::now();
                     let snap = self.snapshot_rx.borrow_and_update().clone();
-                    if let Some(spec) = self.state.complete_dispatch(
+                    if let Some(spec) = self.state.complete_dispatch_with_key(
                         completed.id,
+                        Some(&completed.target_key),
                         &completed.action,
                         completed.result,
                         &snap,
@@ -3865,14 +4082,19 @@ impl TuiApp {
             PendingEffect::Dispatch(action) => {
                 // Spawn async dispatch so duplicate submits stay disabled and Quit observes
                 // pending decisions for up to 2 seconds!
-                let Some(id) = self.state.begin_dispatch(&action) else {
+                let Some((id, target_key)) = self.state.begin_dispatch_tagged(&action) else {
                     return Ok(());
                 };
                 let backend = self.backend.clone();
                 let tx = self.dispatch_tx.clone();
                 tokio::spawn(async move {
                     let result = backend.dispatch(action.clone()).await;
-                    let _ = tx.send(CompletedDispatch { id, action, result });
+                    let _ = tx.send(CompletedDispatch {
+                        id,
+                        target_key,
+                        action,
+                        result,
+                    });
                 });
             }
             PendingEffect::AttachSession(target) => {

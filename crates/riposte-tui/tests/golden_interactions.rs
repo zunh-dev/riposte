@@ -47,12 +47,14 @@ use riposte_core::agent::{
 };
 use riposte_core::board::AttentionGroup;
 use riposte_core::pull::PrKey;
-use riposte_tui::app::{EventSource, PendingEffect, TuiApp, UiState};
+use riposte_tui::app::{
+    EventSource, PendingEffect, TuiApp, UiState, detect_tap_only_with_env, shift_iso_week,
+};
 use riposte_tui::interaction::{
     FEEDBACK_BANNER_DURATION, MOTION_HIGHLIGHT_DURATION, ModalKind, POINTER_STABILITY_GUARD,
-    QUIT_FLUSH_TIMEOUT,
+    QUIT_FLUSH_TIMEOUT, WeekModalState,
 };
-use riposte_tui::terminal::{TerminalGuard, TerminalOps};
+use riposte_tui::terminal::{CrosstermOps, TerminalGuard, TerminalOps, emit_osc8_links};
 use riposte_tui::theme::{Theme, ThemeInput};
 use riposte_tui::views::{HitMap, HitTarget, LayoutBreakpoint, PhoneSurface};
 use tokio::sync::{Notify, mpsc, watch};
@@ -1871,11 +1873,13 @@ impl EventSource for ChannelEvents {
     }
 }
 
-type RecordedOsc8Links = Arc<Mutex<Vec<(u16, u16, String, String)>>>;
+type RecordedOsc8Links = Arc<Mutex<Vec<(u16, u16, u16, String, String)>>>;
+type RecordedCursorRestores = Arc<Mutex<Vec<Option<(u16, u16)>>>>;
 
 #[derive(Debug, Default, Clone)]
 struct RecordingOsc8Ops {
     links: RecordedOsc8Links,
+    cursor_restores: RecordedCursorRestores,
 }
 
 impl TerminalOps for RecordingOsc8Ops {
@@ -1916,14 +1920,22 @@ impl TerminalOps for RecordingOsc8Ops {
         &mut self,
         col: u16,
         row: u16,
+        width: u16,
         pr_key: &PrKey,
         label: &str,
         _style: Style,
     ) -> io::Result<()> {
-        self.links
-            .lock()
-            .expect("lock")
-            .push((col, row, pr_key.github_url(), label.to_owned()));
+        self.links.lock().expect("lock").push((
+            col,
+            row,
+            width,
+            pr_key.github_url(),
+            label.to_owned(),
+        ));
+        Ok(())
+    }
+    fn restore_cursor(&mut self, cursor: Option<(u16, u16)>) -> io::Result<()> {
+        self.cursor_restores.lock().expect("lock").push(cursor);
         Ok(())
     }
 }
@@ -2322,7 +2334,9 @@ async fn osc8_hyperlinks_emitted_strictly_on_verified_hosts_using_pr_key_github_
                 "verified OSC 8 host must emit clickable PR link"
             );
             assert!(
-                recorded.iter().all(|(_, _, url, _)| url == &expected_url),
+                recorded
+                    .iter()
+                    .all(|(_, _, _, url, _)| url == &expected_url),
                 "OSC 8 links must exclusively use PrKey::github_url(), got {recorded:?}"
             );
         } else {
@@ -2332,4 +2346,1191 @@ async fn osc8_hyperlinks_emitted_strictly_on_verified_hosts_using_pr_key_github_
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. PR #31 Review Regression Tests (all 12 findings)
+// ---------------------------------------------------------------------------
+
+/// Finding 1 (P1): Dragging even 1 cell within the SAME 3-row Go ahead button MUST cancel pointer
+/// capture and never confirm on release.
+#[tokio::test(start_paused = true)]
+async fn dragging_within_same_go_ahead_button_cancels_capture_and_never_confirms() {
+    let t0 = Instant::now();
+    let snap = demo_snapshot();
+    let k_web95 = pr_key("acme", "web-app", 95);
+
+    let mut st = make_state(dark_caps(), true);
+    st.sync_with_snapshot_at(&snap, t0);
+    st.selected_pr = Some(k_web95);
+    st.open_go_ahead_for_selected(&snap, t0);
+    // Render at 42x24 phone Go ahead and page to the bottom so the 3-row Confirm go ahead button
+    // is visible and active.
+    let _ = render_state_frame(&mut st, &snap, 42, 24, t0);
+    for _ in 0..4 {
+        if find_hit_rect(&st.hit_map, |t| {
+            matches!(t, HitTarget::ModalConfirmGoAhead { .. })
+        })
+        .is_some()
+        {
+            break;
+        }
+        let _ = st.handle_key_event_at(key_press(CtKeyCode::PageDown), &snap, t0);
+        let _ = render_state_frame(&mut st, &snap, 42, 24, t0);
+    }
+
+    let confirm_rect = find_hit_rect(&st.hit_map, |t| {
+        matches!(t, HitTarget::ModalConfirmGoAhead { .. })
+    })
+    .expect("3-row Confirm go ahead HitRect");
+    assert_eq!(
+        confirm_rect.height, 3,
+        "phone confirm button must be 3 rows"
+    );
+    assert!(confirm_rect.width >= 10);
+
+    // Wait past 500 ms stability window so only the drag guard governs activation.
+    let t_settled = t0 + POINTER_STABILITY_GUARD + Duration::from_millis(20);
+    let x0 = confirm_rect.x + 5;
+    let y0 = confirm_rect.y + 1;
+    let x1 = x0 + 1;
+    assert!(x1 < confirm_rect.x + confirm_rect.width);
+
+    // Press -> drag 1 cell inside the SAME button -> release inside the SAME button: MUST NOT confirm!
+    assert!(
+        st.handle_mouse_event_at(
+            mouse_event(MouseEventKind::Down(MouseButton::Left), x0, y0),
+            &snap,
+            t_settled,
+        )
+        .is_none()
+    );
+    assert!(st.pointer.active_capture().is_some());
+
+    assert!(
+        st.handle_mouse_event_at(
+            mouse_event(MouseEventKind::Drag(MouseButton::Left), x1, y0),
+            &snap,
+            t_settled,
+        )
+        .is_none()
+    );
+    assert!(
+        st.pointer.active_capture().is_none(),
+        "any drag event must unconditionally clear active capture"
+    );
+
+    let release_effect = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), x1, y0),
+        &snap,
+        t_settled,
+    );
+    assert!(
+        release_effect.is_none(),
+        "releasing after dragging 1 cell inside Go ahead button MUST NOT confirm"
+    );
+
+    // A clean stationary press + release without drag DOES confirm cleanly.
+    let _ = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), x0, y0),
+        &snap,
+        t_settled,
+    );
+    let confirmed = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), x0, y0),
+        &snap,
+        t_settled,
+    );
+    assert!(matches!(
+        confirmed,
+        Some(PendingEffect::Dispatch(UserAction::DecideHold { ref request }))
+            if matches!(request.decision, HoldDecision::Go)
+    ));
+}
+
+/// Finding 2 (P1): `NotYet` applies the exact same invalidation checks as Go ahead (PR `head_sha`
+/// advancing even with old hold still present, `detail.hold_verification == Superseded`, or
+/// readiness evidence change), freezing without auto-closing while preserving drafted custom notes.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn not_yet_freezes_preserves_draft_and_refuses_submit_on_stale_commit_or_superseded() {
+    let now = Instant::now();
+    let snap = demo_snapshot();
+    let k_web95 = pr_key("acme", "web-app", 95);
+
+    // Case A: PR `head_sha` advances to ALT_SHA while old hold SHA A is STILL present in `open_hold`.
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        st.selected_pr = Some(k_web95.clone());
+        st.open_not_yet_for_selected(&snap, now);
+        let _ = render_state_frame(&mut st, &snap, 120, 36, now);
+
+        // Open custom note editor and draft a note.
+        let _ = st.handle_key_event_at(key_press(CtKeyCode::Char('r')), &snap, now);
+        type_str(&mut st, &snap, "Hold for Aiko", now);
+
+        let mut sha_advanced_snap = snap.clone();
+        if let Some(detail) = sha_advanced_snap.pr_details.get_mut(&k_web95) {
+            detail.pull_request.head_sha = ALT_SHA.to_owned();
+            // Deliberately keep detail.open_hold at old DEMO_HOLD_SHA!
+            assert_eq!(
+                detail.open_hold.as_ref().map(|h| h.head_sha.as_str()),
+                Some(DEMO_HOLD_SHA)
+            );
+        }
+        st.sync_with_snapshot_at(&sha_advanced_snap, now);
+
+        assert_eq!(
+            st.modal_stack.len(),
+            1,
+            "NotYet must freeze in place without auto-closing on PR SHA advance"
+        );
+        assert!(
+            matches!(
+                st.modal_stack.last().map(|m| &m.kind),
+                Some(ModalKind::NotYet(ny))
+                    if ny.frozen_reason.as_deref() == Some("New commit. Nothing sent.")
+                        && ny.editor.as_ref().map(riposte_tui::TextEditorState::text)
+                            == Some("Hold for Aiko")
+            ),
+            "expected frozen NotYet preserving draft; got {:?}",
+            st.modal_stack.last()
+        );
+
+        // Sending custom note (`Enter`) MUST be refused!
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Enter), &sha_advanced_snap, now)
+                .is_none(),
+            "frozen NotYet must refuse custom note submission"
+        );
+        // Closing editor layer and attempting preset `1` MUST also be refused!
+        let _ = st.handle_key_event_at(key_press(CtKeyCode::Esc), &sha_advanced_snap, now);
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('1')), &sha_advanced_snap, now)
+                .is_none(),
+            "frozen NotYet must refuse preset submission"
+        );
+    }
+
+    // Case B: `detail.hold_verification` becomes `Superseded` even while `open_hold.verification`
+    // remains `Verified`.
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        st.selected_pr = Some(k_web95.clone());
+        st.open_not_yet_for_selected(&snap, now);
+        let _ = st.handle_key_event_at(key_press(CtKeyCode::Char('r')), &snap, now);
+        type_str(&mut st, &snap, "Wait for CI", now);
+
+        let mut superseded_snap = snap.clone();
+        if let Some(detail) = superseded_snap.pr_details.get_mut(&k_web95) {
+            detail.hold_verification = Some(HoldVerification::Superseded {
+                reason: StaleReason::ChecksChanged,
+            });
+        }
+        st.sync_with_snapshot_at(&superseded_snap, now);
+
+        assert_eq!(st.modal_stack.len(), 1);
+        assert!(
+            matches!(
+                st.modal_stack.last().map(|m| &m.kind),
+                Some(ModalKind::NotYet(ny))
+                    if ny.frozen_reason.as_deref() == Some("Checks changed. Nothing sent.")
+                        && ny.editor.as_ref().map(riposte_tui::TextEditorState::text)
+                            == Some("Wait for CI")
+            ),
+            "expected frozen NotYet preserving draft on Superseded; got {:?}",
+            st.modal_stack.last()
+        );
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Enter), &superseded_snap, now)
+                .is_none()
+        );
+    }
+
+    // Case C: Readiness evidence changes on an open verified hold -> freezes NotYet!
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        st.selected_pr = Some(k_web95.clone());
+        st.open_not_yet_for_selected(&snap, now);
+        let _ = st.handle_key_event_at(key_press(CtKeyCode::Char('r')), &snap, now);
+        type_str(&mut st, &snap, "Reviewing diff", now);
+
+        let mut changed_checks_snap = snap.clone();
+        if let Some(ev) = changed_checks_snap
+            .pr_details
+            .get_mut(&k_web95)
+            .and_then(|d| d.open_hold.as_mut())
+            .and_then(|h| h.readiness_evidence.as_mut())
+        {
+            ev.checks_passing = false;
+            ev.checks_summary = "1 failing check".to_owned();
+        }
+        st.sync_with_snapshot_at(&changed_checks_snap, now);
+
+        assert!(
+            matches!(
+                st.modal_stack.last().map(|m| &m.kind),
+                Some(ModalKind::NotYet(ny))
+                    if ny.frozen_reason.as_deref() == Some("Checks changed. Nothing sent.")
+                        && ny.editor.as_ref().map(riposte_tui::TextEditorState::text)
+                            == Some("Reviewing diff")
+            ),
+            "expected frozen NotYet preserving draft on evidence change; got {:?}",
+            st.modal_stack.last()
+        );
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Enter), &changed_checks_snap, now)
+                .is_none()
+        );
+    }
+}
+
+/// Finding 3 (P1): `Ctrl-C` enforces the exact 2-second decision flush window, keeping the UI open
+/// with `"Decision not confirmed. Check the session."` on timeout and exiting cleanly if the
+/// decision acknowledges within 2 s.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn ctrl_c_enforces_2s_decision_flush_timeout_and_fast_ack_exit() {
+    let ctrl_c = KeyEvent::new_with_kind_and_state(
+        CtKeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        KeyEventState::NONE,
+    );
+
+    // Subcase A: Slow decision exceeds 2 s after Ctrl-C -> UI stays open with warning banner!
+    {
+        let snap = demo_snapshot();
+        let backend = Arc::new(StallingBackend::new(snap));
+        let host = Arc::new(RecordingHost::new(dark_caps()));
+        let runner: Arc<dyn ProgramRunner> = Arc::new(NoopRunner);
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        let mut app = TuiApp::new(backend.clone(), host, runner, dark_caps(), TimeZone::UTC);
+        let mut guard = TerminalGuard::enter(RecordingOsc8Ops::default()).expect("guard");
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("terminal");
+
+        let cancel_driver = cancel.clone();
+        let driver = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = ev_tx.send(Event::Key(key_press(CtKeyCode::Char('g'))));
+            tokio::task::yield_now().await;
+            let _ = ev_tx.send(Event::Key(key_press(CtKeyCode::Char('y'))));
+            tokio::task::yield_now().await;
+            let _ = ev_tx.send(Event::Key(ctrl_c));
+            tokio::task::yield_now().await;
+
+            // Advance 1,999 ms -> still waiting for ack (must NOT have exited).
+            tokio::time::advance(
+                QUIT_FLUSH_TIMEOUT
+                    .checked_sub(Duration::from_millis(1))
+                    .expect("non-zero"),
+            )
+            .await;
+            tokio::task::yield_now().await;
+
+            // Cross 2,000 ms -> timeout fires and keeps UI open with warning!
+            tokio::time::advance(Duration::from_millis(2)).await;
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(50)).await;
+            cancel_driver.cancel();
+            drop(ev_tx);
+        });
+
+        app.run_loop(
+            &mut guard,
+            &mut terminal,
+            Some(ChannelEvents { rx: ev_rx }),
+            || {
+                let (_tx, rx2) = mpsc::unbounded_channel();
+                ChannelEvents { rx: rx2 }
+            },
+            cancel,
+        )
+        .await
+        .expect("run_loop exits on cancel");
+        driver.await.expect("driver done");
+
+        assert_eq!(backend.dispatches.lock().expect("lock").len(), 1);
+        assert_eq!(
+            app.state.feedback.current(Instant::now()),
+            Some("Decision not confirmed. Check the session.")
+        );
+        assert!(
+            buffer_text(terminal.backend().buffer())
+                .contains("Decision not confirmed. Check the session.")
+        );
+    }
+
+    // Subcase B: Decision finishes at 300 ms (< 2 s) after Ctrl-C -> exits cleanly without cancel!
+    {
+        let snap = demo_snapshot();
+        let backend = Arc::new(StallingBackend::new(snap));
+        let host = Arc::new(RecordingHost::new(dark_caps()));
+        let runner: Arc<dyn ProgramRunner> = Arc::new(NoopRunner);
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        let mut app = TuiApp::new(backend.clone(), host, runner, dark_caps(), TimeZone::UTC);
+        let mut guard = TerminalGuard::enter(RecordingOsc8Ops::default()).expect("guard");
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("terminal");
+
+        let release = backend.release.clone();
+        let driver = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = ev_tx.send(Event::Key(key_press(CtKeyCode::Char('g'))));
+            tokio::task::yield_now().await;
+            let _ = ev_tx.send(Event::Key(key_press(CtKeyCode::Char('y'))));
+            tokio::task::yield_now().await;
+            let _ = ev_tx.send(Event::Key(ctrl_c));
+            tokio::task::yield_now().await;
+
+            tokio::time::advance(Duration::from_millis(300)).await;
+            release.notify_one();
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(ev_tx);
+        });
+
+        app.run_loop(
+            &mut guard,
+            &mut terminal,
+            Some(ChannelEvents { rx: ev_rx }),
+            || {
+                let (_tx, rx2) = mpsc::unbounded_channel();
+                ChannelEvents { rx: rx2 }
+            },
+            cancel,
+        )
+        .await
+        .expect("run_loop exits cleanly once decision acknowledges within 2 s");
+        driver.abort();
+        assert!(app.state.should_quit);
+        assert_eq!(backend.dispatches.lock().expect("lock").len(), 1);
+    }
+}
+
+/// Finding 4 (P1): Long repository/team slugs wrap without clipping in Notices (both 38x16 phone
+/// and 64-col desktop) and `Acknowledge` stays disabled until scrolled to the FINAL wrapped line.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn auto_exposure_notices_wraps_long_repo_slugs_and_gates_ack_on_final_wrapped_line() {
+    let now = Instant::now();
+    let long_repo = "acme/very-long-service-repository-name-exceeding-width-tail-marker";
+    let mut snap = demo_snapshot();
+    snap.config.auto_exposure = Some(AutoExposureSnapshot {
+        exposure_id: 77,
+        newly_exposed_teams: vec![
+            "WEB".to_owned(),
+            "API".to_owned(),
+            "KIT".to_owned(),
+            "CORE".to_owned(),
+            "DOCS".to_owned(),
+        ],
+        newly_exposed_repos: vec![
+            "acme/web-app".to_owned(),
+            "acme/api".to_owned(),
+            "acme/design-kit".to_owned(),
+            long_repo.to_owned(),
+        ],
+    });
+
+    // 1. Narrow phone 38x16: layout.frame height = 13 (3-row pinned banner above), sheet body = 10.
+    //    Put 4 teams + 3 short repos (2 header + 4 + 3 = 9 rows) so LINE 1 of `long_repo` sits on
+    //    page 0 row 9 while its final wrapped lines sit offscreen on page 1!
+    {
+        let mut phone_snap = demo_snapshot();
+        phone_snap.config.auto_exposure = Some(AutoExposureSnapshot {
+            exposure_id: 77,
+            newly_exposed_teams: vec![
+                "WEB".to_owned(),
+                "API".to_owned(),
+                "KIT".to_owned(),
+                "CORE".to_owned(),
+            ],
+            newly_exposed_repos: vec![
+                "acme/web-app".to_owned(),
+                "acme/api".to_owned(),
+                "acme/design-kit".to_owned(),
+                long_repo.to_owned(),
+            ],
+        });
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&phone_snap, now);
+        st.open_notices(&phone_snap, None);
+        let (buf_p0, _) = render_state_frame(&mut st, &phone_snap, 38, 16, now);
+        let p0_txt = buffer_text(&buf_p0);
+        assert!(
+            p0_txt.contains("Repo: acme/very-long-service"),
+            "page 0 at 38x16 should already show line 1 of long_repo:\n{p0_txt}"
+        );
+        assert!(
+            !p0_txt.contains("tail-marker"),
+            "final wrapped line of long_repo must still be offscreen on page 0:\n{p0_txt}"
+        );
+        assert!(
+            find_hit_rect(&st.hit_map, |t| matches!(
+                t,
+                HitTarget::NoticeAcknowledge { .. }
+            ))
+            .is_none(),
+            "phone Acknowledge hit target must stay disabled while final wrapped line is offscreen"
+        );
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &phone_snap, now)
+                .is_none(),
+            "phone `y` must be blocked while final wrapped line is offscreen"
+        );
+
+        // Page down until we reach the final wrapped line of `long_repo`, collecting all wrapped text.
+        let mut seen_tail = false;
+        let mut collected = String::new();
+        for line in p0_txt.lines().skip(6) {
+            collected.push_str(line.trim_matches(|c| c == '│' || c == ' '));
+        }
+        for _ in 0..5 {
+            let _ = st.handle_key_event_at(key_press(CtKeyCode::PageDown), &phone_snap, now);
+            let (buf, _) = render_state_frame(&mut st, &phone_snap, 38, 16, now);
+            for line in buffer_text(&buf).lines().skip(6) {
+                collected.push_str(line.trim_matches(|c| c == '│' || c == ' '));
+            }
+            if collected.contains(long_repo) {
+                seen_tail = true;
+                break;
+            }
+        }
+        assert!(
+            seen_tail,
+            "full long repository slug must wrap without clipping at 38x16; collected={collected:?}"
+        );
+        assert!(
+            find_hit_rect(&st.hit_map, |t| matches!(
+                t,
+                HitTarget::NoticeAcknowledge { exposure_id: 77 }
+            ))
+            .is_some(),
+            "phone Acknowledge button must enable once scrolled to final wrapped line"
+        );
+        let eff = st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &phone_snap, now);
+        assert!(matches!(
+            eff,
+            Some(PendingEffect::Dispatch(
+                UserAction::AcknowledgeAutoExposure { exposure_id: 77 }
+            ))
+        ));
+    }
+
+    // 2. Desktop 64-col panel (120x17: frame height = 16 -> panel max_h = 14 -> inner view_h = 12).
+    //    Header (4 rows) + 5 teams + 3 short repos = 12 rows (indices 0..12), so the 2 wrapped
+    //    lines of `long_repo` occupy rows 12 and 13!
+    //    Scroll 0 -> sees rows 0..12 (long_repo not visible) -> blocked.
+    //    Scroll 1 -> sees rows 1..13 (ONLY line 1 of long_repo visible, final wrapped line 13 hidden!) -> MUST STILL BE BLOCKED!
+    //    Scroll 2 -> sees rows 2..14 (final wrapped line 13 NOW visible!) -> MUST ENABLE!
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        st.open_notices(&snap, None);
+        let _ = render_state_frame(&mut st, &snap, 120, 17, now);
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now)
+                .is_none()
+        );
+
+        // Scroll down by 1 row: line 1 of long_repo is now visible, but its final wrapped line is still offscreen!
+        let _ = st.handle_key_event_at(key_press(CtKeyCode::Down), &snap, now);
+        let (buf_line1, _) = render_state_frame(&mut st, &snap, 120, 17, now);
+        let txt_line1 = buffer_text(&buf_line1);
+        assert!(
+            txt_line1.contains("acme/very-long-service-repository"),
+            "first wrapped line of long repo should now be visible:\n{txt_line1}"
+        );
+        assert!(
+            !txt_line1.contains("tail-marker"),
+            "final wrapped line of long repo must still be below the fold:\n{txt_line1}"
+        );
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now)
+                .is_none(),
+            "desktop Acknowledge MUST stay disabled while final wrapped line is still hidden"
+        );
+        assert!(
+            find_hit_rect(&st.hit_map, |t| matches!(
+                t,
+                HitTarget::NoticeAcknowledge { .. }
+            ))
+            .is_none()
+        );
+
+        // Scroll down 1 more row so the final wrapped line (`tail-marker`) is visible!
+        let _ = st.handle_key_event_at(key_press(CtKeyCode::Down), &snap, now);
+        let (buf_line2, _) = render_state_frame(&mut st, &snap, 120, 17, now);
+        let txt_line2 = buffer_text(&buf_line2);
+        assert!(
+            txt_line2.contains("tail-marker"),
+            "final wrapped line of long repo must now be visible without clipping:\n{txt_line2}"
+        );
+        // Reconstruct wrapped repo lines inside the centered 64-col panel (cols 28..92) and verify
+        // the full long repository slug is intact with zero clipping.
+        let panel_joined: String = (0..buf_line2.area.height)
+            .map(|y| {
+                let row: String = (29..91u16).map(|x| buf_line2[(x, y)].symbol()).collect();
+                row.trim().to_owned()
+            })
+            .collect();
+        assert!(
+            panel_joined.contains(long_repo),
+            "full wrapped repository name must appear intact on 64-col desktop panel; got {panel_joined:?}"
+        );
+
+        let eff = st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now);
+        assert!(matches!(
+            eff,
+            Some(PendingEffect::Dispatch(
+                UserAction::AcknowledgeAutoExposure { exposure_id: 77 }
+            ))
+        ));
+    }
+}
+
+/// Finding 5 (P2): Late async `Stale` / `Accepted` result for dismissed modal A MUST NOT freeze
+/// or close an unrelated modal B opened afterward.
+#[tokio::test(start_paused = true)]
+async fn late_stale_or_accepted_async_result_never_freezes_or_closes_unrelated_modal() {
+    let now = Instant::now();
+    let (snap, k_api121) = make_demo_question_with_options(3);
+    let k_web95 = pr_key("acme", "web-app", 95);
+
+    let mut st = make_state(dark_caps(), true);
+    st.sync_with_snapshot_at(&snap, now);
+    st.selected_pr = Some(k_web95);
+
+    // Open modal A (Go ahead on acme/web-app#95), submit slow decision A, then dismiss A.
+    st.open_go_ahead_for_selected(&snap, now);
+    let _ = render_state_frame(&mut st, &snap, 120, 36, now);
+    let eff_a = st
+        .handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now)
+        .expect("decision A dispatches");
+    let action_a = match eff_a {
+        PendingEffect::Dispatch(action) => Some(action),
+        PendingEffect::AttachSession(_) => None,
+    }
+    .expect("expected Dispatch for decision A");
+    let dispatch_id_a = st.begin_dispatch(&action_a).expect("begin A");
+    st.pop_modal(&snap, now);
+    assert_eq!(st.modal_stack.len(), 0);
+
+    // Open unrelated modal B (Question on acme/api#121).
+    st.selected_pr = Some(k_api121);
+    st.open_question_for_selected(&snap, now);
+    assert_eq!(st.modal_stack.len(), 1);
+
+    // Let slow decision A resolve as Stale -> modal B MUST remain active and unfrozen!
+    let _ = st.complete_dispatch(
+        dispatch_id_a,
+        &action_a,
+        Ok(ActionOutcome::Stale {
+            message: "New commit. Nothing sent.".to_owned(),
+        }),
+        &snap,
+        now,
+    );
+    assert_eq!(st.modal_stack.len(), 1, "unrelated modal B must stay open");
+    assert!(
+        matches!(
+            st.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::Question(q)) if q.frozen_reason.is_none()
+        ),
+        "late Stale from modal A MUST NOT freeze unrelated modal B; got {:?}",
+        st.modal_stack.last()
+    );
+
+    // Also verify a late Accepted for modal A does NOT close unrelated modal B, and a late Stale
+    // for a different hold revision does NOT freeze Stop modal B.
+    let dispatch_id_a2 = st.begin_dispatch(&action_a).expect("begin A2");
+    let _ = st.complete_dispatch(
+        dispatch_id_a2,
+        &action_a,
+        Ok(ActionOutcome::Accepted {
+            message: "Confirmed.".to_owned(),
+        }),
+        &snap,
+        now,
+    );
+    assert_eq!(
+        st.modal_stack.len(),
+        1,
+        "late Accepted from modal A MUST NOT close unrelated modal B"
+    );
+
+    // Also verify a late Stale for hold A does NOT freeze a GoAhead opened on a DIFFERENT hold
+    // revision (revision + 1), while a Stale matching the open hold revision DOES freeze it!
+    st.pop_modal(&snap, now);
+    let mut rev2_snap = snap.clone();
+    let k_web95 = pr_key("acme", "web-app", 95);
+    if let Some(h) = rev2_snap
+        .pr_details
+        .get_mut(&k_web95)
+        .and_then(|d| d.open_hold.as_mut())
+    {
+        h.revision += 1;
+    }
+    st.selected_pr = Some(k_web95);
+    st.open_go_ahead_for_selected(&rev2_snap, now);
+    let dispatch_id_a3 = st.begin_dispatch(&action_a).expect("begin A3");
+    let _ = st.complete_dispatch(
+        dispatch_id_a3,
+        &action_a,
+        Ok(ActionOutcome::Stale {
+            message: "Plan changed. Nothing sent.".to_owned(),
+        }),
+        &rev2_snap,
+        now,
+    );
+    assert!(
+        matches!(
+            st.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::GoAhead(ga)) if ga.frozen.is_none()
+        ),
+        "late Stale for hold revision 1 MUST NOT freeze GoAhead targeting revision 2"
+    );
+}
+
+/// Finding 6 (P2): Overflowing phone Go ahead (at 38x16 and 42x24 with long approval plan) keeps
+/// the PR slug visibly inside the scrollable body even when header row 1 shows paging controls.
+#[tokio::test(start_paused = true)]
+async fn overflowing_phone_go_ahead_keeps_pr_slug_visible_in_body() {
+    let now = Instant::now();
+    let snap = demo_snapshot();
+    let k_web95 = pr_key("acme", "web-app", 95);
+
+    // 1. 38x16 merge hold (overflows -> header shows `← Back | ▲ more | ▼ more`).
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        st.selected_pr = Some(k_web95.clone());
+        st.open_go_ahead_for_selected(&snap, now);
+        let (buf, _) = render_state_frame(&mut st, &snap, 38, 16, now);
+        let txt = buffer_text(&buf);
+        let header_line = txt.lines().nth(1).unwrap_or("");
+        let body_lines: String = txt.lines().skip(3).collect::<Vec<_>>().join("\n");
+        assert!(
+            header_line.contains("more"),
+            "38x16 Go ahead should be overflowing with paging header:\n{txt}"
+        );
+        assert!(
+            body_lines.contains("acme/web-app#95"),
+            "38x16 overflowing phone Go ahead must render PR slug inside scrollable body:\n{txt}"
+        );
+    }
+
+    // 2. 42x24 with long approval plan (overflows -> header shows paging controls).
+    {
+        let mut long_snap = snap;
+        if let Some(hold) = long_snap
+            .pr_details
+            .get_mut(&k_web95)
+            .and_then(|d| d.open_hold.as_mut())
+        {
+            hold.action_kind = HoldActionKind::Approve;
+            hold.review_lines = (1..=12)
+                .map(|i| format!("Review point {i}: Verified accessibility invariant with Mina."))
+                .collect();
+        }
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&long_snap, now);
+        st.selected_pr = Some(k_web95);
+        st.open_go_ahead_for_selected(&long_snap, now);
+        let (buf, _) = render_state_frame(&mut st, &long_snap, 42, 24, now);
+        let txt = buffer_text(&buf);
+        let header_line = txt.lines().nth(1).unwrap_or("");
+        let body_lines: String = txt.lines().skip(3).collect::<Vec<_>>().join("\n");
+        assert!(
+            header_line.contains("more"),
+            "42x24 long approval Go ahead should overflow:\n{txt}"
+        );
+        assert!(
+            body_lines.contains("acme/web-app#95"),
+            "42x24 overflowing phone Go ahead must render PR slug inside scrollable body:\n{txt}"
+        );
+    }
+}
+
+/// Finding 7 (P2): Recorded `Osc8Link` and emitted `OSC 8` escape stream clip strictly before the
+/// SHA and right border on a long `owner/repo#number` header at 38x16 and restore cursor cleanly.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn osc8_header_link_clipped_before_sha_and_border_with_cursor_restored() {
+    let now = Instant::now();
+    let mut snap = demo_snapshot();
+    let old_key = pr_key("acme", "web-app", 95);
+    let long_key = pr_key("acme", "very-long-service-repository-name", 99999);
+
+    for item in &mut snap.board.items {
+        if item.key == old_key {
+            item.key = long_key.clone();
+        }
+    }
+    if let Some(mut detail) = snap.pr_details.remove(&old_key) {
+        detail.pull_request.key = long_key.clone();
+        detail.pull_request.head_sha = DEMO_HOLD_SHA.to_owned();
+        if let Some(hold) = &mut detail.open_hold {
+            hold.pr_key = long_key.clone();
+        }
+        if let Some(sess) = &mut detail.session {
+            sess.session.pr_key = long_key.clone();
+        }
+        snap.pr_details.insert(long_key.clone(), detail);
+    }
+
+    let caps = HostCapabilities {
+        osc8_hyperlinks: true,
+        ..dark_caps()
+    };
+    let mut st = make_state(caps, true);
+    st.sync_with_snapshot_at(&snap, now);
+    st.selected_pr = Some(long_key.clone());
+    st.phone_surface = PhoneSurface::Details;
+
+    let (buf, _) = render_state_frame(&mut st, &snap, 38, 16, now);
+    assert_eq!(
+        st.last_osc8_links.len(),
+        1,
+        "phone Details header on verified host must record exactly one OSC 8 link"
+    );
+    let link = &st.last_osc8_links[0];
+    let short_sha = &DEMO_HOLD_SHA[..7];
+    let header_row_text: String = (0..38u16).map(|x| buf[(x, link.row)].symbol()).collect();
+    let sha_col = u16::try_from(
+        header_row_text
+            .find(short_sha)
+            .expect("7-char SHA must appear intact in header"),
+    )
+    .expect("fits u16");
+    assert_eq!(
+        buf[(37, link.row)].symbol(),
+        "╮",
+        "right border must stay intact"
+    );
+
+    // Recorded OSC 8 span MUST stop strictly before the SHA (leaving its leading space intact) and
+    // before the right border, matching the exact buffer cells!
+    let span_end = link.col + link.width;
+    assert!(
+        span_end < sha_col,
+        "OSC 8 span ({}..{}) must not overlap SHA at col {sha_col}; header={header_row_text:?}",
+        link.col,
+        span_end
+    );
+    assert!(
+        span_end < 37,
+        "OSC 8 span ({}..{}) must never touch right border col 37",
+        link.col,
+        span_end
+    );
+    let drawn_slice: String = (link.col..span_end)
+        .map(|x| buf[(x, link.row)].symbol())
+        .collect();
+    assert_eq!(
+        link.label, drawn_slice,
+        "Osc8Link label must match the exact unobstructed cells rendered in the buffer"
+    );
+    assert_eq!(link.label.len(), usize::from(link.width));
+
+    // Verify raw emitted OSC 8 byte stream clips strictly to `link.width` and restores cursor!
+    let mut bytes_hidden = Vec::new();
+    {
+        let mut ops = CrosstermOps::with_writer(&mut bytes_hidden);
+        emit_osc8_links(&mut ops, &st.last_osc8_links, None).expect("emit with hidden cursor");
+    }
+    let out_hidden = String::from_utf8(bytes_hidden).expect("utf8 escape stream");
+    let expected_osc8 = format!(
+        "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
+        long_key.github_url(),
+        link.label
+    );
+    assert!(
+        out_hidden.contains(&expected_osc8),
+        "emitted stream must contain exact clipped OSC 8 sequence; got {out_hidden:?}"
+    );
+    assert!(
+        !out_hidden.contains(&long_key.slug()),
+        "emitted OSC 8 text must NEVER contain unclipped overflow beyond SHA/border"
+    );
+    assert!(
+        out_hidden.ends_with("\x1b[?25l"),
+        "cursor must be restored hidden after OSC 8 writes when no editor cursor is active; got {out_hidden:?}"
+    );
+
+    let mut bytes_cursor = Vec::new();
+    {
+        let mut ops = CrosstermOps::with_writer(&mut bytes_cursor);
+        emit_osc8_links(&mut ops, &st.last_osc8_links, Some((7, 3)))
+            .expect("emit with visible cursor");
+    }
+    let out_cursor = String::from_utf8(bytes_cursor).expect("utf8 escape stream");
+    assert!(
+        out_cursor.ends_with("\x1b[4;8H\x1b[?25h"),
+        "cursor must be restored to exact position and shown when active; got {out_cursor:?}"
+    );
+
+    // Direct overlong label passed to `emit_osc8_link` is ALSO strictly clipped to `width` cells.
+    let mut bytes_direct = Vec::new();
+    {
+        let mut ops = CrosstermOps::with_writer(&mut bytes_direct);
+        ops.emit_osc8_link(
+            3,
+            0,
+            10,
+            &long_key,
+            "acme/very-long-service-repository-name#99999",
+            Style::default(),
+        )
+        .expect("direct emit");
+    }
+    let out_direct = String::from_utf8(bytes_direct).expect("utf8");
+    assert!(out_direct.contains("\x1b\\acme/very-\x1b]8;;\x1b\\"));
+}
+
+/// Finding 8 (P2): Phone Find removes the 6-result limit and pages/scrolls through ALL matches
+/// beyond 6 via both keyboard `Down` and thumb `▼ more`, exposing clickable `HitRect`s for match #9.
+#[tokio::test(start_paused = true)]
+async fn phone_find_renders_and_selects_all_matches_beyond_six() {
+    let now = Instant::now();
+    let mut snap = demo_snapshot();
+    let template = snap.board.items[0].clone();
+    snap.board.items.clear();
+
+    let mut keys = Vec::new();
+    for idx in 0..10u64 {
+        let num = 201 + idx;
+        let k = pr_key("acme", "web-app", num);
+        let mut item = template.clone();
+        item.key = k.clone();
+        item.title = format!("WEB-{num} Service match {idx}");
+        item.group = AttentionGroup::WithAgent;
+        item.status_sentence = "Codex is watching".to_owned();
+        snap.board.items.push(item);
+        keys.push(k);
+    }
+    let match_9 = keys[8].clone(); // index 8 (9th match!)
+    let match_10 = keys[9].clone(); // index 9 (10th match!)
+
+    // Subcase A: Keyboard `Down` steps to match #9 (index 8) -> rendered visibly with HitRect!
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        let _ = render_state_frame(&mut st, &snap, 42, 24, now);
+        st.open_search(&snap);
+        type_str(&mut st, &snap, "service", now);
+        let _ = render_state_frame(&mut st, &snap, 42, 24, now);
+
+        for _ in 0..8 {
+            let _ = st.handle_key_event_at(key_press(CtKeyCode::Down), &snap, now);
+        }
+        let (buf, _) = render_state_frame(&mut st, &snap, 42, 24, now);
+        let txt = buffer_text(&buf);
+        assert!(
+            txt.contains("#209"),
+            "match #9 (#209) must be rendered visibly after stepping Down 8 times:\n{txt}"
+        );
+        assert!(
+            find_hit_rect(
+                &st.hit_map,
+                |t| matches!(t, HitTarget::SearchPreviewRow { pr_key } if pr_key == &match_9)
+            )
+            .is_some(),
+            "match #9 must have a clickable SearchPreviewRow HitRect"
+        );
+    }
+
+    // Subcase B: Thumb `▼ more` paging navigates through ALL 10 matches past #6!
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        let _ = render_state_frame(&mut st, &snap, 42, 24, now);
+        st.open_search(&snap);
+        type_str(&mut st, &snap, "service", now);
+        let _ = render_state_frame(&mut st, &snap, 42, 24, now);
+
+        let mut saw_9 = false;
+        let mut saw_10 = false;
+        for _ in 0..6 {
+            if find_hit_rect(
+                &st.hit_map,
+                |t| matches!(t, HitTarget::SearchPreviewRow { pr_key } if pr_key == &match_9),
+            )
+            .is_some()
+            {
+                saw_9 = true;
+            }
+            if find_hit_rect(
+                &st.hit_map,
+                |t| matches!(t, HitTarget::SearchPreviewRow { pr_key } if pr_key == &match_10),
+            )
+            .is_some()
+            {
+                saw_10 = true;
+            }
+            if saw_9 && saw_10 {
+                break;
+            }
+            let _ = st.handle_key_event_at(key_press(CtKeyCode::PageDown), &snap, now);
+            let _ = render_state_frame(&mut st, &snap, 42, 24, now);
+        }
+        assert!(saw_9, "thumb paging in phone Find must reach match #9");
+        assert!(saw_10, "thumb paging in phone Find must reach match #10");
+    }
+}
+
+/// Finding 9 (P2): Applying Find routes selection through `select_pr_key`, clearing any prior
+/// per-PR picker override and setting `selected_was_done = true` for a `Done today` match.
+#[tokio::test(start_paused = true)]
+async fn find_apply_clears_previous_picker_override_and_preserves_done_today_selection() {
+    let now = Instant::now();
+    let snap = demo_snapshot();
+    let pr_a = pr_key("acme", "web-app", 95);
+    let done_pr = snap
+        .board
+        .items
+        .iter()
+        .find(|it| it.group == AttentionGroup::DoneToday)
+        .expect("demo must contain a Done today PR")
+        .key
+        .clone();
+    let done_query = format!("#{}", done_pr.number());
+
+    let mut st = make_state(dark_caps(), true);
+    st.sync_with_snapshot_at(&snap, now);
+    st.selected_pr = Some(pr_a.clone());
+    // Set transient picker override on PR A.
+    st.picker_override = Some((pr_a, AgentProvider::Codex));
+    let _ = render_state_frame(&mut st, &snap, 120, 36, now);
+
+    // Use Find to locate the Done today PR B and press Enter (`Apply`).
+    st.open_search(&snap);
+    type_str(&mut st, &snap, &done_query, now);
+    let _ = render_state_frame(&mut st, &snap, 120, 36, now);
+    let _ = st.handle_key_event_at(key_press(CtKeyCode::Enter), &snap, now);
+
+    assert!(
+        st.picker_override.is_none(),
+        "applying Find to PR B must clear PR A's transient picker override"
+    );
+    assert_eq!(
+        st.selected_pr.as_ref(),
+        Some(&done_pr),
+        "selected PR must be the Done today match B"
+    );
+    assert!(
+        st.selected_was_done(),
+        "selecting a Done today match via Find must set selected_was_done = true"
+    );
+
+    // Subsequent snapshot sync MUST keep Done today PR B selected (never treated as newly merged).
+    st.sync_with_snapshot_at(&snap, now);
+    assert_eq!(st.selected_pr.as_ref(), Some(&done_pr));
+    assert!(st.selected_was_done());
+}
+
+/// Finding 10 (P2): Mutating a PR's attention group while the phone list is hidden (e.g., on phone
+/// Details) MUST NOT loop motion highlight timers or spin idle redraws.
+#[tokio::test(start_paused = true)]
+async fn hidden_phone_list_mutating_group_causes_zero_motion_loops_and_zero_idle_redraws() {
+    let snap = demo_snapshot();
+    let k_move = pr_key("acme", "api", 121);
+    let mut moved_snap = snap.clone();
+    for item in &mut moved_snap.board.items {
+        if item.key == k_move {
+            item.group = AttentionGroup::WithAgent;
+        }
+    }
+
+    let backend = Arc::new(StallingBackend::new(snap));
+    let host = Arc::new(RecordingHost::new(dark_caps()));
+    let runner: Arc<dyn ProgramRunner> = Arc::new(NoopRunner);
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+
+    let mut app = TuiApp::new(backend.clone(), host, runner, dark_caps(), TimeZone::UTC);
+    let mut guard = TerminalGuard::enter(RecordingOsc8Ops::default()).expect("guard");
+    let mut terminal = Terminal::new(TestBackend::new(42, 24)).expect("42x24 phone terminal");
+
+    let cancel_driver = cancel.clone();
+    let backend_driver = backend.clone();
+    let driver = tokio::spawn(async move {
+        // 1. Initial render of Phone List (42x24) establishes rendered list baseline.
+        tokio::task::yield_now().await;
+        // 2. Press Enter to open Phone Details (hides the list!).
+        let _ = ev_tx.send(Event::Key(key_press(CtKeyCode::Enter)));
+        tokio::task::yield_now().await;
+        // 3. Publish snapshot mutating PR group while list is hidden.
+        backend_driver.publish(moved_snap);
+        tokio::task::yield_now().await;
+        // 4. Advance virtual time well past 1,000 ms (and 10 seconds + 1 full hour).
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        cancel_driver.cancel();
+        drop(ev_tx);
+    });
+
+    app.run_loop(
+        &mut guard,
+        &mut terminal,
+        Some(ChannelEvents { rx: ev_rx }),
+        || {
+            let (_tx, rx2) = mpsc::unbounded_channel();
+            ChannelEvents { rx: rx2 }
+        },
+        cancel,
+    )
+    .await
+    .expect("run_loop exits cleanly");
+    driver.await.expect("driver done");
+
+    assert_eq!(app.state.phone_surface, PhoneSurface::Details);
+    assert!(
+        app.state.motion.active_keys(Instant::now()).is_empty(),
+        "hidden phone list must not hold active motion highlights"
+    );
+    assert!(
+        app.state.next_timer_deadline().is_none(),
+        "hidden phone list must arm zero motion timers"
+    );
+    assert!(
+        app.state.render_count <= 3,
+        "expected <= 3 bounded renders (list + details + snapshot) and ZERO idle redraw loops, got {}",
+        app.state.render_count
+    );
+}
+
+/// Finding 11 (P2): `RIPOSTE_TAP_ONLY` env wiring + `tap_only_host = true` allows standalone `Up`
+/// taps while ensuring a cancelled `Down` + `Drag` + `Up` (or scroll/resize) NEVER fires as a tap.
+#[tokio::test(start_paused = true)]
+async fn tap_only_host_normalizes_standalone_up_and_blocks_cancelled_drag_release() {
+    // Env parser checks.
+    assert!(detect_tap_only_with_env(|k| {
+        (k == "RIPOSTE_TAP_ONLY").then(|| "1".to_owned())
+    }));
+    assert!(detect_tap_only_with_env(|k| {
+        (k == "RIPOSTE_TAP_ONLY").then(|| " True ".to_owned())
+    }));
+    assert!(!detect_tap_only_with_env(|k| {
+        (k == "RIPOSTE_TAP_ONLY").then(|| "0".to_owned())
+    }));
+    assert!(!detect_tap_only_with_env(|_| None));
+
+    let t0 = Instant::now();
+    let snap = demo_snapshot();
+    let mut st = make_state(dark_caps(), true);
+    st.tap_only_host = true;
+    st.sync_with_snapshot_at(&snap, t0);
+    let _ = render_state_frame(&mut st, &snap, 120, 36, t0);
+
+    // Settle past 500 ms stability window.
+    let t1 = t0 + POINTER_STABILITY_GUARD + Duration::from_millis(20);
+    let tab1 = find_hit_rect(&st.hit_map, |t| {
+        matches!(t, HitTarget::TeamTab { index: 1 })
+    })
+    .expect("team tab 1");
+    let (t1x, t1y) = rect_center(tab1);
+
+    // (a) Standalone `Up` without prior `Down` activates cleanly once!
+    let _ = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), t1x, t1y),
+        &snap,
+        t1,
+    );
+    assert_eq!(
+        st.active_team_index, 1,
+        "standalone Up on tap_only_host must activate cleanly"
+    );
+
+    // (b) `Down` + `Drag` (cancels capture) + `Up` MUST NOT fire as a standalone tap!
+    let t2 = t1 + POINTER_STABILITY_GUARD + Duration::from_millis(50);
+    let _ = render_state_frame(&mut st, &snap, 120, 36, t2);
+    let t2_settled = t2 + POINTER_STABILITY_GUARD + Duration::from_millis(50);
+    let tab2 = find_hit_rect(&st.hit_map, |t| {
+        matches!(t, HitTarget::TeamTab { index: 2 })
+    })
+    .expect("team tab 2");
+    let (t2x, t2y) = rect_center(tab2);
+
+    let _ = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), t2x, t2y),
+        &snap,
+        t2_settled,
+    );
+    let _ = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Drag(MouseButton::Left), t2x + 1, t2y),
+        &snap,
+        t2_settled,
+    );
+    let _ = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), t2x, t2y),
+        &snap,
+        t2_settled,
+    );
+    assert_eq!(
+        st.active_team_index, 1,
+        "cancelled Down + Drag + Up MUST NOT be reinterpreted as a standalone tap on tap_only_host"
+    );
+
+    // (c) `Down` + `Resize` (cancels capture) + `Up` MUST ALSO NOT fire as a standalone tap!
+    let _ = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Down(MouseButton::Left), t2x, t2y),
+        &snap,
+        t2_settled,
+    );
+    let _ = st.handle_event_at(&Event::Resize(120, 36), &snap, t2_settled);
+    let _ = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), t2x, t2y),
+        &snap,
+        t2_settled,
+    );
+    assert_eq!(
+        st.active_team_index, 1,
+        "cancelled Down + Resize + Up MUST NOT fire as a standalone tap"
+    );
+
+    // (d) Subsequent fresh standalone `Up` activates cleanly once suppression was consumed!
+    let _ = st.handle_mouse_event_at(
+        mouse_event(MouseEventKind::Up(MouseButton::Left), t2x, t2y),
+        &snap,
+        t2_settled,
+    );
+    assert_eq!(
+        st.active_team_index, 2,
+        "fresh standalone Up after consumed suppression must activate cleanly"
+    );
+}
+
+/// Finding 12 (Nit): ISO week navigation handles 53-week years such as `2026-W53` accurately.
+#[test]
+fn shift_iso_week_handles_53_week_years_accurately() {
+    assert_eq!(shift_iso_week("2026-W52", 1), "2026-W53");
+    assert_eq!(shift_iso_week("2026-W53", 1), "2027-W01");
+    assert_eq!(shift_iso_week("2027-W01", -1), "2026-W53");
+    assert_eq!(shift_iso_week("2026-W53", -1), "2026-W52");
+    assert_eq!(shift_iso_week("2025-W52", 1), "2026-W01");
+    assert_eq!(shift_iso_week("2026-W01", -1), "2025-W52");
+
+    // Also verify Week view keyboard navigation uses `shift_iso_week` directly.
+    let now = Instant::now();
+    let mut snap = demo_snapshot();
+    snap.week.iso_week = "2026-W52".to_owned();
+    let mut st = make_state(dark_caps(), true);
+    st.sync_with_snapshot_at(&snap, now);
+    st.push_modal(ModalKind::Week(WeekModalState));
+    let eff = st.handle_key_event_at(key_press(CtKeyCode::Right), &snap, now);
+    assert_eq!(
+        eff,
+        Some(PendingEffect::Dispatch(UserAction::LoadWeek {
+            iso_week: Some("2026-W53".to_owned()),
+        }))
+    );
 }

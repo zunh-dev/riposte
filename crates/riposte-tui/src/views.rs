@@ -596,9 +596,11 @@ pub struct Osc8Link {
     pub col: u16,
     /// Terminal row.
     pub row: u16,
+    /// Exact unobstructed cell width rendered in the frame buffer.
+    pub width: u16,
     /// Validated pull request key (`url = pr_key.github_url()`).
     pub pr_key: PrKey,
-    /// Visible sanitized link text rendered at `(col, row)`.
+    /// Final unobstructed visible sanitized link text rendered at `(col, row)`.
     pub label: String,
     /// Visual style applied to the cell run.
     pub style: Style,
@@ -964,8 +966,7 @@ pub fn render_dashboard_with_state(
             osc8_links.clear();
         } else {
             osc8_links.retain(|link| {
-                let link_w = u16::try_from(ctx.theme.display_width(&link.label)).unwrap_or(1);
-                let link_end = link.col.saturating_add(link_w.max(1));
+                let link_end = link.col.saturating_add(link.width.max(1));
                 let row_overlaps = link.row >= panel_rect.y && link.row < panel_rect.bottom();
                 let col_overlaps = link.col < panel_rect.right() && link_end > panel_rect.x;
                 !(row_overlaps && col_overlaps)
@@ -3524,14 +3525,20 @@ fn render_wide_details(
         && slug_line_idx >= bounds.details_scroll
         && slug_line_idx < bounds.details_scroll + usize::from(inner.height)
     {
-        let link_row = inner.y + u16::try_from(slug_line_idx - bounds.details_scroll).unwrap_or(0);
-        osc8_links.push(Osc8Link {
-            col: inner.x,
-            row: link_row,
-            pr_key: item.key.clone(),
-            label: slug_text,
-            style: id_style,
-        });
+        let (visible_label, visible_w) =
+            clip_str_to_width(&slug_text, usize::from(inner.width), theme);
+        if visible_w > 0 {
+            let link_row =
+                inner.y + u16::try_from(slug_line_idx - bounds.details_scroll).unwrap_or(0);
+            osc8_links.push(Osc8Link {
+                col: inner.x,
+                row: link_row,
+                width: visible_w,
+                pr_key: item.key.clone(),
+                label: visible_label,
+                style: id_style,
+            });
+        }
     }
     bounds
 }
@@ -3745,13 +3752,18 @@ fn render_medium_details(
         hit_map,
     );
     if overlay.osc8_hyperlinks && bounds.details_scroll == 0 && slug_col < inner.right() {
-        osc8_links.push(Osc8Link {
-            col: slug_col,
-            row: inner.y,
-            pr_key: item.key.clone(),
-            label: slug_text,
-            style: id_style,
-        });
+        let avail_w = usize::from(inner.right().saturating_sub(slug_col));
+        let (visible_label, visible_w) = clip_str_to_width(&slug_text, avail_w, theme);
+        if visible_w > 0 {
+            osc8_links.push(Osc8Link {
+                col: slug_col,
+                row: inner.y,
+                width: visible_w,
+                pr_key: item.key.clone(),
+                label: visible_label,
+                style: id_style,
+            });
+        }
     }
     bounds
 }
@@ -5749,32 +5761,66 @@ fn render_phone_details_surface(
         theme,
     );
     if let Some(it) = item {
-        let slug_inner = it.key.slug();
-        let slug = format!(" {slug_inner} ");
-        put_str_clipped(
-            buf,
-            header.x + 2,
-            header.y,
-            header.right().saturating_sub(2),
-            &slug,
-            theme.bold(ThemeRole::Text),
-            theme,
-        );
-        if overlay.osc8_hyperlinks {
-            osc8_links.push(Osc8Link {
-                col: header.x + 3,
-                row: header.y,
-                pr_key: it.key.clone(),
-                label: slug_inner,
-                style: theme.bold(ThemeRole::Text),
+        let sha_entry = detail
+            .map(|d| short_head_sha(&d.pull_request.head_sha))
+            .filter(|sha| !sha.is_empty())
+            .map(|sha| {
+                let sha_lbl = format!(" {sha} ");
+                let sw = u16::try_from(theme.display_width(&sha_lbl)).unwrap_or(0);
+                let sx = header.right().saturating_sub(1 + sw);
+                (sha_lbl, sx)
             });
+
+        // Clip slug strictly before the SHA span (or right border when SHA is absent) so the
+        // rendered text and any recorded OSC 8 span match cell-for-cell without overlapping.
+        let right_border_limit = header.right().saturating_sub(2);
+        let slug_limit = sha_entry
+            .as_ref()
+            .map_or(right_border_limit, |(_, sx)| (*sx).min(right_border_limit));
+        let slug_start = header.x.saturating_add(3);
+        let slug_inner = it.key.slug();
+        let slug_style = theme.bold(ThemeRole::Text);
+
+        if header.x.saturating_add(2) < slug_limit {
+            put_str_clipped(
+                buf,
+                header.x + 2,
+                header.y,
+                slug_limit,
+                " ",
+                slug_style,
+                theme,
+            );
         }
-        if let Some(sha) = detail.map(|d| short_head_sha(&d.pull_request.head_sha))
-            && !sha.is_empty()
-        {
-            let sha_lbl = format!(" {sha} ");
-            let sw = u16::try_from(theme.display_width(&sha_lbl)).unwrap_or(0);
-            let sx = header.right().saturating_sub(1 + sw);
+        let avail_slug_w = usize::from(slug_limit.saturating_sub(slug_start));
+        let (visible_slug, visible_w) = clip_str_to_width(&slug_inner, avail_slug_w, theme);
+        if visible_w > 0 {
+            let after_slug = put_str_clipped(
+                buf,
+                slug_start,
+                header.y,
+                slug_limit,
+                &visible_slug,
+                slug_style,
+                theme,
+            );
+            if after_slug < slug_limit {
+                put_str_clipped(
+                    buf, after_slug, header.y, slug_limit, " ", slug_style, theme,
+                );
+            }
+            if overlay.osc8_hyperlinks {
+                osc8_links.push(Osc8Link {
+                    col: slug_start,
+                    row: header.y,
+                    width: visible_w,
+                    pr_key: it.key.clone(),
+                    label: visible_slug,
+                    style: slug_style,
+                });
+            }
+        }
+        if let Some((sha_lbl, sx)) = sha_entry {
             put_str_clipped(
                 buf,
                 sx,
@@ -6704,6 +6750,28 @@ fn set_cell(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
         cell.reset();
         cell.set_symbol(symbol).set_style(style);
     }
+}
+
+/// Clips `text` grapheme-by-grapheme to at most `max_width` display columns, matching
+/// [`put_str_clipped`] cell-for-cell.
+fn clip_str_to_width(text: &str, max_width: usize, theme: &Theme) -> (String, u16) {
+    if max_width == 0 {
+        return (String::new(), 0);
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for grapheme in text.graphemes(true) {
+        let gw = theme.display_width(grapheme);
+        if gw == 0 {
+            continue;
+        }
+        if used + gw > max_width {
+            break;
+        }
+        out.push_str(grapheme);
+        used += gw;
+    }
+    (out, u16::try_from(used).unwrap_or(u16::MAX))
 }
 
 /// Writes `text` grapheme-by-grapheme into `buf` starting at `(x, y)` without crossing `max_x` or

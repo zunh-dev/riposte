@@ -1178,6 +1178,83 @@ fn push_wrapped_multiline(
     }
 }
 
+fn push_prefixed_wrapped_panel_rows(
+    rows: &mut Vec<PanelRow>,
+    prefix: &str,
+    cont_indent: &str,
+    text: &str,
+    inner_w: usize,
+    style: Style,
+    theme: &Theme,
+) {
+    let first_avail = inner_w.saturating_sub(theme.display_width(prefix)).max(1);
+    let cont_avail = inner_w
+        .saturating_sub(theme.display_width(cont_indent))
+        .max(1);
+    let cleaned = clean_single_line(text);
+    for (idx, seg) in wrap_text_to_width(&cleaned, first_avail, cont_avail, theme)
+        .into_iter()
+        .enumerate()
+    {
+        let lead = if idx == 0 { prefix } else { cont_indent };
+        rows.push(PanelRow::single(format!("{lead}{seg}"), style));
+    }
+}
+
+fn push_phone_prefixed_wrapped_blocks(
+    blocks: &mut Vec<PhoneSheetBlock>,
+    prefix: &str,
+    cont_indent: &str,
+    text: &str,
+    prose_w: usize,
+    style: Style,
+    theme: &Theme,
+) {
+    let first_avail = prose_w.saturating_sub(theme.display_width(prefix)).max(1);
+    let cont_avail = prose_w
+        .saturating_sub(theme.display_width(cont_indent))
+        .max(1);
+    let cleaned = clean_single_line(text);
+    for (idx, seg) in wrap_text_to_width(&cleaned, first_avail, cont_avail, theme)
+        .into_iter()
+        .enumerate()
+    {
+        let lead = if idx == 0 { prefix } else { cont_indent };
+        blocks.push(PhoneSheetBlock::single_prose(format!("{lead}{seg}"), style));
+    }
+}
+
+/// Computes the page-aligned scroll offset whose rendered block slice contains `target_block`,
+/// matching [`resolve_phone_detail_pages`] pagination boundaries.
+fn phone_page_scroll_for_block(heights: &[usize], view_h: usize, target_block: usize) -> usize {
+    if heights.is_empty() || view_h == 0 || target_block >= heights.len() {
+        return 0;
+    }
+    let mut block_starts = Vec::with_capacity(heights.len());
+    let mut total_h = 0usize;
+    for &h in heights {
+        block_starts.push(total_h);
+        total_h += h;
+    }
+    if total_h <= view_h {
+        return 0;
+    }
+    let mut b = 0usize;
+    while b < heights.len() {
+        let page_start_b = b;
+        let mut used = heights[b];
+        b += 1;
+        while b < heights.len() && used + heights[b] <= view_h {
+            used += heights[b];
+            b += 1;
+        }
+        if target_block >= page_start_b && target_block < b {
+            return block_starts[page_start_b];
+        }
+    }
+    block_starts[target_block]
+}
+
 fn push_phone_wrapped_multiline(
     blocks: &mut Vec<PhoneSheetBlock>,
     text: &str,
@@ -2368,6 +2445,7 @@ fn render_phone_go_ahead(
 
     blocks.push(PhoneSheetBlock::Blank);
     let mut bottom = Vec::new();
+    let view_h = usize::from(area.height.saturating_sub(3));
 
     if let Some(frozen) = &ga.frozen {
         push_phone_wrapped_multiline(
@@ -2403,6 +2481,22 @@ fn render_phone_go_ahead(
                 theme,
             );
         }
+        let body_h: usize = blocks.iter().map(PhoneSheetBlock::height).sum();
+        if body_h + 3 > view_h {
+            // Overflowing phone sheets replace the right header PR slug with paging controls, so
+            // prepend PR identity at the top of the scrollable plan body.
+            let mut id_blocks = Vec::new();
+            push_phone_wrapped_multiline(
+                &mut id_blocks,
+                &slug,
+                prose_w,
+                theme.bold(ThemeRole::Text),
+                false,
+                false,
+                theme,
+            );
+            blocks.splice(0..0, id_blocks);
+        }
         bottom.push(PhoneSheetBlock::Button {
             label: "Close".to_owned(),
             role: ThemeRole::Text,
@@ -2434,6 +2528,23 @@ fn render_phone_go_ahead(
             );
         }
 
+        let body_h_before: usize = blocks.iter().map(PhoneSheetBlock::height).sum();
+        if body_h_before + 6 > view_h {
+            // Overflowing phone sheets replace the right header PR slug with paging controls, so
+            // prepend PR identity at the top of the scrollable plan body.
+            let mut id_blocks = Vec::new();
+            push_phone_wrapped_multiline(
+                &mut id_blocks,
+                &slug,
+                prose_w,
+                theme.bold(ThemeRole::Text),
+                false,
+                false,
+                theme,
+            );
+            blocks.splice(0..0, id_blocks);
+        }
+
         let in_flight = overlay.in_flight.is_some_and(|t| {
             t.is_key_in_flight(&InFlightActionKey::DecideHold {
                 hold_id: ga.hold.id.clone(),
@@ -2441,7 +2552,6 @@ fn render_phone_go_ahead(
             })
         });
         let body_h: usize = blocks.iter().map(PhoneSheetBlock::height).sum();
-        let view_h = usize::from(area.height.saturating_sub(3));
         let reached_now = if body_h + 6 <= view_h {
             true
         } else {
@@ -3244,6 +3354,7 @@ fn render_desktop_search(
     ];
 
     let row_inner_w = inner_w + 2;
+    let mut selected_row_range: Option<(usize, usize)> = None;
     if matches.is_empty() {
         rows.push(PanelRow::single_with_target(
             "No matches. Clear filter.".to_owned(),
@@ -3251,7 +3362,7 @@ fn render_desktop_search(
             Some(HitTarget::SearchClear),
         ));
     } else {
-        // Preview matching rows grouped cleanly (up to 4 items to keep Find compact while scrollable).
+        // Preview all matching rows grouped cleanly so Find remains scrollable across every match.
         let mut last_group = None;
         for item in &matches {
             if last_group != Some(item.group) {
@@ -3263,6 +3374,7 @@ fn render_desktop_search(
                 last_group = Some(item.group);
             }
             let selected = sr.preview_selected_pr.as_ref() == Some(&item.key);
+            let item_start = rows.len();
             if item.group == AttentionGroup::DoneToday {
                 let line = layout_done_pr_line_styled(
                     item,
@@ -3290,6 +3402,9 @@ fn render_desktop_search(
                         line,
                     });
                 }
+            }
+            if selected {
+                selected_row_range = Some((item_start, rows.len()));
             }
         }
     }
@@ -3364,6 +3479,21 @@ fn render_desktop_search(
         caret_col: None,
     });
 
+    let mut scroll_req = modal.scroll;
+    if sr.reveal_preview
+        && let Some((sel_start, sel_end)) = selected_row_range
+    {
+        let rect = compute_desktop_panel_rect(frame_area, rows.len(), None);
+        let view_h = usize::from(rect.height.saturating_sub(2));
+        let max_scroll = rows.len().saturating_sub(view_h);
+        scroll_req = scroll_req.min(max_scroll);
+        if sel_start < scroll_req {
+            scroll_req = sel_start;
+        } else if sel_end > scroll_req + view_h {
+            scroll_req = sel_end.saturating_sub(view_h).min(max_scroll);
+        }
+    }
+
     render_desktop_panel(
         buf,
         frame_area,
@@ -3371,7 +3501,7 @@ fn render_desktop_search(
         ThemeRole::Text,
         false,
         &rows,
-        modal.scroll,
+        scroll_req,
         None,
         None,
         theme,
@@ -3443,6 +3573,7 @@ fn render_phone_search(
     ];
 
     let card_inner_w = usize::from(area.width.saturating_sub(2));
+    let mut selected_block_idx: Option<usize> = None;
     if matches.is_empty() {
         blocks.push(PhoneSheetBlock::Prose {
             runs: vec![StyledRun {
@@ -3455,7 +3586,7 @@ fn render_phone_search(
             hit: Some(HitTarget::SearchClear),
         });
     } else {
-        for item in matches.iter().take(6) {
+        for item in &matches {
             let selected = sr.preview_selected_pr.as_ref() == Some(&item.key);
             let lines = if item.group == AttentionGroup::DoneToday {
                 vec![layout_done_pr_line_styled(
@@ -3476,11 +3607,26 @@ fn render_phone_search(
                     theme,
                 )
             };
+            if selected {
+                selected_block_idx = Some(blocks.len());
+            }
             blocks.push(PhoneSheetBlock::PrCard {
                 pr_key: item.key.clone(),
                 lines,
                 selected,
             });
+        }
+    }
+
+    let mut scroll_req = modal.scroll;
+    if sr.reveal_preview
+        && let Some(target_block) = selected_block_idx
+    {
+        let view_h = usize::from(area.height.saturating_sub(3));
+        let heights: Vec<usize> = blocks.iter().map(PhoneSheetBlock::height).collect();
+        let current_plan = resolve_phone_detail_pages(&heights, view_h, scroll_req);
+        if target_block < current_plan.start_block || target_block >= current_plan.end_block {
+            scroll_req = phone_page_scroll_for_block(&heights, view_h, target_block);
         }
     }
 
@@ -3492,7 +3638,7 @@ fn render_phone_search(
         Some(&count_label),
         &blocks,
         &[],
-        modal.scroll,
+        scroll_req,
         None,
         overlay.feedback_message,
         theme,
@@ -4166,9 +4312,10 @@ fn render_desktop_notices_sheet(
 
     let mut rows = Vec::new();
     let mut auto_scopes_end_idx = None;
+    let mut ack_placeholder_idx = None;
     let has_auto = snapshot.config.auto_exposure.is_some();
 
-    // 1. Pinned finish = "auto" exposure (ALWAYS first, listing EVERY team & repo individually).
+    // 1. Pinned finish = "auto" exposure (ALWAYS first, wrapping every team & repo completely).
     if let Some(exp) = &snapshot.config.auto_exposure {
         rows.push(PanelRow::single(
             format!("Needs you {} Auto enabled", g.mid_dot),
@@ -4184,64 +4331,34 @@ fn render_desktop_notices_sheet(
             theme.style(ThemeRole::Quiet),
         ));
         for team in &exp.newly_exposed_teams {
-            rows.push(PanelRow::single(
-                format!("  Team  {}", clean_single_line(team)),
+            push_prefixed_wrapped_panel_rows(
+                &mut rows,
+                "  Team  ",
+                "        ",
+                team,
+                inner_w,
                 theme.bold(ThemeRole::NeedsYou),
-            ));
+                theme,
+            );
         }
         for repo in &exp.newly_exposed_repos {
-            rows.push(PanelRow::single(
-                format!("  Repo  {}", clean_single_line(repo)),
+            push_prefixed_wrapped_panel_rows(
+                &mut rows,
+                "  Repo  ",
+                "        ",
+                repo,
+                inner_w,
                 theme.style(ThemeRole::Text),
-            ));
+                theme,
+            );
         }
         let end_idx = rows.len().saturating_sub(1);
         auto_scopes_end_idx = Some(end_idx);
 
         rows.push(PanelRow::Blank);
-        let ack_key = format_primary_key(keymap, KeyAction::Acknowledge);
-        let in_flight = overlay.in_flight.is_some_and(|t| {
-            t.is_key_in_flight(&InFlightActionKey::AcknowledgeAutoExposure {
-                exposure_id: exp.exposure_id,
-            })
-        });
-        let view_h_est = usize::from(frame_area.height.saturating_sub(4).max(2));
-        let visible_now = modal.scroll + view_h_est > end_idx;
-        let can_ack = (nt.seen_auto_scopes_end || visible_now)
-            && nt.seen_exposure_id == Some(exp.exposure_id)
-            && !in_flight;
-
-        if !can_ack && !in_flight {
-            rows.push(PanelRow::single(
-                "Scroll to view all affected scopes before acknowledging.".to_owned(),
-                theme.style(ThemeRole::Quiet),
-            ));
-        }
-        let ack_lbl = format!("[ {ack_key} Acknowledge ]");
-        let aw = theme.display_width(&ack_lbl);
-        rows.push(PanelRow::Runs {
-            runs: vec![StyledRun {
-                text: ack_lbl,
-                style: if can_ack {
-                    theme.bold(ThemeRole::NeedsYou)
-                } else {
-                    theme.style(ThemeRole::Quiet)
-                },
-            }],
-            hits: if can_ack {
-                vec![PanelHitSpan {
-                    start_col: 0,
-                    width: aw,
-                    target: HitTarget::NoticeAcknowledge {
-                        exposure_id: exp.exposure_id,
-                    },
-                }]
-            } else {
-                Vec::new()
-            },
-            row_target: None,
-            caret_col: None,
-        });
+        // Placeholder patched once full panel height and final wrapped-line visibility are known.
+        ack_placeholder_idx = Some(rows.len());
+        rows.push(PanelRow::Blank);
     }
 
     // 2. Config reload error.
@@ -4385,6 +4502,63 @@ fn render_desktop_notices_sheet(
         caret_col: None,
     });
 
+    if let (Some(exp), Some(end_idx), Some(ack_idx)) = (
+        &snapshot.config.auto_exposure,
+        auto_scopes_end_idx,
+        ack_placeholder_idx,
+    ) {
+        let rect = compute_desktop_panel_rect(frame_area, rows.len(), None);
+        let view_h = usize::from(rect.height.saturating_sub(2));
+        let max_scroll = rows.len().saturating_sub(view_h);
+        let scroll = modal.scroll.min(max_scroll);
+        let visible_end = (scroll + view_h).min(rows.len());
+        let visible_now = visible_end > end_idx;
+        let in_flight = overlay.in_flight.is_some_and(|t| {
+            t.is_key_in_flight(&InFlightActionKey::AcknowledgeAutoExposure {
+                exposure_id: exp.exposure_id,
+            })
+        });
+        let can_ack = (nt.seen_auto_scopes_end || visible_now)
+            && nt.seen_exposure_id == Some(exp.exposure_id)
+            && !in_flight;
+
+        let ack_key = format_primary_key(keymap, KeyAction::Acknowledge);
+        let ack_lbl = format!("[ {ack_key} Acknowledge ]");
+        let aw = theme.display_width(&ack_lbl);
+        rows[ack_idx] = PanelRow::Runs {
+            runs: vec![StyledRun {
+                text: ack_lbl,
+                style: if can_ack {
+                    theme.bold(ThemeRole::NeedsYou)
+                } else {
+                    theme.style(ThemeRole::Quiet)
+                },
+            }],
+            hits: if can_ack {
+                vec![PanelHitSpan {
+                    start_col: 0,
+                    width: aw,
+                    target: HitTarget::NoticeAcknowledge {
+                        exposure_id: exp.exposure_id,
+                    },
+                }]
+            } else {
+                Vec::new()
+            },
+            row_target: None,
+            caret_col: None,
+        };
+        if !can_ack && !in_flight {
+            rows.insert(
+                ack_idx,
+                PanelRow::single(
+                    "Scroll to view all affected scopes before acknowledging.".to_owned(),
+                    theme.style(ThemeRole::Quiet),
+                ),
+            );
+        }
+    }
+
     render_desktop_panel(
         buf,
         frame_area,
@@ -4433,16 +4607,26 @@ fn render_phone_notices_sheet(
             theme.style(ThemeRole::Text),
         ));
         for team in &exp.newly_exposed_teams {
-            blocks.push(PhoneSheetBlock::single_prose(
-                format!("Team: {}", clean_single_line(team)),
+            push_phone_prefixed_wrapped_blocks(
+                &mut blocks,
+                "Team: ",
+                "  ",
+                team,
+                prose_w,
                 theme.bold(ThemeRole::NeedsYou),
-            ));
+                theme,
+            );
         }
         for repo in &exp.newly_exposed_repos {
-            blocks.push(PhoneSheetBlock::single_prose(
-                format!("Repo: {}", clean_single_line(repo)),
+            push_phone_prefixed_wrapped_blocks(
+                &mut blocks,
+                "Repo: ",
+                "  ",
+                repo,
+                prose_w,
                 theme.style(ThemeRole::Text),
-            ));
+                theme,
+            );
         }
         let end_idx = blocks.len().saturating_sub(1);
         auto_scopes_end_block = Some(end_idx);
