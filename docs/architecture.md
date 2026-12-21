@@ -62,6 +62,14 @@ Each external side effect sits behind a small, focused trait in `riposte-app` so
 | `TerminalProbe` | Startup capability probe (`OSC 11` background luminance, Rex protocol support) with hard <= 100 ms deadline | `TtyProbe`, `StubProbe` (tests) |
 | `Clock` | Wall-clock and monotonic time source | `SystemClock`, `FakeClock` (tests + `tokio::time::pause()`) |
 
+### Dashboard snapshot and decision identity
+
+The [view data inventory](design.md#backend-handoff) is the field checklist for live and demo snapshots. For #4 and #7, persist an opaque identity and revision for each question and hold. Keep the two parts of a combined plan distinct (exact proposed review and merge plan) and preserve line boundaries in cleaned text. Carry the readiness evidence for that head. In a short transaction, compare the targeted record, revision, session and open state before accepting a decision. A replacement, even at the same SHA, invalidates the old decision. The [final read-only check](#go-ahead-hold-flow) still applies.
+
+For #7 and #13, verify holds in the backend. A cached snapshot or an in-flight read started before the hold cannot establish that the hold is current or superseded. Report `cache_lag` until the [automatic refresh](#two-step-read-only-github-refresh) triggered by the SQLite change reads fresh evidence for that revision. Discard out-of-order results. Report `offline` on lost connectivity and `missing_evidence` for incomplete readiness data. A fresh mismatched head or changed plan, checks or reviews makes the revision permanently `superseded`. Only a matching head and complete, unchanged readiness evidence yield `verified`. Recheck eligibility on dispatch.
+
+For #3, identify each newly exposed auto scope on reload and tie acknowledgement to that change. For #9, expose the provider resolution order and each adapter's readiness and remedy independently of the active session. For #13, publish one coherent snapshot per update. Dispatch targets stable identities, never a row index. Renderers own scrolling, focus, layout generations and pointer timing. No terminal types cross this boundary.
+
 ## CLI command surface
 
 | Command | Caller | Purpose |
@@ -143,7 +151,7 @@ sequenceDiagram
   H->>DB: INSERT hold (head=3f9c2ab, heartbeat)
   T->>DB: PRAGMA data_version poll (<= 500 ms)
   T->>T: User presses g, verifies commit & impact, confirms
-  T->>DB: UPDATE hold decision = GO (head=3f9c2ab)
+  T->>DB: Conditional GO for the displayed open hold, revision, session and full head
   H->>DB: Poll decision (<= 2 s)
   H->>G: Re-verify head == 3f9c2ab and still ready
   alt Still matches and ready
@@ -319,5 +327,5 @@ Every assumption depending on an external CLI, terminal protocol, or API must be
 | Antigravity (`agy`): `--prompt-interactive`, `~/.agents/skills`, status/conversation CLI, tool-free `--print` | `#8` | ❓ Open | Heartbeat + Rex tab status if no structured live status API exists. |
 | OpenAI Codex (`codex`): interactive launch, `codex resume`, `~/.codex/skills` vs `~/.agents/skills`, tool-free `codex exec` | `#8` | ❓ Open | Heartbeat + Rex tab status; verify read-only/tool-free report mode. |
 | Grok Build (`grok`): `--session-id`, `grok persist list\|attach\|stop`, skill path, tool-free `--single` | `#8` | ❓ Open | Heartbeat + Rex tab status; verify `--disallowed-tools` isolation. |
-| Non-blocking `OSC 11` probing across Rex, Ghostty, iTerm2, and tmux (< 100 ms) | `#12` | ❓ Open | Hard 100 ms timeout with dark-theme default and explicit override. |
+| Non-blocking `OSC 11` probing across Rex, Ghostty, iTerm2, and tmux (< 100 ms) | `#12` | ❓ Open | Hard 100 ms timeout. Preserve native colors on unknown backgrounds per the [theme fallback](design.md#theme-and-contrast). |
 | Rex status & resume protocols, `session.select`, mobile phone tap delivery, and OSC 8 phone links | `#12` | ❓ Open | Graceful fallback to OS notifications, terminal BEL, and session hints. |

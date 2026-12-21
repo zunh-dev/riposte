@@ -80,6 +80,7 @@ A PR maps to a team by matching a configured `[[team]].key` prefix in its title 
 - The header shows `All` plus every configured team (when two or more teams exist), each with its live **Needs you** count regardless of which team is currently selected.
 - Switching teams takes one key (`1`–`9`, `0`, `←`, `→`, `Tab`).
 - Each team may define its own `finish` default (`"hold"` or `"auto"`) and default coding `agent`.
+- If a reload newly allows automatic completion, the warning identifies the affected teams and repositories. Acknowledging an earlier change cannot silence a later one.
 
 ## Multi-agent workflows
 
@@ -101,7 +102,7 @@ When starting a workflow on a PR, Riposte resolves the agent in strict precedenc
 3. Team override (`[[team]].agent`).
 4. Global default (`[agent].default`, defaulting to `claude`).
 
-If the resolved agent binary is missing from `PATH`, not signed in, or has mismatched skills, Riposte explains the exact missing prerequisite and remediation command without launching a broken session.
+Before launch, the picker shows which setting chose the provider and whether each of the four agents can run here. A choice applies to the next launch on this PR. It leaves the configuration and linked sessions alone. If a binary is missing from `PATH`, not signed in, or has mismatched skills, Riposte explains the exact missing prerequisite and remediation command without launching a broken session.
 
 ### Attack, Defend, and Flèche
 
@@ -152,6 +153,7 @@ Hold guarantees:
 - On `/fleche`, a single go-ahead authorizes both the approval and the merge for that exact commit.
 - Choosing **Not yet** lets you attach a note (preset or custom, such as "wait for Thursday's release") so the agent acts on it and holds again later.
 - If a new commit, review, or status change arrives before you decide, the hold immediately turns **stale** and the agent re-evaluates — you never approve or merge unseen code.
+- The confirmation identifies the agent and shows the planned action, full commit, checks, approvals and impact. You see the complete proposed review for an approval and the method and destination for a merge. While the saved data catches up, confirmation stays disabled. If fresh evidence invalidates the plan, the dialog explains what changed and waits for dismissal. A reply or decision applies only to the version of the question or hold you saw, even when a replacement concerns the same commit.
 - Riposte itself never executes a GitHub write; it signals `GO <sha>` to the holding agent, which executes the action with commit-SHA verification (`--match-head-commit`).
 
 ## Getting your attention
