@@ -267,20 +267,23 @@ A native desktop GUI client is explicitly scoped as a **separate future workstre
 
 ## Dependencies
 
-Every third-party crate earns its place, passes `cargo-deny` (advisories, licenses, bans, sources), and is recorded here before merging.
+Every third-party crate earns its place, passes `cargo-deny` (advisories, licenses, bans, sources), and is recorded here before merging. `deny.toml` allows `MIT`, `Apache-2.0`, and `Unicode-3.0` (the OSI-approved Unicode data license required by `unicode-ident`, pulled transitively by `serde` and `thiserror` derive macros).
 
-### Active in skeleton
+### Active in workspace
 
-None — the four-crate skeleton compiles with `std` alone.
+| Crate | Target crate(s) | Purpose |
+|---|---|---|
+| `serde` | `riposte-core` *(planned: `riposte-app`, `riposte`)* | Domain model serialization, validating `PrKey` and `WorkHours` deserialization, and snapshot/JSON decoding |
+| `thiserror` | `riposte-core` *(planned: `riposte-app`, `riposte-tui`)* | Typed domain and edge errors |
+| `jiff` (`tzdb-bundle-always`, no OS clock in core) | `riposte-core` *(planned: `riposte-app`)* | Pure DST-safe working-hours calendar, explicit timestamps, and ISO week arithmetic |
+| `unicode-width`, `unicode-segmentation` | `riposte-core` *(planned: `riposte-tui`)* | Grapheme-safe truncation and exact terminal cell-width measurement |
+| `serde_json` *(dev only in core; planned runtime in `riposte-app`, `riposte`)* | `riposte-core` tests | JSON round-trip verification and GitHub/agent payload decoding |
+| `proptest` *(dev only)* | Workspace tests | Property testing on hostile input |
 
 ### Planned for TUI milestones (introduced per OpenSpec change)
 
 | Crate | Target crate(s) | Purpose |
 |---|---|---|
-| `serde`, `serde_json` | `riposte-core`, `riposte-app`, `riposte` | Snapshot/JSON serialization and GitHub/agent payload decoding |
-| `thiserror` | `riposte-core`, `riposte-app`, `riposte-tui` | Typed domain and edge errors |
-| `jiff` | `riposte-core`, `riposte-app` | DST-safe working-hours calendar and ISO week arithmetic |
-| `unicode-width`, `unicode-segmentation` | `riposte-core`, `riposte-tui` | Grapheme-safe truncation and exact terminal cell-width measurement |
 | `tokio`, `tokio-util` | `riposte-app`, `riposte-tui`, `riposte` | Async orchestration, cancellation tokens, subprocess/timer control |
 | `rusqlite` (`bundled`) | `riposte-app` | Local SQLite WAL persistence and embedded versioned migrations |
 | `toml`, `toml_edit` | `riposte-app` | Span-aware config validation and comment-preserving setup appends |
@@ -288,7 +291,7 @@ None — the four-crate skeleton compiles with `std` alone.
 | `tracing`, `tracing-subscriber` | `riposte-app`, `riposte` | Opt-in structured diagnostics (redacting sensitive fields) |
 | `ratatui`, `crossterm` | `riposte-tui` | Responsive terminal rendering, mouse/tap events, headless `TestBackend` |
 | `clap` | `riposte` | Typed CLI parsing, help output, and shell completions |
-| `insta`, `proptest` *(dev only)* | Workspace tests | Golden TUI frame snapshots and property/fuzz testing |
+| `insta` *(dev only)* | Workspace tests | Golden TUI frame snapshots |
 
 ## Testing and quality strategy
 

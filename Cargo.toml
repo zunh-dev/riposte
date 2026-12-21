@@ -19,6 +19,18 @@ authors = ["Denis Rodionov <dr@zunh.dev>"]
 riposte-core = { path = "crates/riposte-core" }
 riposte-app = { path = "crates/riposte-app" }
 riposte-tui = { path = "crates/riposte-tui" }
+jiff = { version = "1", default-features = false, features = [
+  "std",
+  "serde",
+  "tzdb-bundle-always",
+  "perf-inline",
+] }
+proptest = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+unicode-segmentation = "1"
+unicode-width = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

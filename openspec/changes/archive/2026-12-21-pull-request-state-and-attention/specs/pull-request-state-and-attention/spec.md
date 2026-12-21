@@ -1,0 +1,106 @@
+# Spec Delta
+
+## Purpose
+
+Deterministically classifies pull requests and linked multi-agent sessions into attention groups with plain-English status sentences, working-hours overdue tracking, blockers, news, review rounds, and team counts.
+
+## ADDED Requirements
+
+### Requirement: Canonical coding agent catalog and session priority
+
+The system MUST recognize four coding agents in canonical picker order — Claude (`claude`), Antigravity (`agy`), Codex (`codex`), and Grok (`grok`) — and resolve a linked session's dashboard state strictly in priority order: terminal permission prompt, terminal sign-in prompt, open question, active hold with heartbeat younger than 90 seconds, active work, active watch with heartbeat younger than 90 seconds, and stopped or idle session.
+
+#### Scenario: Terminal permission and open question take precedence over active work
+
+- **WHEN** a linked Antigravity session reports active work while also holding an open question
+- **THEN** the pull request is classified in "needs you" with status `Antigravity asks — <question>`
+- **AND** if a terminal permission prompt is also active, the permission prompt takes precedence with status `Antigravity asks for permission`
+
+#### Scenario: Stale hold or watch heartbeat transitions to stopped
+
+- **WHEN** a linked Grok session has a watch or hold heartbeat that is 90 seconds old or older
+- **THEN** the pull request is classified in "needs you" with status `Grok stopped. Open agent to resume.`
+
+### Requirement: Versioned question and commit-pinned hold records
+
+The system MUST track each agent question and go-ahead hold with an opaque identifier and revision scoped to a session, keep proposed approval review lines distinct from merge plans, and allow go-ahead confirmation only when the hold is open, verified against fresh evidence, and matches the exact identifier, revision, session, and full head commit SHA.
+
+#### Scenario: Combined flèche hold carries distinct review lines and merge plan
+
+- **WHEN** a Grok session holds for approval and merge on `acme/design-kit#64`
+- **THEN** the hold preserves both the exact review lines and the merge method and base branch separately and reports status `Grok holds for approval and merge`
+
+#### Scenario: Unverified or superseded hold blocks confirmation
+
+- **WHEN** a hold's verification state is cache lag, superseded, offline, or missing evidence, or the target revision or commit SHA differs
+- **THEN** go-ahead confirmation is rejected
+
+### Requirement: Contextual role and workflow eligibility
+
+The system MUST allow "defend" only on pull requests authored by the user, "attack" only on teammate or update-bot pull requests, and "flèche" only on open pull requests authored by Renovate, Dependabot, or a configured update bot, while disallowing all workflows on closed or merged pull requests.
+
+#### Scenario: Teammate and own pull requests expose only applicable workflows
+
+- **WHEN** evaluating workflows for an open pull request authored by the user versus an open pull request authored by Mina
+- **THEN** the user's own pull request allows only "defend" and Mina's pull request allows only "attack"
+
+#### Scenario: Update-bot pull requests allow flèche and attack
+
+- **WHEN** evaluating workflows for an open pull request authored by Renovate or a configured update bot
+- **THEN** the pull request allows "flèche" and "attack" and disallows "defend"
+
+### Requirement: Pull request blockers, readiness, and review progress
+
+The system MUST compute blockers and plain-English readiness items covering required checks, approvals, change requests, merge conflicts, unresolved review points, draft status, and non-default stacked base branches, and MUST omit review progress when total review points equal 0.
+
+#### Scenario: Ready pull request reports passing readiness and resolved points
+
+- **WHEN** an open non-draft pull request targeting the default branch has passing required checks, an approval from Mina, no merge conflicts, and 3 of 3 review points resolved
+- **THEN** blockers are empty, readiness marks all four checks as passing, and review progress reports 3 of 3
+
+#### Scenario: Unreviewed pull request omits empty review progress
+
+- **WHEN** a pull request has 0 total review threads
+- **THEN** review progress is absent rather than reporting 0 of 0
+
+### Requirement: Role-specific news detection and review round counting
+
+The system MUST detect pull request changes since a role's last seen marker for author, reviewer, and lander roles, count a review round whenever a non-author human or bot raises points followed by pushed fixes, and exclude bots from counting as the first human review.
+
+#### Scenario: Bot remarks count as review rounds but not as first human review
+
+- **WHEN** an automated review bot raises review points, the author pushes a fix commit, and Mina later submits a human review
+- **THEN** the round count increments by 1 for the bot feedback cycle and the first human review timestamp is Mina's review
+
+#### Scenario: Author and reviewer detect relevant news after last seen marker
+
+- **WHEN** new commits arrive after a reviewer's previous seen marker or new review points and failing checks arrive after an author's seen marker
+- **THEN** news detection reports the new commits to the reviewer and the new feedback and failing checks to the author
+
+### Requirement: Team assignment and unfiltered attention counts
+
+The system MUST map each pull request to a team by matching a configured team key prefix (`KEY-<digits>`) in the cleaned title in configuration order, falling back to configured repository mappings, leaving unmatched pull requests under `All` only, and computing `All` and per-team "needs you" counts before filtering.
+
+#### Scenario: Title key prefix wins over repository fallback
+
+- **WHEN** a pull request in `acme/api` is titled `WEB-311 Mark months held` and teams `WEB` (repo `acme/web-app`) and `API` (repo `acme/api`) are configured
+- **THEN** the pull request is assigned to team `WEB`
+
+#### Scenario: Per-team counts reflect all pull requests before filtering
+
+- **WHEN** 3 pull requests need attention across teams `WEB`, `API`, and an unmatched repository
+- **THEN** `All` reports 3, `WEB` reports 1, `API` reports 1, and `KIT` reports 0 regardless of active team selection
+
+### Requirement: Attention grouping, plain-English statuses, ordering, and overdue tracking
+
+The system MUST place each open or merged-today pull request into exactly one group ordered "needs you", "with agent", "waiting", then "done today", sort "needs you" longest working-time wait first, sort "done today" most recently merged first with a default visible cap of 5, exclude closed and older merged pull requests, and mark "needs you" items overdue when elapsed working hours are greater than or equal to the configured threshold (default 8 hours).
+
+#### Scenario: Working-hours overdue boundary skips weekends and days off
+
+- **WHEN** a pull request enters "needs you" at 16:00 Friday under 09:00–17:00 Monday–Friday working hours with an 8-hour response threshold
+- **THEN** at 10:00 Monday the working wait is 2 hours (not overdue) and at 16:00 Monday the working wait is 8 hours (marked overdue)
+
+#### Scenario: Done today excludes earlier days and exposes 5-item default cap
+
+- **WHEN** 6 pull requests merged today and 1 pull request merged yesterday in the user's local timezone
+- **THEN** the yesterday pull request is excluded, all 6 merged-today pull requests appear newest-first in "done today", and the default unexpanded view shows the 5 most recently merged
