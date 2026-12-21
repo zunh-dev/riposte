@@ -51,9 +51,9 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 |---|---|---|
 | **0.1 Core & Engine** | Pure rules, read-only GitHub client, SQLite WAL store, config, and core skill CLI (`state`, `watch`, `hold`, `ask`, `history`, `done`) | All engine specs archived in `openspec/specs/`; skills can drive real PRs via `riposte` CLI |
 | **0.2 Multi-Agent & Skills** | First-class adapters for Claude Code, Antigravity, Codex, and Grok Build; embedded `/attack`, `/defend`, `/fleche`, `/riposte` skills; `setup` & `doctor` | All 4 agents verified end-to-end with safe skill installation and `riposte doctor` |
-| **0.3 TUI Dashboard** | Full responsive Ratatui dashboard (desktop + Rex phone), `--demo` mode, alerts, Rex integration, hold/question dialogs, `list` | Verified at 120/80/42 cols in dark/light/`NO_COLOR`, Rex (macOS + phone), and 2+ terminals |
+| **0.3 TUI Dashboard** | Astra 6.3 TUI UI/UX overhaul (`#19`) followed by responsive Ratatui dashboard (desktop + Rex phone), `--demo` mode, alerts, Rex integration, hold/question dialogs, `list` | Verified at 120/80/42 cols in dark/light/`NO_COLOR`, Rex (macOS + phone), and 2+ terminals |
 | **0.4 The Week & Reports** | Working-hours metrics, 8-week trends, GitHub history backfill, fact-checked multi-agent weekly reports | Week view + `riposte week` verified across DST and all configured agents |
-| **0.5 TUI UX Overhaul** | Dedicated TUI visual and interaction polish pass (hierarchy, multi-agent cues, ergonomics, golden snapshots) | Overhauled screens reviewed and locked with visual snapshot tests |
+| **0.5 TUI Dogfooding & Polish** | Post-daily-use refinement pass based on real workflows across macOS, Linux, Rex desktop/phone, and all four coding agents | Real-world friction resolved and locked with updated golden snapshot tests |
 | **1.0 Public Release** | Cross-platform release packaging (macOS & Linux Intel/ARM), checksums, docs polish, performance benchmark gates | Tagged signed release passing full `check`, `audit`, and clean install test |
 | **GUI (Future Workstream)** | Separate product, design (ChatGPT Astra 6.3 research), and tech (Rust GUI framework selection, e.g. Rune) specs + desktop client | Independent spec approval prior to creating `crates/riposte-gui` |
 
@@ -78,20 +78,21 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 
 ### Milestone 0.3 — TUI Dashboard
 
-1. **`[Spike] Prove OSC 11 terminal probing and Rex status, resume, palette, and phone tap protocols`** (`type:spike`, `prove-first`, `area:tui`, `area:app`) — Verify non-blocking terminal background detection (< 100 ms) and Rex protocol behavior across desktop and mobile; record findings in `docs/architecture.md`.
-2. **`Implement UiBackend boundary, DemoBackend, and riposte list`** (`type:feature`, `openspec`, `area:app`, `area:cli`) — Frontend-agnostic snapshot/action actor trait (ready for both TUI and future GUI), deterministic invented demo world, and `riposte list [--json] [--team] [--known]`.
-3. **`Implement baseline Ratatui dashboard, RAII terminal lifecycle, and accessible themes`** (`type:feature`, `openspec`, `area:tui`) — `TerminalGuard` + panic-safe restoration + child-attach suspend/resume, WCAG >= 5:1 dark/light/256/16/`NO_COLOR` palettes, responsive 110+/70–109/38–69 breakpoints, and golden snapshot tests.
-4. **`Implement interactive dialogs, no-accidents invariants, and phone layout`** (`type:feature`, `openspec`, `area:tui`) — Calling-you-in question modal, commit-pinned go-ahead confirmation dialog, `finish = "auto"` warning banner, tap-friendly mobile layout, and 500 ms tap stability guard.
-5. **`Implement alerts engine, quiet hours, and Rex/OS host integration`** (`type:feature`, `openspec`, `area:core`, `area:app`, `area:tui`) — Three-reason alert rules, deduplication, coalescing, quiet hours, single-channel audio/notification routing, `riposte alert`, and `riposte palette`.
+1. **`[Design] TUI UI/UX overhaul with ChatGPT Astra 6.3 (implementation-ready spec)`** (`#19`, `type:docs`, `area:tui`, `openspec`) — Produce exact 120/80/42-col character-cell wireframes, Ratatui layout geometry, WCAG-verified theme tokens, focus/hitbox matrices, copy/emoji tables, and backend data deltas to update `docs/design.md` before implementing `riposte-tui`.
+2. **`[Spike] Prove OSC 11 terminal probing and Rex status, resume, palette, and phone tap protocols`** (`#12`, `type:spike`, `prove-first`, `area:tui`, `area:app`) — Verify non-blocking terminal background detection (< 100 ms) and Rex protocol behavior across desktop and mobile; record findings in `docs/architecture.md`.
+3. **`Implement UiBackend boundary, DemoBackend, and riposte list`** (`#13`, `type:feature`, `openspec`, `area:app`, `area:cli`) — Frontend-agnostic snapshot/action actor trait (ready for both TUI and future GUI), deterministic invented demo world, and `riposte list [--json] [--team] [--known]`.
+4. **`Implement baseline Ratatui dashboard, RAII terminal lifecycle, and accessible themes`** (`#14`, `type:feature`, `openspec`, `area:tui`) — Built directly against the finalized `#19` Astra 6.3 spec: `TerminalGuard` + panic-safe restoration + child-attach suspend/resume, WCAG >= 5:1 dark/light/256/16/`NO_COLOR` palettes, responsive 110+/70–109/38–69 breakpoints, and golden snapshot tests.
+5. **`Implement interactive dialogs, no-accidents invariants, and phone layout`** (`#15`, `type:feature`, `openspec`, `area:tui`) — Built against `#19`: calling-you-in question modal, commit-pinned go-ahead confirmation dialog, `finish = "auto"` warning banner, tap-friendly mobile layout, and 500 ms tap stability guard.
+6. **`Implement alerts engine, quiet hours, and Rex/OS host integration`** (`#16`, `type:feature`, `openspec`, `area:core`, `area:app`, `area:tui`) — Three-reason alert rules, deduplication, coalescing, quiet hours, single-channel audio/notification routing, `riposte alert`, and `riposte palette`.
 
 ### Milestone 0.4 — The Week & Reports
 
-1. **`Implement working-hours calendar, weekly metrics, and eight-week trends`** (`type:feature`, `openspec`, `area:core`, `area:app`) — Timezone/DST-safe `jiff` working-hours math, medians, agent-share metrics, GitHub historical backfill, and Week TUI screen.
-2. **`Implement fact-checked multi-agent weekly report generator`** (`type:feature`, `openspec`, `area:app`, `area:agents`, `area:cli`) — Sandboxed tool-free print invocation across any configured agent, strict PR/URL/number fact verification, hand-edit protection, Friday afternoon reminder, and `riposte week`.
+1. **`Implement working-hours calendar, weekly metrics, and eight-week trends`** (`#17`, `type:feature`, `openspec`, `area:core`, `area:app`) — Timezone/DST-safe `jiff` working-hours math, medians, agent-share metrics, GitHub historical backfill, and Week TUI screen.
+2. **`Implement fact-checked multi-agent weekly report generator`** (`#18`, `type:feature`, `openspec`, `area:app`, `area:agents`, `area:cli`) — Sandboxed tool-free print invocation across any configured agent, strict PR/URL/number fact verification, hand-edit protection, Friday afternoon reminder, and `riposte week`.
 
-### Milestone 0.5 — TUI UX Overhaul
+### Milestone 0.5 — TUI Dogfooding & Polish
 
-1. **`TUI UI/UX overhaul: visual hierarchy, multi-agent clarity, and interaction ergonomics`** (`type:feature`, `openspec`, `area:tui`) — Dedicated design and implementation pass elevating the baseline TUI with sharper multi-agent differentiation, denser scannable details, streamlined fuzzy filtering/agent switching, and updated visual snapshots.
+1. **`TUI dogfooding polish: refine ergonomics from real daily multi-agent usage`** (`#22`, `type:feature`, `openspec`, `area:tui`) — Resolve visual, keyboard, mobile-tap, and multi-agent friction surfaced during real daily use of Milestones `0.3` and `0.4`, updating `docs/design.md` and `insta` golden snapshots.
 
 ### Milestone 1.0 — Public Release
 

@@ -239,8 +239,8 @@ Full issue tracking and OpenSpec workflow details live in [`docs/roadmap.md`](ro
 |---|---|---|
 | **0.1** | Core & Engine | Pure rules, read-only GitHub client, SQLite WAL store, config, and core skill CLI (`state`, `watch`, `hold`, `ask`, `history`, `done`) |
 | **0.2** | Multi-Agent & Skills | Unified adapters for Claude Code, Antigravity, Codex, and Grok Build; embedded skills installer; `setup` and `doctor` |
-| **0.3** | TUI Dashboard | Full responsive Ratatui dashboard (desktop & Rex phone), `--demo`, alerts, Rex integration, hold/question dialogs, `list` |
+| **0.3** | TUI Dashboard | Astra 6.3 TUI design overhaul (`#19`) + full responsive Ratatui dashboard (desktop & Rex phone), `--demo`, alerts, Rex integration, hold/question dialogs, `list` |
 | **0.4** | The Week & Reports | Working-hours metrics, 8-week trends, and fact-checked multi-agent weekly reports |
-| **0.5** | TUI UX Overhaul | Dedicated polish pass elevating TUI visual hierarchy, multi-agent differentiation, ergonomics, and micro-interactions |
+| **0.5** | TUI Dogfooding & Polish | Post-daily-use ergonomic refinements based on real multi-agent workflows |
 | **1.0** | Public Release | Hardened macOS/Linux releases, performance benchmark gates, checksums, and install guides |
 | **Future** | Desktop GUI | Separate product, design, and tech specs plus native Rust GUI client |

@@ -291,14 +291,13 @@ Workflow names (`attack`, `defend`, `flèche`) stay strictly local to keys and b
 - `riposte list` emits the identical board as plain text for screen readers and scripts.
 - Every TUI milestone verifies all screens at **120**, **80**, and **42** columns, in **dark**, **light**, and **`NO_COLOR`** modes, in Rex on macOS and phone, and in at least two additional terminal emulators (e.g., Ghostty, iTerm2, Alacritty).
 
-## Planned TUI UI/UX overhaul (Milestone 0.5)
+## Pre-implementation TUI UI/UX overhaul (Issue `#19`, Milestone 0.3)
 
-After the baseline TUI (`0.3`) is running cleanly on live multi-agent workflows, Milestone **0.5 (TUI UX Overhaul)** conducts a focused craft pass:
+Before implementing `crates/riposte-tui` (`#14`, `#15`), issue `#19` conducts a dedicated **ChatGPT Astra 6.3** design overhaul directly against this baseline spec so we build the elevated TUI once rather than redesigning it after the fact:
 
-- **Sharper information hierarchy:** Refine row spacing, typography weights, inline review-thread previews, and diff-stat cues inside the details pane.
-- **First-class multi-agent ergonomics:** Make switching agents per launch (`p`), seeing which agent owns which PR, and comparing provider activity effortless without adding visual noise.
-- **Faster navigation:** Upgrade `/` search to instant fuzzy filtering across titles, authors, repos, and agents, plus a clean in-app command palette.
-- **Visual regression discipline:** Lock every overhauled screen at 120, 80, and 42 columns with golden snapshot tests reviewed like code.
+- **Exact implementation-ready outputs:** Measured 120, 80, and 42-col character-cell wireframes, Ratatui layout constraints, WCAG-verified dark/light/256/16/`NO_COLOR` tokens, focus/hitbox matrices, micro-motion rules, copy/emoji tables, and any backend data deltas needed from `riposte-core` / `UiBackend`.
+- **Sharper visual craft & multi-agent clarity:** Elevated row/details hierarchy, effortless four-agent visibility and switching (`p`), and instant `/` fuzzy filtering — all respecting terminal cell physics and Rex mobile touch ergonomics.
+- **Post-daily-use polish (`#22`, Milestone 0.5):** A lighter dogfooding polish pass follows real daily use of Milestones `0.3` and `0.4`, locking final refinements with `insta` golden snapshots.
 
 ## Future GUI design (separate workstream)
 
