@@ -25,10 +25,11 @@ cd "$root"
 
 tmp=""
 backup_dir=""
+backup_complete=0
 committed=0
 
 restore_backups() {
-  if [ "$committed" -eq 0 ] && [ -n "$backup_dir" ] && [ -d "$backup_dir" ]; then
+  if [ "$backup_complete" -eq 1 ] && [ "$committed" -eq 0 ] && [ -n "$backup_dir" ] && [ -d "$backup_dir" ]; then
     for rel in Cargo.toml Cargo.lock scripts/install.sh skills/attack/SKILL.md skills/defend/SKILL.md skills/fleche/SKILL.md skills/riposte/SKILL.md; do
       if [ -f "$backup_dir/$rel" ]; then
         cp -p -- "$backup_dir/$rel" "$rel"
@@ -56,6 +57,7 @@ for rel in Cargo.toml Cargo.lock scripts/install.sh skills/attack/SKILL.md skill
   [ -f "$rel" ] || stop "missing expected file: $rel"
   cp -p -- "$rel" "$backup_dir/$rel"
 done
+backup_complete=1
 
 awk -v ver="$version" '
   /^\[workspace\.package\]$/ { in_pkg = 1; print; next }

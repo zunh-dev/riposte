@@ -127,11 +127,8 @@ fetch() {
   if command -v curl >/dev/null 2>&1; then
     curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL -o "$dest" "$url" ||
       stop "failed to download $url"
-  elif command -v wget >/dev/null 2>&1; then
-    wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" "$url" ||
-      stop "failed to download $url"
   else
-    stop "neither curl nor wget is available to download $url"
+    stop "curl is required for HTTPS-only downloads (with HTTPS-only redirect enforcement)"
   fi
 }
 
@@ -208,6 +205,9 @@ installed_version=$("$candidate" --version) ||
   stop "downloaded binary reported '$installed_version', expected '$expected_version'; existing installation unchanged"
 
 mkdir -p "$install_dir"
+if [ -d "$install_dir/riposte" ]; then
+  stop "refusing to install over existing directory: $install_dir/riposte"
+fi
 staged_path=$(mktemp "${install_dir}/riposte.install.XXXXXX")
 install -m 755 "$candidate" "$staged_path"
 mv -f -- "$staged_path" "$install_dir/riposte"
