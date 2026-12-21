@@ -15,10 +15,15 @@ use riposte_app::agent::{
     focus_pr_session, format_sessions_list, list_session_views, start_workflow_session,
     stop_session_by_id,
 };
-use riposte_app::config::{
-    CONFIG_DOCS, Config, ConfigEnvProbe, SystemConfigEnvProbe, check_config_environment,
-    resolve_config_path_with_env,
+use riposte_app::backend::{
+    DashboardSnapshot, LiveBackend, LiveBackendOptions, UiBackend, UserAction,
+    restore_viewer_from_metadata,
 };
+use riposte_app::config::{
+    AlertsConfig, CONFIG_DOCS, Config, ConfigEnvProbe, ConfigReloader, SystemConfigEnvProbe,
+    check_config_environment, resolve_config_path_with_env,
+};
+use riposte_app::demo::DemoBackend;
 use riposte_app::flows::{
     AskRequest, AskSettledRequest, BudgetedPrDetail, BudgetedViewerResolve, DoneRequest, FlowError,
     HistoryRequest, HoldRequest, SessionContext, SetupDiscoveryRequest, StateRequest, WatchRequest,
@@ -29,6 +34,7 @@ use riposte_app::flows::{
     run_doctor, run_done, run_history, run_hold, run_state, run_watch,
 };
 use riposte_app::github::{GhCliReader, GitHubReader};
+use riposte_app::host::{NoopHost, SystemTerminalHost, TerminalHost, TerminalProbe, TtyProbe};
 use riposte_app::program::{Clock, ProgramRunner, SystemClock, SystemProgramRunner};
 use riposte_app::skills::{
     SkillAsset, SkillEnv, SkillInstallState, format_skills_install_report, format_skills_status,
@@ -36,12 +42,17 @@ use riposte_app::skills::{
     skill_version_mismatch_hint,
 };
 use riposte_app::store::{SqliteStore, StoreHandle};
-use riposte_core::agent::{AgentProvider, FinishMode, Role, WorkflowKind};
-use riposte_core::board::assign_team;
+use riposte_core::agent::{AgentProvider, FinishMode, HoldActionKind, Role, WorkflowKind};
+use riposte_core::alert::{AlertEvent, PersonNeededKind, coalesce_alerts};
+use riposte_core::board::{
+    AttentionGroup, BoardContext, BoardItem, ClassifiedBoard, DEFAULT_RESPOND_WITHIN_SECS,
+    assign_team, classify_board, format_age_label,
+};
 use riposte_core::clean::{clean_multiline, clean_single_line};
-use riposte_core::pull::Viewer;
+use riposte_core::pull::{PrKey, Viewer};
 use riposte_core::week::{WorkingCalendar, WorkingSchedule};
 use riposte_tui as _;
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 /// Deterministic CLI exit codes documented in `docs/architecture.md#cli-command-surface`.
@@ -125,6 +136,14 @@ enum WorkflowArg {
     Fleche,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+enum AlertKindArg {
+    #[default]
+    Needed,
+    New,
+    Merged,
+}
+
 impl From<WorkflowArg> for WorkflowKind {
     fn from(arg: WorkflowArg) -> Self {
         match arg {
@@ -152,6 +171,32 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Print pull requests in dashboard board order as plain sentences or JSON.
+    List {
+        /// Output structured sanitized JSON instead of plain text.
+        #[arg(long)]
+        json: bool,
+        /// Filter pull requests to one configured team key (case-insensitive).
+        #[arg(long, value_name = "KEY")]
+        team: Option<String>,
+        /// Read only cached local snapshots with zero GitHub requests.
+        #[arg(long)]
+        known: bool,
+        /// Use deterministic offline demo data with zero network or disk access.
+        #[arg(long)]
+        demo: bool,
+    },
+    /// Dispatch a single-channel preview alert respecting [alerts] settings.
+    Alert {
+        /// Interrupt reason to preview (`needed`, `new`, or `merged`; defaults to `needed`).
+        #[arg(value_enum)]
+        kind: Option<AlertKindArg>,
+    },
+    /// Rex command palette integration (`list` active PRs or `choose` a PR).
+    Palette {
+        #[command(subcommand)]
+        action: PaletteAction,
+    },
     /// Inspect and validate Riposte's TOML configuration.
     Config {
         #[command(subcommand)]
@@ -312,6 +357,27 @@ enum Command {
     },
 }
 
+#[derive(Debug, Clone, Subcommand)]
+enum PaletteAction {
+    /// List active pull requests in board order for Rex `rex.ui.pick`.
+    List {
+        /// Output structured sanitized JSON instead of tab-delimited lines.
+        #[arg(long)]
+        json: bool,
+        /// Use deterministic offline demo data.
+        #[arg(long)]
+        demo: bool,
+    },
+    /// Focus an active linked agent session for `<pr>`, or open its canonical GitHub URL.
+    Choose {
+        /// Pull request slug (`owner/repo#number`) or canonical GitHub PR URL.
+        pr: String,
+        /// Use deterministic offline demo data.
+        #[arg(long)]
+        demo: bool,
+    },
+}
+
 #[derive(Debug, Clone, Copy, Subcommand)]
 enum ConfigAction {
     /// Print embedded configuration documentation for this Riposte version.
@@ -413,6 +479,7 @@ struct SkillRuntimeDeps {
     reader: Arc<dyn GitHubReader>,
     runner: Arc<dyn ProgramRunner>,
     agent_env: Arc<dyn AgentEnvProbe>,
+    host: Arc<dyn TerminalHost>,
     clock: Arc<dyn Clock>,
     cancel: CancellationToken,
     calendar: WorkingCalendar,
@@ -574,6 +641,28 @@ async fn execute_skill_command(
         | Command::Skills { .. }
         | Command::Setup { .. }
         | Command::Doctor => CliExit::Error,
+        Command::List {
+            json,
+            team,
+            known,
+            demo,
+        } => {
+            run_list_command(
+                json,
+                team.as_deref(),
+                known,
+                demo,
+                deps,
+                env,
+                stdout,
+                stderr,
+            )
+            .await
+        }
+        Command::Alert { kind } => {
+            run_alert_command(kind.unwrap_or_default(), deps, env, stdout, stderr).await
+        }
+        Command::Palette { action } => run_palette_command(action, deps, env, stdout, stderr).await,
         Command::Start {
             workflow,
             pr,
@@ -845,6 +934,614 @@ async fn execute_skill_command(
             out.write_to(stdout, stderr)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn run_list_command(
+    as_json: bool,
+    team_filter: Option<&str>,
+    known_only: bool,
+    demo: bool,
+    deps: &SkillRuntimeDeps,
+    env: &CliEnv,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> CliExit {
+    if demo {
+        let backend = DemoBackend::new();
+        let snap = backend.current_snapshot();
+        return render_list_snapshot(&snap, as_json, team_filter, stdout, stderr);
+    }
+
+    if known_only {
+        let cfg = load_optional_config(deps.config_override.as_deref(), env);
+        let board_data = match load_cached_board_for_cli(&deps.store, cfg.as_ref(), deps).await {
+            Ok(data) => data,
+            Err(err) => return CommandOutput::err(err).write_to(stdout, stderr),
+        };
+        return render_list_parts(
+            &board_data.board,
+            &board_data.team_keys,
+            board_data.refreshed_at,
+            board_data.offline_since.is_some(),
+            false,
+            as_json,
+            team_filter,
+            stdout,
+            stderr,
+        );
+    }
+
+    let config_path = match resolve_config_path_with_env(
+        deps.config_override.as_deref(),
+        env.xdg_config_home.as_deref(),
+        env.home.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+    };
+    let reloader = match ConfigReloader::load(&config_path) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
+            let _ = writeln!(stderr, "Run `riposte setup` to create or fix config.toml.");
+            return CliExit::Error;
+        }
+    };
+
+    // Validate --team early before spending GitHub GraphQL points.
+    if let Some(team_arg) = team_filter {
+        let configured_keys = reloader.active_config().team_keys();
+        if !configured_keys
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(team_arg))
+        {
+            return unknown_team_usage(team_arg, &configured_keys, stderr);
+        }
+    }
+
+    // One-shot CLI board reads MUST never emit OSC 0 / OSC 7577 escapes to stdout and MUST never
+    // claim, prune, or dispatch dashboard alerts.
+    let mut cfg = LiveBackendOptions::new(
+        deps.store.clone(),
+        reloader,
+        deps.reader.clone(),
+        deps.runner.clone(),
+        deps.agent_env.clone(),
+        Arc::new(NoopHost::default()),
+        deps.clock.clone(),
+        deps.calendar.time_zone().clone(),
+    );
+    cfg.initial_viewer = deps.viewer.clone();
+    cfg.initial_focused = true;
+    cfg.auto_start_network_refresh = false;
+    cfg.alerts_enabled = false;
+    cfg.emit_terminal_escapes = false;
+
+    let backend = match LiveBackend::start(cfg).await {
+        Ok(b) => b,
+        Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+    };
+    let rx = backend.subscribe();
+    let refresh_res = backend
+        .dispatch(UserAction::Refresh { force_pr: None })
+        .await;
+    let snap = rx.borrow().clone();
+    backend.shutdown().await;
+
+    if snap.refresh.signed_out {
+        let _ = writeln!(stderr, "Signed out. Run `gh auth login`, then refresh.");
+        return CliExit::AuthRequired;
+    }
+    if let Err(err) = refresh_res {
+        return CommandOutput::err(err.to_string()).write_to(stdout, stderr);
+    }
+
+    render_list_snapshot(&snap, as_json, team_filter, stdout, stderr)
+}
+
+struct CachedCliBoard {
+    board: ClassifiedBoard,
+    team_keys: Vec<String>,
+    refreshed_at: Option<jiff::Timestamp>,
+    offline_since: Option<jiff::Timestamp>,
+}
+
+async fn load_cached_board_for_cli(
+    store: &StoreHandle,
+    config: Option<&Config>,
+    deps: &SkillRuntimeDeps,
+) -> Result<CachedCliBoard, String> {
+    let snapshots = store.load_snapshots().await.map_err(|e| e.to_string())?;
+    let meta = store
+        .load_refresh_metadata()
+        .await
+        .map_err(|e| e.to_string())?;
+    let sessions = store.load_sessions().await.map_err(|e| e.to_string())?;
+    let open_holds = store.load_open_holds().await.map_err(|e| e.to_string())?;
+    let open_questions = store
+        .load_open_questions()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut hold_by_session = BTreeMap::new();
+    for h in open_holds {
+        hold_by_session.insert(h.session_id.clone(), h);
+    }
+    let mut question_by_session = BTreeMap::new();
+    for q in open_questions {
+        question_by_session.insert(q.session_id.clone(), q);
+    }
+
+    let agent_states: Vec<_> = sessions
+        .into_iter()
+        .filter(|s| !s.stopped)
+        .map(|s| {
+            let q = question_by_session.get(&s.session_id).cloned();
+            let h = hold_by_session.get(&s.session_id).cloned();
+            s.into_agent_state(q, h)
+        })
+        .collect();
+
+    let prs: Vec<_> = snapshots.into_iter().map(|s| s.pr).collect();
+    let team_rules = config.map_or_else(Vec::new, Config::team_rules);
+    let team_keys = config.map_or_else(Vec::new, Config::team_keys);
+    let update_bots = config.map_or_else(Vec::new, |c| c.update_bots.clone());
+    let respond_within_secs =
+        config.map_or(DEFAULT_RESPOND_WITHIN_SECS, |c| c.me.respond_within_secs);
+
+    let effective_viewer = restore_viewer_from_metadata(&deps.viewer, &meta);
+    let ctx = BoardContext {
+        viewer: &effective_viewer,
+        teams: &team_rules,
+        update_bots: &update_bots,
+        calendar: &deps.calendar,
+        respond_within_secs,
+        now: deps.clock.now(),
+    };
+    let board = classify_board(&prs, &agent_states, &ctx);
+
+    Ok(CachedCliBoard {
+        board,
+        team_keys,
+        refreshed_at: meta.last_complete_refresh_at,
+        offline_since: meta.offline_since,
+    })
+}
+
+fn unknown_team_usage(
+    team_arg: &str,
+    configured_keys: &[String],
+    stderr: &mut dyn Write,
+) -> CliExit {
+    let clean_arg = clean_single_line(team_arg);
+    if configured_keys.is_empty() {
+        let _ = writeln!(
+            stderr,
+            "Unknown team {clean_arg:?}: no teams are configured in config.toml."
+        );
+    } else {
+        let valid: Vec<String> = configured_keys
+            .iter()
+            .map(|k| clean_single_line(k))
+            .collect();
+        let _ = writeln!(
+            stderr,
+            "Unknown team {clean_arg:?}; configured teams: {}.",
+            valid.join(", ")
+        );
+    }
+    CliExit::Usage
+}
+
+fn render_list_snapshot(
+    snap: &DashboardSnapshot,
+    as_json: bool,
+    team_filter: Option<&str>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliExit {
+    render_list_parts(
+        &snap.board,
+        &snap.config.team_keys,
+        snap.refresh.last_complete_refresh_at,
+        snap.refresh.offline_since.is_some(),
+        snap.is_demo,
+        as_json,
+        team_filter,
+        stdout,
+        stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn render_list_parts(
+    board: &ClassifiedBoard,
+    configured_team_keys: &[String],
+    refreshed_at: Option<jiff::Timestamp>,
+    offline: bool,
+    demo: bool,
+    as_json: bool,
+    team_filter: Option<&str>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliExit {
+    let canonical_team = if let Some(raw) = team_filter {
+        let Some(matched) = configured_team_keys
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case(raw))
+        else {
+            return unknown_team_usage(raw, configured_team_keys, stderr);
+        };
+        Some(matched.as_str())
+    } else {
+        None
+    };
+
+    let visible = board.visible_items(canonical_team, true);
+
+    if as_json {
+        let active_json: Vec<serde_json::Value> = visible
+            .iter()
+            .filter(|item| item.group != AttentionGroup::DoneToday)
+            .map(|item| board_item_to_json(item))
+            .collect();
+        let done_json: Vec<serde_json::Value> = visible
+            .iter()
+            .filter(|item| item.group == AttentionGroup::DoneToday)
+            .map(|item| board_item_to_json(item))
+            .collect();
+        let teams_json: Vec<serde_json::Value> = board
+            .team_counts
+            .iter()
+            .map(|t| {
+                json!({
+                    "key": clean_single_line(&t.key),
+                    "needs_you_count": t.needs_you_count,
+                })
+            })
+            .collect();
+
+        let payload = json!({
+            "demo": demo,
+            "offline": offline,
+            "refreshed_at": refreshed_at.map(|ts| ts.to_string()),
+            "team_filter": canonical_team.map(clean_single_line),
+            "all_needs_you_count": board.all_needs_you_count,
+            "teams": teams_json,
+            "groups": {
+                "needs_you": visible.iter().filter(|i| i.group == AttentionGroup::NeedsYou).count(),
+                "with_agent": visible.iter().filter(|i| i.group == AttentionGroup::WithAgent).count(),
+                "waiting": visible.iter().filter(|i| i.group == AttentionGroup::Waiting).count(),
+                "done_today": done_json.len(),
+            },
+            "items": active_json,
+            "done_today": done_json,
+        });
+
+        match serde_json::to_string_pretty(&payload) {
+            Ok(text) => {
+                let _ = writeln!(stdout, "{text}");
+                return CliExit::Ok;
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "{}", clean_single_line(&err.to_string()));
+                return CliExit::Error;
+            }
+        }
+    }
+
+    if offline {
+        let _ = writeln!(stdout, "Offline. Showing saved PRs.");
+    }
+    if visible.is_empty() {
+        let _ = writeln!(stdout, "No open pull requests.");
+        return CliExit::Ok;
+    }
+
+    let groups = [
+        AttentionGroup::NeedsYou,
+        AttentionGroup::WithAgent,
+        AttentionGroup::Waiting,
+        AttentionGroup::DoneToday,
+    ];
+    let mut printed_group = false;
+
+    for group in groups {
+        let rows: Vec<&BoardItem> = visible
+            .iter()
+            .copied()
+            .filter(|item| item.group == group)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        if printed_group {
+            let _ = writeln!(stdout);
+        }
+        printed_group = true;
+        let _ = writeln!(stdout, "{} ({})", group.label(), rows.len());
+        for item in rows {
+            let slug = item.key.slug();
+            let title = clean_single_line(&item.title);
+            let status = clean_single_line(&item.status_sentence);
+            if group == AttentionGroup::DoneToday {
+                let _ = writeln!(stdout, "  {slug}  {title}  \u{2014}  {status}");
+            } else {
+                let age = format_age_label(item.working_wait_secs, item.overdue);
+                let progress = item
+                    .review_progress
+                    .map_or_else(String::new, |p| format!("  {}/{}", p.resolved, p.total));
+                let _ = writeln!(stdout, "  {slug}  {title}{progress}  ({age})");
+                let _ = writeln!(stdout, "    {status}");
+            }
+        }
+    }
+
+    CliExit::Ok
+}
+
+fn board_item_to_json(item: &BoardItem) -> serde_json::Value {
+    json!({
+        "pr": item.key.slug(),
+        "url": item.key.github_url(),
+        "title": clean_single_line(&item.title),
+        "author": clean_single_line(&item.author),
+        "is_bot": item.is_bot,
+        "team": item.team.as_deref().map(clean_single_line),
+        "role": item.role.as_str(),
+        "group": item.group.label(),
+        "status": clean_single_line(&item.status_sentence),
+        "age": format_age_label(item.working_wait_secs, item.overdue),
+        "overdue": item.overdue,
+        "review_progress": item.review_progress.map(|p| json!({
+            "resolved": p.resolved,
+            "total": p.total,
+        })),
+        "provider": item.session_provider.map(AgentProvider::display_name),
+    })
+}
+
+async fn run_alert_command(
+    kind: AlertKindArg,
+    deps: &SkillRuntimeDeps,
+    env: &CliEnv,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> CliExit {
+    run_alert_with_host(
+        kind,
+        deps.config_override.as_deref(),
+        env,
+        &deps.calendar,
+        deps.clock.as_ref(),
+        deps.host.as_ref(),
+        stdout,
+        stderr,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_alert_with_host(
+    kind: AlertKindArg,
+    config_override: Option<&Path>,
+    env: &CliEnv,
+    calendar: &WorkingCalendar,
+    clock: &dyn Clock,
+    host: &dyn TerminalHost,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> CliExit {
+    let loaded_cfg = load_optional_config(config_override, env);
+    let alerts_cfg = loaded_cfg
+        .as_ref()
+        .map_or_else(AlertsConfig::default, |c| c.alerts);
+    let core_cfg = alerts_cfg.to_core_alert_config();
+    let now = clock.now();
+
+    if !core_cfg.notify {
+        let _ = writeln!(
+            stdout,
+            "Alert suppressed: notifications are disabled in [alerts]."
+        );
+        return CliExit::Ok;
+    }
+
+    if let Some(window) = core_cfg.quiet
+        && window.is_quiet_at(now, calendar.time_zone())
+    {
+        let _ = writeln!(
+            stdout,
+            "Alert suppressed: currently in quiet hours ({window})."
+        );
+        return CliExit::Ok;
+    }
+
+    let event = match kind {
+        AlertKindArg::Needed => {
+            let Ok(pr_key) = PrKey::new("acme", "web-app", 95) else {
+                return CliExit::Error;
+            };
+            AlertEvent::person_needed(
+                pr_key,
+                "WEB-311 Mark months held",
+                "Claude holds for merge",
+                "preview-session",
+                AgentProvider::Claude,
+                PersonNeededKind::Hold {
+                    hold_id: "preview-hold".to_owned(),
+                    revision: 1,
+                    action_kind: HoldActionKind::Merge,
+                },
+                now,
+            )
+        }
+        AlertKindArg::New => {
+            let Ok(pr_key) = PrKey::new("acme", "api", 121) else {
+                return CliExit::Error;
+            };
+            AlertEvent::new_pr(pr_key, "API-408 Export history", "Review requested", now)
+        }
+        AlertKindArg::Merged => {
+            let Ok(pr_key) = PrKey::new("acme", "web-app", 94) else {
+                return CliExit::Error;
+            };
+            AlertEvent::merged(
+                pr_key,
+                "WEB-307 Save filters",
+                "Merged",
+                Some(now),
+                "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+                now,
+            )
+        }
+    };
+
+    let Some(coalesced) = coalesce_alerts(&[event], false) else {
+        return CliExit::Error;
+    };
+
+    match host.dispatch_alert(&coalesced, core_cfg).await {
+        Ok(channel) => {
+            let _ = writeln!(
+                stdout,
+                "{} ({})",
+                clean_single_line(&channel.describe()),
+                clean_single_line(&coalesced.reason.label().to_ascii_lowercase())
+            );
+            CliExit::Ok
+        }
+        Err(err) => CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+    }
+}
+
+fn render_palette_items(
+    active_items: &[&BoardItem],
+    as_json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> CliExit {
+    if as_json {
+        let rows: Vec<serde_json::Value> = active_items
+            .iter()
+            .map(|item| {
+                json!({
+                    "pr": item.key.slug(),
+                    "group": item.group.label(),
+                    "title": clean_single_line(&item.title),
+                    "status": clean_single_line(&item.status_sentence),
+                    "overdue": item.overdue,
+                    "age": format_age_label(item.working_wait_secs, item.overdue),
+                })
+            })
+            .collect();
+        match serde_json::to_string_pretty(&rows) {
+            Ok(text) => {
+                let _ = writeln!(stdout, "{text}");
+                CliExit::Ok
+            }
+            Err(err) => CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+        }
+    } else {
+        for item in active_items {
+            let slug = item.key.slug();
+            let group = clean_single_line(item.group.label()).replace('\t', " ");
+            let title = clean_single_line(&item.title).replace('\t', " ");
+            let status = clean_single_line(&item.status_sentence).replace('\t', " ");
+            let _ = writeln!(stdout, "{slug}\t{group}\t{title}\t{status}");
+        }
+        CliExit::Ok
+    }
+}
+
+async fn run_palette_command(
+    action: PaletteAction,
+    deps: &SkillRuntimeDeps,
+    env: &CliEnv,
+    stdout: &mut (dyn Write + Send),
+    stderr: &mut (dyn Write + Send),
+) -> CliExit {
+    match action {
+        PaletteAction::List { json, demo } => {
+            if demo {
+                let backend = DemoBackend::new();
+                let snap = backend.current_snapshot();
+                let active_items = snap.active_items();
+                return render_palette_items(&active_items, json, stdout, stderr);
+            }
+            let cfg = load_optional_config(deps.config_override.as_deref(), env);
+            match load_cached_board_for_cli(&deps.store, cfg.as_ref(), deps).await {
+                Ok(data) => {
+                    let active_items: Vec<&BoardItem> = data
+                        .board
+                        .items
+                        .iter()
+                        .filter(|item| item.group != AttentionGroup::DoneToday)
+                        .collect();
+                    render_palette_items(&active_items, json, stdout, stderr)
+                }
+                Err(err) => CommandOutput::err(err).write_to(stdout, stderr),
+            }
+        }
+        PaletteAction::Choose { pr, demo } => {
+            let pr_key = match parse_pr_arg(&pr) {
+                Ok(key) => key,
+                Err(err) => return CommandOutput::from_flow_error(&err).write_to(stdout, stderr),
+            };
+
+            if demo {
+                return run_palette_choose_demo(&pr_key, stdout);
+            }
+
+            // Live mode: focus active linked session if present, else open PrKey::github_url().
+            let has_active_session = match deps.store.load_sessions().await {
+                Ok(sessions) => find_active_session_for_pr(&sessions, &pr_key).is_some(),
+                Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+            };
+            if has_active_session {
+                let cfg = load_optional_config(deps.config_override.as_deref(), env);
+                return match focus_pr_session(
+                    &deps.store,
+                    cfg.as_ref(),
+                    &pr_key,
+                    deps.runner.as_ref(),
+                    deps.agent_env.as_ref(),
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        finish_attach_outcome(outcome, deps.runner.as_ref(), stdout, stderr).await
+                    }
+                    Err(err) => CommandOutput::from_agent_error(&err).write_to(stdout, stderr),
+                };
+            }
+
+            match deps.host.open_pr_url(&pr_key).await {
+                Ok(url) => {
+                    let _ = writeln!(stdout, "Opened {url}");
+                    CliExit::Ok
+                }
+                Err(err) => CommandOutput::err(err.to_string()).write_to(stdout, stderr),
+            }
+        }
+    }
+}
+
+fn run_palette_choose_demo(pr_key: &PrKey, stdout: &mut dyn Write) -> CliExit {
+    let backend = DemoBackend::new();
+    let snap = backend.current_snapshot();
+    if let Some(session_snap) = snap.pr_details.get(pr_key).and_then(|d| d.session.as_ref()) {
+        let _ = writeln!(
+            stdout,
+            "Focused {} on {} (demo).",
+            session_snap.session.provider.display_name(),
+            pr_key.slug()
+        );
+        return CliExit::Ok;
+    }
+    let _ = writeln!(stdout, "Opened {} (demo)", pr_key.github_url());
+    CliExit::Ok
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1780,6 +2477,68 @@ fn main() -> ExitCode {
                 &mut stderr,
             ))
         }
+        Some(Command::List {
+            json,
+            team,
+            demo: true,
+            ..
+        }) => {
+            let backend = DemoBackend::new();
+            let snap = backend.current_snapshot();
+            render_list_snapshot(&snap, json, team.as_deref(), &mut stdout, &mut stderr)
+        }
+        Some(Command::Palette {
+            action: PaletteAction::List { json, demo: true },
+        }) => {
+            let backend = DemoBackend::new();
+            let snap = backend.current_snapshot();
+            let active_items = snap.active_items();
+            render_palette_items(&active_items, json, &mut stdout, &mut stderr)
+        }
+        Some(Command::Palette {
+            action: PaletteAction::Choose { pr, demo: true },
+        }) => match parse_pr_arg(&pr) {
+            Ok(pr_key) => run_palette_choose_demo(&pr_key, &mut stdout),
+            Err(err) => CommandOutput::from_flow_error(&err).write_to(&mut stdout, &mut stderr),
+        },
+        Some(Command::Alert { kind }) => {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = writeln!(
+                        stderr,
+                        "failed to start async runtime: {}",
+                        clean_single_line(&err.to_string())
+                    );
+                    return CliExit::Error.into();
+                }
+            };
+            runtime.block_on(async {
+                let loaded_cfg = load_optional_config(cli.config.as_deref(), &env);
+                let schedule = loaded_cfg
+                    .as_ref()
+                    .map_or_else(WorkingSchedule::default, |c| c.me.working_schedule());
+                let calendar = WorkingCalendar::new(schedule, TimeZone::system());
+                let runner: Arc<dyn ProgramRunner> = Arc::new(SystemProgramRunner);
+                let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+                let host_caps = TtyProbe::system().probe().capabilities;
+                let host = SystemTerminalHost::stdout(host_caps, runner, clock.clone());
+                run_alert_with_host(
+                    kind.unwrap_or_default(),
+                    cli.config.as_deref(),
+                    &env,
+                    &calendar,
+                    clock.as_ref(),
+                    &host,
+                    &mut stdout,
+                    &mut stderr,
+                )
+                .await
+            })
+        }
         Some(store_cmd) => {
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -1820,13 +2579,31 @@ fn main() -> ExitCode {
                 let cancel = CancellationToken::new();
                 spawn_signal_watcher(cancel.clone());
                 let runner: Arc<dyn ProgramRunner> = Arc::new(SystemProgramRunner);
+                let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+                let host: Arc<dyn TerminalHost> = if matches!(
+                    store_cmd,
+                    Command::List { .. }
+                        | Command::Palette {
+                            action: PaletteAction::List { .. }
+                        }
+                ) {
+                    Arc::new(NoopHost::default())
+                } else {
+                    let host_caps = TtyProbe::system().probe().capabilities;
+                    Arc::new(SystemTerminalHost::stdout(
+                        host_caps,
+                        runner.clone(),
+                        clock.clone(),
+                    ))
+                };
 
                 let deps = SkillRuntimeDeps {
                     store,
                     reader: Arc::new(GhCliReader::new(runner.clone())),
                     runner,
                     agent_env: Arc::new(SystemAgentEnvProbe),
-                    clock: Arc::new(SystemClock),
+                    host,
+                    clock,
                     cancel,
                     calendar,
                     viewer,
@@ -1852,6 +2629,7 @@ mod tests {
 
     use jiff::Timestamp;
     use riposte_app::github::{FixtureReader, RecentPrSummary};
+    use riposte_app::host::{HostCapabilities, HostPlatform, RecordingHost};
     use riposte_app::program::{
         BoxFuture, FakeClock, ProgramError, ProgramOutput, ProgramSpec, ProgramStream,
     };
@@ -2157,6 +2935,10 @@ mod tests {
             reader: Arc::new(reader.clone()),
             runner: Arc::new(StubRunner::default()),
             agent_env: Arc::new(StubAgentEnv::default()),
+            host: Arc::new(RecordingHost::new(HostCapabilities {
+                platform: HostPlatform::MacOs,
+                ..HostCapabilities::default()
+            })),
             clock: Arc::new(FakeClock::new(now)),
             cancel: CancellationToken::new(),
             calendar: WorkingCalendar::default_in(TimeZone::UTC),
@@ -3655,5 +4437,580 @@ summary = "Squash WEB-311 into main."
         assert_eq!(retried.exit, CliExit::Ok);
         assert!(retried.stdout.contains("Launching Codex"));
         assert_eq!(deps.store.load_sessions().await.expect("sessions").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cli_list_demo_plain_json_team_filter_and_unknown_team_exit_2() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let (deps, reader) = test_deps(dir.path(), now).await;
+        let env = CliEnv::default();
+
+        // 1. Plain demo output follows exact dashboard group order.
+        let plain = run_cli_async(&["riposte", "list", "--demo"], &env, &deps).await;
+        assert_eq!(plain.exit, CliExit::Ok);
+        assert_eq!(
+            reader.overview_calls(),
+            0,
+            "--demo must make zero GitHub calls"
+        );
+        let pos_needs = plain
+            .stdout
+            .find("Needs you (3)")
+            .expect("Needs you heading");
+        let pos_agent = plain
+            .stdout
+            .find("With agent (2)")
+            .expect("With agent heading");
+        let pos_wait = plain.stdout.find("Waiting (2)").expect("Waiting heading");
+        let pos_done = plain
+            .stdout
+            .find("Done today (6)")
+            .expect("Done today heading");
+        assert!(pos_needs < pos_agent && pos_agent < pos_wait && pos_wait < pos_done);
+        assert!(plain.stdout.contains("acme/web-app#95"));
+        assert!(plain.stdout.contains("Overdue"));
+
+        // 2. JSON demo output is valid structured JSON with teams, items, done_today, demo=true.
+        let json_out = run_cli_async(&["riposte", "list", "--demo", "--json"], &env, &deps).await;
+        assert_eq!(json_out.exit, CliExit::Ok);
+        let parsed: serde_json::Value = serde_json::from_str(&json_out.stdout).expect("valid JSON");
+        assert_eq!(parsed["demo"], json!(true));
+        assert_eq!(parsed["offline"], json!(false));
+        assert_eq!(parsed["teams"].as_array().expect("teams").len(), 3);
+        assert_eq!(parsed["items"].as_array().expect("items").len(), 7);
+        assert_eq!(
+            parsed["done_today"].as_array().expect("done_today").len(),
+            6
+        );
+
+        // 3. Case-insensitive --team filter keeps only matching team PRs.
+        let web_only = run_cli_async(
+            &["riposte", "list", "--demo", "--team", "web", "--json"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(web_only.exit, CliExit::Ok);
+        let web_json: serde_json::Value =
+            serde_json::from_str(&web_only.stdout).expect("valid JSON");
+        for item in web_json["items"].as_array().expect("web items") {
+            assert_eq!(item["team"], json!("WEB"));
+        }
+
+        // 4. Unknown --team returns exit code 2.
+        let bad_team = run_cli_async(
+            &["riposte", "list", "--demo", "--team", "UNKNOWN"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(bad_team.exit, CliExit::Usage);
+        assert!(bad_team.stderr.contains("Unknown team"));
+    }
+
+    #[tokio::test]
+    async fn cli_list_known_uses_cache_only_and_sanitizes_hostile_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('d');
+        let (deps, reader) = test_deps(dir.path(), now).await;
+        let env = CliEnv::default();
+
+        let mut hostile_pr = sample_ready_pr("acme/web-app#95", &head, now);
+        hostile_pr.title = "\x1b[31mWEB-311\x1b[0m \u{202E}Spoofed\ttitle".to_owned();
+        deps.store
+            .upsert_snapshot(riposte_app::store::StoredSnapshot {
+                pr: hostile_pr,
+                overview_fingerprint: "fp-hostile".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed cache");
+
+        let out = run_cli_async(&["riposte", "list", "--known"], &env, &deps).await;
+        assert_eq!(out.exit, CliExit::Ok);
+        assert_eq!(
+            reader.overview_calls(),
+            0,
+            "--known MUST make zero GitHub calls"
+        );
+        assert!(out.stdout.contains("WEB-311 Spoofed title"));
+        assert!(!out.stdout.contains('\x1b'));
+        assert!(!out.stdout.contains('\u{202E}'));
+    }
+
+    #[tokio::test]
+    async fn cli_list_live_propagates_auth_required_exit_3() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write cfg");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path);
+        reader.set_auth_error(true);
+
+        let out = run_cli_async(&["riposte", "list"], &CliEnv::default(), &deps).await;
+        assert_eq!(out.exit, CliExit::AuthRequired);
+        assert!(out.stderr.contains("gh auth login"));
+    }
+
+    #[tokio::test]
+    async fn cli_alert_dispatches_single_channel_and_respects_quiet_and_notify_false() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // 14:30 UTC (outside 18:00-08:30 quiet hours).
+        let day_time = ts(1_773_844_200);
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[alerts]\nnotify = true\nsound = true\nquiet = \"18:00-08:30\"\n",
+        )
+        .expect("write cfg");
+
+        let recording_host = Arc::new(RecordingHost::new(HostCapabilities {
+            osc7501_supported: true,
+            platform: HostPlatform::MacOs,
+            ..HostCapabilities::default()
+        }));
+        let (mut deps, _) = test_deps(dir.path(), day_time).await;
+        deps.config_override = Some(cfg_path.clone());
+        deps.host = recording_host.clone();
+
+        let env = CliEnv::default();
+        // Default (no arg) -> needed.
+        let out_default = run_cli_async(&["riposte", "alert"], &env, &deps).await;
+        assert_eq!(out_default.exit, CliExit::Ok);
+        assert!(out_default.stdout.contains("OSC 7501"));
+        assert_eq!(recording_host.recorded_alerts().len(), 1);
+        assert_eq!(
+            recording_host.recorded_alerts()[0].alert.reason,
+            riposte_core::alert::AlertReason::PersonNeeded
+        );
+
+        let out_merged = run_cli_async(&["riposte", "alert", "merged"], &env, &deps).await;
+        assert_eq!(out_merged.exit, CliExit::Ok);
+        assert_eq!(recording_host.recorded_alerts().len(), 2);
+        assert_eq!(
+            recording_host.recorded_alerts()[1].alert.reason,
+            riposte_core::alert::AlertReason::Merged
+        );
+
+        // During quiet hours (22:00 UTC) -> suppressed cleanly with exit 0!
+        deps.clock = Arc::new(FakeClock::new(
+            "2026-03-18T22:00:00Z".parse::<Timestamp>().expect("ts"),
+        ));
+        let out_quiet = run_cli_async(&["riposte", "alert", "new"], &env, &deps).await;
+        assert_eq!(out_quiet.exit, CliExit::Ok);
+        assert!(out_quiet.stdout.contains("quiet hours"));
+        assert_eq!(recording_host.recorded_alerts().len(), 2);
+
+        // notify = false -> suppressed cleanly with exit 0!
+        fs::write(&cfg_path, "owners = [\"acme\"]\n[alerts]\nnotify = false\n")
+            .expect("write muted cfg");
+        deps.clock = Arc::new(FakeClock::new(day_time));
+        let out_muted = run_cli_async(&["riposte", "alert", "needed"], &env, &deps).await;
+        assert_eq!(out_muted.exit, CliExit::Ok);
+        assert!(out_muted.stdout.contains("disabled"));
+        assert_eq!(recording_host.recorded_alerts().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cli_palette_list_and_choose_sanitize_validate_and_route_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('e');
+        let recording_host = Arc::new(RecordingHost::new(HostCapabilities {
+            platform: HostPlatform::MacOs,
+            ..HostCapabilities::default()
+        }));
+        let (mut deps, _) = test_deps(dir.path(), now).await;
+        deps.host = recording_host.clone();
+        let env = CliEnv::default();
+
+        // 1. palette list --demo prints tab-delimited active PRs only (7 active, no Done today).
+        let demo_list = run_cli_async(&["riposte", "palette", "list", "--demo"], &env, &deps).await;
+        assert_eq!(demo_list.exit, CliExit::Ok);
+        let lines: Vec<&str> = demo_list.stdout.lines().collect();
+        assert_eq!(lines.len(), 7);
+        for line in &lines {
+            assert_eq!(
+                line.split('\t').count(),
+                4,
+                "exact 4 tab-separated columns: {line}"
+            );
+        }
+
+        // 2. palette list strips embedded tabs & escapes from cached PR titles.
+        let mut pr = sample_ready_pr("acme/api#121", &head, now);
+        pr.title = "API-408\tTab\x1b[31mInjection\x1b[0m".to_owned();
+        deps.store
+            .upsert_snapshot(riposte_app::store::StoredSnapshot {
+                pr,
+                overview_fingerprint: "fp-pal".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed");
+        let live_list = run_cli_async(&["riposte", "palette", "list"], &env, &deps).await;
+        assert_eq!(live_list.exit, CliExit::Ok);
+        let first_line = live_list.stdout.lines().next().expect("row");
+        assert_eq!(first_line.split('\t').count(), 4);
+        assert!(!first_line.contains('\x1b'));
+        assert!(first_line.contains("API-408 TabInjection"));
+
+        // 3. palette choose rejects invalid PR argument with exit 2.
+        let bad = run_cli_async(&["riposte", "palette", "choose", "not-a-pr"], &env, &deps).await;
+        assert_eq!(bad.exit, CliExit::Usage);
+
+        // 4. palette choose opens validated GitHub URL when no active session exists.
+        let open_browser = run_cli_async(
+            &["riposte", "palette", "choose", "acme/api#121"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(open_browser.exit, CliExit::Ok);
+        assert!(
+            open_browser
+                .stdout
+                .contains("https://github.com/acme/api/pull/121")
+        );
+        assert_eq!(
+            recording_host.recorded_opened_prs(),
+            vec![PrKey::parse("acme/api#121").expect("key")]
+        );
+
+        // 5. palette choose focuses active linked session when one exists instead of opening browser.
+        deps.store
+            .upsert_session(riposte_app::store::StoredSession {
+                session_id: "sess-pal-121".to_owned(),
+                pr_key: PrKey::parse("acme/api#121").expect("key"),
+                provider: AgentProvider::Codex,
+                role: Role::Reviewer,
+                finish_mode: FinishMode::Hold,
+                external_session_id: None,
+                rex_block_id: Some("blk-121".to_owned()),
+                activity: None,
+                watching: true,
+                terminal_prompt: None,
+                stopped: false,
+                launch_state: riposte_app::store::SessionLaunchState::Active,
+                heartbeat_at: Some(now),
+                state_changed_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .expect("seed active session");
+
+        let focus_session = run_cli_async(
+            &["riposte", "palette", "choose", "acme/api#121"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(focus_session.exit, CliExit::Ok);
+        assert_eq!(
+            recording_host.recorded_opened_prs().len(),
+            1,
+            "must focus session instead of opening browser again"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_list_live_json_produces_clean_json_without_terminal_escapes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('f');
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\n",
+        )
+        .expect("write cfg");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path);
+        deps.viewer = Viewer::new("jonas");
+
+        // Even if deps.host were a live RecordingHost advertising OSC 7501/7577, `riposte list`
+        // must use NoopHost with emit_terminal_escapes = false so ZERO escapes leak to stdout.
+        let sentinel_host = Arc::new(RecordingHost::new(HostCapabilities {
+            osc7501_supported: true,
+            osc7577_enabled: true,
+            ..HostCapabilities::default()
+        }));
+        deps.host = sentinel_host.clone();
+
+        let pr = sample_ready_pr("acme/web-app#95", &head, now);
+        reader.set_overview(riposte_app::github::OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![riposte_app::github::OverviewItem {
+                key: pr.key.clone(),
+                title: pr.title.clone(),
+                author: pr.author.clone(),
+                author_is_bot: false,
+                state: PrLifecycleState::Open,
+                created_at: pr.created_at,
+                updated_at: pr.updated_at,
+                merged_at: None,
+                base_branch: pr.base_branch.clone(),
+                default_branch: pr.default_branch.clone(),
+                head_sha: pr.head_sha.clone(),
+                check_rollup_state: Some("SUCCESS".to_owned()),
+                review_decision: None,
+                review_count: 0,
+                thread_count: 0,
+                comment_count: 0,
+            }],
+            rate_limit: riposte_app::github::RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+        reader.set_detail(pr);
+
+        let out = run_cli_async(&["riposte", "list", "--json"], &CliEnv::default(), &deps).await;
+        assert_eq!(out.exit, CliExit::Ok);
+        assert!(
+            out.stdout.starts_with('{'),
+            "live list --json stdout must start directly with '{{', got: {:?}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains('\x1b') && !out.stdout.contains('\x07'),
+            "live list --json stdout must contain zero escape bytes"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out.stdout).expect("live list --json must parse as valid JSON");
+        assert_eq!(parsed["demo"], json!(false));
+        assert_eq!(parsed["items"].as_array().expect("items").len(), 1);
+        assert_eq!(sentinel_host.recorded_tab_titles(), Vec::new());
+        assert_eq!(sentinel_host.recorded_resumes(), Vec::new());
+        assert_eq!(sentinel_host.clear_resume_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn cli_list_live_does_not_consume_dashboard_alerts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('9');
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write cfg");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path.clone());
+        deps.viewer = Viewer::new("jonas");
+
+        let mut teammate_pr = sample_ready_pr("acme/api#121", &head, now);
+        teammate_pr.author = "mina".to_owned();
+        teammate_pr.reviews.clear();
+        reader.set_overview(riposte_app::github::OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![riposte_app::github::OverviewItem {
+                key: teammate_pr.key.clone(),
+                title: teammate_pr.title.clone(),
+                author: teammate_pr.author.clone(),
+                author_is_bot: false,
+                state: PrLifecycleState::Open,
+                created_at: teammate_pr.created_at,
+                updated_at: teammate_pr.updated_at,
+                merged_at: None,
+                base_branch: "main".to_owned(),
+                default_branch: "main".to_owned(),
+                head_sha: teammate_pr.head_sha.clone(),
+                check_rollup_state: Some("SUCCESS".to_owned()),
+                review_decision: None,
+                review_count: 0,
+                thread_count: 0,
+                comment_count: 0,
+            }],
+            rate_limit: riposte_app::github::RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+        reader.set_detail(teammate_pr);
+
+        // 1. Running `riposte list` MUST leave SQLite `alerted` completely empty!
+        let list_out = run_cli_async(&["riposte", "list"], &CliEnv::default(), &deps).await;
+        assert_eq!(list_out.exit, CliExit::Ok);
+        assert!(
+            deps.store
+                .load_alerts()
+                .await
+                .expect("load alerts")
+                .is_empty(),
+            "riposte list must never claim or consume dashboard alerts"
+        );
+
+        // 2. Starting an unfocused dashboard against the SAME store MUST still fire the alert!
+        let dash_host = Arc::new(RecordingHost::new(HostCapabilities {
+            osc7501_supported: true,
+            ..HostCapabilities::default()
+        }));
+        let mut dash_cfg = LiveBackendOptions::new(
+            deps.store.clone(),
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(reader),
+            deps.runner.clone(),
+            deps.agent_env.clone(),
+            dash_host.clone(),
+            deps.clock.clone(),
+            TimeZone::UTC,
+        );
+        dash_cfg.initial_viewer = Viewer::new("jonas");
+        dash_cfg.initial_focused = false;
+        dash_cfg.auto_start_network_refresh = false;
+
+        let dash = LiveBackend::start(dash_cfg).await.expect("start dashboard");
+        let fired = dash_host.recorded_alerts();
+        assert_eq!(
+            fired.len(),
+            1,
+            "unfocused dashboard must still fire unseen alert after riposte list ran"
+        );
+        assert_eq!(
+            fired[0].alert.pr_keys,
+            vec![PrKey::parse("acme/api#121").expect("k")]
+        );
+        assert_eq!(deps.store.load_alerts().await.expect("claimed").len(), 1);
+        dash.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cli_list_known_and_palette_restore_cached_viewer_and_teams() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_773_844_200);
+        let head = sha('7');
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\n[[team]]\nkey = \"API\"\nrepos = [\"acme/api\"]\n",
+        )
+        .expect("write cfg");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path.clone());
+        // Simulate default CLI invocation with no RIPOSTE_VIEWER env var set.
+        deps.viewer = Viewer::new("");
+
+        // Persist cached viewer "Mina" with team "acme/web".
+        deps.store
+            .save_refresh_metadata(riposte_app::store::RefreshMetadata {
+                last_complete_refresh_at: Some(now),
+                rate_limit_remaining: Some(4_900),
+                rate_limit_reset_at: None,
+                offline_since: None,
+                viewer_login: Some("Mina".to_owned()),
+                viewer_teams: vec!["acme/web".to_owned()],
+            })
+            .await
+            .expect("save cached viewer");
+
+        // PR 1: Authored by Mina with failing CI -> Author + Needs you.
+        let mut authored_pr = sample_ready_pr("acme/web-app#95", &head, now);
+        authored_pr.author = "Mina".to_owned();
+        authored_pr.checks = Some(vec![CheckStatus::required(
+            "ci/unit",
+            CheckConclusion::Failing,
+        )]);
+        authored_pr.reviews.clear();
+
+        // PR 2: Authored by Jonas, requesting review from team "acme/web" -> Reviewer + Needs you.
+        let mut team_review_pr = sample_ready_pr("acme/api#121", &head, now);
+        team_review_pr.author = "jonas".to_owned();
+        team_review_pr.reviews.clear();
+        team_review_pr.review_requests = vec![riposte_core::pull::ReviewRequest::Team {
+            team_slug: "acme/web".to_owned(),
+            requested_at: Some(Timestamp::from_second(now.as_second() - 1_800).expect("ts")),
+        }];
+
+        for pr in [authored_pr, team_review_pr] {
+            deps.store
+                .upsert_snapshot(riposte_app::store::StoredSnapshot {
+                    pr,
+                    overview_fingerprint: "fp-cached-viewer".to_owned(),
+                    updated_at: now,
+                    detail_refreshed_at: Some(now),
+                })
+                .await
+                .expect("seed snapshot");
+        }
+
+        // Compare `riposte list --known --json` against a LiveBackend configured with Mina + acme/web.
+        let known_out = run_cli_async(
+            &["riposte", "list", "--known", "--json"],
+            &CliEnv::default(),
+            &deps,
+        )
+        .await;
+        assert_eq!(known_out.exit, CliExit::Ok);
+        let known_json: serde_json::Value =
+            serde_json::from_str(&known_out.stdout).expect("valid known json");
+
+        let mut dash_cfg = LiveBackendOptions::new(
+            deps.store.clone(),
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(reader),
+            deps.runner.clone(),
+            deps.agent_env.clone(),
+            Arc::new(NoopHost::default()),
+            deps.clock.clone(),
+            TimeZone::UTC,
+        );
+        dash_cfg.initial_viewer = Viewer::new("");
+        dash_cfg.auto_start_network_refresh = false;
+        dash_cfg.alerts_enabled = false;
+        dash_cfg.emit_terminal_escapes = false;
+        let dash = LiveBackend::start(dash_cfg).await.expect("start dash");
+        let dash_snap = dash.subscribe().borrow().clone();
+        dash.shutdown().await;
+
+        assert_eq!(dash_snap.refresh.viewer_login.as_deref(), Some("Mina"));
+
+        let known_items = known_json["items"].as_array().expect("known items");
+        assert_eq!(known_items.len(), dash_snap.board.items.len());
+        for (cli_item, dash_item) in known_items.iter().zip(dash_snap.board.items.iter()) {
+            assert_eq!(cli_item["pr"], json!(dash_item.key.slug()));
+            assert_eq!(cli_item["role"], json!(dash_item.role.as_str()));
+            assert_eq!(cli_item["group"], json!(dash_item.group.label()));
+            assert_eq!(cli_item["status"], json!(dash_item.status_sentence));
+        }
+
+        // Verify explicit role classification: #95 is author, #121 is reviewer (both Needs you).
+        let pr95 = known_items
+            .iter()
+            .find(|i| i["pr"] == json!("acme/web-app#95"))
+            .expect("#95 present");
+        assert_eq!(pr95["role"], json!("author"));
+        assert_eq!(pr95["group"], json!("Needs you"));
+
+        let pr121 = known_items
+            .iter()
+            .find(|i| i["pr"] == json!("acme/api#121"))
+            .expect("#121 present");
+        assert_eq!(pr121["role"], json!("reviewer"));
+        assert_eq!(pr121["group"], json!("Needs you"));
+
+        // `palette list --json` also restores cached viewer classification cleanly.
+        let pal_out = run_cli_async(
+            &["riposte", "palette", "list", "--json"],
+            &CliEnv::default(),
+            &deps,
+        )
+        .await;
+        assert_eq!(pal_out.exit, CliExit::Ok);
+        let pal_json: serde_json::Value =
+            serde_json::from_str(&pal_out.stdout).expect("valid palette json");
+        assert_eq!(pal_json.as_array().expect("palette rows").len(), 2);
+        assert_eq!(pal_json[0]["group"], json!("Needs you"));
+        assert_eq!(pal_json[1]["group"], json!("Needs you"));
     }
 }

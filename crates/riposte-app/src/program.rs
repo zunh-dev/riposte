@@ -357,6 +357,9 @@ impl SystemProgramRunner {
         for (key, value) in &spec.env_overrides {
             cmd.env(key, value);
         }
+        // Security invariant: never allow Rex's OSC 7577 signing secret to be inherited by or
+        // passed to any child process across run, run_cancellable, spawn_stream, or handoff.
+        cmd.env_remove("OSC7577_TOKEN");
         cmd.kill_on_drop(true);
         cmd
     }
@@ -698,5 +701,165 @@ mod tests {
             .await
             .expect("true ignoring stdin succeeds without BrokenPipe error");
         assert!(true_out.success());
+    }
+
+    fn env_binary() -> &'static str {
+        if std::path::Path::new("/usr/bin/env").exists() {
+            "/usr/bin/env"
+        } else {
+            "env"
+        }
+    }
+
+    async fn assert_env_child_never_sees_osc7577_token(runner: &SystemProgramRunner) {
+        let spec = ProgramSpec::new(env_binary())
+            .env("OSC7577_TOKEN", "explicit-override-secret")
+            .env("RIPOSTE_SAFE_MARKER", "present")
+            .timeout(Some(Duration::from_secs(5)));
+
+        // 1. Direct `run`.
+        let run_out = runner.run(&spec).await.expect("env via run");
+        assert!(run_out.success());
+        let run_stdout = run_out.stdout_lossy();
+        assert!(
+            run_stdout
+                .lines()
+                .any(|l| l == "RIPOSTE_SAFE_MARKER=present"),
+            "unrelated env vars must still be passed"
+        );
+        assert!(
+            !run_stdout.lines().any(|l| l.starts_with("OSC7577_TOKEN=")),
+            "OSC7577_TOKEN must never leak via run()"
+        );
+
+        // 2. Cancellable `run_cancellable`.
+        let cancel = CancellationToken::new();
+        let cancel_out = runner
+            .run_cancellable(&spec, &cancel)
+            .await
+            .expect("env via run_cancellable");
+        assert!(cancel_out.success());
+        let cancel_stdout = cancel_out.stdout_lossy();
+        assert!(
+            !cancel_stdout
+                .lines()
+                .any(|l| l.starts_with("OSC7577_TOKEN=")),
+            "OSC7577_TOKEN must never leak via run_cancellable()"
+        );
+
+        // 3. Streaming `spawn_stream`.
+        let mut stream = runner.spawn_stream(&spec).expect("env via spawn_stream");
+        let mut stream_stdout_bytes = Vec::new();
+        if let Some(mut out_pipe) = stream.take_stdout() {
+            out_pipe
+                .read_to_end(&mut stream_stdout_bytes)
+                .await
+                .expect("read stream stdout");
+        }
+        let code = stream.wait().await.expect("wait stream");
+        assert_eq!(code, 0);
+        let stream_stdout = String::from_utf8_lossy(&stream_stdout_bytes);
+        assert!(
+            stream_stdout
+                .lines()
+                .any(|l| l == "RIPOSTE_SAFE_MARKER=present")
+        );
+        assert!(
+            !stream_stdout
+                .lines()
+                .any(|l| l.starts_with("OSC7577_TOKEN=")),
+            "OSC7577_TOKEN must never leak via spawn_stream()"
+        );
+    }
+
+    #[tokio::test]
+    async fn helper_verify_inherited_osc7577_token_scrubbed() {
+        if std::env::var_os("RIPOSTE_OSC7577_INHERIT_TEST").is_none() {
+            return;
+        }
+        assert_eq!(
+            std::env::var("OSC7577_TOKEN").ok().as_deref(),
+            Some("inherited-secret-token"),
+            "helper child must start with OSC7577_TOKEN in its own environment"
+        );
+        let runner = SystemProgramRunner;
+        // Verify inherited token (without spec.env override) is also stripped from child env.
+        let inherited_only = ProgramSpec::new(env_binary()).timeout(Some(Duration::from_secs(5)));
+        let out = runner
+            .run(&inherited_only)
+            .await
+            .expect("env inheriting parent");
+        assert!(out.success());
+        assert!(
+            !out.stdout_lossy()
+                .lines()
+                .any(|l| l.starts_with("OSC7577_TOKEN=")),
+            "inherited OSC7577_TOKEN must never reach child processes via run()"
+        );
+
+        let mut stream = runner
+            .spawn_stream(&inherited_only)
+            .expect("spawn_stream inheriting parent");
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stream.take_stdout() {
+            pipe.read_to_end(&mut buf).await.expect("read stream");
+        }
+        assert_eq!(stream.wait().await.expect("wait"), 0);
+        assert!(
+            !String::from_utf8_lossy(&buf)
+                .lines()
+                .any(|l| l.starts_with("OSC7577_TOKEN=")),
+            "inherited OSC7577_TOKEN must never reach child processes via spawn_stream()"
+        );
+
+        assert_env_child_never_sees_osc7577_token(&runner).await;
+    }
+
+    #[tokio::test]
+    async fn system_runner_scrubs_osc7577_token_across_all_child_execution_paths() {
+        let runner = SystemProgramRunner;
+
+        // Verify build_command (shared by run, run_cancellable, spawn_stream, and
+        // run_interactive_handoff) removes OSC7577_TOKEN even after spec.env override.
+        let spec = ProgramSpec::new(env_binary())
+            .env("OSC7577_TOKEN", "should-be-removed")
+            .env("RIPOSTE_OTHER", "keep");
+        let cmd = SystemProgramRunner::build_command(&spec);
+        let osc_entry = cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("OSC7577_TOKEN"));
+        assert_eq!(
+            osc_entry,
+            Some((std::ffi::OsStr::new("OSC7577_TOKEN"), None)),
+            "build_command must explicitly remove OSC7577_TOKEN after spec.env"
+        );
+
+        assert_env_child_never_sees_osc7577_token(&runner).await;
+
+        // Spawn this test binary with OSC7577_TOKEN set in its parent environment to prove
+        // inherited OSC7577_TOKEN is scrubbed without using unsafe std::env::set_var.
+        let exe = std::env::current_exe().expect("current test exe");
+        #[expect(
+            clippy::disallowed_types,
+            reason = "test harness self-re-exec to supply inherited OSC7577_TOKEN without unsafe set_var"
+        )]
+        let output = tokio::process::Command::new(exe)
+            .args([
+                "--exact",
+                "program::tests::helper_verify_inherited_osc7577_token_scrubbed",
+                "--nocapture",
+            ])
+            .env("RIPOSTE_OSC7577_INHERIT_TEST", "1")
+            .env("OSC7577_TOKEN", "inherited-secret-token")
+            .output()
+            .await
+            .expect("spawn helper test process");
+        assert!(
+            output.status.success(),
+            "inherited OSC7577_TOKEN scrub helper failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

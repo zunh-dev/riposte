@@ -3226,6 +3226,29 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         } else {
             prev_meta.last_complete_refresh_at
         };
+        let overview_login = clean_single_line(&overview.viewer.login);
+        let (viewer_login, viewer_teams) = if overview_login.is_empty() {
+            (prev_meta.viewer_login, prev_meta.viewer_teams)
+        } else {
+            let same_viewer = prev_meta
+                .viewer_login
+                .as_deref()
+                .is_some_and(|prev| prev.eq_ignore_ascii_case(&overview_login));
+            let teams = if !overview.viewer.teams.is_empty() {
+                overview
+                    .viewer
+                    .teams
+                    .iter()
+                    .map(|t| clean_single_line(t))
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            } else if same_viewer {
+                prev_meta.viewer_teams
+            } else {
+                Vec::new()
+            };
+            (Some(overview_login), teams)
+        };
 
         self.store
             .save_refresh_metadata(RefreshMetadata {
@@ -3233,6 +3256,8 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                 rate_limit_remaining: Some(latest_rl.remaining),
                 rate_limit_reset_at: latest_rl.reset_at,
                 offline_since: None,
+                viewer_login,
+                viewer_teams,
             })
             .await?;
 
