@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use jiff::civil::Date;
 use riposte_core::agent::{AgentProvider, FinishMode};
+pub use riposte_core::alert::QuietWindow;
 use riposte_core::board::{DEFAULT_RESPOND_WITHIN_SECS, TeamRule, assign_team};
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::PrKey;
@@ -465,43 +466,6 @@ pub struct RepoConfig {
     pub agent: Option<AgentProvider>,
 }
 
-/// Daily quiet-hours window that may cross midnight (for example, `18:00-08:30`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct QuietWindow {
-    /// Start hour (`0..=23`).
-    pub start_hour: u8,
-    /// Start minute (`0..=59`).
-    pub start_minute: u8,
-    /// End hour (`0..=23`).
-    pub end_hour: u8,
-    /// End minute (`0..=59`).
-    pub end_minute: u8,
-}
-
-impl QuietWindow {
-    /// Returns `true` if `hour:minute` falls inside `[start, end)`, supporting midnight wrap.
-    pub const fn contains_time(self, hour: u8, minute: u8) -> bool {
-        let start = (self.start_hour as u16) * 60 + (self.start_minute as u16);
-        let end = (self.end_hour as u16) * 60 + (self.end_minute as u16);
-        let now = (hour as u16) * 60 + (minute as u16);
-        if start < end {
-            now >= start && now < end
-        } else {
-            now >= start || now < end
-        }
-    }
-}
-
-impl fmt::Display for QuietWindow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:02}:{:02}-{:02}:{:02}",
-            self.start_hour, self.start_minute, self.end_hour, self.end_minute
-        )
-    }
-}
-
 /// `[alerts]` notification settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertsConfig {
@@ -513,6 +477,18 @@ pub struct AlertsConfig {
     pub phone: bool,
     /// Optional quiet-hours window (may cross midnight).
     pub quiet: Option<QuietWindow>,
+}
+
+impl AlertsConfig {
+    /// Converts into `riposte-core`'s pure [`riposte_core::alert::AlertConfig`].
+    pub const fn to_core_alert_config(&self) -> riposte_core::alert::AlertConfig {
+        riposte_core::alert::AlertConfig {
+            notify: self.notify,
+            sound: self.sound,
+            phone: self.phone,
+            quiet: self.quiet,
+        }
+    }
 }
 
 impl Default for AlertsConfig {

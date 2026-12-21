@@ -1434,6 +1434,15 @@ impl SqliteStore {
             .await
     }
 
+    /// Loads all currently open questions across all pull requests ordered oldest to newest.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_open_questions(&self) -> Result<Vec<QuestionRecord>, StoreError> {
+        self.call(|reply| StoreRequest::LoadOpenQuestions { reply })
+            .await
+    }
+
     /// Atomically marks an open or answered question settled for `pr_key` (`riposte ask --settled`).
     ///
     /// # Errors
@@ -1570,6 +1579,35 @@ impl SqliteStore {
     /// Returns [`StoreError`] on SQLite failure.
     pub async fn load_alerts(&self) -> Result<Vec<StoredAlert>, StoreError> {
         self.call(|reply| StoreRequest::LoadAlerts { reply }).await
+    }
+
+    /// Atomically claims deduplication keys in `alerted` inside `BEGIN IMMEDIATE` via
+    /// `INSERT OR IGNORE`, returning ONLY the keys newly claimed by this caller so concurrent
+    /// Riposte windows never double-fire the same alert.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn claim_alerts(
+        &self,
+        dedup_keys: Vec<String>,
+        now: Timestamp,
+    ) -> Result<Vec<String>, StoreError> {
+        self.call(|reply| StoreRequest::ClaimAlerts {
+            dedup_keys,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Deletes resolved alert deduplication keys from `alerted` that are no longer in `keep`,
+    /// preserving deduplication for every still-active condition.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn prune_alerts_except(&self, keep: Vec<String>) -> Result<usize, StoreError> {
+        self.call(|reply| StoreRequest::PruneAlertsExcept { keep, reply })
+            .await
     }
 
     /// Atomically prunes rolling 60-minute budget entries, enforces the 400-point stale-reread
@@ -1806,6 +1844,9 @@ enum StoreRequest {
         pr_key: PrKey,
         reply: oneshot::Sender<Result<Vec<QuestionRecord>, StoreError>>,
     },
+    LoadOpenQuestions {
+        reply: oneshot::Sender<Result<Vec<QuestionRecord>, StoreError>>,
+    },
     SettleQuestion {
         question_id: String,
         pr_key: PrKey,
@@ -1853,6 +1894,15 @@ enum StoreRequest {
     },
     LoadAlerts {
         reply: oneshot::Sender<Result<Vec<StoredAlert>, StoreError>>,
+    },
+    ClaimAlerts {
+        dedup_keys: Vec<String>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<Vec<String>, StoreError>>,
+    },
+    PruneAlertsExcept {
+        keep: Vec<String>,
+        reply: oneshot::Sender<Result<usize, StoreError>>,
     },
     ReserveGraphqlPoints {
         now: Timestamp,
@@ -2605,6 +2655,10 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 let _ = reply.send(handle_load_questions_for_pr(&conn, &pr_key));
                 false
             }
+            StoreRequest::LoadOpenQuestions { reply } => {
+                let _ = reply.send(handle_load_open_questions(&conn));
+                false
+            }
             StoreRequest::SettleQuestion {
                 question_id,
                 pr_key,
@@ -2677,6 +2731,22 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
             StoreRequest::LoadAlerts { reply } => {
                 let _ = reply.send(handle_load_alerts(&conn));
                 false
+            }
+            StoreRequest::ClaimAlerts {
+                dedup_keys,
+                now,
+                reply,
+            } => {
+                let res = handle_claim_alerts(&mut conn, &dedup_keys, now);
+                let ok = res.as_ref().is_ok_and(|claimed| !claimed.is_empty());
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::PruneAlertsExcept { keep, reply } => {
+                let res = handle_prune_alerts_except(&mut conn, &keep);
+                let ok = res.as_ref().is_ok_and(|removed| *removed > 0);
+                let _ = reply.send(res);
+                ok
             }
             StoreRequest::ReserveGraphqlPoints {
                 now,
@@ -4496,6 +4566,22 @@ fn handle_load_questions_for_pr(
     Ok(out)
 }
 
+fn handle_load_open_questions(conn: &Connection) -> Result<Vec<QuestionRecord>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, revision, session_id, pr_key, state_json, prompt, context, options_json,
+                independent_work, answer_json, created_at
+         FROM questions
+         WHERE state_kind = 'open'
+         ORDER BY created_at ASC, revision ASC, id ASC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(decode_question_row(row)?);
+    }
+    Ok(out)
+}
+
 fn handle_settle_question(
     conn: &mut Connection,
     question_id: &str,
@@ -4866,6 +4952,56 @@ fn handle_load_alerts(conn: &Connection) -> Result<Vec<StoredAlert>, StoreError>
         });
     }
     Ok(out)
+}
+
+fn handle_claim_alerts(
+    conn: &mut Connection,
+    dedup_keys: &[String],
+    now: Timestamp,
+) -> Result<Vec<String>, StoreError> {
+    if dedup_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+    let mut claimed = Vec::new();
+    for key in dedup_keys {
+        if key.is_empty() {
+            continue;
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO alerted (dedup_key, active_since) VALUES (?1, ?2)",
+            params![key, now_nanos],
+        )?;
+        if inserted > 0 {
+            claimed.push(key.clone());
+        }
+    }
+    tx.commit()?;
+    Ok(claimed)
+}
+
+fn handle_prune_alerts_except(conn: &mut Connection, keep: &[String]) -> Result<usize, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let keep_set: std::collections::BTreeSet<&str> = keep.iter().map(String::as_str).collect();
+    let existing: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT dedup_key FROM alerted")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.push(row?);
+        }
+        keys
+    };
+
+    let mut deleted = 0usize;
+    for key in existing {
+        if !keep_set.contains(key.as_str()) {
+            deleted += tx.execute("DELETE FROM alerted WHERE dedup_key = ?1", params![key])?;
+        }
+    }
+    tx.commit()?;
+    Ok(deleted)
 }
 
 fn handle_reserve_graphql_points(
@@ -6504,5 +6640,114 @@ mod tests {
             .expect("exists");
         assert!(reloaded.stopped);
         assert!(!reloaded.watching);
+    }
+
+    #[tokio::test]
+    async fn claim_alerts_is_atomic_across_concurrent_handles_and_prunes_resolved_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("alerts.db");
+        let store_a = SqliteStore::open(&db_path).await.expect("open A");
+        let store_b = SqliteStore::open(&db_path).await.expect("open B");
+        let now = ts(1_774_000_000);
+
+        let keys = vec![
+            "new:acme/api#121".to_owned(),
+            "needed:acme/web-app#95:sess-1:hold:h-1:1".to_owned(),
+        ];
+        let (claimed_a, claimed_b) = tokio::join!(
+            store_a.claim_alerts(keys.clone(), now),
+            store_b.claim_alerts(keys.clone(), now),
+        );
+        let claimed_a = claimed_a.expect("claim A");
+        let claimed_b = claimed_b.expect("claim B");
+
+        // Across two concurrent windows, each key MUST be claimed strictly once.
+        assert_eq!(claimed_a.len() + claimed_b.len(), 2);
+        for k in &keys {
+            assert_ne!(claimed_a.contains(k), claimed_b.contains(k));
+        }
+
+        // Subsequent claim returns empty.
+        assert_eq!(
+            store_a.claim_alerts(keys, now).await.expect("reclaim"),
+            Vec::<String>::new()
+        );
+
+        // Prune resolved key while retaining active key.
+        let removed = store_a
+            .prune_alerts_except(vec!["new:acme/api#121".to_owned()])
+            .await
+            .expect("prune");
+        assert_eq!(removed, 1);
+
+        let remaining = store_a.load_alerts().await.expect("load alerts");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].dedup_key, "new:acme/api#121");
+    }
+
+    #[tokio::test]
+    async fn load_open_questions_returns_only_open_questions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("q.db"))
+            .await
+            .expect("open");
+        let now = ts(1_774_000_000);
+        let pr_key = PrKey::parse("acme/api#121").expect("key");
+
+        let q1 = QuestionRecord {
+            id: "q-open".to_owned(),
+            revision: 1,
+            session_id: "sess-1".to_owned(),
+            pr_key: pr_key.clone(),
+            state: QuestionState::Open,
+            prompt: "Include archives?".to_owned(),
+            context: None,
+            options: vec![
+                QuestionOption {
+                    id: "opt-1".to_owned(),
+                    label: "No".to_owned(),
+                    explanation: None,
+                    recommended: true,
+                },
+                QuestionOption {
+                    id: "opt-2".to_owned(),
+                    label: "Yes".to_owned(),
+                    explanation: None,
+                    recommended: false,
+                },
+            ],
+            independent_work: None,
+            answer: None,
+            created_at: now,
+        };
+        let q2 = QuestionRecord {
+            id: "q-settled".to_owned(),
+            revision: 1,
+            session_id: "sess-2".to_owned(),
+            pr_key,
+            state: QuestionState::Open,
+            prompt: "Another?".to_owned(),
+            context: None,
+            options: q1.options.clone(),
+            independent_work: None,
+            answer: None,
+            created_at: ts(now.as_second() + 10),
+        };
+        store
+            .upsert_question_replacing_open(q1, now)
+            .await
+            .expect("q1");
+        let saved_q2 = store
+            .upsert_question_replacing_open(q2, now)
+            .await
+            .expect("q2");
+        store
+            .settle_question(saved_q2.id, saved_q2.pr_key, ts(now.as_second() + 20))
+            .await
+            .expect("settle");
+
+        let open = store.load_open_questions().await.expect("open questions");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, "q-open");
     }
 }
