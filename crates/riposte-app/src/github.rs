@@ -586,6 +586,30 @@ pub struct ViewerResponse {
     pub cost: u32,
 }
 
+/// Lightweight summary of a recent pull request (last 90 days) discovered by `riposte setup`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentPrSummary {
+    /// Validated GitHub pull request identifier.
+    pub key: PrKey,
+    /// Sanitized single-line pull request title.
+    pub title: String,
+    /// Sanitized author login.
+    pub author: String,
+    /// Whether the author account is a bot.
+    pub author_is_bot: bool,
+}
+
+/// Result of a strictly read-only 90-day pull request discovery query (`riposte setup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentPrsResponse {
+    /// Authenticated GitHub viewer identity.
+    pub viewer: Viewer,
+    /// Deduplicated recent pull request summaries (never includes comment bodies).
+    pub items: Vec<RecentPrSummary>,
+    /// Reported GraphQL rate limit telemetry.
+    pub rate_limit: RateLimitInfo,
+}
+
 /// Strictly read-only GitHub data source trait.
 pub trait GitHubReader: fmt::Debug + Send + Sync {
     /// Resolves the authenticated GitHub viewer identity (login and optional team slugs).
@@ -603,6 +627,25 @@ pub trait GitHubReader: fmt::Debug + Send + Sync {
         &'a self,
         keys: &'a [PrKey],
     ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>>;
+
+    /// Strictly read-only 90-day pull request discovery used by `riposte setup` to infer GitHub
+    /// owners, title issue-key team prefixes, and active repositories.
+    fn fetch_recent_prs_90d<'a>(
+        &'a self,
+        _since_date: &'a str,
+    ) -> BoxFuture<'a, Result<RecentPrsResponse, GitHubError>> {
+        Box::pin(async {
+            Ok(RecentPrsResponse {
+                viewer: Viewer::new(""),
+                items: Vec::new(),
+                rate_limit: RateLimitInfo {
+                    cost: 0,
+                    remaining: 5_000,
+                    reset_at: None,
+                },
+            })
+        })
+    }
 
     /// Runtime probe for optional GitHub event-stream support (defaults cleanly to 90 s polling).
     fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport>;
@@ -868,6 +911,33 @@ impl GitHubReader for GhCliReader {
         })
     }
 
+    fn fetch_recent_prs_90d<'a>(
+        &'a self,
+        since_date: &'a str,
+    ) -> BoxFuture<'a, Result<RecentPrsResponse, GitHubError>> {
+        Box::pin(async move {
+            validate_iso_date_str(since_date)?;
+            let doc = build_recent_prs_query()?;
+            let authored_q = format!("is:pr author:@me updated:>={since_date} sort:updated-desc");
+            let reviewed_q =
+                format!("is:pr reviewed-by:@me updated:>={since_date} sort:updated-desc");
+            let review_req_q =
+                format!("is:pr review-requested:@me updated:>={since_date} sort:updated-desc");
+
+            let payload = self
+                .execute_read_only_graphql(
+                    &doc,
+                    &[
+                        ("authoredQuery", &authored_q),
+                        ("reviewedQuery", &reviewed_q),
+                        ("reviewRequestedQuery", &review_req_q),
+                    ],
+                )
+                .await?;
+            parse_recent_prs_payload(&payload)
+        })
+    }
+
     fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
         Box::pin(async move {
             // Spike #1 verified built-in `gh event listen` does not exist in gh 2.100.0.
@@ -1062,6 +1132,138 @@ fn parse_viewer_teams_payload(payload: &Value) -> Vec<String> {
         }
     }
     slugs.into_iter().collect()
+}
+
+/// Builds the strictly read-only 90-day pull request discovery GraphQL query for `riposte setup`
+/// (zero comment bodies).
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
+pub fn build_recent_prs_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    ReadOnlyQuery::parse(
+        r"
+query RiposteRecentPrs(
+  $authoredQuery: String!
+  $reviewedQuery: String!
+  $reviewRequestedQuery: String!
+) {
+  viewer {
+    login
+  }
+  rateLimit {
+    cost
+    remaining
+    resetAt
+  }
+  authored: search(query: $authoredQuery, type: ISSUE, first: 50) {
+    nodes { ...RecentPrFields }
+  }
+  reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50) {
+    nodes { ...RecentPrFields }
+  }
+  reviewRequested: search(query: $reviewRequestedQuery, type: ISSUE, first: 50) {
+    nodes { ...RecentPrFields }
+  }
+}
+
+fragment RecentPrFields on PullRequest {
+  number
+  title
+  author {
+    __typename
+    login
+  }
+  repository {
+    name
+    owner { login }
+  }
+}
+",
+    )
+}
+
+fn validate_iso_date_str(date: &str) -> Result<(), GitHubError> {
+    let bytes = date.as_bytes();
+    let valid = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    if !valid {
+        return Err(GitHubError::InvalidInput(format!(
+            "invalid discovery date {:?}; expected YYYY-MM-DD",
+            clean_single_line(date)
+        )));
+    }
+    Ok(())
+}
+
+/// Parses a strictly read-only 90-day discovery GraphQL response into sanitized [`RecentPrSummary`]
+/// items.
+///
+/// # Errors
+/// Returns [`GitHubError::Decode`] if the top-level `data` object is absent.
+pub fn parse_recent_prs_payload(payload: &Value) -> Result<RecentPrsResponse, GitHubError> {
+    let data = payload
+        .get("data")
+        .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
+    let viewer_login = data
+        .get("viewer")
+        .and_then(|v| v.get("login"))
+        .and_then(Value::as_str)
+        .map_or_default(clean_single_line);
+    let rate_limit = parse_rate_limit(data);
+
+    let mut by_key: BTreeMap<PrKey, RecentPrSummary> = BTreeMap::new();
+    for bucket in ["authored", "reviewed", "reviewRequested"] {
+        let Some(nodes) = data
+            .get(bucket)
+            .and_then(|b| b.get("nodes"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for node in nodes {
+            let Some(repo_obj) = node.get("repository") else {
+                continue;
+            };
+            let Some(owner) = repo_obj
+                .get("owner")
+                .and_then(|o| o.get("login"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let Some(repo) = repo_obj.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(number) = node.get("number").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Ok(key) = PrKey::new(owner, repo, number) else {
+                continue;
+            };
+            let title = node
+                .get("title")
+                .and_then(Value::as_str)
+                .map_or_default(clean_single_line);
+            let (author, author_is_bot) = parse_author_fields(node);
+            by_key.entry(key.clone()).or_insert(RecentPrSummary {
+                key,
+                title,
+                author,
+                author_is_bot,
+            });
+        }
+    }
+
+    Ok(RecentPrsResponse {
+        viewer: Viewer::new(viewer_login),
+        items: by_key.into_values().collect(),
+        rate_limit,
+    })
 }
 
 /// Builds the strictly read-only 4-bucket aliased GraphQL overview query (zero comment bodies).
@@ -2205,11 +2407,15 @@ fn parse_timeline_nodes(node: &Value) -> Vec<PrEvent> {
 #[derive(Debug)]
 struct FixtureState {
     viewer: Viewer,
+    viewer_cost: u32,
     overview: Option<Result<OverviewResponse, String>>,
+    recent_prs: Option<Vec<RecentPrSummary>>,
+    recent_prs_cost: u32,
     details: BTreeMap<PrKey, PullRequest>,
     detail_rate_limit: RateLimitInfo,
     viewer_calls: usize,
     overview_calls: usize,
+    recent_prs_calls: usize,
     detail_batches: Vec<Vec<PrKey>>,
     event_stream: EventStreamSupport,
     fail_overview_with_auth: bool,
@@ -2228,6 +2434,7 @@ impl FixtureReader {
         Self {
             state: Arc::new(Mutex::new(FixtureState {
                 viewer: viewer.clone(),
+                viewer_cost: 1,
                 overview: Some(Ok(OverviewResponse {
                     viewer,
                     items: Vec::new(),
@@ -2237,6 +2444,8 @@ impl FixtureReader {
                         reset_at: None,
                     },
                 })),
+                recent_prs: None,
+                recent_prs_cost: 1,
                 details: BTreeMap::new(),
                 detail_rate_limit: RateLimitInfo {
                     cost: 2,
@@ -2245,6 +2454,7 @@ impl FixtureReader {
                 },
                 viewer_calls: 0,
                 overview_calls: 0,
+                recent_prs_calls: 0,
                 detail_batches: Vec::new(),
                 event_stream: EventStreamSupport::PollingFallback {
                     interval: WATCH_POLL_FALLBACK_CADENCE,
@@ -2270,6 +2480,26 @@ impl FixtureReader {
         self.state.lock().map_or(0, |g| g.viewer_calls)
     }
 
+    /// Configures total GraphQL cost reported by `fetch_viewer` (for example `2` when the
+    /// optional viewer-team query also executes).
+    pub fn set_viewer_cost(&self, cost: u32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.viewer_cost = cost;
+        }
+    }
+
+    /// Number of `fetch_recent_prs_90d` calls received.
+    pub fn recent_prs_calls(&self) -> usize {
+        self.state.lock().map_or(0, |g| g.recent_prs_calls)
+    }
+
+    /// Configures GraphQL cost reported by `fetch_recent_prs_90d`.
+    pub fn set_recent_prs_cost(&self, cost: u32) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.recent_prs_cost = cost;
+        }
+    }
+
     /// Replaces the overview response served on subsequent `fetch_overview` calls.
     pub fn set_overview(&self, response: OverviewResponse) {
         if let Ok(mut guard) = self.state.lock() {
@@ -2293,6 +2523,13 @@ impl FixtureReader {
     pub fn set_offline_error(&self, enabled: bool) {
         if let Ok(mut guard) = self.state.lock() {
             guard.fail_overview_with_offline = enabled;
+        }
+    }
+
+    /// Configures explicit 90-day recent PR summaries served by `fetch_recent_prs_90d`.
+    pub fn set_recent_prs(&self, items: Vec<RecentPrSummary>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.recent_prs = Some(items);
         }
     }
 
@@ -2341,6 +2578,7 @@ impl FixtureReader {
         if let Ok(mut guard) = self.state.lock() {
             guard.viewer_calls = 0;
             guard.overview_calls = 0;
+            guard.recent_prs_calls = 0;
             guard.detail_batches.clear();
         }
     }
@@ -2367,11 +2605,11 @@ impl GitHubReader for FixtureReader {
             Ok(ViewerResponse {
                 viewer: guard.viewer.clone(),
                 rate_limit: Some(RateLimitInfo {
-                    cost: 1,
+                    cost: guard.viewer_cost,
                     remaining: guard.detail_rate_limit.remaining,
                     reset_at: guard.detail_rate_limit.reset_at,
                 }),
-                cost: 1,
+                cost: guard.viewer_cost,
             })
         })
     }
@@ -2455,6 +2693,69 @@ impl GitHubReader for FixtureReader {
             Ok(DetailResponse {
                 pull_requests: prs,
                 rate_limit,
+            })
+        })
+    }
+
+    fn fetch_recent_prs_90d<'a>(
+        &'a self,
+        since_date: &'a str,
+    ) -> BoxFuture<'a, Result<RecentPrsResponse, GitHubError>> {
+        Box::pin(async move {
+            validate_iso_date_str(since_date)?;
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| GitHubError::Decode("fixture lock poisoned".to_owned()))?;
+            guard.recent_prs_calls += 1;
+            if guard.fail_overview_with_auth {
+                return Err(GitHubError::AuthRequired(
+                    "To get started with GitHub CLI, please run: gh auth login".to_owned(),
+                ));
+            }
+            if guard.fail_overview_with_offline {
+                return Err(GitHubError::Offline(
+                    "error connecting to api.github.com".to_owned(),
+                ));
+            }
+            let items = guard.recent_prs.as_ref().map_or_else(
+                || {
+                    let mut by_key: BTreeMap<PrKey, RecentPrSummary> = BTreeMap::new();
+                    if let Some(Ok(overview)) = &guard.overview {
+                        for item in &overview.items {
+                            by_key.insert(
+                                item.key.clone(),
+                                RecentPrSummary {
+                                    key: item.key.clone(),
+                                    title: clean_single_line(&item.title),
+                                    author: clean_single_line(&item.author),
+                                    author_is_bot: item.author_is_bot,
+                                },
+                            );
+                        }
+                    }
+                    for pr in guard.details.values() {
+                        by_key
+                            .entry(pr.key.clone())
+                            .or_insert_with(|| RecentPrSummary {
+                                key: pr.key.clone(),
+                                title: clean_single_line(&pr.title),
+                                author: clean_single_line(&pr.author),
+                                author_is_bot: pr.author_is_bot,
+                            });
+                    }
+                    by_key.into_values().collect()
+                },
+                Clone::clone,
+            );
+            Ok(RecentPrsResponse {
+                viewer: guard.viewer.clone(),
+                items,
+                rate_limit: RateLimitInfo {
+                    cost: guard.recent_prs_cost,
+                    remaining: guard.detail_rate_limit.remaining,
+                    reset_at: guard.detail_rate_limit.reset_at,
+                },
             })
         })
     }
@@ -4649,5 +4950,51 @@ mod tests {
         let reader_auth = GhCliReader::new(auth_runner);
         let err = reader_auth.fetch_viewer().await.expect_err("auth required");
         assert!(err.is_auth_required());
+    }
+
+    #[test]
+    fn recent_prs_discovery_query_is_strictly_read_only_and_sanitizes_payload() {
+        let query = build_recent_prs_query().expect("read-only recent PRs query");
+        assert!(!query.as_str().contains("mutation"));
+        assert!(!query.as_str().contains("body"));
+
+        let payload: Value = serde_json::json!({
+            "data": {
+                "viewer": { "login": "Mina" },
+                "rateLimit": { "cost": 1, "remaining": 4990, "resetAt": "2026-12-21T16:00:00Z" },
+                "authored": {
+                    "nodes": [{
+                        "number": 95,
+                        "title": "WEB-311 Mark \u{001b}[31mmonths\u{001b}[0m",
+                        "author": { "__typename": "User", "login": "Mina" },
+                        "repository": { "name": "web-app", "owner": { "login": "acme" } }
+                    }]
+                },
+                "reviewed": {
+                    "nodes": [
+                        {
+                            "number": 95,
+                            "title": "WEB-311 Duplicate",
+                            "author": { "__typename": "User", "login": "Mina" },
+                            "repository": { "name": "web-app", "owner": { "login": "acme" } }
+                        },
+                        {
+                            "number": 118,
+                            "title": "API-402 \u{202e}Retry webhook",
+                            "author": { "__typename": "User", "login": "Jonas" },
+                            "repository": { "name": "api", "owner": { "login": "acme" } }
+                        }
+                    ]
+                },
+                "reviewRequested": { "nodes": [] }
+            }
+        });
+        let resp = parse_recent_prs_payload(&payload).expect("parse recent PRs");
+        assert_eq!(resp.viewer.login, "Mina");
+        assert_eq!(resp.items.len(), 2);
+        assert_eq!(resp.items[0].key.slug(), "acme/api#118");
+        assert_eq!(resp.items[0].title, "API-402 Retry webhook");
+        assert_eq!(resp.items[1].key.slug(), "acme/web-app#95");
+        assert_eq!(resp.items[1].title, "WEB-311 Mark months");
     }
 }

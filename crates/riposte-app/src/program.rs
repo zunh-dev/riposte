@@ -114,6 +114,8 @@ pub struct ProgramSpec {
     pub timeout: Option<Duration>,
     /// Optional explicit environment variable overrides.
     pub env_overrides: Vec<(String, String)>,
+    /// Optional environment variable names to unset in the child process.
+    pub env_removals: Vec<String>,
 }
 
 impl ProgramSpec {
@@ -126,6 +128,7 @@ impl ProgramSpec {
             stdin: None,
             timeout: Some(DEFAULT_COMMAND_TIMEOUT),
             env_overrides: Vec::new(),
+            env_removals: Vec::new(),
         }
     }
 
@@ -172,6 +175,13 @@ impl ProgramSpec {
     #[must_use]
     pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.env_overrides.push((key.into(), value.into()));
+        self
+    }
+
+    /// Removes an inherited environment variable from the child process.
+    #[must_use]
+    pub fn env_remove(mut self, key: impl Into<String>) -> Self {
+        self.env_removals.push(key.into());
         self
     }
 }
@@ -340,6 +350,9 @@ impl SystemProgramRunner {
         cmd.args(&spec.args);
         if let Some(cwd) = &spec.cwd {
             cmd.current_dir(cwd);
+        }
+        for key in &spec.env_removals {
+            cmd.env_remove(key);
         }
         for (key, value) in &spec.env_overrides {
             cmd.env(key, value);

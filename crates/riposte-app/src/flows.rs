@@ -48,6 +48,13 @@ use crate::store::{
     classify_readiness_fingerprint_diff,
 };
 
+pub use crate::setup_doctor::{
+    DiscoveredClone, DiscoveredTeam, DoctorCheck, DoctorReport, DoctorSeverity, SetupDiscovery,
+    SetupDiscoveryRequest, SetupPlan, apply_setup_plan, build_setup_plan, discover_setup,
+    extract_title_team_key, format_doctor_report, format_setup_preview, parse_github_remote_url,
+    run_doctor,
+};
+
 /// Heartbeat interval emitted into SQLite while `watch` or `hold` waits (`30 s`).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -258,8 +265,12 @@ where
 /// Automatically registers or updates the local SQLite `sessions` row linking this agent process
 /// to `pr_key` (Tier 1 universal protocol across Claude, Antigravity, Codex, and Grok).
 ///
+/// Never resurrects an already-stopped session, and preserves an existing session's `finish_mode`
+/// unless explicitly overridden by `ctx.finish_mode`.
+///
 /// # Errors
-/// Returns [`FlowError::Store`] if SQLite reads or writes fail.
+/// Returns [`FlowError::Store`] if SQLite reads/writes fail, if an explicit `session_id` belongs
+/// to a different pull request, or if the targeted session was already stopped.
 pub async fn link_or_update_session(
     store: &StoreHandle,
     pr_key: &PrKey,
@@ -270,7 +281,15 @@ pub async fn link_or_update_session(
 ) -> Result<StoredSession, FlowError> {
     let existing_sessions = store.load_sessions().await?;
     validate_explicit_session_ownership(&existing_sessions, pr_key, ctx)?;
+    validate_explicit_session_not_stopped(&existing_sessions, pr_key, ctx)?;
     let matched = find_matching_session(&existing_sessions, pr_key, ctx);
+    if let Some(prev) = matched
+        && prev.stopped
+    {
+        return Err(FlowError::Store(StoreError::SessionAlreadyStopped {
+            session_id: prev.session_id.clone(),
+        }));
+    }
 
     let provider = ctx
         .provider
@@ -278,7 +297,7 @@ pub async fn link_or_update_session(
         .or(ctx.default_provider)
         .unwrap_or(AgentProvider::Claude);
 
-    let session_id = resolve_session_id(matched, pr_key, provider, ctx);
+    let session_id = resolve_session_id(&existing_sessions, matched, pr_key, provider, ctx, now);
     let finish_mode = ctx
         .finish_mode
         .or_else(|| matched.map(|s| s.finish_mode))
@@ -317,6 +336,9 @@ pub async fn link_or_update_session(
         watching,
         terminal_prompt,
         stopped: false,
+        launch_state: matched.map_or(crate::store::SessionLaunchState::Active, |prev| {
+            prev.launch_state
+        }),
         heartbeat_at: Some(now),
         state_changed_at,
         created_at,
@@ -340,6 +362,24 @@ fn validate_explicit_session_ownership(
             session_id: explicit_id.clone(),
             actual_pr: existing.pr_key.slug(),
             expected_pr: pr_key.slug(),
+        }));
+    }
+    Ok(())
+}
+
+fn validate_explicit_session_not_stopped(
+    sessions: &[StoredSession],
+    pr_key: &PrKey,
+    ctx: &SessionContext,
+) -> Result<(), FlowError> {
+    if let Some(explicit_id) = &ctx.session_id
+        && let Some(existing) = sessions
+            .iter()
+            .find(|s| &s.session_id == explicit_id && &s.pr_key == pr_key)
+        && existing.stopped
+    {
+        return Err(FlowError::Store(StoreError::SessionAlreadyStopped {
+            session_id: explicit_id.clone(),
         }));
     }
     Ok(())
@@ -387,10 +427,12 @@ fn find_matching_session<'a>(
 }
 
 fn resolve_session_id(
+    existing_sessions: &[StoredSession],
     matched: Option<&StoredSession>,
     pr_key: &PrKey,
     provider: AgentProvider,
     ctx: &SessionContext,
+    now: Timestamp,
 ) -> String {
     if let Some(explicit_id) = &ctx.session_id {
         return explicit_id.clone();
@@ -398,23 +440,67 @@ fn resolve_session_id(
     if let Some(existing) = matched {
         return existing.session_id.clone();
     }
-    if let Some(ext_id) = &ctx.external_session_id {
-        return format!("{}:{}:{ext_id}", provider.id(), pr_key.slug());
+    let candidate = match (&ctx.external_session_id, &ctx.rex_block_id) {
+        (Some(ext_id), _) => format!("{}:{}:{ext_id}", provider.id(), pr_key.slug()),
+        (None, Some(rex_block)) => format!("{}:{}:rex-{rex_block}", provider.id(), pr_key.slug()),
+        (None, None) => format!("{}:{}", provider.id(), pr_key.slug()),
+    };
+    if existing_sessions
+        .iter()
+        .any(|s| s.session_id == candidate && s.stopped)
+    {
+        format!(
+            "{}:{}:{}",
+            provider.id(),
+            pr_key.slug(),
+            generate_opaque_id("s", now)
+        )
+    } else {
+        candidate
     }
-    if let Some(rex_block) = &ctx.rex_block_id {
-        return format!("{}:{}:rex-{rex_block}", provider.id(), pr_key.slug());
-    }
-    format!("{}:{}", provider.id(), pr_key.slug())
 }
 
 // ---------------------------------------------------------------------------
 // Budgeted read-only single-PR detail fetch helper
 // ---------------------------------------------------------------------------
 
+/// Result of a budgeted read-only single-PR detail lookup.
 #[derive(Debug, Clone)]
-enum PrDetailFetch {
+pub enum BudgetedPrDetail {
+    /// Detail query completed against GitHub (`None` if the PR was not found).
     Fetched(Option<Box<PullRequest>>),
+    /// Rolling 60-minute GraphQL budget cap prevented calling GitHub.
     BudgetDeferred,
+}
+
+type PrDetailFetch = BudgetedPrDetail;
+
+/// Returns `true` ONLY when `err` is guaranteed to have failed locally before transmitting a
+/// request to GitHub (`gh` missing, local input validation, or local read-only query guard).
+///
+/// Offline/timeout/connection-reset and auth errors retain the conservative GraphQL reservation so
+/// repeated failures cannot silently bypass the rolling 60-minute ledger.
+pub(crate) const fn is_pre_transmission_error(err: &GitHubError) -> bool {
+    matches!(
+        err,
+        GitHubError::QueryRejected(_)
+            | GitHubError::InvalidInput(_)
+            | GitHubError::Program(crate::program::ProgramError::BinaryNotFound { .. })
+    )
+}
+
+/// Fetches a single pull request's read-only details through the rolling 60-minute SQLite GraphQL
+/// budget ledger (reserving worst-case 1 point and reconciling to `rateLimit.cost`).
+///
+/// # Errors
+/// Returns [`FlowError::AuthRequired`] (exit 3), [`FlowError::GitHub`], or [`FlowError::Store`].
+pub async fn fetch_pr_detail_for_workflow(
+    reader: &dyn GitHubReader,
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    pr_key: &PrKey,
+) -> Result<BudgetedPrDetail, FlowError> {
+    fetch_pr_detail_budgeted(reader, store, clock, pr_key, false).await
 }
 
 async fn fetch_pr_detail_budgeted(
@@ -451,11 +537,14 @@ async fn fetch_pr_detail_budgeted(
             resp
         }
         Err(err) => {
-            if err.is_pre_network_failure() {
-                let _ = store
-                    .reconcile_graphql_points(reservation.reservation_id, 0)
-                    .await;
-            }
+            let settled_cost = if is_pre_transmission_error(&err) {
+                0
+            } else {
+                reservation.estimated_cost
+            };
+            let _ = store
+                .reconcile_graphql_points(reservation.reservation_id, settled_cost)
+                .await;
             if matches!(err, GitHubError::Offline(_)) {
                 record_offline(store, now).await;
             }
@@ -501,7 +590,7 @@ async fn fetch_pr_detail_budgeted(
     Ok(PrDetailFetch::Fetched(pr.map(Box::new)))
 }
 
-async fn record_offline(store: &StoreHandle, now: Timestamp) {
+pub(crate) async fn record_offline(store: &StoreHandle, now: Timestamp) {
     if let Ok(mut meta) = store.load_refresh_metadata().await {
         if meta.offline_since.is_none() {
             meta.offline_since = Some(now);
@@ -657,9 +746,31 @@ pub async fn run_state(
     })
 }
 
-enum ViewerResolve {
+/// Result of a budgeted read-only GitHub viewer lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BudgetedViewerResolve {
+    /// Viewer identity resolved (either already supplied or fetched within rolling budget).
     Resolved(Viewer),
+    /// Rolling 60-minute GraphQL budget cap prevented calling GitHub.
     BudgetDeferred,
+}
+
+type ViewerResolve = BudgetedViewerResolve;
+
+/// Resolves the authenticated GitHub viewer identity through the rolling GraphQL budget ledger.
+///
+/// Reserves worst-case 2 points for the viewer login plus optional team-membership query and
+/// reconciles actual cost on completion.
+///
+/// # Errors
+/// Returns [`FlowError::AuthRequired`] (exit 3), [`FlowError::GitHub`], or [`FlowError::Store`].
+pub async fn resolve_viewer_budgeted(
+    reader: &dyn GitHubReader,
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    requested: &Viewer,
+) -> Result<BudgetedViewerResolve, FlowError> {
+    resolve_viewer_via_reader(reader, store, clock, requested).await
 }
 
 async fn resolve_viewer_via_reader(
@@ -684,10 +795,8 @@ async fn resolve_viewer_via_reader(
 
     // Reserve worst-case cost (login + optional teams query = 2 pts) against the shared rolling
     // 60-minute SQLite GraphQL ledger BEFORE calling GitHub.
-    let reservation = match store
-        .reserve_graphql_points(clock.now(), 2, false, false)
-        .await?
-    {
+    let now = clock.now();
+    let reservation = match store.reserve_graphql_points(now, 2, false, false).await? {
         BudgetDecision::Reserved(reservation) => reservation,
         BudgetDecision::PausedStale { .. } | BudgetDecision::DeferredCap { .. } => {
             return Ok(ViewerResolve::BudgetDeferred);
@@ -699,6 +808,14 @@ async fn resolve_viewer_via_reader(
             store
                 .reconcile_graphql_points(reservation.reservation_id, resp.cost.max(1))
                 .await?;
+            if let Some(rl) = resp.rate_limit
+                && let Ok(mut meta) = store.load_refresh_metadata().await
+            {
+                meta.rate_limit_remaining = Some(rl.remaining);
+                meta.rate_limit_reset_at = rl.reset_at;
+                meta.offline_since = None;
+                let _ = store.save_refresh_metadata(meta).await;
+            }
             let mut fetched = resp.viewer;
             for team in &requested.teams {
                 let cleaned_team = clean_single_line(team);
@@ -709,20 +826,17 @@ async fn resolve_viewer_via_reader(
             Ok(ViewerResolve::Resolved(fetched))
         }
         Err(err) => {
-            // Only refund points when failure is guaranteed to precede transmission (`gh` missing,
-            // local input validation, or local read-only query guard). Offline errors include
-            // subprocess timeouts and connection resets that can occur after GitHub consumed quota,
-            // so retain the conservative 2-pt reservation for all potentially-transmitted errors.
-            let pre_transmission = matches!(
-                &err,
-                GitHubError::QueryRejected(_)
-                    | GitHubError::InvalidInput(_)
-                    | GitHubError::Program(crate::program::ProgramError::BinaryNotFound { .. })
-            );
-            let settled_cost = if pre_transmission { 0 } else { 2 };
+            let settled_cost = if is_pre_transmission_error(&err) {
+                0
+            } else {
+                reservation.estimated_cost
+            };
             let _ = store
                 .reconcile_graphql_points(reservation.reservation_id, settled_cost)
                 .await;
+            if matches!(err, GitHubError::Offline(_)) {
+                record_offline(store, now).await;
+            }
             Err(FlowError::from(err))
         }
     }
