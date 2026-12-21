@@ -238,6 +238,9 @@ pub struct ProbeResult {
     pub probe_duration_ms: u64,
     /// `true` when `/dev/tty` probing reached the hard `<= 100 ms` deadline before `CSI c`.
     pub timed_out: bool,
+    /// `true` when probing timed out after reading an `OSC` introducer (`\x1b]`) whose terminator
+    /// (`BEL` or `ST`) had not yet arrived, so the TUI should swallow any trailing bytes.
+    pub unterminated_osc: bool,
     /// Explanation when `/dev/tty` probing was skipped immediately (non-TTY, `tmux`/`screen`, etc.).
     pub skipped_reason: Option<String>,
 }
@@ -560,6 +563,40 @@ pub fn parse_osc7501_response(buf: &[u8]) -> bool {
     false
 }
 
+/// Returns `true` when `buf` contains an `OSC` introducer (`\x1b]`) whose terminator (`BEL` or
+/// `ST`) has not yet appeared in `buf`.
+pub const fn has_unterminated_osc(buf: &[u8]) -> bool {
+    let mut i = 0usize;
+    let mut in_osc = false;
+    while i < buf.len() {
+        if in_osc {
+            if buf[i] == 0x07 {
+                in_osc = false;
+                i += 1;
+                continue;
+            }
+            if buf[i] == 0x1B && i + 1 < buf.len() {
+                if buf[i + 1] == b'\\' {
+                    in_osc = false;
+                    i += 2;
+                    continue;
+                }
+                if buf[i + 1] == b']' {
+                    in_osc = true;
+                    i += 2;
+                    continue;
+                }
+            }
+        } else if buf[i] == 0x1B && i + 1 < buf.len() && buf[i + 1] == b']' {
+            in_osc = true;
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    in_osc
+}
+
 /// Returns `true` when raw terminal probe bytes contain a Primary Device Attributes (`CSI ? ... c`)
 /// reply to our `CSI c` sentinel, allowing immediate termination before the 100 ms deadline.
 pub const fn has_csi_da1_response(buf: &[u8]) -> bool {
@@ -729,6 +766,7 @@ impl StubProbe {
                 capabilities,
                 probe_duration_ms: 0,
                 timed_out: false,
+                unterminated_osc: false,
                 skipped_reason: None,
             },
         }
@@ -776,6 +814,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
+                unterminated_osc: false,
                 skipped_reason: Some("stdin/stdout is not a TTY".to_owned()),
             };
         }
@@ -785,6 +824,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
+                unterminated_osc: false,
                 skipped_reason: Some("skipped raw probe inside tmux/screen".to_owned()),
             };
         }
@@ -799,6 +839,7 @@ impl TerminalProbe for TtyProbe {
                 capabilities: caps,
                 probe_duration_ms: 0,
                 timed_out: false,
+                unterminated_osc: false,
                 skipped_reason: Some("TTY probing unsupported on non-Unix host".to_owned()),
             }
         }
@@ -993,6 +1034,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
+            unterminated_osc: false,
             skipped_reason: Some("could not open controlling TTY".to_owned()),
         };
     };
@@ -1002,6 +1044,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
+            unterminated_osc: false,
             skipped_reason: Some("could not read TTY termios".to_owned()),
         };
     };
@@ -1018,6 +1061,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
             capabilities: caps.clone(),
             probe_duration_ms: 0,
             timed_out: false,
+            unterminated_osc: false,
             skipped_reason: Some("could not enter raw termios mode".to_owned()),
         };
     }
@@ -1036,9 +1080,11 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
     }
 
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let unterminated_osc = timed_out && has_unterminated_osc(&response);
     debug!(
         elapsed_ms,
         timed_out,
+        unterminated_osc,
         appearance = ?caps.appearance,
         osc7501 = caps.osc7501_supported,
         "completed TTY capability probe"
@@ -1048,6 +1094,7 @@ fn probe_unix_tty(caps: &mut HostCapabilities, max_deadline: Duration) -> ProbeR
         capabilities: caps.clone(),
         probe_duration_ms: elapsed_ms,
         timed_out,
+        unterminated_osc,
         skipped_reason: None,
     }
 }

@@ -62,7 +62,7 @@ use riposte_core::pull::{PrKey, Viewer};
 use riposte_core::week::{
     IsoWeek, WorkingCalendar, WorkingSchedule, format_compact_age, render_sparkline,
 };
-use riposte_tui::run_tui;
+use riposte_tui::run_tui_with_reply_guard;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -3011,6 +3011,7 @@ fn spawn_signal_watcher(cancel: CancellationToken) {
     });
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_dashboard_command(
     demo: bool,
     config_override: Option<&Path>,
@@ -3037,7 +3038,9 @@ fn run_dashboard_command(
         spawn_signal_watcher(cancel.clone());
         let runner: Arc<dyn ProgramRunner> = Arc::new(SystemProgramRunner);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let capabilities = TtyProbe::system().probe().capabilities;
+        let probe = TtyProbe::system().probe();
+        let capabilities = probe.capabilities;
+        let unterminated_osc = probe.unterminated_osc;
         let host: Arc<dyn TerminalHost> = Arc::new(SystemTerminalHost::stdout(
             capabilities.clone(),
             runner.clone(),
@@ -3046,7 +3049,17 @@ fn run_dashboard_command(
 
         if demo {
             let backend: Arc<dyn UiBackend> = Arc::new(DemoBackend::new());
-            return match run_tui(backend, host, runner, capabilities, TimeZone::UTC, cancel).await {
+            return match run_tui_with_reply_guard(
+                backend,
+                host,
+                runner,
+                capabilities,
+                TimeZone::UTC,
+                unterminated_osc,
+                cancel,
+            )
+            .await
+            {
                 Ok(()) => CliExit::Ok,
                 Err(err) => {
                     let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
@@ -3112,7 +3125,17 @@ fn run_dashboard_command(
             }
         };
 
-        match run_tui(backend, host, runner, capabilities, tz, cancel).await {
+        match run_tui_with_reply_guard(
+            backend,
+            host,
+            runner,
+            capabilities,
+            tz,
+            unterminated_osc,
+            cancel,
+        )
+        .await
+        {
             Ok(()) => CliExit::Ok,
             Err(err) => {
                 let _ = writeln!(stderr, "{}", clean_multiline(&err.to_string()));
