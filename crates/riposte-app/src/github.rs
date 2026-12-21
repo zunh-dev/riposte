@@ -1948,37 +1948,56 @@ fn parse_backfill_payload_checked(
 
     let mut by_key: BTreeMap<PrKey, PullRequest> = BTreeMap::new();
     let mut pr_cursors: BTreeMap<PrKey, PrHistoryCursors> = BTreeMap::new();
-    for bucket in ["authored", "reviewed"] {
+    for (bucket, expected) in [("authored", expect_authored), ("reviewed", expect_reviewed)] {
         let Some(nodes) = data
             .get(bucket)
             .and_then(|b| b.get("nodes"))
             .and_then(Value::as_array)
         else {
+            if expected {
+                return Err(GitHubError::Decode(format!(
+                    "backfill {bucket} search connection missing nodes array"
+                )));
+            }
             continue;
         };
         for node in nodes {
-            let Some(repo_obj) = node.get("repository") else {
+            if node.is_null() {
+                return Err(GitHubError::Decode(format!(
+                    "backfill {bucket} search returned null node"
+                )));
+            }
+            if node.as_object().is_some_and(serde_json::Map::is_empty) {
+                // Empty `{}` node from non-PullRequest union member in `type: ISSUE` search.
                 continue;
-            };
-            let Some(owner) = repo_obj
+            }
+            let repo_obj = node.get("repository").ok_or_else(|| {
+                GitHubError::Decode(format!(
+                    "backfill {bucket} PR node missing repository object"
+                ))
+            })?;
+            let owner = repo_obj
                 .get("owner")
                 .and_then(|o| o.get("login"))
                 .and_then(Value::as_str)
-            else {
-                continue;
-            };
+                .ok_or_else(|| {
+                    GitHubError::Decode(format!("backfill {bucket} PR node missing owner login"))
+                })?;
             if !owner.eq_ignore_ascii_case(expected_owner) {
                 continue;
             }
-            let Some(repo) = repo_obj.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(number) = node.get("number").and_then(Value::as_u64) else {
-                continue;
-            };
-            let Ok(key) = PrKey::new(owner, repo, number) else {
-                continue;
-            };
+            let repo = repo_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    GitHubError::Decode(format!("backfill {bucket} PR node missing repo name"))
+                })?;
+            let number = node.get("number").and_then(Value::as_u64).ok_or_else(|| {
+                GitHubError::Decode(format!("backfill {bucket} PR node missing number"))
+            })?;
+            let key = PrKey::new(owner, repo, number).map_err(|err| {
+                GitHubError::Decode(format!("invalid backfill PR key in {bucket}: {err}"))
+            })?;
             let cursors = if strict_connections {
                 PrHistoryCursors {
                     reviews: parse_required_page_cursor(node.get("reviews"), "PR reviews", true)?,
@@ -2008,15 +2027,17 @@ fn parse_backfill_payload_checked(
                 .and_then(|r| r.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("main");
-            if let Ok(pr) = parse_detail_pr_node(key.clone(), default_branch, node) {
-                let clean_pr = sanitize_pull_request(pr);
-                if let Some(existing) = by_key.get_mut(&key) {
-                    merge_pr_history_page(existing, clean_pr.reviews, clean_pr.timeline);
-                    pr_cursors.entry(key).or_default().merge(cursors);
-                } else {
-                    by_key.insert(key.clone(), clean_pr);
-                    pr_cursors.insert(key, cursors);
-                }
+            // Fail closed on any malformed PR node (for example `updatedAt: null` on a duplicate
+            // occurrence carrying an outstanding reviews/timeline cursor) so we never silently
+            // drop history cursors and advance the owner's watermark over incomplete data.
+            let pr = parse_detail_pr_node(key.clone(), default_branch, node)?;
+            let clean_pr = sanitize_pull_request(pr);
+            if let Some(existing) = by_key.get_mut(&key) {
+                merge_pr_history_page(existing, clean_pr.reviews, clean_pr.timeline);
+                pr_cursors.entry(key).or_default().merge(cursors);
+            } else {
+                by_key.insert(key.clone(), clean_pr);
+                pr_cursors.insert(key, cursors);
             }
         }
     }
@@ -8049,5 +8070,101 @@ mod tests {
         assert!(specs_c[2].args.iter().any(|a| a == "reviewsAfter=cur-r-b"));
         let prs_c = store_c.load_past_prs().await.expect("past_prs c");
         assert_eq!(prs_c[0].reviews.len(), 2);
+
+        // Case D: Valid first occurrence followed by a malformed duplicate (`updatedAt: null`)
+        // carrying an outstanding reviews cursor MUST fail closed and NEVER advance the watermark!
+        let dir_d = tempfile::tempdir().expect("tempdir d");
+        let store_d = SqliteStore::open(dir_d.path().join("dup-malformed.db"))
+            .await
+            .expect("open d");
+        let page_malformed_dup = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 1, "remaining": 4796, "resetAt": "2026-12-18T16:00:00Z" },
+                "authored": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "number": 95,
+                        "title": "WEB-311 Valid first",
+                        "state": "MERGED",
+                        "isDraft": false,
+                        "baseRefName": "main",
+                        "headRefOid": sha('1'),
+                        "createdAt": "2026-12-14T09:00:00Z",
+                        "updatedAt": "2026-12-15T16:00:00Z",
+                        "mergedAt": "2026-12-15T16:00:00Z",
+                        "closedAt": "2026-12-15T16:00:00Z",
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "repository": {
+                            "owner": { "login": "acme" },
+                            "name": "web-app",
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        },
+                        "reviewRequests": { "nodes": [] },
+                        "timelineItems": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        }
+                    }]
+                },
+                "reviewed": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [{
+                        "number": 95,
+                        "title": "WEB-311 Malformed duplicate with extra cursor",
+                        "state": "MERGED",
+                        "isDraft": false,
+                        "baseRefName": "main",
+                        "headRefOid": sha('1'),
+                        "createdAt": "2026-12-14T09:00:00Z",
+                        "updatedAt": null,
+                        "mergedAt": "2026-12-15T16:00:00Z",
+                        "closedAt": "2026-12-15T16:00:00Z",
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "repository": {
+                            "owner": { "login": "acme" },
+                            "name": "web-app",
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": true, "endCursor": "cur-lost" },
+                            "nodes": []
+                        },
+                        "reviewRequests": { "nodes": [] },
+                        "timelineItems": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": []
+                        }
+                    }]
+                }
+            }
+        });
+        let runner_d = Arc::new(RecordingScriptedRunner::new(vec![ok_json(
+            &page_malformed_dup,
+        )]));
+        let reader_d = GhCliReader::new(runner_d);
+        let err_d = run_historical_backfill(
+            &reader_d,
+            &store_d,
+            &clock,
+            &["acme".to_owned()],
+            window_start,
+            &TimeZone::UTC,
+        )
+        .await
+        .expect_err("malformed duplicate PR node with extra cursor must fail closed");
+        assert!(matches!(err_d, GitHubError::Decode(_)));
+        assert!(
+            store_d
+                .load_backfill_watermark("acme".to_owned())
+                .await
+                .expect("wm d")
+                .is_none(),
+            "watermark MUST NOT advance when a duplicate PR node fails parsing"
+        );
     }
 }

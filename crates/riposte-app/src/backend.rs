@@ -941,6 +941,7 @@ pub struct LiveBackend {
     network_cancel: CancellationToken,
     actor_cancel: CancellationToken,
     actor_join: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    in_flight_report_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     host: Arc<dyn TerminalHost>,
     emit_terminal_escapes: bool,
     resume_cleared: Arc<AtomicBool>,
@@ -1135,6 +1136,8 @@ impl LiveBackend {
 
         let network_cancel = CancellationToken::new();
         let actor_cancel = CancellationToken::new();
+        let in_flight_report_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(tokio::sync::Mutex::new(None));
 
         // Spawn a dedicated FIFO background alert dispatcher gated on `network_cancel` so slow
         // native notification / audio subprocesses (up to 5 s each) NEVER block actor polling,
@@ -1203,7 +1206,7 @@ impl LiveBackend {
             failed_report_week: None,
             cleared_reminder_weeks: BTreeSet::new(),
             pending_report_waiter: None,
-            in_flight_report_task: None,
+            in_flight_report_task: in_flight_report_task.clone(),
             last_data_version: initial_data_version,
             verified_hold_revisions: BTreeSet::new(),
             in_flight_hold_verifications: BTreeMap::new(),
@@ -1245,6 +1248,7 @@ impl LiveBackend {
             network_cancel,
             actor_cancel,
             actor_join: Arc::new(tokio::sync::Mutex::new(Some(actor_join))),
+            in_flight_report_task,
             host: host_handle,
             emit_terminal_escapes,
             resume_cleared: Arc::new(AtomicBool::new(false)),
@@ -1322,6 +1326,16 @@ impl UiBackend for LiveBackend {
             let _ = tokio::time::timeout(self.shutdown_flush_timeout, shutdown_seq).await;
             self.actor_cancel.cancel();
 
+            // Always drain any already-started shielded report persistence OUTSIDE the bounded 2 s
+            // network shutdown timeout: Phase 1 (generation/network) is already cancelled by
+            // `network_cancel.cancel()` and exits immediately, while Phase 2 (atomic local file
+            // write + SQLite `upsert_report`) MUST finish before `shutdown()` returns so runtime
+            // teardown can never abandon a half-committed report save.
+            let report_handle = self.in_flight_report_task.lock().await.take();
+            if let Some(handle) = report_handle {
+                let _ = handle.await;
+            }
+
             if self.emit_terminal_escapes && !self.resume_cleared.swap(true, Ordering::AcqRel) {
                 let _ = self.host.clear_resume();
             }
@@ -1366,7 +1380,7 @@ struct LiveActor {
     failed_report_week: Option<(IsoWeek, String)>,
     cleared_reminder_weeks: BTreeSet<IsoWeek>,
     pending_report_waiter: Option<ReportWriteWaiter>,
-    in_flight_report_task: Option<tokio::task::JoinHandle<()>>,
+    in_flight_report_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     last_data_version: u64,
     verified_hold_revisions: BTreeSet<(String, u64)>,
     in_flight_hold_verifications: BTreeMap<String, (u64, CancellationToken)>,
@@ -1518,9 +1532,6 @@ impl LiveActor {
                                         let _ = r.send(());
                                     }
                                 }
-                            }
-                            if let Some(handle) = self.in_flight_report_task.take() {
-                                let _ = handle.await;
                             }
                             let _ = reply.send(());
                             break;
@@ -2391,7 +2402,7 @@ impl LiveActor {
             }
             ActorEvent::ReportWritten { iso_week, result } => {
                 self.writing_report_week = None;
-                self.in_flight_report_task = None;
+                let _ = self.in_flight_report_task.lock().await.take();
                 let waiter = self.pending_report_waiter.take();
                 self.update_pending_action_id();
 
@@ -2630,6 +2641,15 @@ impl LiveActor {
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
 
+        if self.network_cancel.is_cancelled() {
+            self.writing_report_week = None;
+            if let Some(waiter) = self.pending_report_waiter.take() {
+                let _ = waiter.reply.send(Err(BackendError::ShuttingDown));
+            }
+            self.update_pending_action_id();
+            return;
+        }
+
         let handle = tokio::spawn(async move {
             // Phase 1 (cancellable on shutdown): load facts and run optional print-mode agent.
             let work_cancel = cancel.clone();
@@ -2694,7 +2714,7 @@ impl LiveActor {
                 }) => {}
             }
         });
-        self.in_flight_report_task = Some(handle);
+        *self.in_flight_report_task.lock().await = Some(handle);
     }
 
     fn schedule_pending_hold_verifications(
@@ -5597,5 +5617,113 @@ finish = "hold"
             "successful report write for current week must clear reminder_due"
         );
         backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_shielded_report_persistence_past_flush_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+owners = ["acme"]
+
+[agent]
+default = "antigravity"
+report = "antigravity"
+
+[[team]]
+key = "WEB"
+"#,
+        )
+        .expect("write cfg");
+        let store = SqliteStore::open(dir.path().join("shutdown-drain.db"))
+            .await
+            .expect("open store");
+        let reports_dir = dir.path().join("reports");
+        std::fs::create_dir_all(&reports_dir).expect("create reports dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&reports_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod reports dir");
+        }
+
+        // Hold the exact sibling OS lock for `2026-W51` so Phase 2 shielded persistence blocks
+        // past `shutdown_flush_timeout` (40 ms).
+        let lock_path = reports_dir.join(".2026-W51.md.riposte.lock");
+        let held_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .expect("open lock file");
+        held_lock.lock().expect("acquire sibling lock");
+
+        let now = ts("2026-12-18T14:30:00Z");
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let mut cfg = LiveBackendConfig::new(
+            store.clone(),
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader,
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(crate::host::NoopHost::default()),
+            Arc::new(FakeClock::new(now)),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+        cfg.reports_dir = Some(reports_dir.clone());
+        cfg.shutdown_flush_timeout = Duration::from_millis(40);
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+
+        // Start WriteReport (Phase 1 finishes in < 1 ms since Antigravity falls back immediately
+        // to deterministic facts, then Phase 2 blocks waiting on `held_lock`).
+        let backend_for_write = backend.clone();
+        let write_task = tokio::spawn(async move {
+            backend_for_write
+                .dispatch(UserAction::WriteReport {
+                    iso_week: "2026-W51".to_owned(),
+                })
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Trigger shutdown while Phase 2 is blocked on `held_lock`.
+        let backend_for_shutdown = backend.clone();
+        let shutdown_task = tokio::spawn(async move {
+            backend_for_shutdown.shutdown().await;
+        });
+
+        // Wait STRICTLY past `shutdown_flush_timeout` (40 ms): shutdown MUST NOT abandon Phase 2!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !shutdown_task.is_finished(),
+            "shutdown MUST wait for already-started shielded report persistence past shutdown_flush_timeout"
+        );
+
+        // Release the OS lock so Phase 2 finishes its atomic disk write and SQLite upsert.
+        held_lock.unlock().expect("unlock sibling lock");
+        drop(held_lock);
+
+        shutdown_task.await.expect("join shutdown");
+        let _ = write_task.await;
+
+        let report_path = reports_dir.join("2026-W51.md");
+        let on_disk = std::fs::read(&report_path).expect("report saved to disk");
+        let stored = store
+            .load_report("2026-W51".to_owned())
+            .await
+            .expect("load report from sqlite")
+            .expect("SQLite report row MUST be committed before shutdown returns");
+        assert_eq!(stored.local_path, report_path.to_string_lossy());
+        assert_eq!(
+            stored.sha256_hex,
+            crate::skills::sha256_hex(&on_disk),
+            "on-disk report bytes and SQLite digest MUST match after shutdown drain"
+        );
     }
 }

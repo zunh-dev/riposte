@@ -1072,8 +1072,54 @@ fn decode_html_entities(src: &str) -> String {
     decode_html_entities_mapped(src).0
 }
 
+/// Decodes HTML5 character references and `CommonMark` ASCII-punctuation backslash escapes (`\:`,
+/// `\/`, `\.`, etc.), preserving exact `(orig_start, orig_end)` byte spans in `src` for every byte
+/// of the decoded string.
+fn decode_html_and_markdown_escapes_mapped(src: &str) -> (String, Vec<(usize, usize)>) {
+    let (entity_decoded, entity_spans) = decode_html_entities_mapped(src);
+    let mut chars: Vec<(char, usize, usize)> = Vec::new();
+    let mut byte_idx = 0usize;
+    for ch in entity_decoded.chars() {
+        let len = ch.len_utf8();
+        let s = entity_spans
+            .get(byte_idx)
+            .map_or(src.len(), |&(orig_s, _)| orig_s);
+        let e = entity_spans
+            .get(byte_idx + len - 1)
+            .map_or(src.len(), |&(_, orig_e)| orig_e);
+        chars.push((ch, s, e));
+        byte_idx += len;
+    }
+
+    let mut out = String::with_capacity(entity_decoded.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(entity_decoded.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].0 == '\\'
+            && let Some(&(next_ch, _, next_e)) = chars.get(i + 1)
+            && next_ch.is_ascii_punctuation()
+        {
+            let orig_s = chars[i].1;
+            out.push(next_ch);
+            for _ in 0..next_ch.len_utf8() {
+                spans.push((orig_s, next_e));
+            }
+            i += 2;
+            continue;
+        }
+        let (ch, orig_s, orig_e) = chars[i];
+        out.push(ch);
+        for _ in 0..ch.len_utf8() {
+            spans.push((orig_s, orig_e));
+        }
+        i += 1;
+    }
+    (out, spans)
+}
+
 fn decode_and_compact_url_target(raw: &str) -> String {
-    decode_html_entities(raw)
+    decode_html_and_markdown_escapes_mapped(raw)
+        .0
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
         .collect()
@@ -1317,30 +1363,39 @@ fn try_match_reference_link_definition(doc: &str, line_start: usize) -> Option<(
     let bytes = doc.as_bytes();
     let mut pos = line_start;
 
-    // Allow optional Markdown blockquote prefixes (`> `) before up to 3 leading spaces, plus an
-    // optional unordered list prefix (`- ` / `* ` / `+ `).
+    // Allow arbitrary nested CommonMark container prefixes: blockquotes (`> `), unordered list
+    // items (`- `, `* `, `+ `), and ordered list items (`1. `, `1) `, up to 9 digits).
     loop {
-        let mut spaces = 0usize;
-        while pos + spaces < bytes.len() && bytes[pos + spaces] == b' ' && spaces < 3 {
-            spaces += 1;
+        let mut p = pos;
+        while matches!(bytes.get(p), Some(b' ' | b'\t')) {
+            p += 1;
         }
-        if bytes.get(pos + spaces) == Some(&b'>') {
-            pos += spaces + 1;
-            if bytes.get(pos) == Some(&b' ') {
+        if bytes.get(p) == Some(&b'>') {
+            pos = p + 1;
+            if matches!(bytes.get(pos), Some(b' ' | b'\t')) {
                 pos += 1;
             }
-        } else {
-            pos += spaces;
-            break;
+            continue;
         }
-    }
-    if matches!(bytes.get(pos), Some(b'-' | b'*' | b'+'))
-        && matches!(bytes.get(pos + 1), Some(b' ' | b'\t'))
-    {
-        pos += 2;
-        while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
-            pos += 1;
+        if matches!(bytes.get(p), Some(b'-' | b'*' | b'+'))
+            && matches!(bytes.get(p + 1), Some(b' ' | b'\t'))
+        {
+            pos = p + 2;
+            continue;
         }
+        let mut d = p;
+        while d < bytes.len() && bytes[d].is_ascii_digit() && d - p < 9 {
+            d += 1;
+        }
+        if d > p
+            && matches!(bytes.get(d), Some(b'.' | b')'))
+            && matches!(bytes.get(d + 1), Some(b' ' | b'\t'))
+        {
+            pos = d + 2;
+            continue;
+        }
+        pos = p;
+        break;
     }
 
     if bytes.get(pos) != Some(&b'[') {
@@ -1957,8 +2012,9 @@ fn sanitize_links_and_urls_in_document(
 
     // Pass 2: Bare URLs (`http://`, `https://`, `ftp://`, `file:`, `mailto:`, `javascript:`,
     // `data:`, protocol-relative `//host/...`, and bare `www.host.tld...`), inspecting the
-    // HTML-entity-decoded document while slicing/replacing the exact original spans in `pass1`.
-    let (decoded, byte_spans) = decode_html_entities_mapped(&pass1);
+    // HTML-entity and Markdown-backslash-decoded document while slicing/replacing the exact
+    // original spans in `pass1`.
+    let (decoded, byte_spans) = decode_html_and_markdown_escapes_mapped(&pass1);
     let mut final_out = String::with_capacity(pass1.len());
     let mut last_orig = 0usize;
     let mut j = 0usize;
@@ -2198,11 +2254,12 @@ fn verify_pr_refs_in_line(
             continue;
         }
 
-        // Case 2: Bare `#N` (including malformed suffixes like `#95abc` or `#95_1`).
+        // Case 2: Bare `#N` (including malformed suffixes like `#95abc` or `#95_1`), excluding
+        // HTML numeric character references such as `&#8722;` or `&#45;`.
         if bytes[i] == b'#'
             && (i == 0
                 || !(bytes[i - 1].is_ascii_alphanumeric()
-                    || matches!(bytes[i - 1], b'/' | b'-' | b'_' | b'.')))
+                    || matches!(bytes[i - 1], b'/' | b'-' | b'_' | b'.' | b'&')))
             && i + 1 < bytes.len()
             && bytes[i + 1].is_ascii_digit()
         {
@@ -2325,10 +2382,31 @@ fn find_number_skip_spans(line: &str, allow: &FactAllowlist) -> Vec<(usize, usiz
                 scan = end;
                 continue;
             }
+            if bytes[scan] == b'&'
+                && bytes.get(scan + 1) == Some(&b'#')
+                && let Some((decoded_ch, consumed)) = {
+                    let tail: Vec<(char, usize, usize)> = line[scan..]
+                        .char_indices()
+                        .take(16)
+                        .map(|(off, ch)| (ch, scan + off, scan + off + ch.len_utf8()))
+                        .collect();
+                    parse_html_entity_at(&tail, 0).map(|(ch, cnt)| {
+                        let end = tail
+                            .get(cnt.saturating_sub(1))
+                            .map_or(line.len(), |&(_, _, e)| e);
+                        (ch, end)
+                    })
+                }
+                && !decoded_ch.is_ascii_digit()
+            {
+                skip_spans.push((scan, consumed));
+                scan = consumed;
+                continue;
+            }
             if bytes[scan] == b'#'
                 && (scan == 0
                     || !(bytes[scan - 1].is_ascii_alphanumeric()
-                        || matches!(bytes[scan - 1], b'/' | b'-' | b'_' | b'.')))
+                        || matches!(bytes[scan - 1], b'/' | b'-' | b'_' | b'.' | b'&')))
                 && scan + 1 < bytes.len()
                 && bytes[scan + 1].is_ascii_digit()
             {
@@ -2417,6 +2495,27 @@ fn preceding_negative_word(line: &str, digit_pos: usize) -> Option<&'static str>
     None
 }
 
+fn has_preceding_formatted_negative_sign(line: &str, digit_start: usize) -> bool {
+    const INLINE_MD_DELIMS: &[char] = &['*', '_', '`', '~'];
+    let decoded_prefix = decode_html_entities(&line[..digit_start]);
+    let trimmed = decoded_prefix.trim_end_matches(INLINE_MD_DELIMS);
+
+    // Check ASCII `-` or Unicode minus `−` directly before optional inline Markdown delimiters
+    // (e.g. `**&minus;3**`, `−**3**`, `-**3**`, `**&#8722;**3`), plus Unicode minus `−` even with
+    // an intervening space (`− **3**`, since U+2212 is never a Markdown list bullet).
+    let before_sign = trimmed
+        .strip_suffix('-')
+        .or_else(|| trimmed.strip_suffix('\u{2212}'))
+        .or_else(|| trimmed.trim_end_matches(' ').strip_suffix('\u{2212}'));
+    let Some(before) = before_sign else {
+        return false;
+    };
+    before
+        .as_bytes()
+        .last()
+        .is_none_or(|&b| is_negative_sign_preceder(b))
+}
+
 #[allow(clippy::too_many_lines)]
 fn verify_numbers_and_words_in_line(
     line: &str,
@@ -2488,12 +2587,14 @@ fn verify_numbers_and_words_in_line(
             }
 
             let full_token = &line[token_start..token_end];
-            let neg_word = if negative_sign_len == 0 {
+            let formatted_neg_sign =
+                negative_sign_len == 0 && has_preceding_formatted_negative_sign(line, digit_start);
+            let neg_word = if negative_sign_len == 0 && !formatted_neg_sign {
                 preceding_negative_word(line, digit_start)
             } else {
                 None
             };
-            let is_negative = negative_sign_len > 0 || neg_word.is_some();
+            let is_negative = negative_sign_len > 0 || formatted_neg_sign || neg_word.is_some();
 
             let valid = if is_negative {
                 // Weekly metrics are never negative; any signed negative claim fails verification.
@@ -2507,8 +2608,11 @@ fn verify_numbers_and_words_in_line(
 
             num_checked.push_str(full_token);
             if !valid {
-                let reported_token =
-                    neg_word.map_or_else(|| full_token.to_owned(), |w| format!("{w} {full_token}"));
+                let reported_token = if formatted_neg_sign {
+                    format!("-{full_token}")
+                } else {
+                    neg_word.map_or_else(|| full_token.to_owned(), |w| format!("{w} {full_token}"))
+                };
                 issues.push(FactIssue::UnverifiedNumber {
                     token: reported_token,
                 });
@@ -5735,5 +5839,77 @@ Reviews given: 9; median direct response time: 1.4h.\n\
             "on-disk report bytes and SQLite sha256_hex MUST match 100% after mid-write cancellation"
         );
         assert_eq!(stored.sha256_hex, saved2.sha256_hex);
+    }
+
+    #[test]
+    fn fact_checker_blocks_ordered_list_backslash_ref_links_and_entity_or_split_negative_claims() {
+        let facts = sample_facts();
+
+        // 1. Ordered-list multiline reference link definition with backslash-escaped scheme
+        //    (`1. [notes]:\n   https\:\/\/outside.example/path`) MUST be stripped & flagged.
+        let ordered_ref_draft = "# Weekly Report — Week 51 (14–20 Dec 2026)\n\
+1. [notes]:\n\
+   https\\:\\/\\/outside.example/path\n\n\
+[notes]\n\
+> 2) - [nested]:\n\
+>   https\\:\\/\\/outside.example/nested\n\
+Bare escaped https\\:\\/\\/outside.example/bare and www\\.outside\\.example.\n";
+        let v_links = verify_report_draft(ordered_ref_draft, &facts);
+        assert!(
+            v_links.needs_review,
+            "ordered-list reference link and backslash-escaped URLs MUST trigger needs_review"
+        );
+        assert!(
+            !v_links.markdown.contains("outside.example"),
+            "all external destinations must be stripped:\n{}",
+            v_links.markdown
+        );
+        assert!(
+            v_links
+                .issues
+                .iter()
+                .any(|i| matches!(i, FactIssue::UnauthorizedUrlRemoved { .. })),
+            "expected UnauthorizedUrlRemoved issues, got: {:?}",
+            v_links.issues
+        );
+
+        // 2. Entity-encoded and Markdown-split negative claims (`**&minus;3**`, `−**3**`,
+        //    `-**3**`, `**&#8722;**3`) MUST be flagged as UnverifiedNumber, while ordinary
+        //    Markdown bullet `- **3** PRs` stays clean!
+        for bad_line in [
+            "Shipped **&minus;3** PRs.",
+            "Shipped \u{2212}**3** PRs.",
+            "Shipped -**3** PRs.",
+            "Shipped **&#8722;**3 PRs.",
+            "Shipped \u{2212} **3** PRs.",
+        ] {
+            let v = verify_report_draft(bad_line, &facts);
+            assert!(
+                v.needs_review,
+                "formatted negative claim {bad_line:?} MUST return needs_review == true"
+            );
+            assert!(
+                v.issues
+                    .iter()
+                    .any(|i| matches!(i, FactIssue::UnverifiedNumber { .. })),
+                "expected UnverifiedNumber for {bad_line:?}, got: {:?}",
+                v.issues
+            );
+        }
+
+        // Ordinary Markdown bullet list item `- **6** PRs merged` must NOT be mistaken for `-6`.
+        let clean_bullet = "# Weekly Report — Week 51 (14–20 Dec 2026)\n\
+- [acme/web-app#95](https://github.com/acme/web-app/pull/95) — WEB-311 Mark months held\n\
+- [acme/api#121](https://github.com/acme/api/pull/121) — API-408 Export history\n\
+- [acme/api#110](https://github.com/acme/api/pull/110) — API-390 Backfill ledger\n\
+- **6** PRs merged (WEB 3, API 2, KIT 1); ready to merged 4.2h; first human review 1.1h; rounds 1.5.\n\
+- Agents' share: 14/18 rounds (78%), 5/6 PRs (83%), called you in 2.\n\
+- Reviews given: 9; median direct response time: 1.4h.\n";
+        let v_clean = verify_report_draft(clean_bullet, &facts);
+        assert!(
+            !v_clean.needs_review,
+            "ordinary Markdown bullet `- **6**` must NOT be misclassified as negative, got issues: {:?}",
+            v_clean.issues
+        );
     }
 }
