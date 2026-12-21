@@ -265,8 +265,12 @@ impl ChromeGlyphs {
         apostrophe: "'",
     };
 
-    /// Replaces UI punctuation chrome (`·`, `…`, `—`, `–`, `×`, `’`) in a rendered chrome string
-    /// when ambiguous-wide ASCII mode is active.
+    /// Replaces UI punctuation chrome (`·`, `…`, `—`, `–`, `×`, `’`) in a **Riposte-generated UI
+    /// chrome string** when ambiguous-wide ASCII mode is active.
+    ///
+    /// NEVER call this on external user text (PR titles, authors, branch names, statuses, hold
+    /// text, or history summaries) — user text must remain verbatim and be measured with
+    /// [`Theme::display_width`] (`width_cjk` when `ambiguous_wide == true`).
     pub fn sanitize_chrome_text(&self, text: &str) -> String {
         if self.mid_dot == "\u{00B7}" {
             return text.to_owned();
@@ -470,8 +474,52 @@ pub struct ThemeInput {
     pub emoji: bool,
 }
 
+/// Detects whether the terminal host should use ambiguous-wide ASCII UI chrome and CJK width
+/// measurement from environment variables (`RIPOSTE_AMBIGUOUS_WIDE`, `LC_ALL`, `LC_CTYPE`, `LANG`).
+///
+/// Precedence:
+/// 1. `RIPOSTE_AMBIGUOUS_WIDE` set to `1` or `true` (case-insensitive) enables ambiguous-wide mode.
+/// 2. `RIPOSTE_AMBIGUOUS_WIDE` set to `0` or `false` (case-insensitive) disables it, overriding
+///    any East Asian locale.
+/// 3. Otherwise, the first non-empty variable in POSIX locale priority (`LC_ALL`, `LC_CTYPE`,
+///    `LANG`) starting with `ja_`, `ko_`, or `zh_` (case-insensitive) enables ambiguous-wide mode.
+pub fn detect_ambiguous_wide_with_env<F>(mut get_var: F) -> bool
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    if let Some(raw) = get_var("RIPOSTE_AMBIGUOUS_WIDE") {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        match trimmed.as_str() {
+            "1" | "true" => return true,
+            "0" | "false" => return false,
+            _ => {}
+        }
+    }
+
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Some(val) = get_var(key) {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            return lower.starts_with("ja_")
+                || lower.starts_with("ko_")
+                || lower.starts_with("zh_");
+        }
+    }
+
+    false
+}
+
+/// Detects ambiguous-wide mode from the live process environment.
+pub fn detect_ambiguous_wide_from_env() -> bool {
+    detect_ambiguous_wide_with_env(|key| std::env::var(key).ok())
+}
+
 impl ThemeInput {
-    /// Builds a [`ThemeInput`] from probed [`HostCapabilities`] and `[look].emoji`.
+    /// Builds a pure [`ThemeInput`] from probed [`HostCapabilities`] and `[look].emoji` with
+    /// `ambiguous_wide = false`.
     pub const fn from_capabilities(capabilities: HostCapabilities, emoji: bool) -> Self {
         Self {
             capabilities,
@@ -480,6 +528,26 @@ impl ThemeInput {
             ambiguous_wide: false,
             emoji,
         }
+    }
+
+    /// Builds a [`ThemeInput`] from probed [`HostCapabilities`], `[look].emoji`, and the live
+    /// environment/locale ambiguous-wide detection (`RIPOSTE_AMBIGUOUS_WIDE`, `LC_ALL`,
+    /// `LC_CTYPE`, `LANG`).
+    pub fn from_capabilities_with_env(capabilities: HostCapabilities, emoji: bool) -> Self {
+        Self {
+            capabilities,
+            bold_brightens_ansi: None,
+            ansi16_palette: None,
+            ambiguous_wide: detect_ambiguous_wide_from_env(),
+            emoji,
+        }
+    }
+
+    /// Overrides `ambiguous_wide` on this [`ThemeInput`].
+    #[must_use]
+    pub const fn with_ambiguous_wide(mut self, ambiguous_wide: bool) -> Self {
+        self.ambiguous_wide = ambiguous_wide;
+        self
     }
 }
 
@@ -1430,5 +1498,60 @@ mod tests {
             assert_eq!(UnicodeWidthStr::width(s), 1);
             assert_eq!(UnicodeWidthStr::width_cjk(s), 1);
         }
+    }
+
+    #[test]
+    fn ambiguous_wide_detection_honors_explicit_override_and_cjk_locale_precedence() {
+        let from_pairs = |pairs: &[(&str, &str)]| -> bool {
+            detect_ambiguous_wide_with_env(|key| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+
+        // Default / non-CJK locales -> false.
+        assert!(!from_pairs(&[]));
+        assert!(!from_pairs(&[("LANG", "en_US.UTF-8")]));
+        assert!(!from_pairs(&[("LANG", "C.UTF-8")]));
+
+        // Explicit RIPOSTE_AMBIGUOUS_WIDE=1|true enables even under en_US.
+        assert!(from_pairs(&[
+            ("RIPOSTE_AMBIGUOUS_WIDE", "1"),
+            ("LANG", "en_US.UTF-8"),
+        ]));
+        assert!(from_pairs(&[
+            ("RIPOSTE_AMBIGUOUS_WIDE", "true"),
+            ("LANG", "en_US.UTF-8"),
+        ]));
+        assert!(from_pairs(&[("RIPOSTE_AMBIGUOUS_WIDE", " TRUE ")]));
+
+        // East Asian CJK locales enable ambiguous_wide across LC_ALL / LC_CTYPE / LANG.
+        assert!(from_pairs(&[("LANG", "ja_JP.UTF-8")]));
+        assert!(from_pairs(&[("LC_CTYPE", "ko_KR.UTF-8")]));
+        assert!(from_pairs(&[("LC_ALL", "zh_CN.UTF-8")]));
+        assert!(from_pairs(&[("LANG", "zh_TW.UTF-8")]));
+
+        // Explicit RIPOSTE_AMBIGUOUS_WIDE=0|false overrides CJK locale.
+        assert!(!from_pairs(&[
+            ("RIPOSTE_AMBIGUOUS_WIDE", "0"),
+            ("LC_ALL", "ja_JP.UTF-8"),
+        ]));
+        assert!(!from_pairs(&[
+            ("RIPOSTE_AMBIGUOUS_WIDE", "false"),
+            ("LANG", "zh_CN.UTF-8"),
+        ]));
+
+        // Standard POSIX locale precedence: LC_ALL > LC_CTYPE > LANG.
+        assert!(!from_pairs(&[
+            ("LC_ALL", "C.UTF-8"),
+            ("LANG", "ja_JP.UTF-8"),
+        ]));
+        assert!(from_pairs(&[
+            ("LC_ALL", ""),
+            ("LC_CTYPE", "ko_KR.UTF-8"),
+            ("LANG", "en_US.UTF-8"),
+        ]));
     }
 }

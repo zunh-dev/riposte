@@ -8,12 +8,19 @@ pub mod terminal;
 pub mod theme;
 pub mod views;
 
-pub use app::{CrosstermEventSource, EventSource, PendingEffect, TuiApp, UiState, run_tui};
-pub use terminal::{
-    CrosstermOps, TerminalGuard, TerminalOps, TuiError, install_panic_hook, suspend_for_handoff,
+pub use app::{
+    CrosstermEventSource, EventSource, PendingEffect, TuiApp, UiState, run_tui,
+    run_tui_with_streams,
 };
-pub use theme::{ChromeGlyphs, Theme, ThemeInput, ThemeMode, ThemeRole};
+pub use terminal::{
+    CrosstermOps, TerminalGuard, TerminalOps, TuiError, clear_without_cursor_query,
+    install_panic_hook, suspend_for_handoff,
+};
+pub use theme::{
+    ChromeGlyphs, Theme, ThemeInput, ThemeMode, ThemeRole, detect_ambiguous_wide_from_env,
+    detect_ambiguous_wide_with_env,
+};
 pub use views::{
     BoardLayout, DetailsActionKind, FocusedPane, HitLayer, HitMap, HitRect, HitTarget,
-    LayoutBreakpoint, PhoneSurface, ViewContext, render_dashboard,
+    LayoutBreakpoint, PhoneSurface, ScrollBounds, ViewContext, render_dashboard,
 };

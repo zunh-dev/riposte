@@ -12,7 +12,7 @@ rows:
 04 ||   Claude holds for approval and merge              web-app #95 | Claude . author . hold                              ||
 05 ||                                                                |                                                     ||
 06 ||   API-408 Export history                        ##.. 1/2   45m | Ready to merge ------------------------------------ ||
-07 ||   Antigravity asks - Include archives?          Mina  api #121 | + Required checks passing                           ||
+07 ||   Antigravity asks — Include archives?         Mina  api #121 | + Required checks passing                           ||
 08 ||                                                                | + Approved by mina                                  ||
 09 ||   Update tokens to 4.2.1                                   18m | + No merge conflicts                                ||
 10 ||   Package update ready                          design-kit #64 | + 3/3 points resolved                               ||

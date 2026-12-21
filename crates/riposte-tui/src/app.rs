@@ -25,7 +25,8 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::terminal::{
-    CrosstermOps, TerminalGuard, TerminalOps, TuiError, install_panic_hook, suspend_for_handoff,
+    CrosstermOps, TerminalGuard, TerminalOps, TuiError, clear_without_cursor_query,
+    install_panic_hook, suspend_for_handoff,
 };
 use crate::theme::{Theme, ThemeInput};
 use crate::views::{
@@ -60,8 +61,12 @@ pub struct UiState {
     pub phone_surface: PhoneSurface,
     /// Vertical scroll offset in the pull request list.
     pub list_scroll: usize,
+    /// Maximum valid list scroll offset from the most recent render pass.
+    pub max_list_scroll: usize,
     /// Vertical scroll offset in the details or phone history pane.
     pub details_scroll: usize,
+    /// Maximum valid details or phone history scroll offset from the most recent render pass.
+    pub max_details_scroll: usize,
     /// Whether `Done today` is expanded past the default 5-item cap.
     pub done_today_expanded: bool,
     /// Theme resolution inputs (capabilities, bold-brightening, ambiguous-wide, emoji).
@@ -80,6 +85,12 @@ pub struct UiState {
     pub should_quit: bool,
     /// Total number of frames rendered so far (used by zero-CPU idle tests).
     pub render_count: u64,
+    list_page_step: usize,
+    details_page_step: usize,
+    details_next_page: Option<usize>,
+    details_prev_page: Option<usize>,
+    list_bounds_valid: bool,
+    details_bounds_valid: bool,
     last_visible_order: Vec<PrKey>,
     selected_was_done: bool,
     last_tab_title_key: Option<(usize, bool)>,
@@ -95,7 +106,9 @@ impl UiState {
             focused_pane: FocusedPane::List,
             phone_surface: PhoneSurface::List,
             list_scroll: 0,
+            max_list_scroll: 0,
             details_scroll: 0,
+            max_details_scroll: 0,
             done_today_expanded: false,
             theme_input,
             theme,
@@ -105,6 +118,12 @@ impl UiState {
             dirty: true,
             should_quit: false,
             render_count: 0,
+            list_page_step: 1,
+            details_page_step: 5,
+            details_next_page: None,
+            details_prev_page: None,
+            list_bounds_valid: false,
+            details_bounds_valid: false,
             last_visible_order: Vec::new(),
             selected_was_done: false,
             last_tab_title_key: None,
@@ -200,7 +219,7 @@ impl UiState {
         };
 
         if resolved != self.selected_pr {
-            self.details_scroll = 0;
+            self.reset_details_scroll();
         }
         self.selected_pr = resolved;
         self.selected_was_done = self.selected_pr.as_ref().is_some_and(|sel| {
@@ -212,7 +231,15 @@ impl UiState {
         self.last_visible_order = visible.iter().map(|item| item.key.clone()).collect();
     }
 
-    /// Renders one frame using [`render_dashboard`], updating `hit_map` and `last_breakpoint`.
+    const fn reset_details_scroll(&mut self) {
+        self.details_scroll = 0;
+        self.details_next_page = None;
+        self.details_prev_page = None;
+        self.details_bounds_valid = false;
+    }
+
+    /// Renders one frame using [`render_dashboard`], updating `hit_map`, `last_breakpoint`, and
+    /// clamped scroll offsets/bounds.
     pub fn render(&mut self, frame: &mut Frame<'_>, snapshot: &DashboardSnapshot) -> BoardLayout {
         let ctx = ViewContext {
             active_team_index: self.active_team_index,
@@ -227,6 +254,26 @@ impl UiState {
         };
         let layout = render_dashboard(frame, snapshot, &ctx, &mut self.hit_map);
         self.last_breakpoint = layout.breakpoint;
+        let list_rendered = layout.breakpoint != LayoutBreakpoint::TooSmall
+            && (layout.breakpoint != LayoutBreakpoint::Narrow
+                || self.phone_surface == PhoneSurface::List);
+        let details_rendered = layout.breakpoint != LayoutBreakpoint::TooSmall
+            && (layout.breakpoint != LayoutBreakpoint::Narrow
+                || self.phone_surface != PhoneSurface::List);
+        if list_rendered {
+            self.list_scroll = layout.scroll.list_scroll;
+            self.max_list_scroll = layout.scroll.max_list_scroll;
+            self.list_page_step = layout.scroll.list_page_step.max(1);
+            self.list_bounds_valid = true;
+        }
+        if details_rendered {
+            self.details_scroll = layout.scroll.details_scroll;
+            self.max_details_scroll = layout.scroll.max_details_scroll;
+            self.details_page_step = layout.scroll.details_page_step.max(1);
+            self.details_next_page = layout.scroll.details_next_page;
+            self.details_prev_page = layout.scroll.details_prev_page;
+            self.details_bounds_valid = true;
+        }
         layout
     }
 
@@ -274,17 +321,11 @@ impl UiState {
         }
 
         let mapped = map_crossterm_key(key)?;
-        let global_fallback = match mapped {
-            KeyCode::PageUp => Some(KeyAction::PageUp),
-            KeyCode::PageDown => Some(KeyAction::PageDown),
-            KeyCode::Esc => Some(KeyAction::Back),
-            _ => None,
-        };
+        // Resolve strictly through effective config bindings (no hardcoded legacy fallbacks).
         let action = snapshot
             .config
             .keymap
-            .action_for(FocusContext::Board, mapped)
-            .or(global_fallback)?;
+            .action_for(FocusContext::Board, mapped)?;
 
         // Ignore key repeat for destructive/state-mutating/quit actions.
         if key.kind == KeyEventKind::Repeat && !is_repeatable_navigation(action) {
@@ -367,7 +408,7 @@ impl UiState {
                             PhoneSurface::List => PhoneSurface::Details,
                             PhoneSurface::Details | PhoneSurface::History => PhoneSurface::List,
                         };
-                        self.details_scroll = 0;
+                        self.reset_details_scroll();
                         self.dirty = true;
                     }
                 } else {
@@ -385,7 +426,7 @@ impl UiState {
                 {
                     if self.selected_pr.is_some() {
                         self.phone_surface = PhoneSurface::Details;
-                        self.details_scroll = 0;
+                        self.reset_details_scroll();
                         self.dirty = true;
                     }
                     return None;
@@ -394,19 +435,24 @@ impl UiState {
                     .map(PendingEffect::AttachSession)
             }
             KeyAction::PageUp => {
-                if self.details_scroll > 0 {
-                    self.details_scroll = self.details_scroll.saturating_sub(5);
-                    self.dirty = true;
-                }
+                self.page_active_surface(false, snapshot);
                 None
             }
             KeyAction::PageDown => {
-                self.details_scroll = self.details_scroll.saturating_add(5);
-                self.dirty = true;
+                self.page_active_surface(true, snapshot);
+                None
+            }
+            KeyAction::ScrollUp => {
+                self.scroll_details_by(-1);
+                None
+            }
+            KeyAction::ScrollDown => {
+                self.scroll_details_by(1);
                 None
             }
             KeyAction::More => {
                 self.done_today_expanded = !self.done_today_expanded;
+                self.list_bounds_valid = false;
                 self.sync_with_snapshot(snapshot);
                 self.dirty = true;
                 None
@@ -429,7 +475,7 @@ impl UiState {
                     };
                     if next != self.phone_surface {
                         self.phone_surface = next;
-                        self.details_scroll = 0;
+                        self.reset_details_scroll();
                         self.dirty = true;
                     }
                 } else if self.focused_pane == FocusedPane::Details {
@@ -455,6 +501,90 @@ impl UiState {
         })
     }
 
+    fn page_active_surface(&mut self, forward: bool, snapshot: &DashboardSnapshot) {
+        // Per `docs/design.md#default-keymap`: PgUp/PgDn pages the active body on phone, and
+        // pages Details even when List has focus on desktop.
+        if self.last_breakpoint == LayoutBreakpoint::Narrow
+            && self.phone_surface == PhoneSurface::List
+        {
+            let step = self.list_page_step.max(1);
+            let next = if forward {
+                let raw = self.list_scroll.saturating_add(step);
+                if self.list_bounds_valid {
+                    raw.min(self.max_list_scroll)
+                } else {
+                    raw
+                }
+            } else {
+                self.list_scroll.saturating_sub(step)
+            };
+            if next != self.list_scroll {
+                self.list_scroll = next;
+                let (visible, _) =
+                    visible_board_items(snapshot, self.active_team_index, self.done_today_expanded);
+                if let Some(target_item) = visible.get(next) {
+                    self.selected_pr = Some(target_item.key.clone());
+                    self.selected_was_done = target_item.group == AttentionGroup::DoneToday;
+                    self.reset_details_scroll();
+                }
+                self.dirty = true;
+            }
+            return;
+        }
+
+        let next = if forward {
+            if self.details_bounds_valid {
+                if let Some(target) = self.details_next_page
+                    && target > self.details_scroll
+                {
+                    self.details_next_page = None;
+                    target.min(self.max_details_scroll)
+                } else {
+                    let step = self.details_page_step.max(1);
+                    self.details_scroll
+                        .saturating_add(step)
+                        .min(self.max_details_scroll)
+                }
+            } else {
+                self.details_scroll.saturating_add(5)
+            }
+        } else if self.details_bounds_valid {
+            if let Some(target) = self.details_prev_page
+                && target < self.details_scroll
+            {
+                self.details_prev_page = None;
+                target
+            } else {
+                let step = self.details_page_step.max(1);
+                self.details_scroll.saturating_sub(step)
+            }
+        } else {
+            self.details_scroll.saturating_sub(5)
+        };
+
+        if next != self.details_scroll {
+            self.details_scroll = next;
+            self.dirty = true;
+        }
+    }
+
+    fn scroll_details_by(&mut self, delta: isize) {
+        let next = if delta < 0 {
+            self.details_scroll.saturating_sub(delta.unsigned_abs())
+        } else {
+            let raw = self.details_scroll.saturating_add(delta.unsigned_abs());
+            if self.details_bounds_valid {
+                raw.min(self.max_details_scroll)
+            } else {
+                raw
+            }
+        };
+        if next != self.details_scroll {
+            self.details_scroll = next;
+            self.dirty = true;
+        }
+    }
+
     fn move_selection(&mut self, delta: isize, snapshot: &DashboardSnapshot) {
         let (visible, _) =
             visible_board_items(snapshot, self.active_team_index, self.done_today_expanded);
@@ -477,7 +607,7 @@ impl UiState {
         if self.selected_pr.as_ref() != Some(&next_key) {
             self.selected_pr = Some(next_key);
             self.selected_was_done = visible[next_idx].group == AttentionGroup::DoneToday;
-            self.details_scroll = 0;
+            self.reset_details_scroll();
             self.dirty = true;
         }
     }
@@ -510,7 +640,8 @@ impl UiState {
         }
         self.active_team_index = idx;
         self.list_scroll = 0;
-        self.details_scroll = 0;
+        self.list_bounds_valid = false;
+        self.reset_details_scroll();
         self.sync_with_snapshot_mode(snapshot, true);
         self.dirty = true;
     }
@@ -658,7 +789,9 @@ impl fmt::Debug for TuiApp {
 }
 
 impl TuiApp {
-    /// Constructs a [`TuiApp`] subscribed to `backend` with probed terminal `capabilities`.
+    /// Constructs a [`TuiApp`] subscribed to `backend` with probed terminal `capabilities` and
+    /// live environment/locale ambiguous-wide detection (`RIPOSTE_AMBIGUOUS_WIDE`, `LC_ALL`,
+    /// `LC_CTYPE`, `LANG`).
     pub fn new(
         backend: Arc<dyn UiBackend>,
         host: Arc<dyn TerminalHost>,
@@ -666,9 +799,20 @@ impl TuiApp {
         capabilities: HostCapabilities,
         time_zone: TimeZone,
     ) -> Self {
+        let initial_emoji = backend.subscribe().borrow().config.emoji;
+        let theme_input = ThemeInput::from_capabilities_with_env(capabilities, initial_emoji);
+        Self::with_theme_input(backend, host, runner, theme_input, time_zone)
+    }
+
+    /// Constructs a [`TuiApp`] with an explicit [`ThemeInput`] (deterministic for offline tests).
+    pub fn with_theme_input(
+        backend: Arc<dyn UiBackend>,
+        host: Arc<dyn TerminalHost>,
+        runner: Arc<dyn ProgramRunner>,
+        theme_input: ThemeInput,
+        time_zone: TimeZone,
+    ) -> Self {
         let snapshot_rx = backend.subscribe();
-        let initial_emoji = snapshot_rx.borrow().config.emoji;
-        let theme_input = ThemeInput::from_capabilities(capabilities, initial_emoji);
         let mut state = UiState::new(theme_input, time_zone);
         let initial_snap = snapshot_rx.borrow().clone();
         state.sync_with_snapshot(&initial_snap);
@@ -681,14 +825,38 @@ impl TuiApp {
         }
     }
 
-    /// Runs the zero-CPU idle event loop strictly via `tokio::select!` until user quit or `cancel`.
+    /// Runs the zero-CPU idle event loop strictly via `tokio::select!` until user quit, `cancel`,
+    /// or terminal/stream error, ALWAYS invoking `backend.shutdown().await` before returning.
     ///
     /// Renders ONLY when `state.dirty` is set (initial paint, snapshot update, state-changing
     /// input, or resize) — guaranteeing **0 idle redraws**.
     ///
     /// # Errors
-    /// Returns [`TuiError`] on terminal drawing or handoff restoration failure.
+    /// Returns [`TuiError`] on terminal drawing, handoff restoration, or input stream I/O failure.
     pub async fn run_loop<O, B, S, MkStream>(
+        &mut self,
+        guard: &mut TerminalGuard<O>,
+        terminal: &mut Terminal<B>,
+        event_source: Option<S>,
+        make_stream: MkStream,
+        cancel: CancellationToken,
+    ) -> Result<(), TuiError>
+    where
+        O: TerminalOps,
+        B: Backend,
+        B::Error: fmt::Display,
+        S: EventSource,
+        MkStream: FnMut() -> S,
+    {
+        let result = self
+            .run_loop_inner(guard, terminal, event_source, make_stream, cancel)
+            .await;
+        // Flush pending local decisions cleanly on EVERY exit path (normal, signal, or error).
+        self.backend.shutdown().await;
+        result
+    }
+
+    async fn run_loop_inner<O, B, S, MkStream>(
         &mut self,
         guard: &mut TerminalGuard<O>,
         terminal: &mut Terminal<B>,
@@ -748,7 +916,9 @@ impl TuiApp {
                                 .await?;
                             }
                         }
-                        Some(Err(_)) => {}
+                        Some(Err(err)) => {
+                            return Err(TuiError::Io(err));
+                        }
                         None => {
                             self.state.should_quit = true;
                         }
@@ -757,8 +927,6 @@ impl TuiApp {
             }
         }
 
-        // Flush pending local decisions cleanly on exit (up to 2 s inside backend).
-        self.backend.shutdown().await;
         Ok(())
     }
 
@@ -815,8 +983,64 @@ async fn next_optional_event<S: EventSource>(source: &mut Option<S>) -> Option<i
     }
 }
 
+/// Runs the interactive terminal dashboard using injectable guard, terminal, and event stream
+/// constructors so startup, error cleanup, and shutdown guarantees are testable deterministically.
+///
+/// Always invokes `backend.shutdown().await` before returning — whether exiting normally, via
+/// cancellation, or on non-TTY / initialization / clear / draw / handoff / input-stream error.
+///
+/// # Errors
+/// Returns [`TuiError`] if stdin/stdout is not a TTY or any terminal/stream operation fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_tui_with_streams<O, B, S, MkGuard, MkTerminal, MkStream>(
+    backend: Arc<dyn UiBackend>,
+    host: Arc<dyn TerminalHost>,
+    runner: Arc<dyn ProgramRunner>,
+    capabilities: HostCapabilities,
+    time_zone: TimeZone,
+    cancel: CancellationToken,
+    make_guard: MkGuard,
+    make_terminal: MkTerminal,
+    mut make_stream: MkStream,
+) -> Result<(), TuiError>
+where
+    O: TerminalOps,
+    B: Backend,
+    B::Error: fmt::Display,
+    S: EventSource,
+    MkGuard: FnOnce() -> Result<TerminalGuard<O>, TuiError>,
+    MkTerminal: FnOnce() -> Result<Terminal<B>, TuiError>,
+    MkStream: FnMut() -> S,
+{
+    let result = async {
+        if !capabilities.interactive_tty {
+            return Err(TuiError::NotATty);
+        }
+
+        install_panic_hook();
+
+        let mut guard = make_guard()?;
+        let mut terminal = make_terminal()?;
+        clear_without_cursor_query(&mut terminal)?;
+
+        let mut app = TuiApp::new(backend.clone(), host, runner, capabilities, time_zone);
+        let event_source = Some(make_stream());
+
+        let loop_result = app
+            .run_loop_inner(&mut guard, &mut terminal, event_source, make_stream, cancel)
+            .await;
+
+        guard.restore();
+        loop_result
+    }
+    .await;
+
+    backend.shutdown().await;
+    result
+}
+
 /// Runs the production interactive Ratatui terminal dashboard on stdout with RAII lifecycle
-/// cleanup, chained panic hook, and clean cancellation handling.
+/// cleanup, chained panic hook, DSR-free startup clear, and guaranteed backend shutdown.
 ///
 /// # Errors
 /// Returns [`TuiError`] if stdin/stdout is not a TTY or terminal lifecycle operations fail.
@@ -828,31 +1052,18 @@ pub async fn run_tui(
     time_zone: TimeZone,
     cancel: CancellationToken,
 ) -> Result<(), TuiError> {
-    if !capabilities.interactive_tty {
-        return Err(TuiError::NotATty);
-    }
-
-    install_panic_hook();
-
-    let mut guard = TerminalGuard::enter(CrosstermOps::stdout())?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    terminal.clear()?;
-
-    let mut app = TuiApp::new(backend, host, runner, capabilities, time_zone);
-    let event_source = Some(CrosstermEventSource::new());
-
-    let result = app
-        .run_loop(
-            &mut guard,
-            &mut terminal,
-            event_source,
-            CrosstermEventSource::new,
-            cancel,
-        )
-        .await;
-
-    guard.restore();
-    result
+    run_tui_with_streams(
+        backend,
+        host,
+        runner,
+        capabilities,
+        time_zone,
+        cancel,
+        || TerminalGuard::enter(CrosstermOps::stdout()),
+        || Terminal::new(CrosstermBackend::new(io::stdout())).map_err(TuiError::Io),
+        CrosstermEventSource::new,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1120,5 +1331,777 @@ mod tests {
         .await
         .expect_err("non-TTY must return NotATty");
         assert!(matches!(err, TuiError::NotATty));
+    }
+
+    fn buffer_rect_text(buf: &ratatui::buffer::Buffer, rect: ratatui::layout::Rect) -> String {
+        let mut out = String::new();
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                let cell = &buf[(x, y)];
+                if cell.diff_option != ratatui::buffer::CellDiffOption::Skip {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn render_ui_state(
+        state: &mut UiState,
+        snap: &DashboardSnapshot,
+        width: u16,
+        height: u16,
+    ) -> (ratatui::buffer::Buffer, BoardLayout) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        let mut captured_buf =
+            ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, width, height));
+        let mut layout = BoardLayout {
+            breakpoint: LayoutBreakpoint::TooSmall,
+            notices: ratatui::layout::Rect::default(),
+            header: ratatui::layout::Rect::default(),
+            list: ratatui::layout::Rect::default(),
+            divider: ratatui::layout::Rect::default(),
+            details: ratatui::layout::Rect::default(),
+            footer: ratatui::layout::Rect::default(),
+            frame: ratatui::layout::Rect::default(),
+            scroll: crate::views::ScrollBounds::default(),
+        };
+        terminal
+            .draw(|frame| {
+                layout = state.render(frame, snap);
+                captured_buf = frame.buffer_mut().clone();
+            })
+            .expect("render succeeds");
+        state.dirty = false;
+        (captured_buf, layout)
+    }
+
+    #[test]
+    fn phone_list_navigation_keeps_selected_card_visible_at_42x24_and_38x16() {
+        let snap = (*DemoBackend::new().current_snapshot()).clone();
+        let (visible, _) = visible_board_items(&snap, 0, false);
+        assert!(
+            visible.len() >= 8,
+            "need 8+ items to test phone list scrolling, got {}",
+            visible.len()
+        );
+
+        for (w, h) in [(42u16, 24u16), (38, 16)] {
+            let mut state = UiState::new(
+                ThemeInput::from_capabilities(dark_caps(), true),
+                TimeZone::UTC,
+            );
+            state.sync_with_snapshot(&snap);
+
+            // Step Down through EVERY item from first to very last.
+            for idx in 0..visible.len() {
+                let (buf, layout) = render_ui_state(&mut state, &snap, w, h);
+                assert_eq!(layout.breakpoint, LayoutBreakpoint::Narrow);
+                assert_eq!(
+                    state.selected_pr.as_ref(),
+                    Some(&visible[idx].key),
+                    "expected selection at index {idx}"
+                );
+                assert!(state.list_scroll <= state.max_list_scroll);
+
+                let list_text = buffer_rect_text(&buf, layout.list);
+                let title_prefix: String = visible[idx].title.chars().take(10).collect();
+                assert!(
+                    list_text.contains('\u{25B8}') && list_text.contains(&title_prefix),
+                    "phone {w}x{h} Down step {idx} ({}) lost cursor/title:\n{list_text}",
+                    visible[idx].key.slug()
+                );
+                assert!(
+                    state.hit_map.entries().iter().any(|hit| {
+                        hit.target
+                            == crate::views::HitTarget::PrRow {
+                                pr_key: visible[idx].key.clone(),
+                            }
+                    }),
+                    "phone {w}x{h} Down step {idx} missing PrRow HitRect"
+                );
+
+                // When scrolled into the middle of a group, row 0 of list MUST show its continuing heading!
+                if state.list_scroll > 0 {
+                    let top_row = buffer_rect_text(
+                        &buf,
+                        ratatui::layout::Rect::new(
+                            layout.list.x,
+                            layout.list.y,
+                            layout.list.width,
+                            1,
+                        ),
+                    );
+                    let expected_label = visible[state.list_scroll].group.label();
+                    assert!(
+                        top_row.contains(expected_label),
+                        "phone {w}x{h} scrolled at {} missing continuing group heading {expected_label:?}: {top_row:?}",
+                        state.list_scroll
+                    );
+                }
+
+                if idx + 1 < visible.len() {
+                    state.handle_key_event(
+                        KeyEvent::new(CtKeyCode::Down, KeyModifiers::NONE),
+                        &snap,
+                    );
+                }
+            }
+
+            // Step Up through EVERY item back to index 0.
+            for idx in (0..visible.len()).rev() {
+                let (buf, layout) = render_ui_state(&mut state, &snap, w, h);
+                assert_eq!(state.selected_pr.as_ref(), Some(&visible[idx].key));
+                let list_text = buffer_rect_text(&buf, layout.list);
+                let title_prefix: String = visible[idx].title.chars().take(10).collect();
+                assert!(
+                    list_text.contains('\u{25B8}') && list_text.contains(&title_prefix),
+                    "phone {w}x{h} Up step {idx} ({}) lost cursor/title:\n{list_text}",
+                    visible[idx].key.slug()
+                );
+
+                if idx > 0 {
+                    state.handle_key_event(KeyEvent::new(CtKeyCode::Up, KeyModifiers::NONE), &snap);
+                }
+            }
+            assert_eq!(state.list_scroll, 0);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn phone_details_paging_renders_all_five_complete_buttons_and_fixed_header_zones() {
+        use std::collections::BTreeSet;
+
+        use crate::views::{DetailsActionKind, HitTarget};
+
+        let base_snap = (*DemoBackend::new().current_snapshot()).clone();
+
+        // Scenario 1: 38x16 with default hold PR.
+        // Scenario 2: 42x24 with a long wrapping title + pinned auto exposure notice.
+        let mut long_notice_snap = base_snap.clone();
+        if let Some(item) = long_notice_snap
+            .board
+            .items
+            .iter_mut()
+            .find(|i| i.key.slug() == "acme/web-app#95")
+        {
+            item.title =
+                "WEB-311 Mark months held across billing ledger rollups and archive exports"
+                    .to_owned();
+        }
+        long_notice_snap.config.auto_exposure = Some(riposte_app::backend::AutoExposureSnapshot {
+            exposure_id: 1,
+            newly_exposed_teams: vec!["API".to_owned()],
+            newly_exposed_repos: Vec::new(),
+        });
+
+        for (label, snap, w, h) in [
+            ("38x16", &base_snap, 38u16, 16u16),
+            ("42x24_long_notice", &long_notice_snap, 42u16, 24u16),
+        ] {
+            let mut state = UiState::new(
+                ThemeInput::from_capabilities(dark_caps(), true),
+                TimeZone::UTC,
+            );
+            state.sync_with_snapshot(snap);
+            state.phone_surface = PhoneSurface::Details;
+
+            let mut seen_actions: BTreeSet<&'static str> = BTreeSet::new();
+            let mut page_count = 0usize;
+
+            loop {
+                let (buf, layout) = render_ui_state(&mut state, snap, w, h);
+                assert_eq!(layout.breakpoint, LayoutBreakpoint::Narrow);
+                assert!(
+                    state.max_details_scroll > 0,
+                    "{label} must overflow and activate vertical paging"
+                );
+
+                // Fixed 4-zone header (`← Back`, `History`, `▲ more`, `▼ more`).
+                let header_text = buffer_rect_text(&buf, layout.header);
+                assert!(header_text.contains("Back"), "{label}: {header_text}");
+                assert!(header_text.contains("History"), "{label}: {header_text}");
+                assert!(
+                    header_text.contains("\u{25B2} more"),
+                    "{label}: {header_text}"
+                );
+                assert!(
+                    header_text.contains("\u{25BC} more"),
+                    "{label}: {header_text}"
+                );
+
+                let has_up_hit = state
+                    .hit_map
+                    .entries()
+                    .iter()
+                    .any(|h| h.target == HitTarget::PhonePageUp);
+                let has_down_hit = state
+                    .hit_map
+                    .entries()
+                    .iter()
+                    .any(|h| h.target == HitTarget::PhonePageDown);
+                if page_count == 0 {
+                    assert!(!has_up_hit, "{label} page 0 must disable ▲ more hit target");
+                    assert!(has_down_hit, "{label} page 0 must enable ▼ more hit target");
+                }
+
+                // Every rendered button MUST have all 3 rows intact (top border, label, bottom border)
+                // and a full height-3 HitRect!
+                for hit in state.hit_map.entries() {
+                    if let HitTarget::DetailsAction { action, .. } = &hit.target {
+                        assert_eq!(
+                            hit.rect.height, 3,
+                            "{label} page {page_count} button {action:?} must never be sliced"
+                        );
+                        let top_left = buf[(hit.rect.x, hit.rect.y)].symbol();
+                        let bot_left = buf[(hit.rect.x, hit.rect.y + 2)].symbol();
+                        assert_eq!(top_left, "\u{256D}", "{label} button top corner intact");
+                        assert_eq!(bot_left, "\u{2570}", "{label} button bottom corner intact");
+
+                        let tag = match action {
+                            DetailsActionKind::GoAhead { .. } => "Go ahead",
+                            DetailsActionKind::NotYet { .. } => "Not yet",
+                            DetailsActionKind::OpenAgent { .. } => "Open agent",
+                            DetailsActionKind::OpenBrowser => "Open browser",
+                            DetailsActionKind::StopSession { .. } => "Stop session",
+                            _ => "other",
+                        };
+                        seen_actions.insert(tag);
+                    }
+                }
+
+                page_count += 1;
+                if state.details_scroll == state.max_details_scroll {
+                    assert!(
+                        has_up_hit,
+                        "{label} last page must enable ▲ more hit target"
+                    );
+                    assert!(
+                        !has_down_hit,
+                        "{label} last page must disable ▼ more hit target"
+                    );
+                    break;
+                }
+                assert!(page_count < 10, "{label} paging failed to terminate");
+                state
+                    .handle_key_event(KeyEvent::new(CtKeyCode::PageDown, KeyModifiers::NONE), snap);
+                assert!(
+                    state.dirty,
+                    "{label} PageDown before bottom must mark dirty"
+                );
+            }
+
+            for required in [
+                "Go ahead",
+                "Not yet",
+                "Open agent",
+                "Open browser",
+                "Stop session",
+            ] {
+                assert!(
+                    seen_actions.contains(required),
+                    "{label} missing button {required:?} across {page_count} pages (saw {seen_actions:?})"
+                );
+            }
+
+            // Page back up to top cleanly.
+            while state.details_scroll > 0 {
+                state.handle_key_event(KeyEvent::new(CtKeyCode::PageUp, KeyModifiers::NONE), snap);
+                let _ = render_ui_state(&mut state, snap, w, h);
+            }
+            assert_eq!(state.details_scroll, 0);
+        }
+    }
+
+    #[test]
+    fn rebinding_page_up_page_down_and_back_disables_legacy_physical_keys() {
+        use std::path::Path;
+
+        use riposte_app::config::Config;
+
+        let toml = r#"
+owners = ["acme"]
+
+[keys]
+previous_team = "h"
+next_team = "l"
+previous_week = "h"
+next_week = "l"
+page_up = "backtab"
+page_down = "tab"
+back = "left"
+"#;
+        let parsed = Config::parse_str(toml, Path::new("config.toml")).expect("valid rebind");
+        let mut snap = (*DemoBackend::new().current_snapshot()).clone();
+        snap.config.keymap = parsed.keys;
+
+        let mut state = UiState::new(
+            ThemeInput::from_capabilities(dark_caps(), true),
+            TimeZone::UTC,
+        );
+        state.sync_with_snapshot(&snap);
+        state.focused_pane = FocusedPane::Details;
+        // Render at 80x20 so Details overflows (max_details_scroll > 0).
+        let _ = render_ui_state(&mut state, &snap, 80, 20);
+        assert!(state.max_details_scroll > 0);
+        state.dirty = false;
+
+        // Legacy physical PageDown MUST be inert.
+        state.handle_key_event(
+            KeyEvent::new(CtKeyCode::PageDown, KeyModifiers::NONE),
+            &snap,
+        );
+        assert_eq!(state.details_scroll, 0);
+        assert!(!state.dirty);
+
+        // Rebound Tab (page_down) MUST scroll down.
+        state.handle_key_event(KeyEvent::new(CtKeyCode::Tab, KeyModifiers::NONE), &snap);
+        assert!(state.details_scroll > 0);
+        assert!(state.dirty);
+        let scrolled_pos = state.details_scroll;
+        let _ = render_ui_state(&mut state, &snap, 80, 20);
+
+        // Legacy physical PageUp MUST be inert.
+        state.handle_key_event(KeyEvent::new(CtKeyCode::PageUp, KeyModifiers::NONE), &snap);
+        assert_eq!(state.details_scroll, scrolled_pos);
+        assert!(!state.dirty);
+
+        // Rebound BackTab (page_up) MUST scroll back up.
+        state.handle_key_event(
+            KeyEvent::new(CtKeyCode::BackTab, KeyModifiers::SHIFT),
+            &snap,
+        );
+        assert!(state.details_scroll < scrolled_pos);
+        assert!(state.dirty);
+        state.dirty = false;
+
+        // Legacy physical Esc MUST be inert (Details stays focused).
+        state.handle_key_event(KeyEvent::new(CtKeyCode::Esc, KeyModifiers::NONE), &snap);
+        assert_eq!(state.focused_pane, FocusedPane::Details);
+        assert!(!state.dirty);
+
+        // Rebound Left (back) MUST return focus to List.
+        state.handle_key_event(KeyEvent::new(CtKeyCode::Left, KeyModifiers::NONE), &snap);
+        assert_eq!(state.focused_pane, FocusedPane::List);
+        assert!(state.dirty);
+    }
+
+    #[test]
+    fn details_page_down_clamps_at_max_with_zero_redundant_redraws_and_immediate_page_up() {
+        let snap = (*DemoBackend::new().current_snapshot()).clone();
+
+        for (label, phone_surface, w, h) in [
+            ("phone_38x16", PhoneSurface::Details, 38u16, 16u16),
+            ("desktop_120x20", PhoneSurface::List, 120u16, 20u16),
+        ] {
+            let mut state = UiState::new(
+                ThemeInput::from_capabilities(dark_caps(), true),
+                TimeZone::UTC,
+            );
+            state.sync_with_snapshot(&snap);
+            state.phone_surface = phone_surface;
+
+            let _ = render_ui_state(&mut state, &snap, w, h);
+            assert!(
+                state.max_details_scroll > 0,
+                "{label} must have scrollable details"
+            );
+
+            // Step down until bottom and render once at bottom.
+            while state.details_scroll < state.max_details_scroll {
+                state.handle_key_event(
+                    KeyEvent::new(CtKeyCode::PageDown, KeyModifiers::NONE),
+                    &snap,
+                );
+                let _ = render_ui_state(&mut state, &snap, w, h);
+            }
+            let bottom = state.max_details_scroll;
+            assert_eq!(state.details_scroll, bottom);
+            assert!(!state.dirty);
+
+            // Press PageDown 20 times at the bottom: MUST stay clamped and keep dirty == false!
+            for _ in 0..20 {
+                state.handle_key_event(
+                    KeyEvent::new(CtKeyCode::PageDown, KeyModifiers::NONE),
+                    &snap,
+                );
+                assert_eq!(
+                    state.details_scroll, bottom,
+                    "{label} details_scroll must never exceed max_details_scroll"
+                );
+                assert!(
+                    !state.dirty,
+                    "{label} repeated PageDown at bottom must trigger 0 redundant redraws"
+                );
+            }
+
+            // A single PageUp MUST immediately decrease details_scroll and mark dirty!
+            state.handle_key_event(KeyEvent::new(CtKeyCode::PageUp, KeyModifiers::NONE), &snap);
+            assert!(
+                state.details_scroll < bottom,
+                "{label} single PageUp from bottom must immediately scroll back up"
+            );
+            assert!(state.dirty);
+        }
+    }
+
+    struct TrackingBackend {
+        inner: DemoBackend,
+        shutdown_count: Arc<std::sync::atomic::AtomicUsize>,
+        interactive_handoff: bool,
+    }
+
+    impl TrackingBackend {
+        fn new() -> (Arc<Self>, Arc<std::sync::atomic::AtomicUsize>) {
+            Self::with_handoff(false)
+        }
+
+        fn with_handoff(
+            interactive_handoff: bool,
+        ) -> (Arc<Self>, Arc<std::sync::atomic::AtomicUsize>) {
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Arc::new(Self {
+                    inner: DemoBackend::new(),
+                    shutdown_count: count.clone(),
+                    interactive_handoff,
+                }),
+                count,
+            )
+        }
+    }
+
+    impl fmt::Debug for TrackingBackend {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("TrackingBackend").finish_non_exhaustive()
+        }
+    }
+
+    impl UiBackend for TrackingBackend {
+        fn subscribe(&self) -> watch::Receiver<Arc<DashboardSnapshot>> {
+            self.inner.subscribe()
+        }
+
+        fn dispatch(
+            &self,
+            action: UserAction,
+        ) -> BoxFuture<
+            '_,
+            Result<riposte_app::backend::ActionOutcome, riposte_app::backend::BackendError>,
+        > {
+            self.inner.dispatch(action)
+        }
+
+        fn attach_handoff<'a>(
+            &'a self,
+            target: &'a SessionTarget,
+        ) -> BoxFuture<'a, Result<AttachOutcome, riposte_app::backend::BackendError>> {
+            if self.interactive_handoff {
+                let snap = self.inner.current_snapshot();
+                let session = snap
+                    .pr_details
+                    .get(&target.pr_key)
+                    .and_then(|d| d.session.as_ref())
+                    .map(|s| s.session.clone());
+                return Box::pin(async move {
+                    let sess = session.ok_or_else(|| {
+                        riposte_app::backend::BackendError::Agent(
+                            riposte_app::agent::AgentError::SessionStaleOrEnded(
+                                "missing session".to_owned(),
+                            ),
+                        )
+                    })?;
+                    Ok(AttachOutcome::InteractiveHandoff {
+                        session: Box::new(sess),
+                        spec: ProgramSpec::new("claude").args(["attach", "demo-sess-claude"]),
+                    })
+                });
+            }
+            self.inner.attach_handoff(target)
+        }
+
+        fn shutdown(&self) -> BoxFuture<'_, ()> {
+            let count = self.shutdown_count.clone();
+            Box::pin(async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct ErrorOnceEventSource {
+        emitted: bool,
+    }
+
+    impl EventSource for ErrorOnceEventSource {
+        fn next_event(&mut self) -> BoxFuture<'_, Option<io::Result<Event>>> {
+            Box::pin(async move {
+                if self.emitted {
+                    None
+                } else {
+                    self.emitted = true;
+                    Some(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "simulated persistent tty input error",
+                    )))
+                }
+            })
+        }
+    }
+
+    struct FailingDrawBackend {
+        inner: TestBackend,
+    }
+
+    impl Backend for FailingDrawBackend {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, _content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "simulated draw failure",
+            ))
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn show_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ESC[6n must never be queried",
+            ))
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            _position: P,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn clear_region(&mut self, _clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+            Ok(())
+        }
+        fn size(&self) -> io::Result<ratatui::layout::Size> {
+            Ok(self.inner.size().unwrap_or_else(|e| match e {}))
+        }
+        fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+            Ok(self.inner.window_size().unwrap_or_else(|e| match e {}))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct NoDsrTestBackend {
+        inner: TestBackend,
+        cursor_queried: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Backend for NoDsrTestBackend {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            let _ = self.inner.draw(content);
+            Ok(())
+        }
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn show_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+            self.cursor_queried
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ESC[6n must never be queried",
+            ))
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> io::Result<()> {
+            let _ = self.inner.set_cursor_position(position);
+            Ok(())
+        }
+        fn clear(&mut self) -> io::Result<()> {
+            let _ = self.inner.clear();
+            Ok(())
+        }
+        fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+            let _ = self.inner.clear_region(clear_type);
+            Ok(())
+        }
+        fn size(&self) -> io::Result<ratatui::layout::Size> {
+            Ok(self.inner.size().unwrap_or_else(|e| match e {}))
+        }
+        fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+            Ok(self.inner.window_size().unwrap_or_else(|e| match e {}))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_shutdown_runs_and_input_stream_errors_propagate_on_all_error_paths() {
+        let host = Arc::new(NoopHost::default());
+        let runner: Arc<dyn ProgramRunner> = Arc::new(NoopRunner);
+
+        // 1. Non-TTY error still calls backend.shutdown().
+        let (backend1, count1) = TrackingBackend::new();
+        let non_tty = HostCapabilities {
+            interactive_tty: false,
+            ..dark_caps()
+        };
+        let err1 = run_tui_with_streams(
+            backend1,
+            host.clone(),
+            runner.clone(),
+            non_tty,
+            TimeZone::UTC,
+            CancellationToken::new(),
+            || TerminalGuard::enter(NoopOps),
+            || Ok(Terminal::new(TestBackend::new(80, 24)).expect("test backend")),
+            || ErrorOnceEventSource { emitted: false },
+        )
+        .await
+        .expect_err("non-TTY must fail");
+        assert!(matches!(err1, TuiError::NotATty));
+        assert_eq!(count1.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2. TerminalGuard init failure still calls backend.shutdown().
+        let (backend2, count2) = TrackingBackend::new();
+        let err2 = run_tui_with_streams(
+            backend2,
+            host.clone(),
+            runner.clone(),
+            dark_caps(),
+            TimeZone::UTC,
+            CancellationToken::new(),
+            || -> Result<TerminalGuard<NoopOps>, TuiError> {
+                Err(TuiError::Io(io::Error::other(
+                    "simulated guard enter error",
+                )))
+            },
+            || Ok(Terminal::new(TestBackend::new(80, 24)).expect("test backend")),
+            || ErrorOnceEventSource { emitted: false },
+        )
+        .await
+        .expect_err("guard init error must surface");
+        assert!(matches!(err2, TuiError::Io(_)));
+        assert_eq!(count2.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3. Draw failure (while also asserting get_cursor_position is never called on startup!)
+        //    surfaces error AND calls backend.shutdown().
+        let (backend3, count3) = TrackingBackend::new();
+        let err3 = run_tui_with_streams(
+            backend3,
+            host.clone(),
+            runner.clone(),
+            dark_caps(),
+            TimeZone::UTC,
+            CancellationToken::new(),
+            || TerminalGuard::enter(NoopOps),
+            || {
+                Terminal::new(FailingDrawBackend {
+                    inner: TestBackend::new(80, 24),
+                })
+                .map_err(TuiError::Io)
+            },
+            || ErrorOnceEventSource { emitted: false },
+        )
+        .await
+        .expect_err("draw failure must surface");
+        assert!(matches!(err3, TuiError::Io(_)));
+        assert_eq!(count3.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 4. Persistent terminal input stream error propagates out of run_tui_with_streams AND
+        //    executes backend.shutdown().
+        let (backend4, count4) = TrackingBackend::new();
+        let err4 = run_tui_with_streams(
+            backend4,
+            host,
+            runner,
+            dark_caps(),
+            TimeZone::UTC,
+            CancellationToken::new(),
+            || TerminalGuard::enter(NoopOps),
+            || Ok(Terminal::new(TestBackend::new(80, 24)).expect("test backend")),
+            || ErrorOnceEventSource { emitted: false },
+        )
+        .await
+        .expect_err("input stream IO error must propagate instead of looping");
+        assert!(matches!(err4, TuiError::Io(_)));
+        assert_eq!(count4.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn run_tui_startup_and_interactive_handoff_never_query_cursor_position() {
+        let host = Arc::new(NoopHost::default());
+        let runner: Arc<dyn ProgramRunner> = Arc::new(NoopRunner);
+        let (backend, shutdown_count) = TrackingBackend::with_handoff(true);
+        let cursor_queried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cursor_queried_clone = cursor_queried.clone();
+        let stream_seq = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stream_seq_clone = stream_seq.clone();
+
+        run_tui_with_streams(
+            backend,
+            host,
+            runner,
+            dark_caps(),
+            TimeZone::UTC,
+            CancellationToken::new(),
+            || TerminalGuard::enter(NoopOps),
+            move || {
+                Terminal::new(NoDsrTestBackend {
+                    inner: TestBackend::new(120, 36),
+                    cursor_queried: cursor_queried_clone,
+                })
+                .map_err(TuiError::Io)
+            },
+            move || {
+                let seq = stream_seq_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (tx, rx) = mpsc::unbounded_channel();
+                if seq == 0 {
+                    // First stream triggers interactive attach handoff (`t`).
+                    let _ = tx.send(Event::Key(KeyEvent::new(
+                        CtKeyCode::Char('t'),
+                        KeyModifiers::NONE,
+                    )));
+                } else {
+                    // Post-handoff recreated stream exits cleanly (`q`).
+                    let _ = tx.send(Event::Key(KeyEvent::new(
+                        CtKeyCode::Char('q'),
+                        KeyModifiers::NONE,
+                    )));
+                }
+                ChannelEventSource { rx }
+            },
+        )
+        .await
+        .expect("startup + handoff + quit must succeed without DSR");
+
+        assert!(
+            !cursor_queried.load(std::sync::atomic::Ordering::SeqCst),
+            "get_cursor_position must never be queried on startup or handoff"
+        );
+        assert_eq!(stream_seq.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(shutdown_count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

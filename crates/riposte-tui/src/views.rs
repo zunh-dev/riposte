@@ -266,7 +266,28 @@ pub enum LayoutBreakpoint {
     Wide,
 }
 
-/// Computed cell rectangles for a single dashboard frame.
+/// Resolved scroll offsets and maximum valid bounds produced by the render pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScrollBounds {
+    /// Clamped/adjusted list scroll offset actually rendered.
+    pub list_scroll: usize,
+    /// Maximum valid list scroll offset for the rendered list viewport.
+    pub max_list_scroll: usize,
+    /// Suggested page step when paging the list viewport (minimum 1 when scrollable).
+    pub list_page_step: usize,
+    /// Clamped/adjusted details or phone history scroll offset actually rendered.
+    pub details_scroll: usize,
+    /// Maximum valid details or phone history scroll offset for the rendered viewport.
+    pub max_details_scroll: usize,
+    /// Suggested page step when paging details or phone history (minimum 1 when scrollable).
+    pub details_page_step: usize,
+    /// Next aligned page-down offset for details/history when more content exists below.
+    pub details_next_page: Option<usize>,
+    /// Previous aligned page-up offset for details/history when scrolled past the top.
+    pub details_prev_page: Option<usize>,
+}
+
+/// Computed cell rectangles and resolved scroll bounds for a single dashboard frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BoardLayout {
     /// Active responsive breakpoint.
@@ -285,6 +306,8 @@ pub struct BoardLayout {
     pub footer: Rect,
     /// Outer frame area below the top notice band.
     pub frame: Rect,
+    /// Resolved scroll offsets and maximum scroll bounds from rendering this frame.
+    pub scroll: ScrollBounds,
 }
 
 /// Resolves exact layout rectangles using widened integer percentage math (`floor(n * s / 100)`)
@@ -313,6 +336,7 @@ pub fn compute_board_layout(
             details: Rect::default(),
             footer: Rect::default(),
             frame,
+            scroll: ScrollBounds::default(),
         };
     }
 
@@ -362,6 +386,7 @@ pub fn compute_board_layout(
             details,
             footer,
             frame,
+            scroll: ScrollBounds::default(),
         };
     }
 
@@ -401,6 +426,7 @@ pub fn compute_board_layout(
             details,
             footer,
             frame,
+            scroll: ScrollBounds::default(),
         };
     }
 
@@ -424,6 +450,7 @@ pub fn compute_board_layout(
                 details: Rect::default(),
                 footer,
                 frame,
+                scroll: ScrollBounds::default(),
             }
         }
         PhoneSurface::Details | PhoneSurface::History => {
@@ -440,6 +467,7 @@ pub fn compute_board_layout(
                 details,
                 footer: Rect::default(),
                 frame,
+                scroll: ScrollBounds::default(),
             }
         }
     }
@@ -488,8 +516,13 @@ struct BannerNotice {
 }
 
 #[allow(clippy::too_many_lines)]
-fn collect_notices(snapshot: &DashboardSnapshot, tz: &TimeZone) -> Vec<BannerNotice> {
+fn collect_notices(
+    snapshot: &DashboardSnapshot,
+    tz: &TimeZone,
+    g: &ChromeGlyphs,
+) -> Vec<BannerNotice> {
     let mut notices = Vec::new();
+    let dot = g.mid_dot;
 
     // 1. Pinned finish = "auto" warning (ALWAYS first, ONLY notice using NeedsYou yellow!).
     if let Some(exp) = &snapshot.config.auto_exposure {
@@ -506,13 +539,13 @@ fn collect_notices(snapshot: &DashboardSnapshot, tz: &TimeZone) -> Vec<BannerNot
             scopes.join(", ")
         };
         let scope_count = scopes.len().max(1);
-        let title = format!("Needs you \u{00B7} Auto enabled for {scope_label}");
+        let title = format!("Needs you {dot} Auto enabled for {scope_label}");
         let body = "Agents can finish without asking.".to_owned();
         let desktop_line = format!(
-            "Needs you \u{00B7} Auto enabled for {scope_label}. Agents can finish without asking."
+            "Needs you {dot} Auto enabled for {scope_label}. Agents can finish without asking."
         );
         let compact_desktop_line = format!(
-            "Needs you \u{00B7} Auto enabled for {scope_count} {}. Press ! to review.",
+            "Needs you {dot} Auto enabled for {scope_count} {}. Press ! to review.",
             if scope_count == 1 { "scope" } else { "scopes" }
         );
         notices.push(BannerNotice {
@@ -540,7 +573,7 @@ fn collect_notices(snapshot: &DashboardSnapshot, tz: &TimeZone) -> Vec<BannerNot
             .unwrap_or_else(|| clean_single_line(&err.message));
         let line = format!("Line {} in {filename}. {detail}", err.line);
         notices.push(BannerNotice {
-            title: format!("Config error \u{00B7} line {}", err.line),
+            title: format!("Config error {dot} line {}", err.line),
             body: line.clone(),
             desktop_line: line,
             compact_desktop_line: format!("Config error on line {} in {filename}.", err.line),
@@ -631,9 +664,9 @@ pub fn render_dashboard(
 ) -> BoardLayout {
     hit_map.clear();
     let area = frame.area();
-    let notices = collect_notices(snapshot, ctx.time_zone);
+    let notices = collect_notices(snapshot, ctx.time_zone, ctx.theme.glyphs());
     let has_pinned_auto = snapshot.config.auto_exposure.is_some();
-    let layout = compute_board_layout(area, notices.len(), has_pinned_auto, ctx.phone_surface);
+    let mut layout = compute_board_layout(area, notices.len(), has_pinned_auto, ctx.phone_surface);
 
     let buf = frame.buffer_mut();
 
@@ -646,32 +679,44 @@ pub fn render_dashboard(
             render_desktop_notices(buf, layout.notices, &notices, ctx.theme, hit_map);
             let active_tab_span = render_desktop_header(buf, layout, snapshot, ctx, hit_map);
             render_wide_frame_borders(buf, layout, active_tab_span, ctx.theme);
-            render_desktop_list(buf, layout.list, snapshot, ctx, hit_map);
-            render_wide_details(buf, layout.details, snapshot, ctx, hit_map);
+            let list_state = render_desktop_list(buf, layout.list, snapshot, ctx, hit_map);
+            let details_state = render_wide_details(buf, layout.details, snapshot, ctx, hit_map);
             render_desktop_footer(buf, layout, snapshot, ctx, hit_map);
+            layout.scroll = ScrollBounds {
+                list_scroll: list_state.resolved_scroll,
+                max_list_scroll: list_state.max_scroll,
+                list_page_step: list_state.page_step,
+                ..details_state
+            };
         }
         LayoutBreakpoint::Medium => {
             render_desktop_notices(buf, layout.notices, &notices, ctx.theme, hit_map);
             let active_tab_span = render_desktop_header(buf, layout, snapshot, ctx, hit_map);
             render_medium_frame_borders(buf, layout, active_tab_span, ctx.theme);
-            let scroll_hint = render_desktop_list(buf, layout.list, snapshot, ctx, hit_map);
-            render_medium_divider(buf, layout.divider, ctx, scroll_hint, hit_map);
-            render_medium_details(buf, layout.details, snapshot, ctx, hit_map);
+            let list_state = render_desktop_list(buf, layout.list, snapshot, ctx, hit_map);
+            render_medium_divider(buf, layout.divider, ctx, list_state, hit_map);
+            let details_state = render_medium_details(buf, layout.details, snapshot, ctx, hit_map);
             render_desktop_footer(buf, layout, snapshot, ctx, hit_map);
+            layout.scroll = ScrollBounds {
+                list_scroll: list_state.resolved_scroll,
+                max_list_scroll: list_state.max_scroll,
+                list_page_step: list_state.page_step,
+                ..details_state
+            };
         }
         LayoutBreakpoint::Narrow => {
             render_phone_notices(buf, layout.notices, &notices, ctx.theme, hit_map);
-            match ctx.phone_surface {
+            layout.scroll = match ctx.phone_surface {
                 PhoneSurface::List => {
-                    render_phone_list_surface(buf, layout, snapshot, ctx, hit_map);
+                    render_phone_list_surface(buf, layout, snapshot, ctx, hit_map)
                 }
                 PhoneSurface::Details => {
-                    render_phone_details_surface(buf, layout, snapshot, ctx, hit_map);
+                    render_phone_details_surface(buf, layout, snapshot, ctx, hit_map)
                 }
                 PhoneSurface::History => {
-                    render_phone_history_surface(buf, layout, snapshot, ctx, hit_map);
+                    render_phone_history_surface(buf, layout, snapshot, ctx, hit_map)
                 }
-            }
+            };
         }
     }
 
@@ -693,8 +738,11 @@ fn render_too_small(
     if layout.notices.height > 0
         && let Some(first) = notices.first()
     {
-        let text = g.sanitize_chrome_text(&first.compact_desktop_line);
-        let fitted = truncate_to_width(&text, usize::from(layout.notices.width), theme);
+        let fitted = truncate_to_width(
+            &first.compact_desktop_line,
+            usize::from(layout.notices.width),
+            theme,
+        );
         put_str_clipped(
             buf,
             layout.notices.x,
@@ -766,23 +814,24 @@ fn render_desktop_notices(
     if area.height == 0 || area.width == 0 || notices.is_empty() {
         return;
     }
-    let g = theme.glyphs();
     let max_rows = usize::from(area.height).min(notices.len());
     for (idx, notice) in notices.iter().take(max_rows).enumerate() {
         let row_y = area.y + u16::try_from(idx).unwrap_or(0);
-        let full = g.sanitize_chrome_text(&notice.desktop_line);
-        let compact = g.sanitize_chrome_text(&notice.compact_desktop_line);
         let extra = if idx + 1 == max_rows && notices.len() > max_rows {
             format!(" (+{})", notices.len() - max_rows)
         } else {
             String::new()
         };
         let avail = usize::from(area.width).saturating_sub(2);
-        let candidate = format!("{full}{extra}");
+        let candidate = format!("{}{extra}", notice.desktop_line);
         let chosen = if theme.display_width(&candidate) <= avail {
             candidate
         } else {
-            truncate_to_width(&format!("{compact}{extra}"), avail, theme)
+            truncate_to_width(
+                &format!("{}{extra}", notice.compact_desktop_line),
+                avail,
+                theme,
+            )
         };
         let style = if notice.role == ThemeRole::NeedsYou {
             theme.bold(ThemeRole::NeedsYou)
@@ -834,7 +883,7 @@ fn render_phone_notices(
     } else {
         String::new()
     };
-    let raw_title = format!("{}{extra}", g.sanitize_chrome_text(&first.title));
+    let raw_title = format!("{}{extra}", first.title);
     let title_budget = usize::from(area.width).saturating_sub(5);
     let title = truncate_to_width(&raw_title, title_budget, theme);
     let title_style = if first.role == ThemeRole::NeedsYou {
@@ -871,9 +920,11 @@ fn render_phone_notices(
         theme,
     );
 
-    let body_text = g.sanitize_chrome_text(&first.body);
-    let body_fitted =
-        truncate_to_width(&body_text, usize::from(area.width).saturating_sub(4), theme);
+    let body_fitted = truncate_to_width(
+        &first.body,
+        usize::from(area.width).saturating_sub(4),
+        theme,
+    );
     put_str_clipped(
         buf,
         area.x + 2,
@@ -1575,10 +1626,13 @@ fn draw_active_tab_underline(
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct ListScrollState {
     has_above: bool,
     has_below: bool,
+    resolved_scroll: usize,
+    max_scroll: usize,
+    page_step: usize,
 }
 
 fn render_medium_divider(
@@ -1791,7 +1845,7 @@ fn layout_open_pr_lines(
         }
     }
 
-    let clean_title = g.sanitize_chrome_text(&clean_single_line(&item.title));
+    let clean_title = clean_single_line(&item.title);
     let mut lines = Vec::with_capacity(3);
     if line1_overflow_meta {
         let fitted_title = truncate_to_width(&clean_title, content_w, theme);
@@ -1896,7 +1950,7 @@ fn layout_open_pr_lines(
         }
     }
 
-    let clean_status = g.sanitize_chrome_text(&clean_single_line(&item.status_sentence));
+    let clean_status = clean_single_line(&item.status_sentence);
     let base_status_role = match item.reason {
         AttentionReason::ChecksFailed | AttentionReason::MergeConflicts => ThemeRole::Bad,
         AttentionReason::ReadyToMerge => ThemeRole::Good,
@@ -1961,7 +2015,6 @@ fn layout_done_pr_line(
     selected: bool,
     theme: &Theme,
 ) -> RenderedRowLine {
-    let g = theme.glyphs();
     let content_w = inner_w.saturating_sub(4);
     let style_for = |role: ThemeRole| -> Style {
         if selected {
@@ -2034,7 +2087,7 @@ fn layout_done_pr_line(
 
     let right_w = runs_width(&right, theme);
     let title_budget = content_w.saturating_sub(right_w + MIN_ROW_META_GAP);
-    let clean_title = g.sanitize_chrome_text(&clean_single_line(&item.title));
+    let clean_title = clean_single_line(&item.title);
     let fitted_title = truncate_to_width(&clean_title, title_budget, theme);
 
     RenderedRowLine {
@@ -2234,6 +2287,87 @@ pub fn visible_board_items(
     (visible, total_done_in_team)
 }
 
+fn needs_continuing_heading(rows: &[DesktopListRow], scroll: usize) -> bool {
+    scroll > 0
+        && rows
+            .get(scroll)
+            .is_some_and(|top_row| !matches!(top_row, DesktopListRow::GroupHeading { .. }))
+}
+
+fn desktop_first_pr_height_after_heading(rows: &[DesktopListRow], heading_idx: usize) -> usize {
+    let Some(DesktopListRow::PrLine {
+        pr_key: first_key, ..
+    }) = rows.get(heading_idx + 1)
+    else {
+        return 0;
+    };
+    rows[heading_idx + 1..]
+        .iter()
+        .take_while(
+            |row| matches!(row, DesktopListRow::PrLine { pr_key, .. } if pr_key == first_key),
+        )
+        .count()
+}
+
+/// Computes the exclusive end index in `rows` that fits in `view_h` rows starting from `scroll`,
+/// accounting upfront for any 1-row continuing group heading and preventing orphaned headings.
+fn desktop_visible_end(rows: &[DesktopListRow], scroll: usize, view_h: usize) -> usize {
+    if view_h == 0 || scroll >= rows.len() {
+        return scroll.min(rows.len());
+    }
+    let mut screen_row = usize::from(needs_continuing_heading(rows, scroll));
+    let mut idx = scroll;
+    while screen_row < view_h && idx < rows.len() {
+        if screen_row > 0 && matches!(rows[idx], DesktopListRow::GroupHeading { .. }) {
+            let first_pr_h = desktop_first_pr_height_after_heading(rows, idx);
+            if first_pr_h > 0 && screen_row + 1 + first_pr_h > view_h && first_pr_h < view_h {
+                break;
+            }
+        }
+        screen_row += 1;
+        idx += 1;
+    }
+    idx
+}
+
+/// Resolves `(scroll, max_scroll)` for desktop lists, ensuring `selected_range` stays completely
+/// visible EVEN when row 0 is reserved for a continuing group heading.
+fn resolve_desktop_list_scroll(
+    rows: &[DesktopListRow],
+    requested_scroll: usize,
+    selected_range: Option<(usize, usize)>,
+    view_h: usize,
+) -> (usize, usize) {
+    if rows.is_empty() || view_h == 0 {
+        return (0, 0);
+    }
+
+    let max_scroll = (0..rows.len())
+        .find(|&s| desktop_visible_end(rows, s, view_h) >= rows.len())
+        .unwrap_or_else(|| rows.len().saturating_sub(1));
+
+    let mut scroll = requested_scroll.min(max_scroll);
+    if let Some((sel_first, sel_last)) = selected_range {
+        if sel_first < scroll {
+            scroll = sel_first;
+            // When moving back up to the first item of a group, prefer showing its actual heading
+            // rather than a synthetic continuing heading when the entire item still fits.
+            if scroll > 0
+                && matches!(rows[scroll - 1], DesktopListRow::GroupHeading { .. })
+                && desktop_visible_end(rows, scroll - 1, view_h) > sel_last
+            {
+                scroll -= 1;
+            }
+        } else {
+            while desktop_visible_end(rows, scroll, view_h) <= sel_last && scroll < sel_first {
+                scroll += 1;
+            }
+        }
+    }
+
+    (scroll, max_scroll)
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_desktop_list(
     buf: &mut Buffer,
@@ -2243,10 +2377,7 @@ fn render_desktop_list(
     hit_map: &mut HitMap,
 ) -> ListScrollState {
     if area.width < 8 || area.height == 0 {
-        return ListScrollState {
-            has_above: false,
-            has_below: false,
-        };
+        return ListScrollState::default();
     }
 
     let theme = ctx.theme;
@@ -2403,20 +2534,13 @@ fn render_desktop_list(
         Some((first, last))
     });
 
-    let max_scroll = rows.len().saturating_sub(view_h);
-    let mut scroll = ctx.list_scroll.min(max_scroll);
-    if let Some((sel_first, sel_last)) = selected_range {
-        if sel_first < scroll {
-            scroll = sel_first;
-        } else if sel_last >= scroll + view_h {
-            scroll = (sel_last + 1).saturating_sub(view_h);
-        }
-    }
+    let (scroll, max_scroll) =
+        resolve_desktop_list_scroll(&rows, ctx.list_scroll, selected_range, view_h);
+    let visible_end = desktop_visible_end(&rows, scroll, view_h);
 
     // Reserve row 0 for a continuing group heading when scrolled into the middle of a group.
-    let pinned_heading = if scroll > 0
+    let pinned_heading = if needs_continuing_heading(&rows, scroll)
         && let Some(top_row) = rows.get(scroll)
-        && !matches!(top_row, DesktopListRow::GroupHeading { .. })
     {
         let grp = top_row.group();
         let count = match grp {
@@ -2430,8 +2554,7 @@ fn render_desktop_list(
         None
     };
 
-    let mut row_cursor = 0usize;
-    let mut screen_row = if let Some((grp, count)) = pinned_heading {
+    let start_screen_row = if let Some((grp, count)) = pinned_heading {
         draw_group_heading(buf, area.x, area.y, area.width, grp, count, theme);
         1u16
     } else {
@@ -2451,20 +2574,8 @@ fn render_desktop_list(
         }
     };
 
-    while usize::from(screen_row) < view_h && scroll + row_cursor < rows.len() {
-        let y = area.y + screen_row;
-        let idx = scroll + row_cursor;
-        let row = &rows[idx];
-
-        // Move a group heading to the next page with its first PR if they cannot both fit.
-        if matches!(row, DesktopListRow::GroupHeading { .. })
-            && usize::from(screen_row) + 2 >= view_h
-            && idx + 1 < rows.len()
-            && matches!(rows[idx + 1], DesktopListRow::PrLine { .. })
-            && screen_row > 0
-        {
-            break;
-        }
+    for (offset, row) in rows[scroll..visible_end].iter().enumerate() {
+        let y = area.y + start_screen_row + u16::try_from(offset).unwrap_or(0);
 
         match row {
             DesktopListRow::GroupHeading { group, count } => {
@@ -2528,15 +2639,15 @@ fn render_desktop_list(
                 );
             }
         }
-
-        screen_row += 1;
-        row_cursor += 1;
     }
     flush_pr_hit(&mut current_pr_hit, hit_map);
 
     ListScrollState {
         has_above: scroll > 0,
-        has_below: scroll + row_cursor < rows.len(),
+        has_below: visible_end < rows.len(),
+        resolved_scroll: scroll,
+        max_scroll,
+        page_step: view_h.saturating_sub(1).max(1),
     }
 }
 
@@ -2646,9 +2757,9 @@ fn render_wide_details(
     snapshot: &DashboardSnapshot,
     ctx: &ViewContext<'_>,
     hit_map: &mut HitMap,
-) {
+) -> ScrollBounds {
     if area.width < 10 || area.height == 0 {
-        return;
+        return ScrollBounds::default();
     }
     let theme = ctx.theme;
     let g = theme.glyphs();
@@ -2671,13 +2782,13 @@ fn render_wide_details(
             theme.style(ThemeRole::Quiet),
             theme,
         );
-        return;
+        return ScrollBounds::default();
     };
     let detail = snapshot.pr_details.get(&item.key);
     let mut lines: Vec<DetailLine> = Vec::new();
 
     // 1. Full title (never ellipsized in Details; underlined if Details focused).
-    let title_text = g.sanitize_chrome_text(&clean_single_line(&item.title));
+    let title_text = clean_single_line(&item.title);
     let title_prefix = if ctx.focused_pane == FocusedPane::Details {
         format!("{} ", g.cursor)
     } else {
@@ -2731,7 +2842,7 @@ fn render_wide_details(
     // 4. Readiness or Merged summary.
     if item.group == AttentionGroup::DoneToday {
         lines.push(build_section_rule("Merged", inner_w, theme));
-        let summary = g.sanitize_chrome_text(&clean_single_line(&item.status_sentence));
+        let summary = clean_single_line(&item.status_sentence);
         for seg in wrap_text_to_width(&summary, inner_w, inner_w, theme) {
             lines.push(DetailLine::single(seg, theme.style(ThemeRole::Good)));
         }
@@ -2748,7 +2859,7 @@ fn render_wide_details(
         lines.push(build_section_rule(heading, inner_w, theme));
         for check in &item.readiness {
             let (glyph, g_role, label_role) = readiness_glyph_and_roles(check.state, g);
-            let label = g.sanitize_chrome_text(&clean_single_line(&check.label));
+            let label = clean_single_line(&check.label);
             let text_budget = inner_w.saturating_sub(2);
             for (i, seg) in wrap_text_to_width(&label, text_budget, text_budget, theme)
                 .into_iter()
@@ -2790,13 +2901,13 @@ fn render_wide_details(
             lines.push(build_section_rule(&hold_heading, inner_w, theme));
 
             if let Some(plan) = &hold.merge_plan {
-                let desc = g.sanitize_chrome_text(&plan.method.describe(&plan.base_branch));
+                let desc = clean_single_line(&plan.method.describe(&plan.base_branch));
                 for seg in wrap_text_to_width(&desc, inner_w, inner_w, theme) {
                     lines.push(DetailLine::single(seg, theme.style(ThemeRole::Text)));
                 }
             }
             if let Some(impact) = &hold.impact {
-                let clean = g.sanitize_chrome_text(&clean_single_line(impact));
+                let clean = clean_single_line(impact);
                 for seg in wrap_text_to_width(&clean, inner_w, inner_w, theme) {
                     lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
                 }
@@ -2824,7 +2935,7 @@ fn render_wide_details(
                 provider.display_name()
             );
             lines.push(build_section_rule(&q_heading, inner_w, theme));
-            let prompt = g.sanitize_chrome_text(&clean_single_line(&question.prompt));
+            let prompt = clean_single_line(&question.prompt);
             for seg in wrap_text_to_width(&prompt, inner_w, inner_w, theme) {
                 lines.push(DetailLine::single(seg, theme.style(ThemeRole::Text)));
             }
@@ -2849,7 +2960,7 @@ fn render_wide_details(
             });
         } else if let Some(remedy) = d.repo_diagnostic.remedy() {
             lines.push(DetailLine::blank());
-            let clean = g.sanitize_chrome_text(&remedy);
+            let clean = clean_single_line(&remedy);
             for seg in wrap_text_to_width(&clean, inner_w, inner_w, theme) {
                 lines.push(DetailLine::single(seg, theme.style(ThemeRole::Bad)));
             }
@@ -2889,7 +3000,7 @@ fn render_wide_details(
         ctx.details_scroll,
         theme,
         hit_map,
-    );
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2899,9 +3010,9 @@ fn render_medium_details(
     snapshot: &DashboardSnapshot,
     ctx: &ViewContext<'_>,
     hit_map: &mut HitMap,
-) {
+) -> ScrollBounds {
     if area.width < 10 || area.height == 0 {
-        return;
+        return ScrollBounds::default();
     }
     let theme = ctx.theme;
     let g = theme.glyphs();
@@ -2923,7 +3034,7 @@ fn render_medium_details(
             theme.style(ThemeRole::Quiet),
             theme,
         );
-        return;
+        return ScrollBounds::default();
     };
     let detail = snapshot.pr_details.get(&item.key);
     let mut lines: Vec<DetailLine> = Vec::new();
@@ -2937,7 +3048,7 @@ fn render_medium_details(
         |sha| format!("{} {} {sha}", item.key.slug(), g.mid_dot),
     );
     let right_w = theme.display_width(&right_id);
-    let title_clean = g.sanitize_chrome_text(&clean_single_line(&item.title));
+    let title_clean = clean_single_line(&item.title);
     let title_budget = inner_w.saturating_sub(right_w + 2);
     let title_fitted = truncate_to_width(&title_clean, title_budget, theme);
     let gap = inner_w.saturating_sub(theme.display_width(&title_fitted) + right_w);
@@ -2969,7 +3080,7 @@ fn render_medium_details(
 
     // Line 3: Packed readiness items on one line (wrapping if needed).
     if item.group == AttentionGroup::DoneToday {
-        let summary = g.sanitize_chrome_text(&clean_single_line(&item.status_sentence));
+        let summary = clean_single_line(&item.status_sentence);
         lines.push(DetailLine::single(summary, theme.style(ThemeRole::Good)));
     } else {
         let mut packed_runs = Vec::new();
@@ -2999,7 +3110,7 @@ fn render_medium_details(
                 style: theme.style(g_role),
             });
             packed_runs.push(StyledRun {
-                text: g.sanitize_chrome_text(&compact_label),
+                text: compact_label,
                 style: theme.style(label_role),
             });
             used += piece_w;
@@ -3023,12 +3134,13 @@ fn render_medium_details(
                 .map_or(d.next_launch.provider, |s| s.session.provider);
             let mut parts = vec![hold.action_kind.status_sentence(provider)];
             if let Some(plan) = &hold.merge_plan {
-                parts.push(plan.method.describe(&plan.base_branch));
+                parts.push(clean_single_line(&plan.method.describe(&plan.base_branch)));
             }
             if let Some(impact) = &hold.impact {
                 parts.push(clean_single_line(impact));
             }
-            let joined = g.sanitize_chrome_text(&parts.join(" \u{00B7} "));
+            let sep = format!(" {} ", g.mid_dot);
+            let joined = parts.join(&sep);
             let fitted = truncate_to_width(&joined, inner_w, theme);
             lines.push(DetailLine::single(fitted, theme.style(ThemeRole::Text)));
         } else if let Some(q) = &d.open_question {
@@ -3036,12 +3148,13 @@ fn render_medium_details(
                 .session
                 .as_ref()
                 .map_or(d.next_launch.provider, |s| s.session.provider);
-            let joined = g.sanitize_chrome_text(&format!(
-                "{}{} asks \u{2014} {}",
+            let joined = format!(
+                "{}{} asks {} {}",
                 theme.emoji_prefix(EMOJI_ASKS),
                 provider.display_name(),
+                g.em_dash,
                 clean_single_line(&q.prompt)
-            ));
+            );
             let fitted = truncate_to_width(&joined, inner_w, theme);
             lines.push(DetailLine::single(fitted, theme.style(ThemeRole::Text)));
         }
@@ -3086,7 +3199,7 @@ fn render_medium_details(
         ctx.details_scroll,
         theme,
         hit_map,
-    );
+    )
 }
 
 fn draw_scrollable_detail_lines(
@@ -3097,10 +3210,11 @@ fn draw_scrollable_detail_lines(
     scroll: usize,
     theme: &Theme,
     hit_map: &mut HitMap,
-) {
+) -> ScrollBounds {
     let view_h = usize::from(inner.height);
     let max_scroll = lines.len().saturating_sub(view_h);
     let start = scroll.min(max_scroll);
+    let page_step = view_h.saturating_sub(1).max(1);
 
     for (offset, line) in lines.iter().skip(start).take(view_h).enumerate() {
         let y = inner.y + u16::try_from(offset).unwrap_or(0);
@@ -3123,6 +3237,18 @@ fn draw_scrollable_detail_lines(
                 },
             );
         }
+    }
+
+    ScrollBounds {
+        list_scroll: 0,
+        max_list_scroll: 0,
+        list_page_step: 0,
+        details_scroll: start,
+        max_details_scroll: max_scroll,
+        details_page_step: page_step,
+        details_next_page: (start < max_scroll)
+            .then(|| start.saturating_add(page_step).min(max_scroll)),
+        details_prev_page: (start > 0).then(|| start.saturating_sub(page_step)),
     }
 }
 
@@ -3162,7 +3288,7 @@ fn build_provider_meta_line(
             FinishMode::Auto => theme.bold(ThemeRole::Text),
             FinishMode::Hold => theme.style(ThemeRole::Quiet),
         };
-        let source = g.sanitize_chrome_text(&d.next_launch.winning_source.to_string());
+        let source = clean_single_line(&d.next_launch.winning_source.to_string());
         return DetailLine {
             runs: vec![
                 StyledRun {
@@ -3676,6 +3802,71 @@ fn render_desktop_footer(
 // Narrow / Phone surfaces (`38 <= W <= 69`)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy)]
+struct PhoneCardMeasure {
+    group: AttentionGroup,
+    card_height: usize,
+}
+
+/// Returns the last card index visible on a phone list viewport of height `view_h` starting at
+/// `start_idx`, accounting for the top continuing group heading, card heights (border + lines),
+/// 1-row inert gaps, and group-change headings.
+fn phone_list_last_visible_from(
+    cards: &[PhoneCardMeasure],
+    start_idx: usize,
+    view_h: usize,
+) -> usize {
+    if cards.is_empty() || start_idx >= cards.len() || view_h == 0 {
+        return start_idx.min(cards.len().saturating_sub(1));
+    }
+    let mut used = 1 + cards[start_idx].card_height;
+    let mut last_vis = start_idx;
+    let mut last_group = cards[start_idx].group;
+
+    for (idx, card) in cards.iter().enumerate().skip(start_idx + 1) {
+        let gap = 1usize;
+        let heading = usize::from(card.group != last_group);
+        let needed = gap + heading + card.card_height;
+        if used + needed > view_h {
+            break;
+        }
+        used += needed;
+        last_vis = idx;
+        last_group = card.group;
+    }
+    last_vis
+}
+
+/// Resolves `(start_idx, max_scroll, page_step)` for the phone card list so `sel_idx` is always
+/// visible inside `view_h` and scrolling stays smoothly clamped.
+fn resolve_phone_list_scroll(
+    cards: &[PhoneCardMeasure],
+    requested_scroll: usize,
+    sel_idx: usize,
+    view_h: usize,
+) -> (usize, usize, usize) {
+    if cards.is_empty() || view_h == 0 {
+        return (0, 0, 1);
+    }
+    let last_idx = cards.len() - 1;
+    let max_scroll = (0..cards.len())
+        .find(|&s| phone_list_last_visible_from(cards, s, view_h) >= last_idx)
+        .unwrap_or(last_idx);
+
+    let sel = sel_idx.min(last_idx);
+    let mut scroll = requested_scroll.min(max_scroll);
+    if sel < scroll {
+        scroll = sel;
+    } else {
+        while phone_list_last_visible_from(cards, scroll, view_h) < sel && scroll < sel {
+            scroll += 1;
+        }
+    }
+    let last_vis = phone_list_last_visible_from(cards, scroll, view_h);
+    let page_step = last_vis.saturating_sub(scroll).max(1);
+    (scroll, max_scroll, page_step)
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_phone_list_surface(
     buf: &mut Buffer,
@@ -3683,7 +3874,7 @@ fn render_phone_list_surface(
     snapshot: &DashboardSnapshot,
     ctx: &ViewContext<'_>,
     hit_map: &mut HitMap,
-) {
+) -> ScrollBounds {
     let theme = ctx.theme;
     let g = theme.glyphs();
     let header = layout.header;
@@ -3822,6 +4013,7 @@ fn render_phone_list_surface(
         );
     }
 
+    let mut scroll_bounds = ScrollBounds::default();
     let card_inner_w = usize::from(body.width.saturating_sub(2));
     if visible.is_empty() {
         let msg = if snapshot.refresh.signed_out && !snapshot.refresh.has_cache {
@@ -3842,21 +4034,59 @@ fn render_phone_list_surface(
             theme,
         );
     } else {
-        // Compute item-based scroll offset keeping selection visible.
+        // Measure all card heights upfront so scroll resolution keeps the selected card visible
+        // across every group and wrapped-status height.
+        let cards: Vec<Vec<RenderedRowLine>> = visible
+            .iter()
+            .map(|item| {
+                let selected = ctx.selected_pr == Some(&item.key);
+                if item.group == AttentionGroup::DoneToday {
+                    vec![layout_done_pr_line(item, card_inner_w, selected, theme)]
+                } else {
+                    layout_open_pr_lines(item, card_inner_w, selected, theme)
+                }
+            })
+            .collect();
+        let measures: Vec<PhoneCardMeasure> = visible
+            .iter()
+            .zip(&cards)
+            .map(|(item, lines)| PhoneCardMeasure {
+                group: item.group,
+                card_height: lines.len() + 2,
+            })
+            .collect();
+
         let sel_idx = ctx
             .selected_pr
             .and_then(|sel| visible.iter().position(|item| &item.key == sel))
             .unwrap_or(0);
-        let start_idx = ctx
-            .list_scroll
-            .min(visible.len().saturating_sub(1))
-            .min(sel_idx);
+        let (start_idx, max_scroll, page_step) = resolve_phone_list_scroll(
+            &measures,
+            ctx.list_scroll,
+            sel_idx,
+            usize::from(body.height),
+        );
+        scroll_bounds.list_scroll = start_idx;
+        scroll_bounds.max_list_scroll = max_scroll;
+        scroll_bounds.list_page_step = page_step;
+
         let mut cur_y = body.y;
         let mut last_group: Option<AttentionGroup> = None;
 
-        for (i, item) in visible.iter().enumerate().skip(start_idx) {
-            // Draw group heading at start or whenever group changes.
-            if last_group != Some(item.group) {
+        for (i, (item, card_lines)) in visible.iter().zip(&cards).enumerate().skip(start_idx) {
+            let selected = ctx.selected_pr == Some(&item.key);
+            let card_h = u16::try_from(card_lines.len() + 2).unwrap_or(4);
+            let needs_heading = last_group != Some(item.group);
+            let heading_rows = u16::from(needs_heading);
+            let remaining = body.bottom().saturating_sub(cur_y);
+
+            // Move whole group heading + card to the next page if they cannot both fit
+            // (unless this is the very first card on the page).
+            if i > start_idx && heading_rows.saturating_add(card_h) > remaining {
+                break;
+            }
+
+            if needs_heading {
                 if cur_y >= body.bottom() {
                     break;
                 }
@@ -3878,20 +4108,8 @@ fn render_phone_list_surface(
                 last_group = Some(item.group);
             }
 
-            let selected = ctx.selected_pr == Some(&item.key);
-            let card_lines: Vec<RenderedRowLine> = if item.group == AttentionGroup::DoneToday {
-                vec![layout_done_pr_line(item, card_inner_w, selected, theme)]
-            } else {
-                layout_open_pr_lines(item, card_inner_w, selected, theme)
-            };
-            let card_h = u16::try_from(card_lines.len() + 2).unwrap_or(4);
-            let remaining = body.bottom().saturating_sub(cur_y);
-
-            // Move whole card to next page if it cannot fit (unless it is the very first card).
-            if card_h > remaining && i > start_idx {
-                break;
-            }
-            let draw_h = card_h.min(remaining);
+            let remaining_after_heading = body.bottom().saturating_sub(cur_y);
+            let draw_h = card_h.min(remaining_after_heading);
             if draw_h < 3 {
                 break;
             }
@@ -3935,6 +4153,7 @@ fn render_phone_list_surface(
 
     // 3. Phone 3-row navigation footer (`▲ more / Find / Menu / ▼ more`).
     render_phone_list_footer(buf, layout.footer, theme, hit_map);
+    scroll_bounds
 }
 
 fn render_phone_list_footer(buf: &mut Buffer, footer: Rect, theme: &Theme, hit_map: &mut HitMap) {
@@ -4023,6 +4242,189 @@ fn render_phone_list_footer(buf: &mut Buffer, footer: Rect, theme: &Theme, hit_m
     }
 }
 
+enum PhoneProseLine {
+    Runs(Vec<StyledRun>),
+    TwoColumn {
+        left: Vec<StyledRun>,
+        right_offset: u16,
+        right: Vec<StyledRun>,
+    },
+    Blank,
+}
+
+enum PhoneDetailBlock {
+    Prose(PhoneProseLine),
+    Button {
+        label: String,
+        role: ThemeRole,
+        action: Option<DetailsActionKind>,
+    },
+}
+
+impl PhoneDetailBlock {
+    const fn height(&self) -> usize {
+        match self {
+            Self::Prose(_) => 1,
+            Self::Button { .. } => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PhonePagePlan {
+    overflowing: bool,
+    start_block: usize,
+    end_block: usize,
+    resolved_scroll: usize,
+    max_scroll: usize,
+    next_page: Option<usize>,
+    prev_page: Option<usize>,
+}
+
+/// Partitions phone Details blocks into pages whose boundaries always fall strictly BEFORE
+/// complete blocks (never slicing or dropping a 3-row button offscreen).
+fn resolve_phone_detail_pages(
+    heights: &[usize],
+    view_h: usize,
+    requested_scroll: usize,
+) -> PhonePagePlan {
+    if heights.is_empty() || view_h == 0 {
+        return PhonePagePlan {
+            overflowing: false,
+            start_block: 0,
+            end_block: 0,
+            resolved_scroll: 0,
+            max_scroll: 0,
+            next_page: None,
+            prev_page: None,
+        };
+    }
+
+    let mut block_starts = Vec::with_capacity(heights.len());
+    let mut total_h = 0usize;
+    for &h in heights {
+        block_starts.push(total_h);
+        total_h += h;
+    }
+
+    if total_h <= view_h {
+        return PhonePagePlan {
+            overflowing: false,
+            start_block: 0,
+            end_block: heights.len(),
+            resolved_scroll: 0,
+            max_scroll: 0,
+            next_page: None,
+            prev_page: None,
+        };
+    }
+
+    let mut page_starts_y = Vec::new();
+    let mut b = 0usize;
+    while b < heights.len() {
+        page_starts_y.push(block_starts[b]);
+        let mut used = heights[b];
+        b += 1;
+        while b < heights.len() && used + heights[b] <= view_h {
+            used += heights[b];
+            b += 1;
+        }
+    }
+
+    let max_scroll = page_starts_y.last().copied().unwrap_or(0);
+    let clamped = requested_scroll.min(max_scroll);
+    // Align strictly BEFORE any multi-row button containing `clamped`.
+    let start_block = block_starts
+        .iter()
+        .rposition(|&y| y <= clamped)
+        .unwrap_or(0);
+    let resolved_scroll = block_starts[start_block];
+
+    let mut end_block = start_block;
+    let mut used = 0usize;
+    while end_block < heights.len() {
+        let h = heights[end_block];
+        if used + h > view_h {
+            break;
+        }
+        used += h;
+        end_block += 1;
+    }
+    // Guarantee forward progress if the viewport is narrower than a single non-button block.
+    if end_block == start_block && heights[start_block] <= view_h {
+        end_block = start_block + 1;
+    }
+
+    let next_page = (end_block < heights.len()).then(|| block_starts[end_block].min(max_scroll));
+    let prev_page = if resolved_scroll == 0 {
+        None
+    } else {
+        Some(
+            page_starts_y
+                .iter()
+                .copied()
+                .rev()
+                .find(|&p| p < resolved_scroll)
+                .unwrap_or(0),
+        )
+    };
+
+    PhonePagePlan {
+        overflowing: true,
+        start_block,
+        end_block,
+        resolved_scroll,
+        max_scroll,
+        next_page,
+        prev_page,
+    }
+}
+
+fn render_phone_header_zones(
+    buf: &mut Buffer,
+    header: Rect,
+    zones: &[(&str, Option<HitTarget>)],
+    theme: &Theme,
+    hit_map: &mut HitMap,
+) {
+    if zones.is_empty() || header.width < 4 || header.height < 3 {
+        return;
+    }
+    let nav_y = header.y + 1;
+    let inner_x = header.x + 1;
+    let inner_w = header.width.saturating_sub(2);
+    let count = u16::try_from(zones.len()).unwrap_or(1);
+    let zone_w = inner_w / count;
+
+    for (idx, (label, target)) in zones.iter().enumerate() {
+        let idx_u16 = u16::try_from(idx).unwrap_or(0);
+        let zx = inner_x + idx_u16 * zone_w;
+        let zw = if idx + 1 == zones.len() {
+            inner_x + inner_w - zx
+        } else {
+            zone_w
+        };
+        let enabled = target.is_some();
+        let style = if enabled {
+            theme.style(ThemeRole::Text)
+        } else {
+            theme.style(ThemeRole::Quiet)
+        };
+        let fitted = truncate_to_width(label, usize::from(zw), theme);
+        let lw = u16::try_from(theme.display_width(&fitted)).unwrap_or(zw);
+        let tx = zx + zw.saturating_sub(lw) / 2;
+        put_str_clipped(buf, tx, nav_y, zx + zw, &fitted, style, theme);
+        if let Some(hit_target) = target {
+            hit_map.push_clipped(
+                HitLayer::Board,
+                Rect::new(zx, header.y, zw, header.height),
+                header,
+                hit_target.clone(),
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_phone_details_surface(
     buf: &mut Buffer,
@@ -4030,7 +4432,7 @@ fn render_phone_details_surface(
     snapshot: &DashboardSnapshot,
     ctx: &ViewContext<'_>,
     hit_map: &mut HitMap,
-) {
+) -> ScrollBounds {
     let theme = ctx.theme;
     let g = theme.glyphs();
     let header = layout.header;
@@ -4040,7 +4442,198 @@ fn render_phone_details_surface(
     let item = selected_board_item(snapshot, ctx.selected_pr);
     let detail = item.and_then(|i| snapshot.pr_details.get(&i.key));
 
-    // Header: slug + short SHA on row 0; ← Back | History on row 1; rule on row 2.
+    // Build all body blocks first so we know whether the sheet overflows before drawing header.
+    let prose_x = body.x + 2;
+    let prose_w = usize::from(body.width.saturating_sub(4));
+    let mut blocks: Vec<PhoneDetailBlock> = Vec::new();
+
+    if let Some(it) = item {
+        // Title with cursor prefix (preserve user text verbatim).
+        let title = format!("{} {}", g.cursor, clean_single_line(&it.title));
+        for seg in wrap_text_to_width(&title, prose_w, prose_w, theme) {
+            blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(vec![
+                StyledRun {
+                    text: seg,
+                    style: theme.bold(ThemeRole::Text),
+                },
+            ])));
+        }
+
+        // Provider · role · finish.
+        let meta = build_provider_meta_line(it, detail, theme);
+        blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(meta.runs)));
+
+        // Readiness packed 2-up (`✓ Checks passing   ✓ Approved by Mina`).
+        let half = prose_w / 2;
+        let right_offset = u16::try_from(half).unwrap_or(0);
+        for pair in it.readiness.chunks(2) {
+            let (g0, r0, l0) = readiness_glyph_and_roles(pair[0].state, g);
+            let left_text = compact_readiness_label(&pair[0].label);
+            let left_fit = truncate_to_width(&left_text, half.saturating_sub(3), theme);
+            let left_runs = vec![
+                StyledRun {
+                    text: format!("{g0} "),
+                    style: theme.style(r0),
+                },
+                StyledRun {
+                    text: left_fit,
+                    style: theme.style(l0),
+                },
+            ];
+            let right_runs = pair.get(1).map_or_else(Vec::new, |second| {
+                let (g1, r1, l1) = readiness_glyph_and_roles(second.state, g);
+                let right_text = compact_readiness_label(&second.label);
+                let right_budget = prose_w.saturating_sub(half + 2);
+                let right_fit = truncate_to_width(&right_text, right_budget, theme);
+                vec![
+                    StyledRun {
+                        text: format!("{g1} "),
+                        style: theme.style(r1),
+                    },
+                    StyledRun {
+                        text: right_fit,
+                        style: theme.style(l1),
+                    },
+                ]
+            });
+            blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::TwoColumn {
+                left: left_runs,
+                right_offset,
+                right: right_runs,
+            }));
+        }
+
+        // Hold / impact compact line.
+        if let Some(hold) = detail.and_then(|d| d.open_hold.as_ref()) {
+            let mut parts = Vec::new();
+            if let Some(plan) = &hold.merge_plan {
+                parts.push(clean_single_line(&plan.method.describe(&plan.base_branch)));
+            }
+            if let Some(impact) = &hold.impact {
+                parts.push(clean_single_line(impact));
+            }
+            if !parts.is_empty() {
+                let sep = format!(" {} ", g.mid_dot);
+                let line = parts.join(&sep);
+                let fitted = truncate_to_width(&line, prose_w, theme);
+                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(vec![
+                    StyledRun {
+                        text: fitted,
+                        style: theme.style(ThemeRole::Quiet),
+                    },
+                ])));
+            }
+        }
+
+        // Blank spacer row before 3-row bordered buttons.
+        blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Blank));
+
+        // Ordered full-width 3-row bordered phone buttons (`docs/design.md#phone--pr-details--42x24`):
+        // Go ahead, Not yet, Open agent (or disabled slot when can_stop && !can_attach),
+        // Open browser, Stop session — ALWAYS keeping Stop 4 button positions away from Go ahead!
+        if let Some(hold) = detail.and_then(|d| d.open_hold.as_ref()) {
+            blocks.push(PhoneDetailBlock::Button {
+                label: "Go ahead".to_owned(),
+                role: if hold.verification.can_confirm() {
+                    ThemeRole::Good
+                } else {
+                    ThemeRole::Quiet
+                },
+                action: Some(DetailsActionKind::GoAhead {
+                    hold_id: hold.id.clone(),
+                    revision: hold.revision,
+                    session_id: hold.session_id.clone(),
+                }),
+            });
+            blocks.push(PhoneDetailBlock::Button {
+                label: "Not yet".to_owned(),
+                role: ThemeRole::Text,
+                action: Some(DetailsActionKind::NotYet {
+                    hold_id: hold.id.clone(),
+                    revision: hold.revision,
+                    session_id: hold.session_id.clone(),
+                }),
+            });
+        } else if let Some(q) = detail.and_then(|d| d.open_question.as_ref()) {
+            blocks.push(PhoneDetailBlock::Button {
+                label: "Answer question".to_owned(),
+                role: ThemeRole::Text,
+                action: Some(DetailsActionKind::AnswerQuestion {
+                    question_id: q.id.clone(),
+                    revision: q.revision,
+                    session_id: q.session_id.clone(),
+                }),
+            });
+        } else if it.group != AttentionGroup::DoneToday {
+            for &wf in &it.eligible_workflows {
+                let hold_lbl = format!("{} {} hold", wf.display_name(), g.mid_dot);
+                let auto_lbl = format!("{} {} auto", wf.display_name(), g.mid_dot);
+                blocks.push(PhoneDetailBlock::Button {
+                    label: hold_lbl,
+                    role: ThemeRole::Text,
+                    action: Some(DetailsActionKind::StartWorkflow {
+                        workflow: wf,
+                        finish: FinishMode::Hold,
+                    }),
+                });
+                blocks.push(PhoneDetailBlock::Button {
+                    label: auto_lbl,
+                    role: ThemeRole::Text,
+                    action: Some(DetailsActionKind::StartWorkflow {
+                        workflow: wf,
+                        finish: FinishMode::Auto,
+                    }),
+                });
+            }
+            blocks.push(PhoneDetailBlock::Button {
+                label: "Pick agent".to_owned(),
+                role: ThemeRole::Text,
+                action: Some(DetailsActionKind::PickAgent),
+            });
+        }
+
+        if let Some(sess) = detail.and_then(|d| d.session.as_ref()) {
+            if sess.can_attach {
+                blocks.push(PhoneDetailBlock::Button {
+                    label: "Open agent".to_owned(),
+                    role: ThemeRole::Text,
+                    action: Some(DetailsActionKind::OpenAgent {
+                        session_id: sess.session.session_id.clone(),
+                    }),
+                });
+            } else if sess.can_stop {
+                // Keep the 3-row slot occupied (non-interactive, NO HitTarget) so `Stop session`
+                // stays exactly 4 button positions away from `Go ahead` per `docs/design.md`.
+                blocks.push(PhoneDetailBlock::Button {
+                    label: "Open agent (unavailable)".to_owned(),
+                    role: ThemeRole::Quiet,
+                    action: None,
+                });
+            }
+        }
+        blocks.push(PhoneDetailBlock::Button {
+            label: "Open browser".to_owned(),
+            role: ThemeRole::Text,
+            action: Some(DetailsActionKind::OpenBrowser),
+        });
+        if let Some(sess) = detail.and_then(|d| d.session.as_ref())
+            && sess.can_stop
+        {
+            blocks.push(PhoneDetailBlock::Button {
+                label: "Stop session".to_owned(),
+                role: ThemeRole::Bad,
+                action: Some(DetailsActionKind::StopSession {
+                    session_id: sess.session.session_id.clone(),
+                }),
+            });
+        }
+    }
+
+    let heights: Vec<usize> = blocks.iter().map(PhoneDetailBlock::height).collect();
+    let view_h = usize::from(body.height);
+    let plan = resolve_phone_detail_pages(&heights, view_h, ctx.details_scroll);
+
+    // Header row 0: slug + short SHA.
     draw_horizontal_border(
         buf,
         header.x,
@@ -4081,6 +4674,8 @@ fn render_phone_details_surface(
         }
     }
 
+    // Header row 1: fixed 4-zone `← Back | History | ▲ more | ▼ more` when overflowing, or
+    // 2-zone `← Back | History` when all content fits on one screen.
     let nav_y = header.y + 1;
     put_str_clipped(
         buf,
@@ -4101,45 +4696,63 @@ fn render_phone_details_surface(
         theme,
     );
     let back_lbl = format!("{} Back", g.arrow_left);
-    put_str_clipped(
-        buf,
-        header.x + 2,
-        nav_y,
-        header.x + header.width / 2,
-        &back_lbl,
-        theme.style(ThemeRole::Text),
-        theme,
-    );
-    hit_map.push_clipped(
-        HitLayer::Board,
-        Rect::new(header.x, header.y, header.width / 2, header.height),
-        header,
-        HitTarget::PhoneBack,
-    );
-
-    let hist_lbl = "History";
-    let hw = u16::try_from(theme.display_width(hist_lbl)).unwrap_or(7);
-    let hx = header.right().saturating_sub(2 + hw);
-    put_str_clipped(
-        buf,
-        hx,
-        nav_y,
-        header.right().saturating_sub(1),
-        hist_lbl,
-        theme.style(ThemeRole::Text),
-        theme,
-    );
-    hit_map.push_clipped(
-        HitLayer::Board,
-        Rect::new(
+    if plan.overflowing {
+        let up_lbl = format!("{} more", g.page_up);
+        let down_lbl = format!("{} more", g.page_down);
+        let zones = [
+            (back_lbl.as_str(), Some(HitTarget::PhoneBack)),
+            ("History", Some(HitTarget::PhoneHistory)),
+            (
+                up_lbl.as_str(),
+                plan.prev_page.map(|_| HitTarget::PhonePageUp),
+            ),
+            (
+                down_lbl.as_str(),
+                plan.next_page.map(|_| HitTarget::PhonePageDown),
+            ),
+        ];
+        render_phone_header_zones(buf, header, &zones, theme, hit_map);
+    } else {
+        put_str_clipped(
+            buf,
+            header.x + 2,
+            nav_y,
             header.x + header.width / 2,
-            header.y,
-            header.width - header.width / 2,
-            header.height,
-        ),
-        header,
-        HitTarget::PhoneHistory,
-    );
+            &back_lbl,
+            theme.style(ThemeRole::Text),
+            theme,
+        );
+        hit_map.push_clipped(
+            HitLayer::Board,
+            Rect::new(header.x, header.y, header.width / 2, header.height),
+            header,
+            HitTarget::PhoneBack,
+        );
+
+        let hist_lbl = "History";
+        let hw = u16::try_from(theme.display_width(hist_lbl)).unwrap_or(7);
+        let hx = header.right().saturating_sub(2 + hw);
+        put_str_clipped(
+            buf,
+            hx,
+            nav_y,
+            header.right().saturating_sub(1),
+            hist_lbl,
+            theme.style(ThemeRole::Text),
+            theme,
+        );
+        hit_map.push_clipped(
+            HitLayer::Board,
+            Rect::new(
+                header.x + header.width / 2,
+                header.y,
+                header.width - header.width / 2,
+                header.height,
+            ),
+            header,
+            HitTarget::PhoneHistory,
+        );
+    }
 
     draw_horizontal_border(
         buf,
@@ -4153,7 +4766,7 @@ fn render_phone_details_surface(
         theme,
     );
 
-    // Body prose (inset 2 cells per edge) + full-width 3-row bordered buttons.
+    // Body rails.
     for y in body.y..body.bottom() {
         put_str_clipped(buf, body.x, y, body.right(), g.v_rule, line_style, theme);
         put_str_clipped(
@@ -4167,264 +4780,112 @@ fn render_phone_details_surface(
         );
     }
 
-    let Some(it) = item else {
-        return;
-    };
-
-    let prose_x = body.x + 2;
-    let prose_w = usize::from(body.width.saturating_sub(4));
-    let mut cur_y = body.y;
-
-    // Title with cursor prefix.
-    let title = format!(
-        "{} {}",
-        g.cursor,
-        g.sanitize_chrome_text(&clean_single_line(&it.title))
-    );
-    for seg in wrap_text_to_width(&title, prose_w, prose_w, theme) {
-        if cur_y >= body.bottom() {
-            break;
-        }
-        put_str_clipped(
-            buf,
-            prose_x,
-            cur_y,
-            body.right().saturating_sub(2),
-            &seg,
-            theme.bold(ThemeRole::Text),
-            theme,
-        );
-        cur_y += 1;
-    }
-
-    // Provider · role · finish.
-    if cur_y < body.bottom() {
-        let meta = build_provider_meta_line(it, detail, theme);
-        let mut mx = prose_x;
-        for run in &meta.runs {
-            mx = put_str_clipped(
-                buf,
-                mx,
-                cur_y,
-                body.right().saturating_sub(2),
-                &run.text,
-                run.style,
-                theme,
-            );
-        }
-        cur_y += 1;
-    }
-
-    // Readiness packed 2-up (`✓ Checks passing   ✓ Approved by Mina`).
-    let half = prose_w / 2;
-    for pair in it.readiness.chunks(2) {
-        if cur_y >= body.bottom() {
-            break;
-        }
-        let (g0, r0, l0) = readiness_glyph_and_roles(pair[0].state, g);
-        let left_text = g.sanitize_chrome_text(&compact_readiness_label(&pair[0].label));
-        let left_fit = truncate_to_width(&left_text, half.saturating_sub(3), theme);
-        let x0 = put_str_clipped(
-            buf,
-            prose_x,
-            cur_y,
-            body.right().saturating_sub(2),
-            &format!("{g0} "),
-            theme.style(r0),
-            theme,
-        );
-        let _ = put_str_clipped(
-            buf,
-            x0,
-            cur_y,
-            body.right().saturating_sub(2),
-            &left_fit,
-            theme.style(l0),
-            theme,
-        );
-
-        if let Some(second) = pair.get(1) {
-            let (g1, r1, l1) = readiness_glyph_and_roles(second.state, g);
-            let right_text = g.sanitize_chrome_text(&compact_readiness_label(&second.label));
-            let right_x = prose_x + u16::try_from(half).unwrap_or(0);
-            let right_budget = prose_w.saturating_sub(half + 2);
-            let right_fit = truncate_to_width(&right_text, right_budget, theme);
-            let x1 = put_str_clipped(
-                buf,
-                right_x,
-                cur_y,
-                body.right().saturating_sub(2),
-                &format!("{g1} "),
-                theme.style(r1),
-                theme,
-            );
-            let _ = put_str_clipped(
-                buf,
-                x1,
-                cur_y,
-                body.right().saturating_sub(2),
-                &right_fit,
-                theme.style(l1),
-                theme,
-            );
-        }
-        cur_y += 1;
-    }
-
-    // Hold / impact compact line.
-    if cur_y < body.bottom()
-        && let Some(hold) = detail.and_then(|d| d.open_hold.as_ref())
-    {
-        let mut parts = Vec::new();
-        if let Some(plan) = &hold.merge_plan {
-            parts.push(plan.method.describe(&plan.base_branch));
-        }
-        if let Some(impact) = &hold.impact {
-            parts.push(clean_single_line(impact));
-        }
-        if !parts.is_empty() {
-            let line = g.sanitize_chrome_text(&parts.join(" \u{00B7} "));
-            let fitted = truncate_to_width(&line, prose_w, theme);
-            put_str_clipped(
-                buf,
-                prose_x,
-                cur_y,
-                body.right().saturating_sub(2),
-                &fitted,
-                theme.style(ThemeRole::Quiet),
-                theme,
-            );
-            cur_y += 1;
+    if let Some(it) = item {
+        let mut cur_y = body.y;
+        for block in &blocks[plan.start_block..plan.end_block] {
+            match block {
+                PhoneDetailBlock::Prose(prose_line) => {
+                    if cur_y >= body.bottom() {
+                        break;
+                    }
+                    match prose_line {
+                        PhoneProseLine::Runs(runs) => {
+                            let mut mx = prose_x;
+                            for run in runs {
+                                mx = put_str_clipped(
+                                    buf,
+                                    mx,
+                                    cur_y,
+                                    body.right().saturating_sub(2),
+                                    &run.text,
+                                    run.style,
+                                    theme,
+                                );
+                            }
+                        }
+                        PhoneProseLine::TwoColumn {
+                            left,
+                            right_offset,
+                            right,
+                        } => {
+                            let mut lx = prose_x;
+                            for run in left {
+                                lx = put_str_clipped(
+                                    buf,
+                                    lx,
+                                    cur_y,
+                                    body.right().saturating_sub(2),
+                                    &run.text,
+                                    run.style,
+                                    theme,
+                                );
+                            }
+                            let mut rx = prose_x.saturating_add(*right_offset);
+                            for run in right {
+                                rx = put_str_clipped(
+                                    buf,
+                                    rx,
+                                    cur_y,
+                                    body.right().saturating_sub(2),
+                                    &run.text,
+                                    run.style,
+                                    theme,
+                                );
+                            }
+                        }
+                        PhoneProseLine::Blank => {}
+                    }
+                    cur_y += 1;
+                }
+                PhoneDetailBlock::Button {
+                    label,
+                    role,
+                    action,
+                } => {
+                    if cur_y.saturating_add(3) > body.bottom() {
+                        break;
+                    }
+                    let btn_rect = Rect::new(body.x, cur_y, body.width, 3);
+                    draw_box(buf, btn_rect, line_style, g);
+                    let fitted =
+                        truncate_to_width(label, usize::from(body.width).saturating_sub(4), theme);
+                    let lw = u16::try_from(theme.display_width(&fitted)).unwrap_or(0);
+                    let tx = btn_rect.x + btn_rect.width.saturating_sub(lw) / 2;
+                    put_str_clipped(
+                        buf,
+                        tx,
+                        btn_rect.y + 1,
+                        btn_rect.right().saturating_sub(1),
+                        &fitted,
+                        theme.style(*role),
+                        theme,
+                    );
+                    if let Some(act) = action {
+                        hit_map.push_clipped(
+                            HitLayer::Board,
+                            btn_rect,
+                            body,
+                            HitTarget::DetailsAction {
+                                pr_key: it.key.clone(),
+                                action: act.clone(),
+                            },
+                        );
+                    }
+                    cur_y += 3;
+                }
+            }
         }
     }
 
-    // Blank spacer row before 3-row bordered buttons.
-    if cur_y < body.bottom() {
-        cur_y += 1;
-    }
-
-    // Ordered full-width 3-row bordered phone buttons (`docs/design.md#phone--pr-details--42x24`):
-    // Go ahead, Not yet, Open agent, Open browser, Stop session (4 positions separating Go ahead
-    // and Stop session!). Never render or register a partially visible button!
-    let mut buttons: Vec<(String, ThemeRole, DetailsActionKind)> = Vec::new();
-    if let Some(hold) = detail.and_then(|d| d.open_hold.as_ref()) {
-        buttons.push((
-            "Go ahead".to_owned(),
-            if hold.verification.can_confirm() {
-                ThemeRole::Good
-            } else {
-                ThemeRole::Quiet
-            },
-            DetailsActionKind::GoAhead {
-                hold_id: hold.id.clone(),
-                revision: hold.revision,
-                session_id: hold.session_id.clone(),
-            },
-        ));
-        buttons.push((
-            "Not yet".to_owned(),
-            ThemeRole::Text,
-            DetailsActionKind::NotYet {
-                hold_id: hold.id.clone(),
-                revision: hold.revision,
-                session_id: hold.session_id.clone(),
-            },
-        ));
-    } else if let Some(q) = detail.and_then(|d| d.open_question.as_ref()) {
-        buttons.push((
-            "Answer question".to_owned(),
-            ThemeRole::Text,
-            DetailsActionKind::AnswerQuestion {
-                question_id: q.id.clone(),
-                revision: q.revision,
-                session_id: q.session_id.clone(),
-            },
-        ));
-    } else if it.group != AttentionGroup::DoneToday {
-        for &wf in &it.eligible_workflows {
-            let hold_lbl = format!("{} {} hold", wf.display_name(), g.mid_dot);
-            let auto_lbl = format!("{} {} auto", wf.display_name(), g.mid_dot);
-            buttons.push((
-                hold_lbl,
-                ThemeRole::Text,
-                DetailsActionKind::StartWorkflow {
-                    workflow: wf,
-                    finish: FinishMode::Hold,
-                },
-            ));
-            buttons.push((
-                auto_lbl,
-                ThemeRole::Text,
-                DetailsActionKind::StartWorkflow {
-                    workflow: wf,
-                    finish: FinishMode::Auto,
-                },
-            ));
-        }
-        buttons.push((
-            "Pick agent".to_owned(),
-            ThemeRole::Text,
-            DetailsActionKind::PickAgent,
-        ));
-    }
-
-    if let Some(sess) = detail.and_then(|d| d.session.as_ref())
-        && sess.can_attach
-    {
-        buttons.push((
-            "Open agent".to_owned(),
-            ThemeRole::Text,
-            DetailsActionKind::OpenAgent {
-                session_id: sess.session.session_id.clone(),
-            },
-        ));
-    }
-    buttons.push((
-        "Open browser".to_owned(),
-        ThemeRole::Text,
-        DetailsActionKind::OpenBrowser,
-    ));
-    if let Some(sess) = detail.and_then(|d| d.session.as_ref())
-        && sess.can_stop
-    {
-        buttons.push((
-            "Stop session".to_owned(),
-            ThemeRole::Bad,
-            DetailsActionKind::StopSession {
-                session_id: sess.session.session_id.clone(),
-            },
-        ));
-    }
-
-    for (label, role, action) in buttons {
-        if cur_y.saturating_add(3) > body.bottom() {
-            // Never draw or register a partially visible button!
-            break;
-        }
-        let btn_rect = Rect::new(body.x, cur_y, body.width, 3);
-        draw_box(buf, btn_rect, line_style, g);
-        let fitted = truncate_to_width(&label, usize::from(body.width).saturating_sub(4), theme);
-        let lw = u16::try_from(theme.display_width(&fitted)).unwrap_or(0);
-        let tx = btn_rect.x + btn_rect.width.saturating_sub(lw) / 2;
-        put_str_clipped(
-            buf,
-            tx,
-            btn_rect.y + 1,
-            btn_rect.right().saturating_sub(1),
-            &fitted,
-            theme.style(role),
-            theme,
-        );
-        hit_map.push_clipped(
-            HitLayer::Board,
-            btn_rect,
-            body,
-            HitTarget::DetailsAction {
-                pr_key: it.key.clone(),
-                action,
-            },
-        );
-        cur_y += 3;
+    ScrollBounds {
+        list_scroll: 0,
+        max_list_scroll: 0,
+        list_page_step: 0,
+        details_scroll: plan.resolved_scroll,
+        max_details_scroll: plan.max_scroll,
+        details_page_step: view_h.saturating_sub(1).max(1),
+        details_next_page: plan.next_page,
+        details_prev_page: plan.prev_page,
     }
 }
 
@@ -4435,7 +4896,7 @@ fn render_phone_history_surface(
     snapshot: &DashboardSnapshot,
     ctx: &ViewContext<'_>,
     hit_map: &mut HitMap,
-) {
+) -> ScrollBounds {
     let theme = ctx.theme;
     let g = theme.glyphs();
     let header = layout.header;
@@ -4444,6 +4905,24 @@ fn render_phone_history_surface(
 
     let item = selected_board_item(snapshot, ctx.selected_pr);
     let detail = item.and_then(|i| snapshot.pr_details.get(&i.key));
+
+    let viewer_login = snapshot.refresh.viewer_login.as_deref();
+    let lines: Vec<String> = detail.map_or_else(Vec::new, |d| {
+        if d.history.is_empty() {
+            vec!["No timeline events yet.".to_owned()]
+        } else {
+            d.history
+                .iter()
+                .map(|ev| format_history_compact_text(ev, viewer_login, ctx.time_zone, theme))
+                .collect()
+        }
+    });
+    let view_h = usize::from(body.height);
+    let max_scroll = lines.len().saturating_sub(view_h);
+    let start = ctx.details_scroll.min(max_scroll);
+    let page_step = view_h.saturating_sub(1).max(1);
+    let next_page = (start < max_scroll).then(|| start.saturating_add(page_step).min(max_scroll));
+    let prev_page = (start > 0).then(|| start.saturating_sub(page_step));
 
     draw_horizontal_border(
         buf,
@@ -4492,21 +4971,35 @@ fn render_phone_history_surface(
         theme,
     );
     let back_lbl = format!("{} Back", g.arrow_left);
-    put_str_clipped(
-        buf,
-        header.x + 2,
-        nav_y,
-        header.x + header.width / 2,
-        &back_lbl,
-        theme.style(ThemeRole::Text),
-        theme,
-    );
-    hit_map.push_clipped(
-        HitLayer::Board,
-        Rect::new(header.x, header.y, header.width / 2, header.height),
-        header,
-        HitTarget::PhoneBack,
-    );
+    if max_scroll > 0 {
+        let up_lbl = format!("{} more", g.page_up);
+        let down_lbl = format!("{} more", g.page_down);
+        let zones = [
+            (back_lbl.as_str(), Some(HitTarget::PhoneBack)),
+            (up_lbl.as_str(), prev_page.map(|_| HitTarget::PhonePageUp)),
+            (
+                down_lbl.as_str(),
+                next_page.map(|_| HitTarget::PhonePageDown),
+            ),
+        ];
+        render_phone_header_zones(buf, header, &zones, theme, hit_map);
+    } else {
+        put_str_clipped(
+            buf,
+            header.x + 2,
+            nav_y,
+            header.x + header.width / 2,
+            &back_lbl,
+            theme.style(ThemeRole::Text),
+            theme,
+        );
+        hit_map.push_clipped(
+            HitLayer::Board,
+            Rect::new(header.x, header.y, header.width / 2, header.height),
+            header,
+            HitTarget::PhoneBack,
+        );
+    }
 
     draw_horizontal_border(
         buf,
@@ -4535,20 +5028,6 @@ fn render_phone_history_surface(
 
     let prose_x = body.x + 2;
     let prose_w = usize::from(body.width.saturating_sub(4));
-    let Some(d) = detail else {
-        return;
-    };
-    let viewer_login = snapshot.refresh.viewer_login.as_deref();
-    let lines: Vec<String> = if d.history.is_empty() {
-        vec!["No timeline events yet.".to_owned()]
-    } else {
-        d.history
-            .iter()
-            .map(|ev| format_history_compact_text(ev, viewer_login, ctx.time_zone, theme))
-            .collect()
-    };
-    let view_h = usize::from(body.height);
-    let start = ctx.details_scroll.min(lines.len().saturating_sub(view_h));
     for (i, line) in lines.iter().skip(start).take(view_h).enumerate() {
         let y = body.y + u16::try_from(i).unwrap_or(0);
         let fitted = truncate_to_width(line, prose_w, theme);
@@ -4561,6 +5040,17 @@ fn render_phone_history_surface(
             theme.style(ThemeRole::Text),
             theme,
         );
+    }
+
+    ScrollBounds {
+        list_scroll: 0,
+        max_list_scroll: 0,
+        list_page_step: 0,
+        details_scroll: start,
+        max_details_scroll: max_scroll,
+        details_page_step: page_step,
+        details_next_page: next_page,
+        details_prev_page: prev_page,
     }
 }
 
@@ -4699,8 +5189,7 @@ fn format_history_compact_text(
 ) -> String {
     let hhmm = format_local_hhmm(event.at, tz);
     let (emoji, summary) = format_history_event_parts(event, viewer_login);
-    let clean_summary = theme.glyphs().sanitize_chrome_text(&summary);
-    format!("{hhmm}  {}{clean_summary}", theme.emoji_prefix(emoji))
+    format!("{hhmm}  {}{summary}", theme.emoji_prefix(emoji))
 }
 
 fn format_history_detail_line(
@@ -4713,11 +5202,7 @@ fn format_history_detail_line(
     let hhmm = format_local_hhmm(event.at, tz);
     let (emoji, summary) = format_history_event_parts(event, viewer_login);
     let prefix = format!("{hhmm}   ");
-    let body = format!(
-        "{}{}",
-        theme.emoji_prefix(emoji),
-        theme.glyphs().sanitize_chrome_text(&summary)
-    );
+    let body = format!("{}{summary}", theme.emoji_prefix(emoji));
     let body_budget = inner_w.saturating_sub(theme.display_width(&prefix));
     let fitted = truncate_to_width(&body, body_budget, theme);
     DetailLine {
@@ -5287,5 +5772,291 @@ mod tests {
                 exposure_id: Some(1)
             })
         );
+    }
+
+    fn buffer_row_string(buf: &Buffer, y: u16) -> String {
+        let mut s = String::new();
+        for x in 0..buf.area.width {
+            let cell = &buf[(x, y)];
+            if cell.diff_option != CellDiffOption::Skip {
+                s.push_str(cell.symbol());
+            }
+        }
+        s
+    }
+
+    fn buffer_rect_text(buf: &Buffer, rect: Rect) -> String {
+        let mut out = String::new();
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                let cell = &buf[(x, y)];
+                if cell.diff_option != CellDiffOption::Skip {
+                    out.push_str(cell.symbol());
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn ambiguous_wide_preserves_user_punctuation_verbatim_while_using_ascii_chrome() {
+        let mut snap = (*DemoBackend::new().current_snapshot()).clone();
+        let target_key = PrKey::parse("acme/web-app#95").expect("valid key");
+        let punctuation_title = "Fix \u{2014} width \u{00B7} test\u{2026}";
+        if let Some(item) = snap.board.items.iter_mut().find(|i| i.key == target_key) {
+            item.title = punctuation_title.to_owned();
+        }
+
+        let theme = test_theme(true, false);
+        assert!(theme.ambiguous_wide());
+        let backend = ratatui::backend::TestBackend::new(120, 36);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        let mut hit_map = HitMap::default();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 36));
+        let mut layout = BoardLayout {
+            breakpoint: LayoutBreakpoint::Wide,
+            notices: Rect::default(),
+            header: Rect::default(),
+            list: Rect::default(),
+            divider: Rect::default(),
+            details: Rect::default(),
+            footer: Rect::default(),
+            frame: Rect::default(),
+            scroll: ScrollBounds::default(),
+        };
+
+        terminal
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&target_key),
+                    focused_pane: FocusedPane::List,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                layout = render_dashboard(frame, &snap, &ctx, &mut hit_map);
+                buf = frame.buffer_mut().clone();
+            })
+            .expect("draw succeeds");
+
+        let list_text = buffer_rect_text(&buf, layout.list);
+        let details_text = buffer_rect_text(&buf, layout.details);
+        let top_border = buffer_row_string(&buf, 0);
+
+        // User title punctuation (`—`, `·`, `…`) is preserved verbatim in both List and Details!
+        assert!(
+            list_text.contains(punctuation_title),
+            "list must preserve user title punctuation verbatim:\n{list_text}"
+        );
+        assert!(
+            details_text.contains(punctuation_title),
+            "details must preserve user title punctuation verbatim:\n{details_text}"
+        );
+
+        // UI chrome uses strict ASCII substitutions (`+`, `-`, `>`, `.`, `+` checks).
+        assert!(
+            top_border.starts_with("+-"),
+            "ASCII top border: {top_border}"
+        );
+        assert!(
+            list_text.contains("> Fix \u{2014} width \u{00B7} test\u{2026}"),
+            "ASCII cursor '>' beside verbatim title:\n{list_text}"
+        );
+        assert!(
+            list_text.contains("Overdue . 9h"),
+            "UI chrome overdue separator uses ASCII '.':\n{list_text}"
+        );
+        assert!(
+            details_text.contains("+ Required checks passing"),
+            "UI readiness check mark uses ASCII '+':\n{details_text}"
+        );
+        assert!(
+            details_text.contains("Claude . author . hold"),
+            "UI provider separator uses ASCII '.':\n{details_text}"
+        );
+
+        // Verify CJK 2-cell measurement placed a Skip continuation cell right after `—`, `·`, `…`.
+        let mut found_wide_punct = 0usize;
+        for y in layout.list.y..layout.list.bottom() {
+            for x in layout.list.x..layout.list.right().saturating_sub(1) {
+                let sym = buf[(x, y)].symbol();
+                if matches!(sym, "\u{2014}" | "\u{00B7}" | "\u{2026}") {
+                    assert_eq!(
+                        buf[(x + 1, y)].diff_option,
+                        CellDiffOption::Skip,
+                        "ambiguous-wide char {sym:?} at ({x},{y}) must occupy 2 cells under width_cjk"
+                    );
+                    found_wide_punct += 1;
+                }
+            }
+        }
+        assert!(
+            found_wide_punct >= 3,
+            "expected all 3 wide punctuation chars in title to occupy 2 cells, found {found_wide_punct}"
+        );
+    }
+
+    #[test]
+    fn phone_details_preserves_four_button_stop_separation_when_attach_unavailable() {
+        let mut snap = (*DemoBackend::new().current_snapshot()).clone();
+        let target_key = PrKey::parse("acme/web-app#95").expect("valid key");
+        let detail = snap
+            .pr_details
+            .get_mut(&target_key)
+            .expect("demo detail for web-app#95");
+        let sess = detail.session.as_mut().expect("demo session");
+        sess.can_attach = false;
+        sess.can_stop = true;
+
+        let theme = test_theme(false, true);
+        let backend = ratatui::backend::TestBackend::new(42, 24);
+        let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+        let mut hit_map = HitMap::default();
+        let mut buf = Buffer::empty(Rect::new(0, 0, 42, 24));
+
+        terminal
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&target_key),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::Details,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                render_dashboard(frame, &snap, &ctx, &mut hit_map);
+                buf = frame.buffer_mut().clone();
+            })
+            .expect("draw succeeds");
+
+        let go_hit = hit_map
+            .entries()
+            .iter()
+            .find(|h| {
+                matches!(
+                    h.target,
+                    HitTarget::DetailsAction {
+                        action: DetailsActionKind::GoAhead { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("Go ahead button present");
+        let stop_hit = hit_map
+            .entries()
+            .iter()
+            .find(|h| {
+                matches!(
+                    h.target,
+                    HitTarget::DetailsAction {
+                        action: DetailsActionKind::StopSession { .. },
+                        ..
+                    }
+                )
+            })
+            .expect("Stop session button present");
+
+        // Exact 4-button separation (4 * 3 rows = 12 rows: y=9 -> y=21).
+        assert_eq!(go_hit.rect.y, 9);
+        assert_eq!(stop_hit.rect.y, 21);
+        assert_eq!(stop_hit.rect.y - go_hit.rect.y, 12);
+
+        // Open agent must NOT be clickable in HitMap, while the unavailable slot occupies rows 15..18.
+        assert!(
+            !hit_map.entries().iter().any(|h| matches!(
+                h.target,
+                HitTarget::DetailsAction {
+                    action: DetailsActionKind::OpenAgent { .. },
+                    ..
+                }
+            )),
+            "Open agent must not have an interactive HitTarget when can_attach == false"
+        );
+        assert!(
+            hit_map.hit_test(20, 16).is_none(),
+            "disabled Open agent slot must not accept pointer hits"
+        );
+        let slot_row = buffer_row_string(&buf, 16);
+        assert!(
+            slot_row.contains("Open agent (unavailable)"),
+            "expected disabled Open agent slot on row 16, got: {slot_row:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_scrolling_keeps_final_one_line_done_today_row_visible_at_80x28_and_120x20() {
+        let snap = (*DemoBackend::new().current_snapshot()).clone();
+        let theme = test_theme(false, true);
+
+        for (w, h, expanded) in [
+            (80u16, 28u16, false),
+            (80, 28, true),
+            (120, 20, false),
+            (120, 20, true),
+        ] {
+            let (visible, _) = visible_board_items(&snap, 0, expanded);
+            assert!(
+                visible.len() >= 12,
+                "demo must have enough open + Done today rows to force scrolling"
+            );
+            assert_eq!(
+                visible.last().map(|it| it.group),
+                Some(AttentionGroup::DoneToday),
+                "last visible item must be a 1-line Done today row"
+            );
+
+            let mut list_scroll = 0usize;
+            for item in &visible {
+                let backend = ratatui::backend::TestBackend::new(w, h);
+                let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+                let mut hit_map = HitMap::default();
+                let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+                let mut layout =
+                    compute_board_layout(Rect::new(0, 0, w, h), 0, false, PhoneSurface::List);
+
+                terminal
+                    .draw(|frame| {
+                        let ctx = ViewContext {
+                            active_team_index: 0,
+                            selected_pr: Some(&item.key),
+                            focused_pane: FocusedPane::List,
+                            phone_surface: PhoneSurface::List,
+                            list_scroll,
+                            details_scroll: 0,
+                            done_today_expanded: expanded,
+                            theme: &theme,
+                            time_zone: &TimeZone::UTC,
+                        };
+                        layout = render_dashboard(frame, &snap, &ctx, &mut hit_map);
+                        buf = frame.buffer_mut().clone();
+                    })
+                    .expect("draw succeeds");
+                list_scroll = layout.scroll.list_scroll;
+
+                let list_text = buffer_rect_text(&buf, layout.list);
+                let title_prefix: String = item.title.chars().take(12).collect();
+                assert!(
+                    list_text.contains('\u{25B8}') && list_text.contains(&title_prefix),
+                    "desktop {w}x{h} (expanded={expanded}) lost selected item {} ({title_prefix:?}):\n{list_text}",
+                    item.key.slug()
+                );
+                assert!(
+                    hit_map.entries().iter().any(|hit| hit.target
+                        == HitTarget::PrRow {
+                            pr_key: item.key.clone()
+                        }),
+                    "desktop {w}x{h} missing HitRect for selected {}",
+                    item.key.slug()
+                );
+            }
+        }
     }
 }

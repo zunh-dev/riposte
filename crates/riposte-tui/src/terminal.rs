@@ -22,6 +22,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::Backend;
+use ratatui::layout::{Position, Rect};
 use riposte_app::backend::BackendError;
 use riposte_app::host::HostError;
 use riposte_app::program::{ProgramError, ProgramRunner, ProgramSpec};
@@ -378,6 +379,70 @@ pub fn install_panic_hook() {
     });
 }
 
+/// Clears the terminal screen and invalidates Ratatui's internal diff buffers without issuing a
+/// `CSI 6 n` (`ESC[6n`) cursor-position query (`Backend::get_cursor_position`).
+///
+/// Ratatui's `Terminal::clear()` queries `get_cursor_position()`, which stalls for up to 2 seconds
+/// or fails in PTYs, multiplexers, and terminals that do not respond to DSR requests.
+///
+/// # Errors
+/// Returns [`TuiError::Io`] if clearing the backend, moving the cursor to origin, querying
+/// terminal size, or resetting internal buffers fails.
+pub fn clear_without_cursor_query<B>(terminal: &mut Terminal<B>) -> Result<(), TuiError>
+where
+    B: Backend,
+    B::Error: fmt::Display,
+{
+    terminal
+        .backend_mut()
+        .clear()
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    terminal
+        .backend_mut()
+        .set_cursor_position(Position::ORIGIN)
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    let size = terminal
+        .backend()
+        .size()
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    terminal
+        .resize(Rect::from((Position::ORIGIN, size)))
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    Ok(())
+}
+
+/// Drop guard keeping cooked terminal state restored if [`suspend_for_handoff`] unwinds or fails
+/// before completing all reclaim steps.
+struct HandoffSuspendGuard<'a, O: TerminalOps> {
+    guard: &'a mut TerminalGuard<O>,
+    completed: bool,
+}
+
+impl<'a, O: TerminalOps> HandoffSuspendGuard<'a, O> {
+    const fn new(guard: &'a mut TerminalGuard<O>) -> Self {
+        Self {
+            guard,
+            completed: false,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.completed = true;
+    }
+}
+
+impl<O: TerminalOps> Drop for HandoffSuspendGuard<'_, O> {
+    fn drop(&mut self) {
+        if !self.completed {
+            // Idempotent: when unwinding during the child runner (already suspended), this is a
+            // no-op leaving cooked mode intact without duplicate teardown; when unwinding or
+            // failing after `reenter()`, this immediately restores cooked mode so raw mode is
+            // never left enabled.
+            self.guard.restore();
+        }
+    }
+}
+
 /// Suspends the active TUI for an interactive child-attach handoff outside Rex, then reclaims it.
 ///
 /// Follows `docs/architecture.md#interactive-attach-handoff` in exact order:
@@ -387,9 +452,16 @@ pub fn install_panic_hook() {
 /// 3. Run `runner.run_interactive_handoff(spec).await`.
 /// 4. Re-enter raw mode, alternate screen, mouse capture, and bracketed paste (even if the child
 ///    exited non-zero or errored).
-/// 5. Call `terminal.clear()`.
+/// 5. Clear the screen and reset Ratatui's diff buffers via [`clear_without_cursor_query`]
+///    (without issuing `ESC[6n`).
 /// 6. Dispatch immediate refresh via `on_refresh`.
 /// 7. Recreate `event_stream`.
+///
+/// # Panic safety
+/// The suspended/reclaiming lifecycle is guarded by an internal RAII drop guard. If `runner`
+/// panics while unwinding, cooked mode stays cleanly restored and [`TerminalGuard`] remains
+/// inactive (no re-entry and no duplicate teardown). If any post-reentry step fails, panics, or
+/// is cancelled, the guard immediately restores cooked mode so raw mode is never left enabled.
 ///
 /// # Errors
 /// Returns [`TuiError`] if re-entering TUI modes or clearing the terminal fails. Child execution
@@ -418,16 +490,16 @@ where
     // 2. Restore cooked terminal mode before spawning interactive child.
     guard.restore();
 
+    let suspend_guard = HandoffSuspendGuard::new(guard);
+
     // 3. Execute interactive child inheriting stdio.
     let child_outcome = runner.run_interactive_handoff(spec).await;
 
     // 4. Unconditionally reclaim TUI terminal modes even if the child failed.
-    guard.reenter()?;
+    suspend_guard.guard.reenter()?;
 
-    // 5. Force full screen redraw so child output artifacts cannot remain.
-    terminal
-        .clear()
-        .map_err(|err| io::Error::other(err.to_string()))?;
+    // 5. Force full screen redraw without issuing `ESC[6n` cursor-position queries.
+    clear_without_cursor_query(terminal)?;
 
     // 6. Trigger immediate backend refresh so post-attach state updates promptly.
     on_refresh().await;
@@ -435,6 +507,7 @@ where
     // 7. Recreate input event stream now that TUI owns /dev/tty again.
     *event_stream = Some(make_stream());
 
+    suspend_guard.disarm();
     Ok(child_outcome)
 }
 
@@ -801,5 +874,337 @@ mod tests {
         assert!(matches!(outcome, Err(ProgramError::BinaryNotFound { .. })));
         assert!(guard.is_active());
         assert_eq!(stream.as_ref().map(|s| s.id), Some(2));
+    }
+
+    /// Backend spy wrapping `TestBackend` that fails and records any `get_cursor_position` call
+    /// (simulating PTYs/multiplexers that do not answer `ESC[6n` DSR queries) and counts `draw`
+    /// cell updates.
+    struct NoDsrSpyBackend {
+        inner: TestBackend,
+        cursor_query_called: Arc<AtomicBool>,
+        draw_cell_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl NoDsrSpyBackend {
+        fn new(
+            width: u16,
+            height: u16,
+        ) -> (Self, Arc<AtomicBool>, Arc<std::sync::atomic::AtomicUsize>) {
+            let cursor_query_called = Arc::new(AtomicBool::new(false));
+            let draw_cell_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    inner: TestBackend::new(width, height),
+                    cursor_query_called: cursor_query_called.clone(),
+                    draw_cell_count: draw_cell_count.clone(),
+                },
+                cursor_query_called,
+                draw_cell_count,
+            )
+        }
+    }
+
+    impl Backend for NoDsrSpyBackend {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            let collected: Vec<_> = content.collect();
+            self.draw_cell_count
+                .fetch_add(collected.len(), Ordering::SeqCst);
+            let _ = self.inner.draw(collected.into_iter());
+            Ok(())
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            let _ = self.inner.hide_cursor();
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            let _ = self.inner.show_cursor();
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            self.cursor_query_called.store(true, Ordering::SeqCst);
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "simulated non-responding PTY: ESC[6n must not be queried",
+            ))
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            let _ = self.inner.set_cursor_position(position);
+            Ok(())
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            let _ = self.inner.clear();
+            Ok(())
+        }
+
+        fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+            let _ = self.inner.clear_region(clear_type);
+            Ok(())
+        }
+
+        fn size(&self) -> io::Result<ratatui::layout::Size> {
+            Ok(self.inner.size().unwrap_or_else(|e| match e {}))
+        }
+
+        fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+            Ok(self.inner.window_size().unwrap_or_else(|e| match e {}))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            let _ = self.inner.flush();
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn clear_without_cursor_query_and_handoff_never_issue_dsr_query() {
+        let log = SharedLog::default();
+        let mut guard =
+            TerminalGuard::enter(SpyTerminalOps::new(log.clone())).expect("guard enters cleanly");
+        let mut stream = Some(TrackedStream {
+            id: 1,
+            log: log.clone(),
+        });
+        let (spy_backend, cursor_queried, draw_cells) = NoDsrSpyBackend::new(40, 12);
+        let mut terminal = Terminal::new(spy_backend).expect("terminal constructs");
+
+        // Startup clear must succeed without calling get_cursor_position.
+        clear_without_cursor_query(&mut terminal).expect("startup clear succeeds without DSR");
+        assert!(
+            !cursor_queried.load(Ordering::SeqCst),
+            "startup clear must never call get_cursor_position"
+        );
+
+        // Draw an initial frame containing text.
+        terminal
+            .draw(|frame| {
+                if let Some(cell) = frame.buffer_mut().cell_mut((0, 0)) {
+                    cell.set_symbol("X");
+                }
+            })
+            .expect("initial draw succeeds");
+        let after_first_draw = draw_cells.load(Ordering::SeqCst);
+        assert!(after_first_draw > 0);
+
+        // Handoff recovery must also clear and invalidate buffers without calling get_cursor_position.
+        let runner = SpyProgramRunner {
+            log: log.clone(),
+            return_error: false,
+        };
+        let spec = ProgramSpec::new("claude").args(["attach", "sess-no-dsr"]);
+        let stream_log = log.clone();
+        let child_exit = suspend_for_handoff(
+            &mut guard,
+            &mut stream,
+            &mut terminal,
+            &runner,
+            &spec,
+            move || TrackedStream {
+                id: 2,
+                log: stream_log,
+            },
+            || async {},
+        )
+        .await
+        .expect("handoff completes without DSR");
+        assert_eq!(child_exit.expect("child exits cleanly"), 0);
+        assert!(
+            !cursor_queried.load(Ordering::SeqCst),
+            "handoff recovery must never call get_cursor_position"
+        );
+
+        // Drawing the exact same content again MUST emit cells because diff buffers were reset.
+        terminal
+            .draw(|frame| {
+                if let Some(cell) = frame.buffer_mut().cell_mut((0, 0)) {
+                    cell.set_symbol("X");
+                }
+            })
+            .expect("post-handoff redraw succeeds");
+        assert!(
+            draw_cells.load(Ordering::SeqCst) > after_first_draw,
+            "clear_without_cursor_query must reset Ratatui's diff buffer so full frame redraws"
+        );
+    }
+
+    #[derive(Debug)]
+    struct PanickingProgramRunner {
+        log: SharedLog,
+    }
+
+    impl ProgramRunner for PanickingProgramRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            Box::pin(async {
+                Ok(ProgramOutput {
+                    status_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            })
+        }
+
+        fn run_cancellable<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.run(spec)
+        }
+
+        fn spawn_stream(&self, spec: &ProgramSpec) -> Result<ProgramStream, ProgramError> {
+            Err(ProgramError::BinaryNotFound {
+                program: spec.program.clone(),
+            })
+        }
+
+        #[allow(clippy::panic)]
+        fn run_interactive_handoff<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<i32, ProgramError>> {
+            let program = spec.program.clone();
+            let log = self.log.clone();
+            Box::pin(async move {
+                log.push(format!("child_handoff_panic:{program}"));
+                panic!("simulated interactive runner panic");
+            })
+        }
+    }
+
+    #[test]
+    fn suspend_for_handoff_preserves_cooked_mode_and_guard_consistency_on_runner_panic() {
+        let log = SharedLog::default();
+        let mut guard =
+            TerminalGuard::enter(SpyTerminalOps::new(log.clone())).expect("guard enters cleanly");
+        let mut stream = Some(TrackedStream {
+            id: 1,
+            log: log.clone(),
+        });
+        let mut terminal =
+            Terminal::new(TestBackend::new(80, 24)).expect("test backend constructs");
+        let runner = PanickingProgramRunner { log: log.clone() };
+        let spec = ProgramSpec::new("claude").args(["attach", "sess-panic"]);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime builds");
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(suspend_for_handoff(
+                &mut guard,
+                &mut stream,
+                &mut terminal,
+                &runner,
+                &spec,
+                || TrackedStream {
+                    id: 2,
+                    log: log.clone(),
+                },
+                || async {},
+            ))
+        }));
+
+        assert!(panic_res.is_err(), "runner panic must unwind");
+        assert!(
+            !guard.is_active(),
+            "raw mode must stay disabled (cooked mode restored) after runner panic"
+        );
+        assert!(
+            stream.is_none(),
+            "input event stream must remain released after runner panic"
+        );
+
+        // Dropping the guard afterward must NOT emit duplicate teardown operations.
+        drop(guard);
+
+        let entries = log.entries();
+        let after_enter = &entries[6..];
+        assert_eq!(
+            after_enter,
+            &[
+                "drop_stream_1",
+                "disable_mouse_capture",
+                "disable_bracketed_paste",
+                "leave_alt_screen",
+                "show_cursor",
+                "leave_raw_mode",
+                "flush",
+                "child_handoff_panic:claude",
+            ]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn suspend_for_handoff_restores_cooked_mode_if_post_reenter_step_panics() {
+        let log = SharedLog::default();
+        let mut guard =
+            TerminalGuard::enter(SpyTerminalOps::new(log.clone())).expect("guard enters cleanly");
+        let mut stream = Some(TrackedStream {
+            id: 1,
+            log: log.clone(),
+        });
+        let mut terminal =
+            Terminal::new(TestBackend::new(80, 24)).expect("test backend constructs");
+        let runner = SpyProgramRunner {
+            log: log.clone(),
+            return_error: false,
+        };
+        let spec = ProgramSpec::new("claude").args(["attach", "sess-refresh-panic"]);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime builds");
+
+        let refresh_log = log.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(suspend_for_handoff(
+                &mut guard,
+                &mut stream,
+                &mut terminal,
+                &runner,
+                &spec,
+                || TrackedStream {
+                    id: 2,
+                    log: log.clone(),
+                },
+                move || async move {
+                    refresh_log.push("refresh_panic");
+                    panic!("simulated post-reenter panic");
+                },
+            ))
+        }));
+
+        assert!(panic_res.is_err(), "post-reenter panic must unwind");
+        assert!(
+            !guard.is_active(),
+            "HandoffSuspendGuard must restore cooked mode when post-reenter step panics"
+        );
+
+        // Subsequent drop must be a harmless no-op.
+        drop(guard);
+
+        let entries = log.entries();
+        let enter_count = entries.iter().filter(|e| *e == "enter_raw_mode").count();
+        let leave_count = entries.iter().filter(|e| *e == "leave_raw_mode").count();
+        assert_eq!(enter_count, 2);
+        assert_eq!(
+            leave_count, 2,
+            "every enter_raw_mode must be paired with exactly one leave_raw_mode: {entries:?}"
+        );
     }
 }
