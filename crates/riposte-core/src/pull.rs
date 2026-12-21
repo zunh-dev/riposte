@@ -1,1 +1,2051 @@
-//! Pull request domain model, blockers, news detection, review rounds, and progress rules.
+//! Pull request identifiers (`PrKey`), domain model, blockers, readiness, news detection, review
+//! rounds, and progress rules.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use jiff::Timestamp;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use thiserror::Error;
+
+use crate::agent::{Role, WorkflowKind};
+use crate::clean::clean_single_line;
+
+const GITHUB_URL_PREFIX: &str = "https://github.com/";
+
+/// Error returned when parsing or validating a [`PrKey`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PrKeyError {
+    /// Owner failed GitHub's 1..=39 character syntax rules.
+    #[error("invalid GitHub owner {0:?}")]
+    InvalidOwner(String),
+    /// Repository name failed GitHub's 1..=100 character or path-traversal safety rules.
+    #[error("invalid GitHub repository {0:?}")]
+    InvalidRepo(String),
+    /// Pull request number was zero or not a canonical positive integer.
+    #[error("invalid pull request number {0:?}")]
+    InvalidNumber(String),
+    /// Slug did not match `<owner>/<repo>#<number>`.
+    #[error("invalid pull request slug {0:?}; expected <owner>/<repo>#<number>")]
+    InvalidSlug(String),
+    /// URL did not strictly match `https://github.com/<owner>/<repo>/pull/<number>`.
+    #[error("invalid GitHub pull request URL {0:?}")]
+    InvalidUrl(String),
+}
+
+/// Strictly validated GitHub pull request identifier (`<owner>/<repo>#<number>`).
+///
+/// Only validated fields can construct a `PrKey`, ensuring safe use in canonical GitHub URLs and
+/// argv-only subprocess arguments.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PrKey {
+    owner: String,
+    repo: String,
+    number: u64,
+}
+
+impl PrKey {
+    /// Constructs a validated [`PrKey`] from its owner, repository name, and pull request number.
+    ///
+    /// # Errors
+    /// Returns [`PrKeyError`] if the owner, repository name, or PR number fails validation.
+    pub fn new(
+        owner: impl Into<String>,
+        repo: impl Into<String>,
+        number: u64,
+    ) -> Result<Self, PrKeyError> {
+        let owner = owner.into();
+        let repo = repo.into();
+        validate_owner(&owner)?;
+        validate_repo(&repo)?;
+        if number == 0 {
+            return Err(PrKeyError::InvalidNumber("0".to_owned()));
+        }
+        Ok(Self {
+            owner,
+            repo,
+            number,
+        })
+    }
+
+    /// Parses a canonical slug of the form `<owner>/<repo>#<number>` (for example `acme/web-app#95`).
+    ///
+    /// ```
+    /// use riposte_core::pull::PrKey;
+    ///
+    /// let key = PrKey::parse("acme/web-app#95")?;
+    /// assert_eq!(key.github_url(), "https://github.com/acme/web-app/pull/95");
+    /// # Ok::<(), riposte_core::pull::PrKeyError>(())
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`PrKeyError`] if the slug syntax or any component is invalid.
+    pub fn parse(input: &str) -> Result<Self, PrKeyError> {
+        let Some((owner, rest)) = input.split_once('/') else {
+            return Err(PrKeyError::InvalidSlug(input.to_owned()));
+        };
+        let Some((repo, number_str)) = rest.split_once('#') else {
+            return Err(PrKeyError::InvalidSlug(input.to_owned()));
+        };
+        let number = parse_positive_pr_number(number_str)?;
+        Self::new(owner, repo, number)
+    }
+
+    /// Parses a strict canonical GitHub pull request URL:
+    /// `https://github.com/<owner>/<repo>/pull/<number>`.
+    ///
+    /// Rejects non-HTTPS schemes, other hosts, embedded credentials or ports, query strings,
+    /// fragments, trailing slashes, and extra path segments.
+    ///
+    /// # Errors
+    /// Returns [`PrKeyError`] if the URL does not match the strict canonical form or has invalid
+    /// components.
+    pub fn from_github_url(url: &str) -> Result<Self, PrKeyError> {
+        let Some(rest) = url.strip_prefix(GITHUB_URL_PREFIX) else {
+            return Err(PrKeyError::InvalidUrl(url.to_owned()));
+        };
+        let mut parts = rest.split('/');
+        let (Some(owner), Some(repo), Some("pull"), Some(number_str), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(PrKeyError::InvalidUrl(url.to_owned()));
+        };
+        let number = parse_positive_pr_number(number_str)?;
+        Self::new(owner, repo, number)
+    }
+
+    /// Validated GitHub organization or user login.
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// Validated GitHub repository name.
+    pub fn repo(&self) -> &str {
+        &self.repo
+    }
+
+    /// Validated positive pull request number (`>= 1`).
+    pub const fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// Canonical repository slug (`<owner>/<repo>`).
+    pub fn repo_slug(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
+    /// Canonical pull request slug (`<owner>/<repo>#<number>`).
+    pub fn slug(&self) -> String {
+        format!("{}/{}#{}", self.owner, self.repo, self.number)
+    }
+
+    /// Canonical browser URL (`https://github.com/<owner>/<repo>/pull/<number>`).
+    pub fn github_url(&self) -> String {
+        format!(
+            "{GITHUB_URL_PREFIX}{}/{}/pull/{}",
+            self.owner, self.repo, self.number
+        )
+    }
+}
+
+impl fmt::Display for PrKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}#{}", self.owner, self.repo, self.number)
+    }
+}
+
+impl FromStr for PrKey {
+    type Err = PrKeyError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for PrKey {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.slug())
+    }
+}
+
+impl<'de> Deserialize<'de> for PrKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PrKeyVisitor;
+
+        impl<'de> de::Visitor<'de> for PrKeyVisitor {
+            type Value = PrKey;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a valid GitHub PR slug (<owner>/<repo>#<number>)")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                PrKey::parse(value).map_err(de::Error::custom)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut owner: Option<String> = None;
+                let mut repo: Option<String> = None;
+                let mut number: Option<u64> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "owner" => {
+                            if owner.is_some() {
+                                return Err(de::Error::duplicate_field("owner"));
+                            }
+                            owner = Some(map.next_value()?);
+                        }
+                        "repo" => {
+                            if repo.is_some() {
+                                return Err(de::Error::duplicate_field("repo"));
+                            }
+                            repo = Some(map.next_value()?);
+                        }
+                        "number" => {
+                            if number.is_some() {
+                                return Err(de::Error::duplicate_field("number"));
+                            }
+                            number = Some(map.next_value()?);
+                        }
+                        other => {
+                            return Err(de::Error::unknown_field(
+                                other,
+                                &["owner", "repo", "number"],
+                            ));
+                        }
+                    }
+                }
+
+                let owner = owner.ok_or_else(|| de::Error::missing_field("owner"))?;
+                let repo = repo.ok_or_else(|| de::Error::missing_field("repo"))?;
+                let number = number.ok_or_else(|| de::Error::missing_field("number"))?;
+                PrKey::new(owner, repo, number).map_err(de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(PrKeyVisitor)
+    }
+}
+
+fn validate_owner(owner: &str) -> Result<(), PrKeyError> {
+    if owner.is_empty()
+        || owner.len() > 39
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || owner.contains("--")
+        || !owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(PrKeyError::InvalidOwner(owner.to_owned()));
+    }
+    Ok(())
+}
+
+fn validate_repo(repo: &str) -> Result<(), PrKeyError> {
+    if repo.is_empty()
+        || repo.len() > 100
+        || repo == "."
+        || repo == ".."
+        || repo.contains("..")
+        || !repo
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(PrKeyError::InvalidRepo(repo.to_owned()));
+    }
+    Ok(())
+}
+
+fn parse_positive_pr_number(raw: &str) -> Result<u64, PrKeyError> {
+    if raw.is_empty() || raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PrKeyError::InvalidNumber(raw.to_owned()));
+    }
+    let number = raw
+        .parse::<u64>()
+        .map_err(|_| PrKeyError::InvalidNumber(raw.to_owned()))?;
+    if number == 0 {
+        return Err(PrKeyError::InvalidNumber(raw.to_owned()));
+    }
+    Ok(number)
+}
+
+/// Identity of the current GitHub user and team memberships for contextual rule evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Viewer {
+    /// GitHub login of the user (for example, `"jonas"`).
+    pub login: String,
+    /// Team slugs the user belongs to (matched case-insensitively).
+    pub teams: Vec<String>,
+}
+
+impl Viewer {
+    /// Creates a viewer with no team memberships.
+    pub fn new(login: impl Into<String>) -> Self {
+        Self {
+            login: login.into(),
+            teams: Vec::new(),
+        }
+    }
+
+    /// Creates a viewer with explicit team memberships.
+    pub fn with_teams(login: impl Into<String>, teams: Vec<String>) -> Self {
+        Self {
+            login: login.into(),
+            teams,
+        }
+    }
+
+    /// Returns `true` if `login` matches this viewer (case-insensitively).
+    pub fn is_login(&self, login: &str) -> bool {
+        self.login.eq_ignore_ascii_case(login)
+    }
+
+    /// Returns `true` if `team_slug` matches one of this viewer's teams (case-insensitively).
+    pub fn is_in_team(&self, team_slug: &str) -> bool {
+        self.teams.iter().any(|t| t.eq_ignore_ascii_case(team_slug))
+    }
+}
+
+/// Pull request lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrLifecycleState {
+    /// Open and ready for review.
+    Open,
+    /// Open draft pull request.
+    Draft,
+    /// Closed without merging.
+    Closed,
+    /// Merged into its base branch.
+    Merged,
+}
+
+impl PrLifecycleState {
+    /// Returns `true` for `Open` and `Draft` pull requests.
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Open | Self::Draft)
+    }
+}
+
+/// GitHub mergeability calculation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mergeability {
+    /// Clean merge with no conflicts.
+    Mergeable,
+    /// Merge conflicts prevent merging.
+    Conflicting,
+    /// GitHub is still calculating mergeability or data is unavailable.
+    Unknown,
+}
+
+/// Outcome of a single CI check run or commit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckConclusion {
+    /// Check passed.
+    Passing,
+    /// Check failed or errored.
+    Failing,
+    /// Check is queued or currently running.
+    Pending,
+    /// Check was skipped.
+    Skipped,
+    /// Check finished neutral.
+    Neutral,
+}
+
+/// Single check associated with the current pull request head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckStatus {
+    /// Check context or job name.
+    pub name: String,
+    /// Whether this check is required for merging.
+    pub required: bool,
+    /// Current check conclusion.
+    pub conclusion: CheckConclusion,
+}
+
+impl CheckStatus {
+    /// Convenience constructor for a required check.
+    pub fn required(name: impl Into<String>, conclusion: CheckConclusion) -> Self {
+        Self {
+            name: name.into(),
+            required: true,
+            conclusion,
+        }
+    }
+}
+
+/// Verdict of a submitted GitHub pull request review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    /// Approved the pull request.
+    Approved,
+    /// Requested changes.
+    ChangesRequested,
+    /// Left review comments without an approval or change request.
+    Commented,
+    /// Previous review was dismissed.
+    Dismissed,
+}
+
+/// Submitted pull request review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    /// GitHub login of the reviewer.
+    pub author: String,
+    /// Verdict submitted.
+    pub verdict: ReviewVerdict,
+    /// Explicit submission timestamp.
+    pub submitted_at: Timestamp,
+    /// Whether the reviewer account is a bot.
+    pub is_bot: bool,
+    /// Optional commit SHA this review targeted.
+    pub commit_sha: Option<String>,
+}
+
+/// Pending review request on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewRequest {
+    /// Individual reviewer requested directly.
+    Direct {
+        /// Requested reviewer login.
+        login: String,
+        /// When the review was requested, if observed.
+        requested_at: Option<Timestamp>,
+    },
+    /// Team review requested.
+    Team {
+        /// Requested team slug.
+        team_slug: String,
+        /// When the team review was requested, if observed.
+        requested_at: Option<Timestamp>,
+    },
+}
+
+/// Target of a timeline review-request event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewTarget {
+    /// Direct user login.
+    User {
+        /// GitHub login.
+        login: String,
+    },
+    /// Team slug.
+    Team {
+        /// GitHub team slug.
+        team_slug: String,
+    },
+}
+
+/// Timeline event kind used for round counting and role-specific news detection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PrEventKind {
+    /// One or more commits pushed to the pull request branch.
+    CommitPushed {
+        /// New head commit SHA.
+        sha: String,
+        /// Author or pusher login.
+        author: String,
+    },
+    /// Review submitted on the pull request.
+    ReviewSubmitted {
+        /// Reviewer login.
+        author: String,
+        /// Submitted verdict.
+        verdict: ReviewVerdict,
+        /// Whether the reviewer is a bot.
+        is_bot: bool,
+        /// Number of review points raised in this review.
+        points_raised: u32,
+    },
+    /// Standalone comment or new review thread added.
+    CommentAdded {
+        /// Comment author login.
+        author: String,
+        /// Whether the commenter is a bot.
+        is_bot: bool,
+    },
+    /// Review requested from a user or team.
+    ReviewRequested {
+        /// Requested user or team.
+        target: ReviewTarget,
+    },
+    /// A review thread was marked resolved.
+    ThreadResolved {
+        /// Thread identifier.
+        thread_id: String,
+    },
+    /// Draft PR marked ready for review.
+    MarkedReadyForReview,
+    /// Open PR converted back to draft.
+    ConvertedToDraft,
+    /// PR merged.
+    Merged {
+        /// Optional merger login.
+        by: Option<String>,
+    },
+    /// PR closed without merge.
+    Closed,
+    /// Closed PR reopened.
+    Reopened,
+}
+
+/// Timestamped pull request timeline event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrEvent {
+    /// Stable event identifier for exact seen-marker deduplication.
+    pub id: String,
+    /// Explicit event timestamp.
+    pub at: Timestamp,
+    /// Event payload.
+    pub kind: PrEventKind,
+}
+
+/// Pure input representation of a pull request for domain rule evaluation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequest {
+    /// Validated GitHub PR identifier.
+    pub key: PrKey,
+    /// PR title (sanitized defensively by domain rules even if raw).
+    pub title: String,
+    /// Author GitHub login.
+    pub author: String,
+    /// Whether GitHub flagged the author as a bot account.
+    pub author_is_bot: bool,
+    /// Lifecycle state (`Open`, `Draft`, `Closed`, `Merged`).
+    pub state: PrLifecycleState,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last update timestamp.
+    pub updated_at: Timestamp,
+    /// Timestamp when the PR became ready for review (non-draft).
+    pub ready_at: Option<Timestamp>,
+    /// Merge timestamp when `state == PrLifecycleState::Merged`.
+    pub merged_at: Option<Timestamp>,
+    /// Target base branch name.
+    pub base_branch: String,
+    /// Repository default branch name.
+    pub default_branch: String,
+    /// Full head commit SHA.
+    pub head_sha: String,
+    /// Timestamp when `head_sha` was pushed, if known.
+    pub head_pushed_at: Option<Timestamp>,
+    /// Check statuses if loaded (`None` means unknown; `Some(vec![])` means known empty).
+    pub checks: Option<Vec<CheckStatus>>,
+    /// Merge conflict state.
+    pub mergeability: Mergeability,
+    /// Required human approval count (commonly `1`).
+    pub required_approvals: u32,
+    /// Reviews submitted on this PR.
+    pub reviews: Vec<Review>,
+    /// Pending direct and team review requests.
+    pub review_requests: Vec<ReviewRequest>,
+    /// Count of resolved review threads.
+    pub resolved_threads: u32,
+    /// Count of total review threads (`0` means no review points exist).
+    pub total_threads: u32,
+    /// Ordered or unordered timeline events (rules sort stably by timestamp).
+    pub timeline: Vec<PrEvent>,
+}
+
+/// Review point resolution progress (`resolved / total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReviewProgress {
+    /// Resolved review points (`<= total`).
+    pub resolved: u32,
+    /// Total review points (`>= 1` whenever present).
+    pub total: u32,
+}
+
+impl ReviewProgress {
+    /// Number of unresolved review points remaining.
+    pub const fn unresolved(self) -> u32 {
+        self.total.saturating_sub(self.resolved)
+    }
+
+    /// Returns `true` when every review point is resolved.
+    pub const fn all_resolved(self) -> bool {
+        self.resolved >= self.total
+    }
+
+    /// Filled cells out of 4 for the progress bar (`floor(4 * resolved / total)`).
+    pub fn filled_bar_cells(self) -> usize {
+        if self.total == 0 {
+            return 0;
+        }
+        let numerator = u64::from(self.resolved.min(self.total)).saturating_mul(4);
+        let cells = numerator / u64::from(self.total);
+        usize::try_from(cells).unwrap_or(4).min(4)
+    }
+}
+
+/// Concrete condition preventing a pull request from being ready to merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Blocker {
+    /// Pull request is still a draft.
+    Draft,
+    /// Pull request targets a non-default base branch (stacked PR).
+    StackedBase {
+        /// Current base branch.
+        base_branch: String,
+        /// Repository default branch.
+        default_branch: String,
+    },
+    /// One or more required checks failed.
+    ChecksFailed {
+        /// Names of failing required checks.
+        failed_checks: Vec<String>,
+    },
+    /// One or more required checks are still running.
+    ChecksRunning {
+        /// Names of pending required checks.
+        pending_checks: Vec<String>,
+    },
+    /// Merge conflicts exist.
+    MergeConflicts,
+    /// One or more reviewers currently request changes.
+    ChangesRequested {
+        /// Logins of reviewers whose latest verdict is `ChangesRequested`.
+        reviewers: Vec<String>,
+    },
+    /// Unresolved review threads remain.
+    UnresolvedPoints {
+        /// Unresolved thread count.
+        count: u32,
+    },
+    /// Fewer active approvals than required.
+    MissingApprovals {
+        /// Current active approval count.
+        have: u32,
+        /// Required approval count.
+        required: u32,
+    },
+}
+
+/// Readiness checklist glyph state (`✓`, `✗`, `○`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessState {
+    /// Requirement satisfied (`✓`).
+    Pass,
+    /// Requirement failed (`✗`).
+    Fail,
+    /// Requirement pending or unknown (`○`).
+    Pending,
+}
+
+/// Single plain-English line in a pull request's readiness checklist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessItem {
+    /// Pass, fail, or pending indicator.
+    pub state: ReadinessState,
+    /// Plain-English status line.
+    pub label: String,
+}
+
+/// Per-role snapshot of what an agent or user had already seen on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenMarker {
+    /// Timestamp of the last inspection.
+    pub seen_at: Timestamp,
+    /// Head SHA observed at last inspection.
+    pub head_sha: Option<String>,
+    /// Resolved thread count at last inspection.
+    pub resolved_threads: u32,
+    /// Total thread count at last inspection.
+    pub total_threads: u32,
+    /// Whether required checks were already failing at last inspection.
+    pub checks_failing: bool,
+    /// Whether merge conflicts were already present at last inspection.
+    pub conflicting: bool,
+    /// Lifecycle state observed at last inspection.
+    pub lifecycle_state: PrLifecycleState,
+    /// Optional exact event IDs already reported.
+    pub seen_event_ids: Vec<String>,
+}
+
+/// Observable change reported by [`detect_news`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PrNews {
+    /// Pull request merged.
+    Merged {
+        /// Merge timestamp, if recorded.
+        at: Option<Timestamp>,
+    },
+    /// Pull request closed without merging.
+    Closed,
+    /// New commits arrived on the branch.
+    NewCommits {
+        /// New head SHA.
+        head_sha: String,
+        /// Commit author if observed in timeline.
+        author: Option<String>,
+    },
+    /// A review was submitted.
+    ReviewSubmitted {
+        /// Reviewer login.
+        author: String,
+        /// Verdict.
+        verdict: ReviewVerdict,
+        /// Whether the reviewer is a bot.
+        is_bot: bool,
+        /// Submission timestamp.
+        at: Timestamp,
+    },
+    /// New review comments or unresolved threads arrived.
+    NewComments {
+        /// Number of newly observed comments or unresolved threads.
+        count: u32,
+    },
+    /// Required checks failed.
+    ChecksFailed {
+        /// Failing check names.
+        failed_checks: Vec<String>,
+    },
+    /// Merge conflicts appeared.
+    MergeConflicts,
+    /// Review was requested directly or via a team.
+    ReviewRequested {
+        /// `true` for a direct request, `false` for a team request.
+        direct: bool,
+    },
+    /// Pull request is now green, approved, clean, and ready to merge.
+    ReadyToMerge,
+}
+
+/// Returns `true` if `author` is Renovate, Dependabot, or listed in `update_bots`.
+///
+/// Comparison is ASCII case-insensitive and normalizes GitHub's optional `[bot]` suffix and `app/`
+/// prefix so configuring `"acme-renovate"` matches `"acme-renovate"` and `"acme-renovate[bot]"`.
+pub fn is_update_bot(author: &str, update_bots: &[String]) -> bool {
+    let normalized = normalize_bot_login(author);
+    if matches!(normalized, "renovate" | "dependabot" | "dependabot-preview") {
+        return true;
+    }
+    update_bots
+        .iter()
+        .any(|configured| normalize_bot_login(configured).eq_ignore_ascii_case(normalized))
+}
+
+fn normalize_bot_login(login: &str) -> &str {
+    let trimmed = login.trim();
+    let without_app = trimmed.strip_prefix("app/").unwrap_or(trimmed);
+    without_app.strip_suffix("[bot]").unwrap_or(without_app)
+}
+
+/// Returns the viewer's primary [`Role`] on a pull request.
+pub fn primary_role(pr: &PullRequest, viewer: &Viewer, update_bots: &[String]) -> Role {
+    if viewer.is_login(&pr.author) {
+        Role::Author
+    } else if is_update_bot(&pr.author, update_bots) {
+        Role::Lander
+    } else {
+        Role::Reviewer
+    }
+}
+
+/// Returns the contextual workflows eligible for `pr` in preference order.
+///
+/// Enforces product invariants:
+/// - Closed and merged PRs have no launchable workflows.
+/// - Own PRs allow only `Defend` (never `Attack` or `Fleche`).
+/// - Bot package updates allow `Fleche` and optional `Attack` (never `Defend`).
+/// - Teammate PRs allow only `Attack` (never `Defend` or `Fleche`).
+pub fn eligible_workflows(
+    pr: &PullRequest,
+    viewer: &Viewer,
+    update_bots: &[String],
+) -> Vec<WorkflowKind> {
+    if !pr.state.is_active() {
+        return Vec::new();
+    }
+    match primary_role(pr, viewer, update_bots) {
+        Role::Author => vec![WorkflowKind::Defend],
+        Role::Lander => vec![WorkflowKind::Fleche, WorkflowKind::Attack],
+        Role::Reviewer => vec![WorkflowKind::Attack],
+    }
+}
+
+/// Returns `true` if `pr` belongs on the user's dashboard according to configured `owners`,
+/// viewer involvement, and `update_bots`.
+pub fn is_relevant_pr(
+    pr: &PullRequest,
+    viewer: &Viewer,
+    owners: &[String],
+    update_bots: &[String],
+) -> bool {
+    let in_configured_owner = owners
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case(pr.key.owner()));
+    if !in_configured_owner {
+        return false;
+    }
+
+    let authored = viewer.is_login(&pr.author);
+    let reviewed = pr.reviews.iter().any(|r| viewer.is_login(&r.author));
+
+    match pr.state {
+        PrLifecycleState::Closed => false,
+        PrLifecycleState::Merged => authored || reviewed,
+        PrLifecycleState::Open | PrLifecycleState::Draft => {
+            if authored || reviewed || is_update_bot(&pr.author, update_bots) {
+                return true;
+            }
+            pr.review_requests.iter().any(|req| match req {
+                ReviewRequest::Direct { login, .. } => viewer.is_login(login),
+                ReviewRequest::Team { team_slug, .. } => viewer.is_in_team(team_slug),
+            })
+        }
+    }
+}
+
+/// Returns review point resolution progress, omitting empty progress when `total_threads == 0`.
+pub fn review_progress(pr: &PullRequest) -> Option<ReviewProgress> {
+    if pr.total_threads == 0 {
+        return None;
+    }
+    Some(ReviewProgress {
+        resolved: pr.resolved_threads.min(pr.total_threads),
+        total: pr.total_threads,
+    })
+}
+
+/// Summarized latest effective review verdicts per non-author reviewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewSummary {
+    pub approvers: Vec<String>,
+    pub changes_requested_by: Vec<String>,
+    pub latest_approval_at: Option<Timestamp>,
+    pub earliest_changes_requested_at: Option<Timestamp>,
+}
+
+pub(crate) fn summarize_reviews(pr: &PullRequest) -> ReviewSummary {
+    // Track latest substantive verdict per reviewer (keyed by lowercase login, preserving display).
+    let mut latest: BTreeMap<String, (&str, ReviewVerdict, Timestamp)> = BTreeMap::new();
+
+    for review in &pr.reviews {
+        if review.author.eq_ignore_ascii_case(&pr.author) {
+            continue;
+        }
+        // Comment-only reviews do not overwrite an existing approval or change request.
+        if review.verdict == ReviewVerdict::Commented {
+            continue;
+        }
+        let key = review.author.to_ascii_lowercase();
+        let replace = latest
+            .get(&key)
+            .is_none_or(|(_, _, prev_at)| review.submitted_at >= *prev_at);
+        if replace {
+            latest.insert(
+                key,
+                (review.author.as_str(), review.verdict, review.submitted_at),
+            );
+        }
+    }
+
+    let mut approvers = Vec::new();
+    let mut changes_requested_by = Vec::new();
+    let mut latest_approval_at: Option<Timestamp> = None;
+    let mut earliest_changes_requested_at: Option<Timestamp> = None;
+
+    for (display, verdict, submitted_at) in latest.into_values() {
+        let clean_name = clean_single_line(display);
+        match verdict {
+            ReviewVerdict::Approved => {
+                approvers.push(clean_name);
+                latest_approval_at =
+                    Some(latest_approval_at.map_or(submitted_at, |prev| prev.max(submitted_at)));
+            }
+            ReviewVerdict::ChangesRequested => {
+                changes_requested_by.push(clean_name);
+                earliest_changes_requested_at = Some(
+                    earliest_changes_requested_at
+                        .map_or(submitted_at, |prev| prev.min(submitted_at)),
+                );
+            }
+            ReviewVerdict::Commented | ReviewVerdict::Dismissed => {}
+        }
+    }
+
+    ReviewSummary {
+        approvers,
+        changes_requested_by,
+        latest_approval_at,
+        earliest_changes_requested_at,
+    }
+}
+
+/// Aggregated required-check state for a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CheckRollup {
+    Unknown,
+    NoneConfigured,
+    Passing,
+    Running(Vec<String>),
+    Failed(Vec<String>),
+}
+
+pub(crate) fn rollup_required_checks(pr: &PullRequest) -> CheckRollup {
+    let Some(checks) = &pr.checks else {
+        return CheckRollup::Unknown;
+    };
+    let required: Vec<&CheckStatus> = checks.iter().filter(|c| c.required).collect();
+    if required.is_empty() {
+        return CheckRollup::NoneConfigured;
+    }
+
+    let failed: Vec<String> = required
+        .iter()
+        .filter(|c| c.conclusion == CheckConclusion::Failing)
+        .map(|c| clean_single_line(&c.name))
+        .collect();
+    if !failed.is_empty() {
+        return CheckRollup::Failed(failed);
+    }
+
+    let pending: Vec<String> = required
+        .iter()
+        .filter(|c| c.conclusion == CheckConclusion::Pending)
+        .map(|c| clean_single_line(&c.name))
+        .collect();
+    if !pending.is_empty() {
+        return CheckRollup::Running(pending);
+    }
+
+    CheckRollup::Passing
+}
+
+/// Computes all active [`Blocker`]s preventing `pr` from being ready to merge.
+pub fn blockers(pr: &PullRequest) -> Vec<Blocker> {
+    let mut out = Vec::new();
+
+    if pr.state == PrLifecycleState::Draft {
+        out.push(Blocker::Draft);
+    }
+
+    if !pr.base_branch.is_empty()
+        && !pr.default_branch.is_empty()
+        && pr.base_branch != pr.default_branch
+    {
+        out.push(Blocker::StackedBase {
+            base_branch: clean_single_line(&pr.base_branch),
+            default_branch: clean_single_line(&pr.default_branch),
+        });
+    }
+
+    match rollup_required_checks(pr) {
+        CheckRollup::Failed(failed_checks) => out.push(Blocker::ChecksFailed { failed_checks }),
+        CheckRollup::Running(pending_checks) => {
+            out.push(Blocker::ChecksRunning { pending_checks });
+        }
+        CheckRollup::Unknown | CheckRollup::NoneConfigured | CheckRollup::Passing => {}
+    }
+
+    if pr.mergeability == Mergeability::Conflicting {
+        out.push(Blocker::MergeConflicts);
+    }
+
+    let reviews = summarize_reviews(pr);
+    if !reviews.changes_requested_by.is_empty() {
+        out.push(Blocker::ChangesRequested {
+            reviewers: reviews.changes_requested_by,
+        });
+    }
+
+    if let Some(progress) = review_progress(pr) {
+        let unresolved = progress.unresolved();
+        if unresolved > 0 {
+            out.push(Blocker::UnresolvedPoints { count: unresolved });
+        }
+    }
+
+    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+    if approval_count < pr.required_approvals {
+        out.push(Blocker::MissingApprovals {
+            have: approval_count,
+            required: pr.required_approvals,
+        });
+    }
+
+    out
+}
+
+/// Produces the plain-English readiness checklist displayed in the Details pane and hold dialogs.
+pub fn readiness_items(pr: &PullRequest) -> Vec<ReadinessItem> {
+    let mut items = Vec::new();
+
+    if pr.state == PrLifecycleState::Draft {
+        items.push(ReadinessItem {
+            state: ReadinessState::Pending,
+            label: "Draft".to_owned(),
+        });
+    }
+
+    if !pr.base_branch.is_empty()
+        && !pr.default_branch.is_empty()
+        && pr.base_branch != pr.default_branch
+    {
+        items.push(ReadinessItem {
+            state: ReadinessState::Pending,
+            label: format!("Targets {} (stacked)", clean_single_line(&pr.base_branch)),
+        });
+    }
+
+    let checks_item = match rollup_required_checks(pr) {
+        CheckRollup::Passing => ReadinessItem {
+            state: ReadinessState::Pass,
+            label: "Required checks passing".to_owned(),
+        },
+        CheckRollup::NoneConfigured => ReadinessItem {
+            state: ReadinessState::Pass,
+            label: "No required checks".to_owned(),
+        },
+        CheckRollup::Failed(_) => ReadinessItem {
+            state: ReadinessState::Fail,
+            label: "Checks failed".to_owned(),
+        },
+        CheckRollup::Running(_) => ReadinessItem {
+            state: ReadinessState::Pending,
+            label: "Checks running".to_owned(),
+        },
+        CheckRollup::Unknown => ReadinessItem {
+            state: ReadinessState::Pending,
+            label: "Checks unknown".to_owned(),
+        },
+    };
+    items.push(checks_item);
+
+    let reviews = summarize_reviews(pr);
+    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+    let review_item = if !reviews.changes_requested_by.is_empty() {
+        ReadinessItem {
+            state: ReadinessState::Fail,
+            label: format!(
+                "Changes requested by {}",
+                reviews.changes_requested_by.join(", ")
+            ),
+        }
+    } else if approval_count >= pr.required_approvals && !reviews.approvers.is_empty() {
+        ReadinessItem {
+            state: ReadinessState::Pass,
+            label: format!("Approved by {}", reviews.approvers.join(", ")),
+        }
+    } else if pr.required_approvals == 0 {
+        ReadinessItem {
+            state: ReadinessState::Pass,
+            label: "No approvals required".to_owned(),
+        }
+    } else if approval_count == 0 {
+        ReadinessItem {
+            state: ReadinessState::Pending,
+            label: "No approvals yet".to_owned(),
+        }
+    } else {
+        ReadinessItem {
+            state: ReadinessState::Pending,
+            label: format!("{approval_count}/{} approvals", pr.required_approvals),
+        }
+    };
+    items.push(review_item);
+
+    let merge_item = match pr.mergeability {
+        Mergeability::Mergeable => ReadinessItem {
+            state: ReadinessState::Pass,
+            label: "No merge conflicts".to_owned(),
+        },
+        Mergeability::Conflicting => ReadinessItem {
+            state: ReadinessState::Fail,
+            label: "Resolve merge conflicts".to_owned(),
+        },
+        Mergeability::Unknown => ReadinessItem {
+            state: ReadinessState::Pending,
+            label: "Merge status pending".to_owned(),
+        },
+    };
+    items.push(merge_item);
+
+    if let Some(progress) = review_progress(pr) {
+        let state = if progress.all_resolved() {
+            ReadinessState::Pass
+        } else {
+            ReadinessState::Fail
+        };
+        items.push(ReadinessItem {
+            state,
+            label: format!("{}/{} points resolved", progress.resolved, progress.total),
+        });
+    }
+
+    items
+}
+
+/// Returns `true` when an open, non-draft PR has passing (or no) required checks, clean merge
+/// status, required approvals met, no active change requests, and zero unresolved review points.
+pub(crate) fn is_merge_ready(pr: &PullRequest) -> bool {
+    if pr.state != PrLifecycleState::Open {
+        return false;
+    }
+    let checks_ok = matches!(
+        rollup_required_checks(pr),
+        CheckRollup::Passing | CheckRollup::NoneConfigured
+    );
+    if !checks_ok || pr.mergeability != Mergeability::Mergeable {
+        return false;
+    }
+    if review_progress(pr).is_some_and(|p| !p.all_resolved()) {
+        return false;
+    }
+    let reviews = summarize_reviews(pr);
+    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+    reviews.changes_requested_by.is_empty() && approval_count >= pr.required_approvals
+}
+
+/// Counts completed review rounds on `pr`.
+///
+/// A round completes whenever a non-author (human or bot) raises review points — via a
+/// `ChangesRequested` verdict, a review with `points_raised > 0`, or a comment — and commits are
+/// subsequently pushed to address them. Multiple remarks before a push count as one round.
+pub fn count_rounds(pr: &PullRequest) -> u32 {
+    let mut indexed: Vec<(usize, &PrEvent)> = pr.timeline.iter().enumerate().collect();
+    indexed.sort_by_key(|(idx, ev)| (ev.at, *idx));
+
+    let mut awaiting_fix = false;
+    let mut rounds = 0u32;
+
+    for (_, event) in indexed {
+        match &event.kind {
+            PrEventKind::ReviewSubmitted {
+                author,
+                verdict,
+                points_raised,
+                ..
+            } => {
+                if !author.eq_ignore_ascii_case(&pr.author)
+                    && (*verdict == ReviewVerdict::ChangesRequested || *points_raised > 0)
+                {
+                    awaiting_fix = true;
+                }
+            }
+            PrEventKind::CommentAdded { author, .. } => {
+                if !author.eq_ignore_ascii_case(&pr.author) {
+                    awaiting_fix = true;
+                }
+            }
+            PrEventKind::CommitPushed { .. } => {
+                if awaiting_fix {
+                    rounds = rounds.saturating_add(1);
+                    awaiting_fix = false;
+                }
+            }
+            PrEventKind::ReviewRequested { .. }
+            | PrEventKind::ThreadResolved { .. }
+            | PrEventKind::MarkedReadyForReview
+            | PrEventKind::ConvertedToDraft
+            | PrEventKind::Merged { .. }
+            | PrEventKind::Closed
+            | PrEventKind::Reopened => {}
+        }
+    }
+
+    rounds
+}
+
+/// Returns the earliest timestamp of a non-author human review on `pr`.
+///
+/// Automated bot reviews never count as the first human review.
+pub fn first_human_review_at(pr: &PullRequest) -> Option<Timestamp> {
+    let from_reviews = pr
+        .reviews
+        .iter()
+        .filter(|r| !r.is_bot && !r.author.eq_ignore_ascii_case(&pr.author))
+        .map(|r| r.submitted_at)
+        .min();
+
+    let from_timeline = pr
+        .timeline
+        .iter()
+        .filter_map(|ev| match &ev.kind {
+            PrEventKind::ReviewSubmitted { author, is_bot, .. }
+                if !is_bot && !author.eq_ignore_ascii_case(&pr.author) =>
+            {
+                Some(ev.at)
+            }
+            _ => None,
+        })
+        .min();
+
+    match (from_reviews, from_timeline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Detects outstanding or newly arrived items on `pr` relevant to `role` since `seen`.
+pub fn detect_news(pr: &PullRequest, role: Role, seen: Option<&SeenMarker>) -> Vec<PrNews> {
+    seen.map_or_else(
+        || detect_initial_news(pr, role),
+        |marker| detect_incremental_news(pr, role, marker),
+    )
+}
+
+fn detect_initial_news(pr: &PullRequest, role: Role) -> Vec<PrNews> {
+    let mut news = Vec::new();
+    match pr.state {
+        PrLifecycleState::Merged => {
+            news.push(PrNews::Merged { at: pr.merged_at });
+            return news;
+        }
+        PrLifecycleState::Closed => {
+            news.push(PrNews::Closed);
+            return news;
+        }
+        PrLifecycleState::Open | PrLifecycleState::Draft => {}
+    }
+
+    let check_rollup = rollup_required_checks(pr);
+    let unresolved = review_progress(pr).map_or(0, ReviewProgress::unresolved);
+
+    match role {
+        Role::Author => {
+            for review in &pr.reviews {
+                if !review.author.eq_ignore_ascii_case(&pr.author)
+                    && review.verdict == ReviewVerdict::ChangesRequested
+                {
+                    news.push(PrNews::ReviewSubmitted {
+                        author: clean_single_line(&review.author),
+                        verdict: review.verdict,
+                        is_bot: review.is_bot,
+                        at: review.submitted_at,
+                    });
+                }
+            }
+            if unresolved > 0 {
+                news.push(PrNews::NewComments { count: unresolved });
+            }
+            if let CheckRollup::Failed(failed_checks) = check_rollup {
+                news.push(PrNews::ChecksFailed { failed_checks });
+            }
+            if pr.mergeability == Mergeability::Conflicting {
+                news.push(PrNews::MergeConflicts);
+            }
+            if is_merge_ready(pr) {
+                news.push(PrNews::ReadyToMerge);
+            }
+        }
+        Role::Reviewer => {
+            if pr
+                .review_requests
+                .iter()
+                .any(|r| matches!(r, ReviewRequest::Direct { .. }))
+            {
+                news.push(PrNews::ReviewRequested { direct: true });
+            } else if pr
+                .review_requests
+                .iter()
+                .any(|r| matches!(r, ReviewRequest::Team { .. }))
+            {
+                news.push(PrNews::ReviewRequested { direct: false });
+            }
+            if let CheckRollup::Failed(failed_checks) = check_rollup {
+                news.push(PrNews::ChecksFailed { failed_checks });
+            }
+        }
+        Role::Lander => {
+            if let CheckRollup::Failed(failed_checks) = check_rollup {
+                news.push(PrNews::ChecksFailed { failed_checks });
+            }
+            if pr.mergeability == Mergeability::Conflicting {
+                news.push(PrNews::MergeConflicts);
+            }
+            if unresolved > 0 {
+                news.push(PrNews::NewComments { count: unresolved });
+            }
+            if is_merge_ready(pr) {
+                news.push(PrNews::ReadyToMerge);
+            }
+        }
+    }
+
+    news
+}
+
+fn collect_timeline_news(
+    pr: &PullRequest,
+    role: Role,
+    marker: &SeenMarker,
+    news: &mut Vec<PrNews>,
+) -> (bool, u32) {
+    let mut fresh_events: Vec<&PrEvent> = pr
+        .timeline
+        .iter()
+        .filter(|ev| ev.at > marker.seen_at && !marker.seen_event_ids.iter().any(|id| id == &ev.id))
+        .collect();
+    fresh_events.sort_by_key(|ev| ev.at);
+
+    let mut saw_commit_event = false;
+    let mut new_comment_count = 0u32;
+
+    for ev in fresh_events {
+        match &ev.kind {
+            PrEventKind::CommitPushed { sha, author } => {
+                let relevant = match role {
+                    Role::Reviewer | Role::Lander => true,
+                    Role::Author => !author.eq_ignore_ascii_case(&pr.author),
+                };
+                if relevant {
+                    saw_commit_event = true;
+                    news.push(PrNews::NewCommits {
+                        head_sha: sha.clone(),
+                        author: Some(clean_single_line(author)),
+                    });
+                }
+            }
+            PrEventKind::ReviewSubmitted {
+                author,
+                verdict,
+                is_bot,
+                ..
+            } => {
+                if !author.eq_ignore_ascii_case(&pr.author) {
+                    news.push(PrNews::ReviewSubmitted {
+                        author: clean_single_line(author),
+                        verdict: *verdict,
+                        is_bot: *is_bot,
+                        at: ev.at,
+                    });
+                }
+            }
+            PrEventKind::CommentAdded { author, .. } => {
+                let relevant = match role {
+                    Role::Author => !author.eq_ignore_ascii_case(&pr.author),
+                    Role::Reviewer | Role::Lander => true,
+                };
+                if relevant {
+                    new_comment_count = new_comment_count.saturating_add(1);
+                }
+            }
+            PrEventKind::ReviewRequested { target } if role == Role::Reviewer => {
+                news.push(PrNews::ReviewRequested {
+                    direct: matches!(target, ReviewTarget::User { .. }),
+                });
+            }
+            PrEventKind::ReviewRequested { .. }
+            | PrEventKind::ThreadResolved { .. }
+            | PrEventKind::MarkedReadyForReview
+            | PrEventKind::ConvertedToDraft
+            | PrEventKind::Merged { .. }
+            | PrEventKind::Closed
+            | PrEventKind::Reopened => {}
+        }
+    }
+
+    (saw_commit_event, new_comment_count)
+}
+
+fn detect_incremental_news(pr: &PullRequest, role: Role, marker: &SeenMarker) -> Vec<PrNews> {
+    let mut news = Vec::new();
+
+    if pr.state == PrLifecycleState::Merged && marker.lifecycle_state != PrLifecycleState::Merged {
+        news.push(PrNews::Merged { at: pr.merged_at });
+        return news;
+    }
+    if pr.state == PrLifecycleState::Closed && marker.lifecycle_state != PrLifecycleState::Closed {
+        news.push(PrNews::Closed);
+        return news;
+    }
+
+    let (saw_commit_event, new_comment_count) = collect_timeline_news(pr, role, marker, &mut news);
+
+    // Detect head commit changes even when timeline events were omitted.
+    if !saw_commit_event
+        && matches!(role, Role::Reviewer | Role::Lander)
+        && marker
+            .head_sha
+            .as_deref()
+            .is_some_and(|prev| prev != pr.head_sha)
+    {
+        news.push(PrNews::NewCommits {
+            head_sha: pr.head_sha.clone(),
+            author: None,
+        });
+    }
+
+    // Detect newly created threads even if individual CommentAdded events were absent.
+    let extra_threads = pr.total_threads.saturating_sub(marker.total_threads);
+    let comment_delta = new_comment_count.max(extra_threads);
+    if comment_delta > 0 {
+        news.push(PrNews::NewComments {
+            count: comment_delta,
+        });
+    }
+
+    if !marker.checks_failing
+        && let CheckRollup::Failed(failed_checks) = rollup_required_checks(pr)
+    {
+        news.push(PrNews::ChecksFailed { failed_checks });
+    }
+
+    if !marker.conflicting && pr.mergeability == Mergeability::Conflicting {
+        news.push(PrNews::MergeConflicts);
+    }
+
+    if matches!(role, Role::Author | Role::Lander) && is_merge_ready(pr) && !news.is_empty() {
+        news.push(PrNews::ReadyToMerge);
+    }
+
+    news
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ts(seconds: i64) -> Timestamp {
+        Timestamp::from_second(seconds).expect("valid timestamp")
+    }
+
+    fn base_pr() -> PullRequest {
+        PullRequest {
+            key: PrKey::parse("acme/web-app#95").expect("valid PrKey"),
+            title: "WEB-311 Mark months held".to_owned(),
+            author: "jonas".to_owned(),
+            author_is_bot: false,
+            state: PrLifecycleState::Open,
+            created_at: ts(1_766_300_000),
+            updated_at: ts(1_766_300_600),
+            ready_at: Some(ts(1_766_300_000)),
+            merged_at: None,
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned(),
+            head_pushed_at: Some(ts(1_766_300_000)),
+            checks: Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]),
+            mergeability: Mergeability::Mergeable,
+            required_approvals: 1,
+            reviews: vec![],
+            review_requests: vec![],
+            resolved_threads: 0,
+            total_threads: 0,
+            timeline: vec![],
+        }
+    }
+
+    #[test]
+    fn pr_key_validates_valid_and_invalid_inputs() {
+        let key = PrKey::parse("acme/web-app#95").expect("valid slug");
+        assert_eq!(key.owner(), "acme");
+        assert_eq!(key.repo(), "web-app");
+        assert_eq!(key.number(), 95);
+        assert_eq!(key.repo_slug(), "acme/web-app");
+        assert_eq!(key.slug(), "acme/web-app#95");
+        assert_eq!(key.github_url(), "https://github.com/acme/web-app/pull/95");
+        assert_eq!(
+            PrKey::from_github_url("https://github.com/acme/web-app/pull/95").expect("valid URL"),
+            key
+        );
+
+        // `.github` and single dots/underscores in repo names are valid on GitHub.
+        let dot_repo = PrKey::parse("acme/.github#1").expect(".github is valid");
+        assert_eq!(dot_repo.repo(), ".github");
+        let dotted = PrKey::parse("a/web.app_v2#42").expect("dots and underscores valid");
+        assert_eq!(
+            dotted.github_url(),
+            "https://github.com/a/web.app_v2/pull/42"
+        );
+
+        // Boundary lengths: 39-char owner and 100-char repo succeed; +1 fails.
+        let max_owner = "a".repeat(39);
+        let max_repo = "r".repeat(100);
+        assert!(PrKey::new(&max_owner, &max_repo, 1).is_ok());
+        assert!(PrKey::new("a".repeat(40), "web-app", 1).is_err());
+        assert!(PrKey::new("acme", "r".repeat(101), 1).is_err());
+
+        let bad_slugs = [
+            "",
+            "acme/web-app#0",
+            "acme/web-app#095",
+            "acme/web-app#-1",
+            "acme/web-app#+1",
+            "-acme/web-app#1",
+            "acme-/web-app#1",
+            "ac--me/web-app#1",
+            "acme/..#1",
+            "acme/.#1",
+            "acme/web..app#1",
+            "acme/../api#1",
+            "acme/web/app#1",
+            "acme\\api/web-app#1",
+            "acme/web app#1",
+            "acme/web-app#1?foo=bar",
+            "acme/web-app#1#frag",
+            "acme@evil/web-app#1",
+            "acme:443/web-app#1",
+            "acme/web-app\n#1",
+            "acme/web-app#1 ",
+        ];
+        for bad in bad_slugs {
+            assert!(
+                PrKey::parse(bad).is_err(),
+                "slug {bad:?} should be rejected"
+            );
+        }
+
+        let bad_urls = [
+            "http://github.com/acme/web-app/pull/95",
+            "https://evil.github.com/acme/web-app/pull/95",
+            "https://github.com.evil.example/acme/web-app/pull/95",
+            "file:///acme/web-app/pull/95",
+            "https://user@github.com/acme/web-app/pull/95",
+            "https://github.com:443/acme/web-app/pull/95",
+            "https://github.com/acme/web-app/issues/95",
+            "https://github.com/acme/web-app/pull/95/files",
+            "https://github.com/acme/web-app/pull/95/",
+            "https://github.com/acme/web-app/pull/95?w=1",
+            "https://github.com/acme/web-app/pull/95#discussion",
+            "https://github.com/acme/../api/pull/95",
+            "https://github.com/acme/web-app/pull/0",
+        ];
+        for bad in bad_urls {
+            assert!(
+                PrKey::from_github_url(bad).is_err(),
+                "URL {bad:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn pr_key_validates_on_serde_deserialization() {
+        let key = PrKey::parse("acme/web-app#95").expect("valid");
+        let serialized = serde_json::to_string(&key).expect("serialize");
+        assert_eq!(serialized, "\"acme/web-app#95\"");
+        let parsed: PrKey = serde_json::from_str(&serialized).expect("deserialize");
+        assert_eq!(parsed, key);
+
+        // Object representation is also validated.
+        let from_obj: PrKey = serde_json::from_str(r#"{"owner":"acme","repo":"api","number":121}"#)
+            .expect("valid object");
+        assert_eq!(from_obj.slug(), "acme/api#121");
+
+        // Invalid values rejected in both string and object forms.
+        assert!(serde_json::from_str::<PrKey>("\"acme/..#1\"").is_err());
+        assert!(serde_json::from_str::<PrKey>("\"acme/web-app#0\"").is_err());
+        assert!(
+            serde_json::from_str::<PrKey>(r#"{"owner":"--bad","repo":"api","number":1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<PrKey>(r#"{"owner":"acme","repo":"api","number":0}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn update_bot_and_workflow_eligibility_enforce_role_rules() {
+        let viewer = Viewer::with_teams("jonas", vec!["acme/web".to_owned()]);
+        let update_bots = vec!["acme-renovate".to_owned()];
+
+        assert!(is_update_bot("renovate[bot]", &update_bots));
+        assert!(is_update_bot("dependabot", &update_bots));
+        assert!(is_update_bot("acme-renovate[bot]", &update_bots));
+        assert!(!is_update_bot("mina", &update_bots));
+
+        // Own PR -> Defend only.
+        let mut own_pr = base_pr();
+        own_pr.author = "jonas".to_owned();
+        assert_eq!(
+            eligible_workflows(&own_pr, &viewer, &update_bots),
+            vec![WorkflowKind::Defend]
+        );
+
+        // Teammate PR -> Attack only.
+        let mut teammate_pr = base_pr();
+        teammate_pr.author = "mina".to_owned();
+        assert_eq!(
+            eligible_workflows(&teammate_pr, &viewer, &update_bots),
+            vec![WorkflowKind::Attack]
+        );
+
+        // Bot PR -> Fleche + optional Attack (never Defend).
+        let mut bot_pr = base_pr();
+        bot_pr.author = "renovate[bot]".to_owned();
+        bot_pr.author_is_bot = true;
+        assert_eq!(
+            eligible_workflows(&bot_pr, &viewer, &update_bots),
+            vec![WorkflowKind::Fleche, WorkflowKind::Attack]
+        );
+
+        // Closed and merged PRs -> no workflows.
+        let mut merged = own_pr;
+        merged.state = PrLifecycleState::Merged;
+        assert_eq!(
+            eligible_workflows(&merged, &viewer, &update_bots),
+            Vec::<WorkflowKind>::new()
+        );
+        merged.state = PrLifecycleState::Closed;
+        assert_eq!(
+            eligible_workflows(&merged, &viewer, &update_bots),
+            Vec::<WorkflowKind>::new()
+        );
+    }
+
+    #[test]
+    fn blockers_readiness_and_review_progress_cover_all_conditions() {
+        let mut pr = base_pr();
+        assert_eq!(review_progress(&pr), None);
+
+        // Ready PR with approval and 3/3 resolved threads.
+        pr.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(1_766_300_300),
+            is_bot: false,
+            commit_sha: Some(pr.head_sha.clone()),
+        });
+        pr.resolved_threads = 3;
+        pr.total_threads = 3;
+
+        assert_eq!(blockers(&pr), Vec::<Blocker>::new());
+        assert_eq!(
+            review_progress(&pr),
+            Some(ReviewProgress {
+                resolved: 3,
+                total: 3
+            })
+        );
+        assert_eq!(review_progress(&pr).expect("some").filled_bar_cells(), 4);
+        assert_eq!(
+            readiness_items(&pr),
+            vec![
+                ReadinessItem {
+                    state: ReadinessState::Pass,
+                    label: "Required checks passing".to_owned()
+                },
+                ReadinessItem {
+                    state: ReadinessState::Pass,
+                    label: "Approved by Mina".to_owned()
+                },
+                ReadinessItem {
+                    state: ReadinessState::Pass,
+                    label: "No merge conflicts".to_owned()
+                },
+                ReadinessItem {
+                    state: ReadinessState::Pass,
+                    label: "3/3 points resolved".to_owned()
+                },
+            ]
+        );
+
+        // Blocked PR: draft, stacked base, failing check, conflicts, changes requested, unresolved.
+        let mut blocked = base_pr();
+        blocked.state = PrLifecycleState::Draft;
+        blocked.base_branch = "feat/parent".to_owned();
+        blocked.checks = Some(vec![CheckStatus::required(
+            "lint",
+            CheckConclusion::Failing,
+        )]);
+        blocked.mergeability = Mergeability::Conflicting;
+        blocked.reviews.push(Review {
+            author: "Aiko".to_owned(),
+            verdict: ReviewVerdict::ChangesRequested,
+            submitted_at: ts(1_766_300_400),
+            is_bot: false,
+            commit_sha: None,
+        });
+        blocked.resolved_threads = 1;
+        blocked.total_threads = 3;
+
+        let bs = blockers(&blocked);
+        assert!(bs.contains(&Blocker::Draft));
+        assert!(bs.contains(&Blocker::StackedBase {
+            base_branch: "feat/parent".to_owned(),
+            default_branch: "main".to_owned(),
+        }));
+        assert!(bs.contains(&Blocker::ChecksFailed {
+            failed_checks: vec!["lint".to_owned()]
+        }));
+        assert!(bs.contains(&Blocker::MergeConflicts));
+        assert!(bs.contains(&Blocker::ChangesRequested {
+            reviewers: vec!["Aiko".to_owned()]
+        }));
+        assert!(bs.contains(&Blocker::UnresolvedPoints { count: 2 }));
+        assert!(bs.contains(&Blocker::MissingApprovals {
+            have: 0,
+            required: 1
+        }));
+    }
+
+    #[test]
+    fn rounds_count_bot_remarks_while_first_human_review_excludes_bots() {
+        let mut pr = base_pr();
+        pr.timeline = vec![
+            PrEvent {
+                id: "e1".to_owned(),
+                at: ts(100),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "lint-bot".to_owned(),
+                    verdict: ReviewVerdict::Commented,
+                    is_bot: true,
+                    points_raised: 2,
+                },
+            },
+            PrEvent {
+                id: "e2".to_owned(),
+                at: ts(200),
+                kind: PrEventKind::CommitPushed {
+                    sha: "aaa".to_owned(),
+                    author: "jonas".to_owned(),
+                },
+            },
+            PrEvent {
+                id: "e3".to_owned(),
+                at: ts(300),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "Mina".to_owned(),
+                    verdict: ReviewVerdict::ChangesRequested,
+                    is_bot: false,
+                    points_raised: 1,
+                },
+            },
+            PrEvent {
+                id: "e4".to_owned(),
+                at: ts(400),
+                kind: PrEventKind::CommitPushed {
+                    sha: "bbb".to_owned(),
+                    author: "jonas".to_owned(),
+                },
+            },
+            PrEvent {
+                id: "e5".to_owned(),
+                at: ts(500),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "Mina".to_owned(),
+                    verdict: ReviewVerdict::Approved,
+                    is_bot: false,
+                    points_raised: 0,
+                },
+            },
+        ];
+        pr.reviews = vec![
+            Review {
+                author: "lint-bot".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                submitted_at: ts(100),
+                is_bot: true,
+                commit_sha: None,
+            },
+            Review {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::ChangesRequested,
+                submitted_at: ts(300),
+                is_bot: false,
+                commit_sha: None,
+            },
+            Review {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                submitted_at: ts(500),
+                is_bot: false,
+                commit_sha: None,
+            },
+        ];
+
+        assert_eq!(count_rounds(&pr), 2);
+        assert_eq!(first_human_review_at(&pr), Some(ts(300)));
+    }
+
+    #[test]
+    fn detect_news_reports_per_role_changes_since_seen_marker() {
+        let mut pr = base_pr();
+        let marker = SeenMarker {
+            seen_at: ts(1_766_300_200),
+            head_sha: Some("old-sha".to_owned()),
+            resolved_threads: 0,
+            total_threads: 0,
+            checks_failing: false,
+            conflicting: false,
+            lifecycle_state: PrLifecycleState::Open,
+            seen_event_ids: vec![],
+        };
+
+        pr.head_sha = "new-sha".to_owned();
+        pr.total_threads = 2;
+        pr.checks = Some(vec![CheckStatus::required(
+            "test",
+            CheckConclusion::Failing,
+        )]);
+        pr.mergeability = Mergeability::Conflicting;
+        pr.timeline = vec![
+            PrEvent {
+                id: "ev-commit".to_owned(),
+                at: ts(1_766_300_300),
+                kind: PrEventKind::CommitPushed {
+                    sha: "new-sha".to_owned(),
+                    author: "jonas".to_owned(),
+                },
+            },
+            PrEvent {
+                id: "ev-rev".to_owned(),
+                at: ts(1_766_300_350),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "Mina".to_owned(),
+                    verdict: ReviewVerdict::ChangesRequested,
+                    is_bot: false,
+                    points_raised: 2,
+                },
+            },
+        ];
+
+        let author_news = detect_news(&pr, Role::Author, Some(&marker));
+        assert!(
+            author_news
+                .iter()
+                .any(|n| matches!(n, PrNews::ReviewSubmitted { .. }))
+        );
+        assert!(
+            author_news
+                .iter()
+                .any(|n| matches!(n, PrNews::NewComments { count: 2 }))
+        );
+        assert!(
+            author_news
+                .iter()
+                .any(|n| matches!(n, PrNews::ChecksFailed { .. }))
+        );
+        assert!(
+            author_news
+                .iter()
+                .any(|n| matches!(n, PrNews::MergeConflicts))
+        );
+        assert!(
+            !author_news
+                .iter()
+                .any(|n| matches!(n, PrNews::NewCommits { .. }))
+        );
+
+        let reviewer_news = detect_news(&pr, Role::Reviewer, Some(&marker));
+        assert!(
+            reviewer_news
+                .iter()
+                .any(|n| matches!(n, PrNews::NewCommits { .. }))
+        );
+
+        let lander_news = detect_news(&pr, Role::Lander, Some(&marker));
+        assert!(
+            lander_news
+                .iter()
+                .any(|n| matches!(n, PrNews::NewCommits { .. }))
+        );
+        assert!(
+            lander_news
+                .iter()
+                .any(|n| matches!(n, PrNews::MergeConflicts))
+        );
+
+        // Merged transition reports Merged immediately.
+        pr.state = PrLifecycleState::Merged;
+        pr.merged_at = Some(ts(1_766_300_900));
+        assert_eq!(
+            detect_news(&pr, Role::Author, Some(&marker)),
+            vec![PrNews::Merged {
+                at: Some(ts(1_766_300_900))
+            }]
+        );
+    }
+
+    #[test]
+    fn relevance_filtering_and_review_verdict_precedence_work_deterministically() {
+        let viewer = Viewer::with_teams("jonas", vec!["acme/web".to_owned()]);
+        let owners = vec!["acme".to_owned()];
+        let bots = vec!["acme-renovate".to_owned()];
+
+        let mut pr = base_pr();
+        assert!(is_relevant_pr(&pr, &viewer, &owners, &bots));
+
+        // Foreign owner is always excluded.
+        pr.key = PrKey::parse("other-org/app#1").expect("valid");
+        assert!(!is_relevant_pr(&pr, &viewer, &owners, &bots));
+
+        // Unrelated teammate PR is excluded until team or direct request arrives.
+        pr.key = PrKey::parse("acme/api#10").expect("valid");
+        pr.author = "mina".to_owned();
+        assert!(!is_relevant_pr(&pr, &viewer, &owners, &bots));
+        pr.review_requests.push(ReviewRequest::Team {
+            team_slug: "acme/web".to_owned(),
+            requested_at: None,
+        });
+        assert!(is_relevant_pr(&pr, &viewer, &owners, &bots));
+
+        // Closed PR is excluded; merged PR included only if authored or reviewed.
+        pr.state = PrLifecycleState::Closed;
+        assert!(!is_relevant_pr(&pr, &viewer, &owners, &bots));
+        pr.state = PrLifecycleState::Merged;
+        assert!(!is_relevant_pr(&pr, &viewer, &owners, &bots));
+        pr.reviews.push(Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(200),
+            is_bot: false,
+            commit_sha: None,
+        });
+        assert!(is_relevant_pr(&pr, &viewer, &owners, &bots));
+
+        // Comment-only review does not clobber approval; later ChangesRequested does.
+        let mut reviewed = base_pr();
+        reviewed.reviews = vec![
+            Review {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                submitted_at: ts(100),
+                is_bot: false,
+                commit_sha: None,
+            },
+            Review {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                submitted_at: ts(150),
+                is_bot: false,
+                commit_sha: None,
+            },
+        ];
+        assert!(is_merge_ready(&reviewed));
+
+        reviewed.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::ChangesRequested,
+            submitted_at: ts(200),
+            is_bot: false,
+            commit_sha: None,
+        });
+        assert!(!is_merge_ready(&reviewed));
+    }
+
+    #[test]
+    fn readiness_distinguishes_unknown_checks_from_no_required_checks() {
+        let mut unknown = base_pr();
+        unknown.checks = None;
+        unknown.mergeability = Mergeability::Unknown;
+        unknown.required_approvals = 2;
+        let items = readiness_items(&unknown);
+        assert_eq!(
+            items[0],
+            ReadinessItem {
+                state: ReadinessState::Pending,
+                label: "Checks unknown".to_owned()
+            }
+        );
+        assert_eq!(
+            items[1],
+            ReadinessItem {
+                state: ReadinessState::Pending,
+                label: "No approvals yet".to_owned()
+            }
+        );
+        assert_eq!(
+            items[2],
+            ReadinessItem {
+                state: ReadinessState::Pending,
+                label: "Merge status pending".to_owned()
+            }
+        );
+
+        let mut none_configured = base_pr();
+        none_configured.checks = Some(vec![]);
+        none_configured.required_approvals = 0;
+        let items_none = readiness_items(&none_configured);
+        assert_eq!(
+            items_none[0],
+            ReadinessItem {
+                state: ReadinessState::Pass,
+                label: "No required checks".to_owned()
+            }
+        );
+        assert_eq!(
+            items_none[1],
+            ReadinessItem {
+                state: ReadinessState::Pass,
+                label: "No approvals required".to_owned()
+            }
+        );
+        assert!(is_merge_ready(&none_configured));
+    }
+
+    #[test]
+    fn detect_news_handles_initial_state_dedup_and_no_changes() {
+        let mut pr = base_pr();
+        pr.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(1_766_300_300),
+            is_bot: false,
+            commit_sha: Some(pr.head_sha.clone()),
+        });
+
+        // Initial inspection of a ready PR reports ReadyToMerge to Author and Lander.
+        assert_eq!(
+            detect_news(&pr, Role::Author, None),
+            vec![PrNews::ReadyToMerge]
+        );
+        assert_eq!(
+            detect_news(&pr, Role::Lander, None),
+            vec![PrNews::ReadyToMerge]
+        );
+
+        // Unchanged marker produces zero news.
+        let marker = SeenMarker {
+            seen_at: ts(1_766_300_400),
+            head_sha: Some(pr.head_sha.clone()),
+            resolved_threads: 0,
+            total_threads: 0,
+            checks_failing: false,
+            conflicting: false,
+            lifecycle_state: PrLifecycleState::Open,
+            seen_event_ids: vec!["ev-1".to_owned()],
+        };
+        pr.timeline.push(PrEvent {
+            id: "ev-1".to_owned(),
+            at: ts(1_766_300_500),
+            kind: PrEventKind::CommentAdded {
+                author: "Mina".to_owned(),
+                is_bot: false,
+            },
+        });
+        assert_eq!(
+            detect_news(&pr, Role::Author, Some(&marker)),
+            Vec::<PrNews>::new()
+        );
+
+        // Closed transition reports Closed.
+        pr.state = PrLifecycleState::Closed;
+        assert_eq!(
+            detect_news(&pr, Role::Reviewer, Some(&marker)),
+            vec![PrNews::Closed]
+        );
+    }
+}

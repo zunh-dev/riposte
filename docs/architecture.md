@@ -269,9 +269,15 @@ A native desktop GUI client is explicitly scoped as a **separate future workstre
 
 Every third-party crate earns its place, passes `cargo-deny` (advisories, licenses, bans, sources), and is recorded here before merging.
 
-### Active in skeleton
+### Active in workspace
 
-None — the four-crate skeleton compiles with `std` alone.
+| Crate | Target crate(s) | Purpose |
+|---|---|---|
+| `serde` | `riposte-core` | Domain model serialization and validating `PrKey` deserialization |
+| `thiserror` | `riposte-core` | Typed domain validation errors |
+| `jiff` (`tzdb-bundle-always`, no OS clock) | `riposte-core` | Pure DST-safe working-hours calendar and explicit timestamps |
+| `unicode-width`, `unicode-segmentation` | `riposte-core` | Grapheme-safe truncation and terminal cell-width measurement |
+| `proptest`, `serde_json` *(dev only)* | `riposte-core` tests | Property testing on hostile input and JSON round-trip verification |
 
 ### Planned for TUI milestones (introduced per OpenSpec change)
 
