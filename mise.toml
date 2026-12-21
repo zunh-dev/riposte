@@ -7,7 +7,7 @@ lockfile = true
 minimum_release_age = "3d"
 
 [tools]
-rust = "1.100.0"
+rust = { version = "1.100.0", profile = "minimal", components = "clippy,rustfmt" }
 cargo-nextest = "0.9.154"
 cargo-deny = "0.22.3"
 "github:Boshen/cargo-shear" = "1.14.0"
@@ -20,7 +20,7 @@ zizmor = "1.33.1"
 typos = "1.53.0"
 markdownlint-cli2 = "0.24.2"
 lychee = "0.24.2"
-node = "24.22.1"                       # only for OpenSpec
+node = "24.22.1"                                                                   # only for OpenSpec
 "npm:@fission-ai/openspec" = "2.4.1"
 
 [env]
