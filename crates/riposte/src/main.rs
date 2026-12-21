@@ -135,7 +135,7 @@ fn run_config_command(
             env.home.as_deref(),
         ) {
             Ok(path) => {
-                let _ = writeln!(stdout, "{}", path.display());
+                let _ = writeln!(stdout, "{}", clean_single_line(&path.display().to_string()));
                 CliExit::Ok
             }
             Err(err) => {
@@ -510,6 +510,32 @@ folder = "~/code/api"
         assert!(
             !err2.contains(&0x1b),
             "missing folder stderr must contain zero ESC bytes"
+        );
+
+        // `riposte config path` must also sanitize hostile `--config` paths before printing.
+        let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
+        let code3 = run_cli(
+            [
+                "riposte",
+                "--config",
+                "/tmp/hostile\u{001b}[31m/config.toml",
+                "config",
+                "path",
+            ],
+            &env,
+            &probe,
+            &mut out3,
+            &mut err3,
+        );
+        assert_eq!(code3, CliExit::Ok);
+        assert!(
+            !out3.contains(&0x1b),
+            "config path stdout must contain zero ESC bytes"
+        );
+        assert_eq!(
+            String::from_utf8(out3).expect("utf8 stdout").trim(),
+            "/tmp/hostile/config.toml"
         );
     }
 }

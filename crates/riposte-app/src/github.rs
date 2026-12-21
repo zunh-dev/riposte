@@ -510,12 +510,13 @@ impl OverviewItem {
     /// Computes a deterministic canonical fingerprint detecting any overview-visible change.
     pub fn fingerprint(&self) -> String {
         format!(
-            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|title={}|checks={}|dec={}|rev={}|thr={}|cmt={}",
+            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|dec={}|rev={}|thr={}|cmt={}",
             self.state,
             self.updated_at,
             self.merged_at.map_or_else(String::new, |t| t.to_string()),
             self.head_sha,
             self.base_branch,
+            self.default_branch,
             self.title,
             self.check_rollup_state.as_deref().unwrap_or(""),
             self.review_decision.as_deref().unwrap_or(""),
@@ -1544,10 +1545,17 @@ fn parse_detail_checks(
         return None;
     }
     let nodes = context_nodes?;
-    let parsed = parse_check_nodes(nodes);
+    // Fail closed if any context node is null or undecodable so incomplete check evidence can never
+    // appear merge-ready.
+    let parsed = parse_check_nodes(nodes)?;
+    if contexts_total_count
+        .is_some_and(|total| u64::try_from(parsed.len()).is_ok_and(|loaded| total > loaded))
+    {
+        return None;
+    }
     if requires_status_checks == Some(true)
         && !parsed.iter().any(|c| c.required)
-        && rollup_state != Some("SUCCESS")
+        && (parsed.is_empty() || rollup_state != Some("SUCCESS"))
     {
         return None;
     }
@@ -1698,10 +1706,10 @@ fn parse_detail_pr_node(
     })
 }
 
-fn parse_check_nodes(nodes: &[Value]) -> Vec<CheckStatus> {
-    let mut out = Vec::new();
+fn parse_check_nodes(nodes: &[Value]) -> Option<Vec<CheckStatus>> {
+    let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
-        let typename = node.get("__typename").and_then(Value::as_str).unwrap_or("");
+        let typename = node.get("__typename").and_then(Value::as_str)?;
         let required = node
             .get("isRequired")
             .and_then(Value::as_bool)
@@ -1745,10 +1753,10 @@ fn parse_check_nodes(nodes: &[Value]) -> Vec<CheckStatus> {
                     conclusion,
                 });
             }
-            _ => {}
+            _ => return None,
         }
     }
-    out
+    Some(out)
 }
 
 fn parse_review_verdict(raw: &str) -> ReviewVerdict {
@@ -3694,6 +3702,123 @@ mod tests {
                 "mergeStateStatus {status:?} must never be reported merge-ready"
             );
         }
+    }
+
+    #[test]
+    fn null_check_context_fails_closed_and_fingerprint_tracks_default_branch() {
+        let keys = vec![PrKey::parse("acme/web-app#95").expect("valid key")];
+
+        // Null or undecodable check context node with totalCount=1 and SUCCESS rollup MUST fail closed.
+        let mut null_ctx_node = serde_json::json!({
+            "number": 95,
+            "title": "WEB-311 Mark months held",
+            "state": "OPEN",
+            "isDraft": false,
+            "createdAt": "2026-12-21T09:00:00Z",
+            "updatedAt": "2026-12-21T12:00:00Z",
+            "mergedAt": null,
+            "baseRefName": "main",
+            "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "author": { "__typename": "User", "login": "jonas" },
+            "baseRef": {
+                "branchProtectionRule": {
+                    "requiredApprovingReviewCount": 1,
+                    "requiresApprovingReviews": true,
+                    "requiresStatusChecks": true
+                }
+            },
+            "commits": {
+                "nodes": [{
+                    "commit": {
+                        "statusCheckRollup": {
+                            "state": "SUCCESS",
+                            "contexts": {
+                                "totalCount": 1,
+                                "pageInfo": { "hasNextPage": false },
+                                "nodes": [null]
+                            }
+                        }
+                    }
+                }]
+            },
+            "reviews": {
+                "pageInfo": { "hasPreviousPage": false },
+                "nodes": [{
+                    "author": { "__typename": "User", "login": "mina" },
+                    "state": "APPROVED",
+                    "submittedAt": "2026-12-21T11:30:00Z",
+                    "commit": { "oid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10" }
+                }]
+            },
+            "reviewRequests": { "nodes": [] },
+            "reviewThreads": {
+                "totalCount": 0,
+                "pageInfo": { "hasNextPage": false },
+                "nodes": []
+            },
+            "timelineItems": { "nodes": [] }
+        });
+        let null_ctx_payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": "main" },
+                    "pullRequest": null_ctx_node
+                }
+            }
+        });
+        let pr_null_ctx = parse_details_payload(&null_ctx_payload, &keys)
+            .expect("decode null context payload")
+            .pull_requests
+            .into_iter()
+            .next()
+            .expect("single PR");
+        assert!(pr_null_ctx.checks.is_none());
+        assert!(!riposte_core::pull::is_merge_ready(&pr_null_ctx));
+
+        // Unknown context typename must also fail closed.
+        null_ctx_node["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] =
+            serde_json::json!([{ "__typename": "FutureContext", "isRequired": true }]);
+        let unknown_ctx_payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-21T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": "main" },
+                    "pullRequest": null_ctx_node
+                }
+            }
+        });
+        let pr_unknown_ctx = parse_details_payload(&unknown_ctx_payload, &keys)
+            .expect("decode unknown context payload")
+            .pull_requests
+            .into_iter()
+            .next()
+            .expect("single PR");
+        assert!(pr_unknown_ctx.checks.is_none());
+        assert!(!riposte_core::pull::is_merge_ready(&pr_unknown_ctx));
+    }
+
+    #[test]
+    fn overview_fingerprint_tracks_default_branch() {
+        // Overview fingerprint MUST change when repository default_branch changes.
+        let mut ov_main = make_overview_item(
+            "acme/web-app#95",
+            "WEB-311 Mark months held",
+            "jonas",
+            ts(1_766_300_000),
+        );
+        ov_main.base_branch = "main".to_owned();
+        ov_main.default_branch = "main".to_owned();
+        let mut ov_release = ov_main.clone();
+        ov_release.default_branch = "release".to_owned();
+        assert_ne!(
+            ov_main.fingerprint(),
+            ov_release.fingerprint(),
+            "changing default_branch must change the overview fingerprint"
+        );
     }
 
     #[test]

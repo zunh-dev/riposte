@@ -1319,13 +1319,15 @@ fn create_missing_dirs_0700(dir: &Path) -> Result<(), StoreError> {
 
 #[cfg(unix)]
 fn precreate_db_file_0600(db_path: &Path) -> Result<(), StoreError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let _file = fs::OpenOptions::new()
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .mode(0o600)
         .open(db_path)?;
+    // Tighten pre-existing permissive database files BEFORE SQLite initializes WAL or migrations.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
@@ -3550,6 +3552,40 @@ mod tests {
                 0o600
             );
         }
+
+        // Pre-existing permissive (0644) DB file MUST be tightened to 0600 before SQLite opens it.
+        let preexisting_db = existing_parent.join("existing-permissive.db");
+        fs::write(&preexisting_db, b"").expect("create permissive db file");
+        fs::set_permissions(&preexisting_db, fs::Permissions::from_mode(0o644))
+            .expect("set permissive 0644");
+        assert_eq!(
+            fs::metadata(&preexisting_db)
+                .expect("meta before")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        precreate_db_file_0600(&preexisting_db).expect("precreate tightens existing file");
+        assert_eq!(
+            fs::metadata(&preexisting_db)
+                .expect("meta immediately after precreate")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let _store2 = SqliteStore::open(&preexisting_db)
+            .await
+            .expect("open tightened preexisting db");
+        assert_eq!(
+            fs::metadata(&preexisting_db)
+                .expect("meta after open")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[cfg(unix)]
