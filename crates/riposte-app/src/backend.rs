@@ -1203,6 +1203,7 @@ impl LiveBackend {
             failed_report_week: None,
             cleared_reminder_weeks: BTreeSet::new(),
             pending_report_waiter: None,
+            in_flight_report_task: None,
             last_data_version: initial_data_version,
             verified_hold_revisions: BTreeSet::new(),
             in_flight_hold_verifications: BTreeMap::new(),
@@ -1365,6 +1366,7 @@ struct LiveActor {
     failed_report_week: Option<(IsoWeek, String)>,
     cleared_reminder_weeks: BTreeSet<IsoWeek>,
     pending_report_waiter: Option<ReportWriteWaiter>,
+    in_flight_report_task: Option<tokio::task::JoinHandle<()>>,
     last_data_version: u64,
     verified_hold_revisions: BTreeSet<(String, u64)>,
     in_flight_hold_verifications: BTreeMap<String, (u64, CancellationToken)>,
@@ -1516,6 +1518,9 @@ impl LiveActor {
                                         let _ = r.send(());
                                     }
                                 }
+                            }
+                            if let Some(handle) = self.in_flight_report_task.take() {
+                                let _ = handle.await;
                             }
                             let _ = reply.send(());
                             break;
@@ -2386,6 +2391,7 @@ impl LiveActor {
             }
             ActorEvent::ReportWritten { iso_week, result } => {
                 self.writing_report_week = None;
+                self.in_flight_report_task = None;
                 let waiter = self.pending_report_waiter.take();
                 self.update_pending_action_id();
 
@@ -2624,48 +2630,60 @@ impl LiveActor {
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
 
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
+            // Phase 1 (cancellable on shutdown): load facts and run optional print-mode agent.
             let work_cancel = cancel.clone();
-            let work = async move {
-                let loaded = compute_weekly_metrics_from_store(
-                    &store,
-                    &config,
-                    &viewer_login,
-                    target_week,
-                    current_week,
-                    clock.now(),
-                    &tz,
-                )
-                .await?;
-                let facts = build_weekly_report_facts(
-                    loaded.metrics,
-                    &loaded.prs,
-                    &viewer_login,
-                    &config,
-                    &tz,
-                );
-                let generated = generate_weekly_report(
-                    &facts,
-                    config.agent.report,
-                    runner.as_ref(),
-                    agent_env.as_ref(),
-                    &work_cancel,
-                )
-                .await;
-                save_weekly_report_local(
-                    &reports_dir,
-                    target_week,
-                    &generated.markdown,
-                    generated.status,
-                    &store,
-                    clock.as_ref(),
-                )
-                .await
-            };
-            let res = tokio::select! {
+            let prepared = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                r = work => r,
+                res = async {
+                    let loaded = compute_weekly_metrics_from_store(
+                        &store,
+                        &config,
+                        &viewer_login,
+                        target_week,
+                        current_week,
+                        clock.now(),
+                        &tz,
+                    )
+                    .await?;
+                    let facts = build_weekly_report_facts(
+                        loaded.metrics,
+                        &loaded.prs,
+                        &viewer_login,
+                        &config,
+                        &tz,
+                    );
+                    let generated = generate_weekly_report(
+                        &facts,
+                        config.agent.report,
+                        runner.as_ref(),
+                        agent_env.as_ref(),
+                        &work_cancel,
+                    )
+                    .await;
+                    Ok::<_, crate::report::ReportError>(generated)
+                } => res,
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            // Phase 2 (shielded atomic local persistence): never abort mid-write on shutdown so
+            // disk bytes and SQLite report metadata always settle atomically under both locks.
+            let res = match prepared {
+                Ok(generated) => {
+                    save_weekly_report_local(
+                        &reports_dir,
+                        target_week,
+                        &generated.markdown,
+                        generated.status,
+                        &store,
+                        clock.as_ref(),
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
             };
             tokio::select! {
                 biased;
@@ -2676,6 +2694,7 @@ impl LiveActor {
                 }) => {}
             }
         });
+        self.in_flight_report_task = Some(handle);
     }
 
     fn schedule_pending_hold_verifications(

@@ -667,6 +667,7 @@ struct FactAllowlist {
     slugs_lower: BTreeSet<String>,
     pr_numbers: BTreeSet<u64>,
     metric_numbers: BTreeSet<ScaledNum>,
+    team_merged_counts: Vec<(String, u32)>,
     calendar_tokens_lower: Vec<String>,
     source_titles_lower: Vec<String>,
     source_issue_keys_lower: BTreeSet<String>,
@@ -797,6 +798,7 @@ impl FactAllowlist {
             slugs_lower,
             pr_numbers,
             metric_numbers,
+            team_merged_counts: m.team_merged_counts.clone(),
             calendar_tokens_lower,
             source_titles_lower,
             source_issue_keys_lower,
@@ -1016,54 +1018,273 @@ fn extract_numbers_into(text: &str, set: &mut BTreeSet<ScaledNum>) {
     }
 }
 
-/// Runs a full-document control/BiDi and unauthorized link/image/HTML/URL invariant pass across
-/// every line of `markdown`.
+const MAX_LINK_SANITIZE_PASSES: usize = 4;
+const MAX_HTML_ENTITY_DECODE_PASSES: usize = 3;
+
+/// Decodes HTML5 named (`&colon;`, `&sol;`, `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&num;`,
+/// `&period;`, `&NewLine;`, `&Tab;`, etc.), decimal (`&#NNN;` / `&#NNN`), and hexadecimal
+/// (`&#xHHH;` / `&#XHHH;` with or without trailing semicolon) character references iteratively up
+/// to a fixed point, returning the decoded string and the original `(start, end)` byte span in
+/// `src` for every byte of the decoded output.
+fn decode_html_entities_mapped(src: &str) -> (String, Vec<(usize, usize)>) {
+    let mut chars: Vec<(char, usize, usize)> = src
+        .char_indices()
+        .map(|(idx, ch)| (ch, idx, idx + ch.len_utf8()))
+        .collect();
+
+    for _ in 0..MAX_HTML_ENTITY_DECODE_PASSES {
+        let mut next: Vec<(char, usize, usize)> = Vec::with_capacity(chars.len());
+        let mut changed = false;
+        let mut i = 0usize;
+        while i < chars.len() {
+            if chars[i].0 == '&'
+                && let Some((decoded_ch, consumed)) = parse_html_entity_at(&chars, i)
+            {
+                let orig_start = chars[i].1;
+                let orig_end = chars[i + consumed - 1].2;
+                next.push((decoded_ch, orig_start, orig_end));
+                i += consumed;
+                changed = true;
+                continue;
+            }
+            next.push(chars[i]);
+            i += 1;
+        }
+        chars = next;
+        if !changed {
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(chars.len());
+    let mut byte_spans: Vec<(usize, usize)> = Vec::with_capacity(chars.len());
+    for (ch, s, e) in chars {
+        let len = ch.len_utf8();
+        out.push(ch);
+        for _ in 0..len {
+            byte_spans.push((s, e));
+        }
+    }
+    (out, byte_spans)
+}
+
+fn decode_html_entities(src: &str) -> String {
+    decode_html_entities_mapped(src).0
+}
+
+fn decode_and_compact_url_target(raw: &str) -> String {
+    decode_html_entities(raw)
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect()
+}
+
+fn decode_html_numeric_codepoint(code: u32) -> char {
+    if code == 0 {
+        return '\u{FFFD}';
+    }
+    char::from_u32(code).unwrap_or('\u{FFFD}')
+}
+
+fn parse_html_entity_at(chars: &[(char, usize, usize)], start: usize) -> Option<(char, usize)> {
+    let second = chars.get(start + 1)?.0;
+    if second == '#' {
+        let third = chars.get(start + 2)?.0;
+        if matches!(third, 'x' | 'X') {
+            let mut idx = start + 3;
+            let mut val: u32 = 0;
+            let mut digits = 0usize;
+            while let Some(&(ch, _, _)) = chars.get(idx) {
+                let Some(d) = ch.to_digit(16) else {
+                    break;
+                };
+                val = val.saturating_mul(16).saturating_add(d);
+                digits += 1;
+                idx += 1;
+            }
+            if digits == 0 {
+                return None;
+            }
+            if chars.get(idx).is_some_and(|c| c.0 == ';') {
+                idx += 1;
+            }
+            return Some((decode_html_numeric_codepoint(val), idx - start));
+        }
+        if third.is_ascii_digit() {
+            let mut idx = start + 2;
+            let mut val: u32 = 0;
+            let mut digits = 0usize;
+            while let Some(&(ch, _, _)) = chars.get(idx) {
+                let Some(d) = ch.to_digit(10) else {
+                    break;
+                };
+                val = val.saturating_mul(10).saturating_add(d);
+                digits += 1;
+                idx += 1;
+            }
+            if digits == 0 {
+                return None;
+            }
+            if chars.get(idx).is_some_and(|c| c.0 == ';') {
+                idx += 1;
+            }
+            return Some((decode_html_numeric_codepoint(val), idx - start));
+        }
+        return None;
+    }
+
+    if !second.is_ascii_alphabetic() {
+        return None;
+    }
+
+    let mut idx = start + 1;
+    let mut name = String::new();
+    while let Some(&(ch, _, _)) = chars.get(idx) {
+        if !ch.is_ascii_alphabetic() || name.len() >= 32 {
+            break;
+        }
+        name.push(ch);
+        idx += 1;
+    }
+    if name.is_empty() {
+        return None;
+    }
+
+    if chars.get(idx).is_some_and(|c| c.0 == ';') {
+        let ch = lookup_named_html_entity(&name)?;
+        return Some((ch, idx + 1 - start));
+    }
+
+    // Legacy semicolon-less HTML4 entities when not followed by alphanumeric or `=`.
+    let followed_by_word_or_eq = chars
+        .get(idx)
+        .is_some_and(|c| c.0.is_ascii_alphanumeric() || c.0 == '=');
+    if !followed_by_word_or_eq {
+        let ch = match name.to_ascii_lowercase().as_str() {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "nbsp" => Some(' '),
+            _ => None,
+        }?;
+        return Some((ch, idx - start));
+    }
+    None
+}
+
+fn lookup_named_html_entity(name: &str) -> Option<char> {
+    match name {
+        "NewLine" => Some('\n'),
+        "Tab" => Some('\t'),
+        "NonBreakingSpace" => Some(' '),
+        "Hat" => Some('^'),
+        "AMP" => Some('&'),
+        "LT" => Some('<'),
+        "GT" => Some('>'),
+        "QUOT" => Some('"'),
+        _ => match name.to_ascii_lowercase().as_str() {
+            "colon" => Some(':'),
+            "sol" => Some('/'),
+            "bsol" => Some('\\'),
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "num" => Some('#'),
+            "period" => Some('.'),
+            "quest" => Some('?'),
+            "equals" => Some('='),
+            "percnt" => Some('%'),
+            "commat" => Some('@'),
+            "lpar" => Some('('),
+            "rpar" => Some(')'),
+            "lsqb" | "lbrack" => Some('['),
+            "rsqb" | "rbrack" => Some(']'),
+            "lcub" | "lbrace" => Some('{'),
+            "rcub" | "rbrace" => Some('}'),
+            "excl" => Some('!'),
+            "plus" => Some('+'),
+            "minus" | "hyphen" | "dash" => Some('-'),
+            "lowbar" => Some('_'),
+            "tilde" => Some('~'),
+            "semi" => Some(';'),
+            "comma" => Some(','),
+            "vert" | "verbar" => Some('|'),
+            "newline" => Some('\n'),
+            "tab" => Some('\t'),
+            "nbsp" => Some(' '),
+            "grave" => Some('`'),
+            "dollar" => Some('$'),
+            "ast" | "midast" => Some('*'),
+            _ => None,
+        },
+    }
+}
+
+/// Runs a whole-document (multiline-aware) control/BiDi and unauthorized link/image/HTML/URL
+/// invariant pass to a fixed point across `markdown`, decoding HTML character references so
+/// split-line or entity-obfuscated links, images, HTML tags, autolinks, and bare URLs can never
+/// survive into saved reports.
 fn enforce_document_link_invariants(
     markdown: &str,
     allow: &FactAllowlist,
     issues: &mut Vec<FactIssue>,
 ) -> String {
-    let cleaned = clean_multiline(markdown);
-    let sanitized_lines: Vec<String> = cleaned
-        .lines()
-        .map(|line| sanitize_and_strip_urls_in_line(line, allow, issues))
-        .collect();
-    let mut out = sanitized_lines.join("\n");
-    if cleaned.ends_with('\n') && !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
+    let mut current = clean_multiline(markdown);
+    for _ in 0..MAX_LINK_SANITIZE_PASSES {
+        let next = clean_multiline(&sanitize_links_and_urls_in_document(
+            &current, allow, issues,
+        ));
+        if next == current {
+            break;
+        }
+        current = next;
     }
-    clean_multiline(&out)
+    current
 }
 
 /// Pure automated fact-checker verifying an agent-authored weekly report against deterministic
 /// source facts (`docs/product.md#weekly-report-draft`).
 ///
 /// 1. Strips all escape/control/BiDi characters (`clean_multiline`).
-/// 2. Strips any unauthorized Markdown link, image, reference link definition, HTML link/image,
+/// 2. Runs whole-document multiline-aware sanitization (with HTML character reference decoding)
+///    stripping any unauthorized Markdown link, image, reference link definition, HTML tag,
 ///    angle-bracket autolink, protocol-relative URL, bare scheme URL, or bare `www.` domain
 ///    (`NeedsReview`).
-/// 3. Marks any unknown PR reference (`owner/repo#N` or `#N`) visibly for review (`NeedsReview`).
-/// 4. Marks any unverified numeric literal, signed negative number, or spelled-out English number
-///    using strictly separated PR, calendar, title, and metric namespaces (`NeedsReview`).
+/// 3. Marks any unknown or malformed PR reference (`owner/repo#N`, `#N`, `#95abc`) visibly for
+///    review (`NeedsReview`).
+/// 4. Marks any unverified numeric literal, signed negative number (including Markdown-formatted
+///    negative claims), spelled-out English number, or mismatched team-to-count breakdown using
+///    strictly separated PR, calendar, title, and metric namespaces (`NeedsReview`).
 /// 5. Appends a clean `## Verified facts (appended)` section (with Markdown-escaped external
 ///    titles) for any omitted Shipped/Reviewed/Stuck/Next PRs or core computed metrics.
-/// 6. Runs a final post-assembly invariant pass over the complete final Markdown document so zero
-///    unauthorized links, images, or unsanitized control characters can survive into saved files.
+/// 6. Runs a final fixed-point post-assembly invariant pass over the complete final Markdown
+///    document so zero unauthorized links, images, or unsanitized control characters can survive
+///    into saved files.
 pub fn verify_report_draft(raw_draft: &str, facts: &WeeklyReportFacts) -> ReportVerification {
     let cleaned = clean_multiline(raw_draft);
     let allow = FactAllowlist::from_facts(facts);
     let mut issues: Vec<FactIssue> = Vec::new();
 
+    // Whole-document multiline link/image/HTML/entity pass before line-scoped claim verification.
+    let link_sanitized = enforce_document_link_invariants(&cleaned, &allow, &mut issues);
+
     let mut processed_lines: Vec<String> = Vec::new();
-    for line in cleaned.lines() {
-        let step1 = sanitize_and_strip_urls_in_line(line, &allow, &mut issues);
-        let step2 = verify_pr_refs_in_line(&step1, &allow, &mut issues);
-        let step3 = verify_numbers_and_words_in_line(&step2, &allow, &mut issues);
+    for line in link_sanitized.lines() {
+        let step1 = verify_pr_refs_in_line(line, &allow, &mut issues);
+        let step2 = verify_numbers_and_words_in_line(&step1, &allow, &mut issues);
+        let step3 = verify_team_counts_in_line(&step2, &allow, &mut issues);
         processed_lines.push(step3);
     }
 
     let mut markdown = processed_lines.join("\n");
-    let omitted_appended = collect_omitted_facts(&markdown, facts);
+    if link_sanitized.ends_with('\n') && !markdown.is_empty() && !markdown.ends_with('\n') {
+        markdown.push('\n');
+    }
+
+    let omitted_appended = collect_omitted_facts(&markdown, facts, &allow);
     if !omitted_appended.is_empty() {
         if !markdown.ends_with('\n') && !markdown.is_empty() {
             markdown.push('\n');
@@ -1074,8 +1295,9 @@ pub fn verify_report_draft(raw_draft: &str, facts: &WeeklyReportFacts) -> Report
         }
     }
 
-    // Final post-assembly verification/invariant pass across the complete Markdown document
-    // (including appended omission sections) guaranteeing zero unauthorized links/images/escapes.
+    // Final post-assembly fixed-point verification/invariant pass across the complete Markdown
+    // document (including appended omission sections) guaranteeing zero unauthorized links,
+    // images, HTML tags, or escapes.
     let final_md = enforce_document_link_invariants(&markdown, &allow, &mut issues);
     let needs_review = !issues.is_empty();
     ReportVerification {
@@ -1086,45 +1308,100 @@ pub fn verify_report_draft(raw_draft: &str, facts: &WeeklyReportFacts) -> Report
     }
 }
 
-/// Checks if a line is a Markdown reference link definition (`[label]: destination`) and extracts
-/// its destination target.
-fn parse_reference_link_definition(line: &str) -> Option<String> {
-    let mut rest = line;
-    // Allow optional Markdown blockquote prefixes (`> `) before up to 3 leading spaces.
-    while let Some(stripped) = rest.strip_prefix('>') {
-        rest = stripped.strip_prefix(' ').unwrap_or(stripped);
+/// Attempts to match a single-line or multiline Markdown reference link definition
+/// (`[label]: dest` or `[label]:\n  dest`) starting at `line_start` in `doc`.
+///
+/// Returns `Some((end_exclusive, raw_dest))` where `end_exclusive` stops right before any
+/// trailing `\n`.
+fn try_match_reference_link_definition(doc: &str, line_start: usize) -> Option<(usize, String)> {
+    let bytes = doc.as_bytes();
+    let mut pos = line_start;
+
+    // Allow optional Markdown blockquote prefixes (`> `) before up to 3 leading spaces, plus an
+    // optional unordered list prefix (`- ` / `* ` / `+ `).
+    loop {
+        let mut spaces = 0usize;
+        while pos + spaces < bytes.len() && bytes[pos + spaces] == b' ' && spaces < 3 {
+            spaces += 1;
+        }
+        if bytes.get(pos + spaces) == Some(&b'>') {
+            pos += spaces + 1;
+            if bytes.get(pos) == Some(&b' ') {
+                pos += 1;
+            }
+        } else {
+            pos += spaces;
+            break;
+        }
     }
-    let leading_spaces = rest.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
+    if matches!(bytes.get(pos), Some(b'-' | b'*' | b'+'))
+        && matches!(bytes.get(pos + 1), Some(b' ' | b'\t'))
+    {
+        pos += 2;
+        while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+            pos += 1;
+        }
+    }
+
+    if bytes.get(pos) != Some(&b'[') {
         return None;
     }
-    let trimmed = &rest[leading_spaces..];
-    if !trimmed.starts_with('[') {
+    let close_bracket = find_unescaped_close_bracket_no_blank_line(doc, pos)?;
+    if close_bracket <= pos + 1 {
         return None;
     }
-    let close_bracket = find_unescaped_close_bracket(trimmed, 0)?;
-    if close_bracket <= 1 {
+    if bytes.get(close_bracket + 1) != Some(&b':') {
         return None;
     }
-    let after_bracket = &trimmed[close_bracket + 1..];
-    let after_colon = after_bracket.strip_prefix(':')?;
-    let dest_rest = after_colon.trim_start_matches([' ', '\t']);
+
+    // Skip spaces/tabs and up to one continuation newline (with optional blockquote prefix)
+    // between `:` and the destination.
+    let mut dest_pos = close_bracket + 2;
+    while matches!(bytes.get(dest_pos), Some(b' ' | b'\t')) {
+        dest_pos += 1;
+    }
+    if bytes.get(dest_pos) == Some(&b'\n') {
+        let next_line_start = dest_pos + 1;
+        let mut cont = next_line_start;
+        loop {
+            while matches!(bytes.get(cont), Some(b' ' | b'\t')) {
+                cont += 1;
+            }
+            if bytes.get(cont) == Some(&b'>') {
+                cont += 1;
+            } else {
+                break;
+            }
+        }
+        if cont < bytes.len() && bytes[cont] != b'\n' {
+            dest_pos = cont;
+        } else {
+            // Blank line after `[id]:` -> empty/malformed definition ending on the `[id]:` line.
+            return Some((dest_pos, String::new()));
+        }
+    }
+
+    let line_end = doc[dest_pos..]
+        .find('\n')
+        .map_or(doc.len(), |rel| dest_pos + rel);
+    let dest_rest = &doc[dest_pos..line_end];
     if dest_rest.is_empty() {
-        return Some(String::new());
+        return Some((line_end, String::new()));
     }
     if let Some(angle_inner) = dest_rest.strip_prefix('<')
         && let Some(end_angle) = angle_inner.find('>')
     {
-        return Some(angle_inner[..end_angle].trim().to_owned());
+        return Some((line_end, angle_inner[..end_angle].trim().to_owned()));
     }
     let token = dest_rest
         .split(|c: char| c.is_ascii_whitespace())
         .next()
         .unwrap_or("");
-    Some(token.to_owned())
+    Some((line_end, token.to_owned()))
 }
 
-/// Finds the matching unescaped `]` for an opening `[` at `open_idx`, supporting nested `[...]`.
+/// Finds the matching unescaped `]` for an opening `[` at `open_idx`, supporting nested `[...]`
+/// and multiline text.
 fn find_unescaped_close_bracket(s: &str, open_idx: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(open_idx) != Some(&b'[') {
@@ -1150,8 +1427,44 @@ fn find_unescaped_close_bracket(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
-/// Finds the matching `)` for an opening `(` at `open_idx`, supporting balanced nested parentheses,
-/// angle-bracketed destinations `<...>`, and backslash escapes.
+/// Variant of [`find_unescaped_close_bracket`] that stops at a blank line (`\n\n`), preventing an
+/// unclosed `[` in one paragraph from swallowing subsequent paragraphs.
+fn find_unescaped_close_bracket_no_blank_line(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(open_idx) != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            let mut next = i + 1;
+            while matches!(bytes.get(next), Some(b' ' | b'\t')) {
+                next += 1;
+            }
+            if bytes.get(next) == Some(&b'\n') {
+                return None;
+            }
+        }
+        if bytes[i] == b'[' {
+            depth += 1;
+        } else if bytes[i] == b']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the matching `)` for an opening `(` at `open_idx`, supporting multiline destinations,
+/// balanced nested parentheses, angle-bracketed destinations `<...>`, and backslash escapes.
 fn find_matching_link_close_paren(s: &str, open_idx: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(open_idx) != Some(&b'(') {
@@ -1188,17 +1501,22 @@ fn find_matching_link_close_paren(s: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
-/// Finds the closing `>` of an HTML tag or angle-bracket autolink starting at `open_idx`,
-/// respecting quoted attribute values so `<img alt="a>b" src="...">` is parsed intact.
+/// Finds the closing `>` of a single-line or multiline HTML tag or angle-bracket autolink
+/// starting at `open_idx`, respecting quoted attribute values so `<img alt="a>b"\nsrc="...">` is
+/// parsed intact. Falls back to the first `>` if a dangerous opening tag has an unclosed quote.
 fn find_closing_angle_bracket(s: &str, open_idx: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.get(open_idx) != Some(&b'<') {
         return None;
     }
     let mut quote: Option<u8> = None;
+    let mut first_raw_gt: Option<usize> = None;
     let mut i = open_idx + 1;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'>' && first_raw_gt.is_none() {
+            first_raw_gt = Some(i);
+        }
         if let Some(q) = quote {
             if b == q {
                 quote = None;
@@ -1210,7 +1528,9 @@ fn find_closing_angle_bracket(s: &str, open_idx: usize) -> Option<usize> {
         }
         i += 1;
     }
-    None
+    // If an opening quote was never closed before EOF, still close at the first `>` so malformed
+    // HTML like `<img alt="unclosed src="https://outside.example">` cannot bypass tag stripping.
+    first_raw_gt
 }
 
 fn extract_link_dest_for_report(raw_inside: &str) -> String {
@@ -1260,15 +1580,21 @@ fn looks_like_angle_autolink(inner: &str) -> bool {
     false
 }
 
-/// Checks if the interior of `<...>` is a raw HTML link/image/active tag (or contains link/src
-/// attributes) and returns `Some(extracted_url_or_tag)` when it must be stripped.
-fn inspect_html_tag_for_strip(inner: &str) -> Option<(bool, String)> {
-    let trimmed = inner.trim();
-    if trimmed.is_empty() {
+/// Checks if the interior of `<...>` (spanning one or more lines) is a raw HTML link/image/active
+/// tag OR ANY HTML tag whose decoded content contains a URL/navigation attribute (`href=`, `src=`,
+/// `action=`, `formaction=`, `srcdoc=`, `data=`, etc.) or URL scheme.
+fn inspect_html_tag_for_strip(raw_inner: &str) -> Option<(bool, String)> {
+    // Reject leading whitespace right after `<` so arithmetic like `a < b and c > d` never
+    // false-matches as an HTML tag, while `<img\nsrc="...">` and `</a>` match cleanly.
+    if raw_inner.is_empty() {
         return None;
     }
-    let is_closing = trimmed.starts_with('/');
-    let after_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let first_byte = raw_inner.as_bytes()[0];
+    if !first_byte.is_ascii_alphabetic() && first_byte != b'/' {
+        return None;
+    }
+    let is_closing = first_byte == b'/';
+    let after_slash = raw_inner.strip_prefix('/').unwrap_or(raw_inner);
     let tag_end = after_slash
         .bytes()
         .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':'))
@@ -1276,8 +1602,21 @@ fn inspect_html_tag_for_strip(inner: &str) -> Option<(bool, String)> {
     if tag_end == 0 || !after_slash.as_bytes()[0].is_ascii_alphabetic() {
         return None;
     }
+    // After the tag name, HTML requires end-of-tag, whitespace, or `/`.
+    let rest_raw = &after_slash[tag_end..];
+    if !rest_raw.is_empty()
+        && !rest_raw
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/')
+    {
+        return None;
+    }
+
     let tag_lower = after_slash[..tag_end].to_ascii_lowercase();
-    let rest_lower = after_slash[tag_end..].to_ascii_lowercase();
+    let rest_decoded = decode_html_entities(rest_raw);
+    let rest_raw_lower = rest_raw.to_ascii_lowercase();
+    let rest_dec_lower = rest_decoded.to_ascii_lowercase();
 
     let is_dangerous_tag = matches!(
         tag_lower.as_str(),
@@ -1295,12 +1634,33 @@ fn inspect_html_tag_for_strip(inner: &str) -> Option<(bool, String)> {
             | "audio"
             | "svg"
             | "meta"
+            | "style"
+            | "picture"
+            | "math"
+            | "applet"
+            | "frame"
+            | "frameset"
     );
-    let has_url_attr = ["href", "src", "xlink:href", "action", "poster", "srcset"]
-        .iter()
-        .any(|attr| has_html_attr(&rest_lower, attr));
+    let has_url_attr = [
+        "href",
+        "src",
+        "xlink:href",
+        "action",
+        "formaction",
+        "srcdoc",
+        "data",
+        "poster",
+        "srcset",
+        "cite",
+        "background",
+        "ping",
+    ]
+    .iter()
+    .any(|attr| has_html_attr(&rest_raw_lower, attr) || has_html_attr(&rest_dec_lower, attr));
 
-    if !is_dangerous_tag && !has_url_attr {
+    let has_scheme_in_rest = text_contains_url_scheme_or_host(&rest_decoded);
+
+    if !is_dangerous_tag && !has_url_attr && !has_scheme_in_rest {
         return None;
     }
 
@@ -1308,12 +1668,44 @@ fn inspect_html_tag_for_strip(inner: &str) -> Option<(bool, String)> {
         return Some((true, format!("</{tag_lower}>")));
     }
 
-    let extracted = extract_html_attr_value(&after_slash[tag_end..], "src")
-        .or_else(|| extract_html_attr_value(&after_slash[tag_end..], "href"))
-        .or_else(|| extract_html_attr_value(&after_slash[tag_end..], "xlink:href"))
-        .or_else(|| extract_html_attr_value(&after_slash[tag_end..], "action"))
-        .unwrap_or_else(|| format!("<{trimmed}>"));
+    let extracted = [
+        "src",
+        "href",
+        "xlink:href",
+        "action",
+        "formaction",
+        "data",
+        "srcdoc",
+    ]
+    .iter()
+    .find_map(|attr| {
+        extract_html_attr_value(rest_raw, attr).map(|v| decode_and_compact_url_target(&v))
+    })
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| format!("<{}>", clean_single_line(raw_inner.trim())));
     Some((false, extracted))
+}
+
+fn text_contains_url_scheme_or_host(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if match_bare_url_or_domain(text, i).is_some() {
+            return true;
+        }
+    }
+    // Also check compacted text (with ASCII control/whitespace removed) for obfuscated schemes
+    // like `java\tscript:alert(1)` inside tag attributes.
+    let compact: String = text
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && !c.is_ascii_control())
+        .collect();
+    let cbytes = compact.as_bytes();
+    for i in 0..cbytes.len() {
+        if url_scheme_prefix_len_bytes(&cbytes[i..]).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_html_attr(rest_lower: &str, attr: &str) -> bool {
@@ -1367,32 +1759,49 @@ fn extract_html_attr_value(rest: &str, attr: &str) -> Option<String> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn sanitize_and_strip_urls_in_line(
-    line: &str,
+fn sanitize_links_and_urls_in_document(
+    doc: &str,
     allow: &FactAllowlist,
     issues: &mut Vec<FactIssue>,
 ) -> String {
-    // Pass 0: Markdown reference link definitions (`[id]: https://...`).
-    if let Some(dest) = parse_reference_link_definition(line) {
-        if !dest.is_empty() && allow.urls.contains(&dest) {
-            return line.to_owned();
-        }
-        issues.push(FactIssue::UnauthorizedUrlRemoved {
-            url: if dest.is_empty() {
-                line.trim().to_owned()
+    // Pass 0: Single-line and multiline Markdown reference link definitions (`[id]:\n  dest`).
+    let mut pass0 = String::with_capacity(doc.len());
+    let mut pos = 0usize;
+    while pos < doc.len() {
+        let at_line_start = pos == 0 || doc.as_bytes()[pos - 1] == b'\n';
+        if at_line_start
+            && let Some((def_end, raw_dest)) = try_match_reference_link_definition(doc, pos)
+        {
+            let decoded_dest = decode_and_compact_url_target(&raw_dest);
+            if !raw_dest.is_empty()
+                && raw_dest == decoded_dest
+                && allow.urls.contains(&decoded_dest)
+            {
+                pass0.push_str(&doc[pos..def_end]);
             } else {
-                dest
-            },
-        });
-        return "[unverified link removed]".to_owned();
+                issues.push(FactIssue::UnauthorizedUrlRemoved {
+                    url: if decoded_dest.is_empty() {
+                        clean_single_line(&doc[pos..def_end])
+                    } else {
+                        decoded_dest
+                    },
+                });
+                pass0.push_str("[unverified link removed]");
+            }
+            pos = def_end;
+            continue;
+        }
+        let next_nl = doc[pos..].find('\n').map_or(doc.len(), |rel| pos + rel + 1);
+        pass0.push_str(&doc[pos..next_nl]);
+        pos = next_nl;
     }
 
-    // Pass 1: Markdown images (`![alt](dest)` / `![alt][ref]`), Markdown inline links
-    // (`[label](dest)` — deny-by-default unless strictly equal to canonical allowlisted URL),
-    // angle-bracket autolinks (`<scheme:...>`, `<//...>`, `<www....>`), and HTML link/image tags.
-    let mut out = String::with_capacity(line.len());
+    // Pass 1: Whole-document multiline Markdown images (`![alt](dest)` / `![alt][ref]`),
+    // multiline Markdown inline links (`[label](dest)` — strict canonical allowlist only),
+    // angle-bracket autolinks (`<...>`), and multiline HTML tags (`<...>`).
+    let mut pass1 = String::with_capacity(pass0.len());
     let mut i = 0usize;
-    let bytes = line.as_bytes();
+    let bytes = pass0.as_bytes();
     let mut open_stripped_html_tags = 0usize;
 
     while i < bytes.len() {
@@ -1400,163 +1809,204 @@ fn sanitize_and_strip_urls_in_line(
         // escaped external PR titles are not misread as Markdown syntax (Pass 2 still strips any
         // bare URLs inside them).
         if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
-            out.push('\\');
-            out.push(char::from(bytes[i + 1]));
+            pass1.push('\\');
+            pass1.push(char::from(bytes[i + 1]));
             i += 2;
             continue;
         }
 
-        // 1a. Markdown images: `![alt](dest)` or `![alt][ref]` / `![alt][]` — ALWAYS stripped!
+        // 1a. Multiline Markdown images: `![alt](dest)`, `![alt][ref]`, or shortcut `![alt]` —
+        //     allowing newlines inside `[alt]`/`(dest)` and whitespace/newlines between `]` and
+        //     `(` or `[`. ALWAYS stripped unconditionally!
         if bytes[i] == b'!'
             && i + 1 < bytes.len()
             && bytes[i + 1] == b'['
-            && let Some(close_bracket) = find_unescaped_close_bracket(line, i + 1)
+            && let Some(close_bracket) = find_unescaped_close_bracket(&pass0, i + 1)
         {
-            if close_bracket + 1 < bytes.len()
-                && bytes[close_bracket + 1] == b'('
-                && let Some(close_paren) = find_matching_link_close_paren(line, close_bracket + 1)
+            let mut after_ws = close_bracket + 1;
+            while after_ws < bytes.len() && bytes[after_ws].is_ascii_whitespace() {
+                after_ws += 1;
+            }
+            if bytes.get(after_ws) == Some(&b'(')
+                && let Some(close_paren) = find_matching_link_close_paren(&pass0, after_ws)
             {
-                let raw_inside = &line[close_bracket + 2..close_paren];
-                let dest = extract_link_dest_for_report(raw_inside);
+                let raw_inside = &pass0[after_ws + 1..close_paren];
+                let dest = decode_and_compact_url_target(&extract_link_dest_for_report(raw_inside));
                 issues.push(FactIssue::UnauthorizedUrlRemoved {
                     url: if dest.is_empty() {
-                        line[i..=close_paren].to_owned()
+                        clean_single_line(&pass0[i..=close_paren])
                     } else {
                         dest
                     },
                 });
-                out.push_str("[unverified link removed]");
+                pass1.push_str("[unverified link removed]");
                 i = close_paren + 1;
                 continue;
             }
-            if close_bracket + 1 < bytes.len()
-                && bytes[close_bracket + 1] == b'['
-                && let Some(close_ref) = find_unescaped_close_bracket(line, close_bracket + 1)
+            if bytes.get(after_ws) == Some(&b'[')
+                && let Some(close_ref) = find_unescaped_close_bracket(&pass0, after_ws)
             {
                 issues.push(FactIssue::UnauthorizedUrlRemoved {
-                    url: line[i..=close_ref].to_owned(),
+                    url: clean_single_line(&pass0[i..=close_ref]),
                 });
-                out.push_str("[unverified link removed]");
+                pass1.push_str("[unverified link removed]");
                 i = close_ref + 1;
                 continue;
             }
+            issues.push(FactIssue::UnauthorizedUrlRemoved {
+                url: clean_single_line(&pass0[i..=close_bracket]),
+            });
+            pass1.push_str("[unverified link removed]");
+            i = close_bracket + 1;
+            continue;
         }
 
-        // 1b. Markdown inline links: `[label](raw_dest)` — strict canonical allowlist only!
+        // 1b. Multiline Markdown inline links: `[label](raw_dest)` — strict canonical allowlist
+        //     only (after decoding HTML entities & stripping ASCII control/whitespace).
         if bytes[i] == b'['
-            && let Some(close_bracket) = find_unescaped_close_bracket(line, i)
+            && let Some(close_bracket) = find_unescaped_close_bracket_no_blank_line(&pass0, i)
             && close_bracket + 1 < bytes.len()
             && bytes[close_bracket + 1] == b'('
-            && let Some(close_paren) = find_matching_link_close_paren(line, close_bracket + 1)
+            && let Some(close_paren) = find_matching_link_close_paren(&pass0, close_bracket + 1)
         {
-            let label = &line[i + 1..close_bracket];
-            let raw_inside = &line[close_bracket + 2..close_paren];
-            let sanitized_label = sanitize_and_strip_urls_in_line(label, allow, issues);
-            if allow.urls.contains(raw_inside) {
-                out.push('[');
-                out.push_str(&sanitized_label);
-                out.push_str("](");
-                out.push_str(raw_inside);
-                out.push(')');
+            let label = &pass0[i + 1..close_bracket];
+            let raw_inside = &pass0[close_bracket + 2..close_paren];
+            let sanitized_label = sanitize_links_and_urls_in_document(label, allow, issues);
+            let extracted_dest = extract_link_dest_for_report(raw_inside);
+            let decoded_dest = decode_and_compact_url_target(&extracted_dest);
+            if raw_inside == decoded_dest && allow.urls.contains(raw_inside) {
+                pass1.push('[');
+                pass1.push_str(&sanitized_label);
+                pass1.push_str("](");
+                pass1.push_str(raw_inside);
+                pass1.push(')');
             } else {
-                let dest = extract_link_dest_for_report(raw_inside);
                 issues.push(FactIssue::UnauthorizedUrlRemoved {
-                    url: if dest.is_empty() {
-                        raw_inside.to_owned()
+                    url: if decoded_dest.is_empty() {
+                        clean_single_line(raw_inside)
                     } else {
-                        dest
+                        decoded_dest
                     },
                 });
-                if !sanitized_label.trim().is_empty() {
-                    out.push_str(&sanitized_label);
-                    out.push(' ');
+                let cleaned_label = sanitized_label.trim();
+                if !cleaned_label.is_empty() {
+                    pass1.push_str(cleaned_label);
+                    pass1.push(' ');
                 }
-                out.push_str("[unverified link removed]");
+                pass1.push_str("[unverified link removed]");
             }
             i = close_paren + 1;
             continue;
         }
 
-        // 1c. Angle-bracket autolinks `<scheme:...>`, `<//...>`, `<www....>` and HTML tags.
+        // 1c. Multiline/single-line angle-bracket autolinks `<...>` and HTML tags `<...>`.
         if bytes[i] == b'<'
-            && let Some(close) = find_closing_angle_bracket(line, i)
+            && let Some(close) = find_closing_angle_bracket(&pass0, i)
         {
-            let inner = line[i + 1..close].trim();
-            if looks_like_angle_autolink(inner) {
-                if allow.urls.contains(inner) {
-                    out.push_str(&line[i..=close]);
-                } else {
-                    issues.push(FactIssue::UnauthorizedUrlRemoved {
-                        url: inner.to_owned(),
-                    });
-                    out.push_str("[unverified link removed]");
+            let raw_inner = &pass0[i + 1..close];
+            let trimmed_inner = raw_inner.trim();
+            if !trimmed_inner.is_empty() {
+                let compact_decoded = decode_and_compact_url_target(trimmed_inner);
+                let explicit_autolink_target = {
+                    let cbytes = compact_decoded.as_bytes();
+                    url_scheme_prefix_len_bytes(cbytes).is_some()
+                        || cbytes.starts_with(b"//")
+                        || (cbytes.len() > 4 && cbytes[..4].eq_ignore_ascii_case(b"www."))
+                };
+                if (!trimmed_inner.contains(' ') || explicit_autolink_target)
+                    && looks_like_angle_autolink(&compact_decoded)
+                {
+                    if raw_inner == compact_decoded && allow.urls.contains(raw_inner) {
+                        pass1.push_str(&pass0[i..=close]);
+                    } else {
+                        issues.push(FactIssue::UnauthorizedUrlRemoved {
+                            url: compact_decoded,
+                        });
+                        pass1.push_str("[unverified link removed]");
+                    }
+                    i = close + 1;
+                    continue;
                 }
-                i = close + 1;
-                continue;
             }
-            if let Some((is_closing, extracted)) = inspect_html_tag_for_strip(inner) {
+            if let Some((is_closing, extracted)) = inspect_html_tag_for_strip(raw_inner) {
                 if is_closing {
                     if open_stripped_html_tags > 0 {
                         open_stripped_html_tags -= 1;
                     } else {
                         issues.push(FactIssue::UnauthorizedUrlRemoved { url: extracted });
-                        out.push_str("[unverified link removed]");
+                        pass1.push_str("[unverified link removed]");
                     }
                 } else {
                     issues.push(FactIssue::UnauthorizedUrlRemoved { url: extracted });
-                    if !inner.ends_with('/') {
+                    if !trimmed_inner.ends_with('/') {
                         open_stripped_html_tags = open_stripped_html_tags.saturating_add(1);
                     }
-                    out.push_str("[unverified link removed]");
+                    pass1.push_str("[unverified link removed]");
                 }
                 i = close + 1;
                 continue;
             }
         }
 
-        let Some(ch) = line[i..].chars().next() else {
+        let Some(ch) = pass0[i..].chars().next() else {
             break;
         };
-        out.push(ch);
+        pass1.push(ch);
         i += ch.len_utf8();
     }
 
     // Pass 2: Bare URLs (`http://`, `https://`, `ftp://`, `file:`, `mailto:`, `javascript:`,
-    // `data:`, protocol-relative `//host/...`, and bare `www.host.tld...` case-insensitively).
-    let pass1 = out;
+    // `data:`, protocol-relative `//host/...`, and bare `www.host.tld...`), inspecting the
+    // HTML-entity-decoded document while slicing/replacing the exact original spans in `pass1`.
+    let (decoded, byte_spans) = decode_html_entities_mapped(&pass1);
     let mut final_out = String::with_capacity(pass1.len());
+    let mut last_orig = 0usize;
     let mut j = 0usize;
-    let pbytes = pass1.as_bytes();
-    while j < pbytes.len() {
-        if let Some(url_end_raw) = match_bare_url_or_domain(&pass1, j) {
+    let dbytes = decoded.as_bytes();
+    while j < dbytes.len() {
+        if let Some(url_end_raw) = match_bare_url_or_domain(&decoded, j) {
             let mut url_end = url_end_raw;
-            // Trim trailing sentence punctuation (`.,;:!?]`).
             while url_end > j
                 && matches!(
-                    pbytes[url_end - 1],
+                    dbytes[url_end - 1],
                     b'.' | b',' | b';' | b':' | b'!' | b'?' | b']'
                 )
             {
                 url_end -= 1;
             }
-            let url = &pass1[j..url_end];
-            if allow.urls.contains(url) {
-                final_out.push_str(&pass1[j..url_end_raw]);
-            } else {
-                issues.push(FactIssue::UnauthorizedUrlRemoved {
-                    url: url.to_owned(),
-                });
-                final_out.push_str("[unverified link removed]");
-                final_out.push_str(&pass1[url_end..url_end_raw]);
+            if url_end > j
+                && let Some(&(orig_start, _)) = byte_spans.get(j)
+                && let Some(&(_, orig_end)) = byte_spans.get(url_end - 1)
+                && let Some(&(_, orig_raw_end)) = byte_spans.get(url_end_raw - 1)
+                && orig_start >= last_orig
+                && orig_end >= orig_start
+                && orig_raw_end >= orig_end
+                && orig_raw_end <= pass1.len()
+            {
+                final_out.push_str(&pass1[last_orig..orig_start]);
+                let raw_url = &pass1[orig_start..orig_end];
+                let dec_url = &decoded[j..url_end];
+                if raw_url == dec_url && allow.urls.contains(raw_url) {
+                    final_out.push_str(&pass1[orig_start..orig_raw_end]);
+                } else {
+                    issues.push(FactIssue::UnauthorizedUrlRemoved {
+                        url: dec_url.to_owned(),
+                    });
+                    final_out.push_str("[unverified link removed]");
+                    final_out.push_str(&pass1[orig_end..orig_raw_end]);
+                }
+                last_orig = orig_raw_end;
+                j = url_end_raw;
+                continue;
             }
-            j = url_end_raw;
-            continue;
         }
-        let Some(ch) = pass1[j..].chars().next() else {
+        let Some(ch) = decoded[j..].chars().next() else {
             break;
         };
-        final_out.push(ch);
         j += ch.len_utf8();
+    }
+    if last_orig <= pass1.len() {
+        final_out.push_str(&pass1[last_orig..]);
     }
 
     final_out
@@ -1708,6 +2158,10 @@ fn in_spans(pos: usize, spans: &[(usize, usize)]) -> bool {
     spans.iter().any(|&(s, e)| pos >= s && pos < e)
 }
 
+const fn is_pr_ref_trailing_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
 fn verify_pr_refs_in_line(
     line: &str,
     allow: &FactAllowlist,
@@ -1728,12 +2182,13 @@ fn verify_pr_refs_in_line(
             continue;
         }
 
-        // Case 1: Full `owner/repo#N` slug starting at a non-alphanumeric boundary.
+        // Case 1: Full `owner/repo#N` slug (including malformed trailing alphanumeric/`_` suffixes
+        // like `acme/web-app#95abc`) starting at a non-alphanumeric boundary.
         if is_owner_start_boundary(bytes, i)
-            && let Some((slug_end, slug)) = try_match_pr_slug(line, i)
+            && let Some((slug_end, slug, malformed)) = try_match_pr_slug_with_suffix(line, i)
         {
             out.push_str(slug);
-            if !allow.slugs_lower.contains(&slug.to_ascii_lowercase()) {
+            if malformed || !allow.slugs_lower.contains(&slug.to_ascii_lowercase()) {
                 issues.push(FactIssue::UnknownPrReference {
                     reference: slug.to_owned(),
                 });
@@ -1743,7 +2198,7 @@ fn verify_pr_refs_in_line(
             continue;
         }
 
-        // Case 2: Bare `#N` (not preceded by `/` or word char, followed by positive digits).
+        // Case 2: Bare `#N` (including malformed suffixes like `#95abc` or `#95_1`).
         if bytes[i] == b'#'
             && (i == 0
                 || !(bytes[i - 1].is_ascii_alphanumeric()
@@ -1751,12 +2206,19 @@ fn verify_pr_refs_in_line(
             && i + 1 < bytes.len()
             && bytes[i + 1].is_ascii_digit()
         {
-            let mut end = i + 1;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
+            let mut digits_end = i + 1;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            let mut end = digits_end;
+            while end < bytes.len() && is_pr_ref_trailing_word_byte(bytes[end]) {
                 end += 1;
             }
+            let malformed = end > digits_end;
             let num_token = &line[i..end];
-            let num_val = line[i + 1..end].parse::<u64>().ok();
+            let num_val = (!malformed)
+                .then(|| line[i + 1..digits_end].parse::<u64>().ok())
+                .flatten();
             out.push_str(num_token);
             if !num_val.is_some_and(|n| allow.pr_numbers.contains(&n)) {
                 issues.push(FactIssue::UnknownPrReference {
@@ -1785,7 +2247,7 @@ const fn is_owner_start_boundary(bytes: &[u8], i: usize) -> bool {
     i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'/' | b'-' | b'_'))
 }
 
-fn try_match_pr_slug(line: &str, start: usize) -> Option<(usize, &str)> {
+fn try_match_pr_slug_with_suffix(line: &str, start: usize) -> Option<(usize, &str, bool)> {
     let bytes = line.as_bytes();
     let mut i = start;
     while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
@@ -1812,9 +2274,13 @@ fn try_match_pr_slug(line: &str, start: usize) -> Option<(usize, &str)> {
     if i == num_start {
         return None;
     }
-    let candidate = &line[start..i];
-    if PrKey::parse(candidate).is_ok() {
-        Some((i, candidate))
+    let digits_end = i;
+    while i < bytes.len() && is_pr_ref_trailing_word_byte(bytes[i]) {
+        i += 1;
+    }
+    let base_candidate = &line[start..digits_end];
+    if PrKey::parse(base_candidate).is_ok() {
+        Some((i, &line[start..i], i > digits_end))
     } else {
         None
     }
@@ -1845,12 +2311,15 @@ fn find_number_skip_spans(line: &str, allow: &FactAllowlist) -> Vec<(usize, usiz
     let mut skip_spans = find_protected_spans(line);
     let bytes = line.as_bytes();
 
-    // Protect already-verified PR slug spans (`owner/repo#N`) and bare `#N` spans.
+    // Protect already-verified PR slug spans (`owner/repo#N`) and bare `#N` spans (plus
+    // malformed PR refs already annotated with `[verify PR]` so we don't inject `[verify number]`
+    // inside a malformed `#95abc` token).
     let mut scan = 0usize;
     while scan < bytes.len() {
         if !in_spans(scan, &skip_spans) {
             if is_owner_start_boundary(bytes, scan)
-                && let Some((end, _)) = try_match_pr_slug(line, scan)
+                && let Some((end, _, malformed)) = try_match_pr_slug_with_suffix(line, scan)
+                && (!malformed || line[end..].starts_with(" [verify PR]"))
             {
                 skip_spans.push((scan, end));
                 scan = end;
@@ -1863,13 +2332,20 @@ fn find_number_skip_spans(line: &str, allow: &FactAllowlist) -> Vec<(usize, usiz
                 && scan + 1 < bytes.len()
                 && bytes[scan + 1].is_ascii_digit()
             {
-                let mut end = scan + 1;
-                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                let mut digits_end = scan + 1;
+                while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                    digits_end += 1;
+                }
+                let mut end = digits_end;
+                while end < bytes.len() && is_pr_ref_trailing_word_byte(bytes[end]) {
                     end += 1;
                 }
-                skip_spans.push((scan, end));
-                scan = end;
-                continue;
+                let malformed = end > digits_end;
+                if !malformed || line[end..].starts_with(" [verify PR]") {
+                    skip_spans.push((scan, end));
+                    scan = end;
+                    continue;
+                }
             }
         }
         scan += 1;
@@ -1899,19 +2375,35 @@ const fn is_negative_sign_preceder(b: u8) -> bool {
     b.is_ascii_whitespace()
         || matches!(
             b,
-            b'(' | b'[' | b'{' | b':' | b',' | b';' | b'=' | b'~' | b'"' | b'\''
+            b'*' | b'_'
+                | b'`'
+                | b'~'
+                | b'('
+                | b'['
+                | b'{'
+                | b'"'
+                | b'\''
+                | b':'
+                | b';'
+                | b','
+                | b'/'
+                | b'='
         )
 }
 
 /// Checks whether the text immediately before `digit_pos` ends with the standalone English sign
-/// word `"minus"` or `"negative"` separated by spaces (for example `"minus 3"` or `"negative 3"`).
+/// word `"minus"` or `"negative"` separated by spaces and optional inline Markdown delimiters
+/// (for example `"minus 3"`, `"**minus 3**"`, `"minus **3**"`, or `"negative `3`"`).
 fn preceding_negative_word(line: &str, digit_pos: usize) -> Option<&'static str> {
+    const MD_DELIMS: [char; 4] = ['*', '_', '`', '~'];
     let prefix = &line[..digit_pos];
-    let trimmed = prefix.trim_end_matches(' ');
-    if trimmed.len() == prefix.len() {
+    let after_md = prefix.trim_end_matches(MD_DELIMS);
+    let after_space = after_md.trim_end_matches(' ');
+    if after_space.len() == after_md.len() {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let word_end = after_space.trim_end_matches(MD_DELIMS);
+    let lower = word_end.to_ascii_lowercase();
     for word in ["minus", "negative"] {
         if let Some(before) = lower.strip_suffix(word)
             && before
@@ -2083,10 +2575,11 @@ fn verify_english_number_words_in_line(
     let mut annotations: Vec<(usize, String)> = Vec::new();
     let mut w_idx = 0usize;
     while w_idx < words.len() {
-        // Negative spelled-out number (`minus three`, `negative twenty-five`) is ALWAYS unverified.
+        // Negative spelled-out number (`minus three`, `**minus three**`, `minus **three**`,
+        // `negative twenty-five`) is ALWAYS unverified.
         if matches!(words[w_idx].lower.as_str(), "minus" | "negative")
             && w_idx + 1 < words.len()
-            && is_space_only(&line[words[w_idx].end..words[w_idx + 1].start])
+            && is_space_or_md_gap(&line[words[w_idx].end..words[w_idx + 1].start])
             && let Some((consumed, _)) = parse_english_number_phrase(line, &words, w_idx + 1)
         {
             let phrase_start = words[w_idx].start;
@@ -2149,6 +2642,12 @@ fn verify_english_number_words_in_line(
 
 fn is_space_only(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b == b' ')
+}
+
+fn is_space_or_md_gap(s: &str) -> bool {
+    s.bytes().any(|b| b == b' ')
+        && s.bytes()
+            .all(|b| matches!(b, b' ' | b'*' | b'_' | b'`' | b'~'))
 }
 
 /// Parses an English spelled-out number phrase starting at `words[idx]`, supporting cardinals
@@ -2360,21 +2859,21 @@ fn english_multiplier(w: &str) -> Option<u64> {
 }
 
 /// Checks whether `draft` mentions `pr_key` or its canonical `url` with strict token boundaries
-/// so `#950` NEVER satisfies `#95` and `acme/web-app#950` NEVER satisfies `acme/web-app#95`.
+/// so `#950`, `#95abc`, `#95_1`, `foo#95`, and `acme/web-app#95abc` NEVER satisfy `#95`.
 fn draft_mentions_pr(draft: &str, pr_key: &PrKey, url: &str) -> bool {
     let lower = draft.to_ascii_lowercase();
     let bytes = lower.as_bytes();
 
-    // 1. Exact canonical URL not followed by another digit/alphanumeric/path segment.
+    // 1. Exact canonical URL not preceded by word/`_` and not followed by word/`_`/path segment.
     let url_l = url.to_ascii_lowercase();
     if !url_l.is_empty() {
         let mut offset = 0usize;
         while let Some(rel) = lower[offset..].find(&url_l) {
             let start = offset + rel;
             let end = start + url_l.len();
-            let start_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-            let end_ok =
-                end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'/');
+            let start_ok = start == 0 || !is_pr_ref_trailing_word_byte(bytes[start - 1]);
+            let end_ok = end == bytes.len()
+                || !(is_pr_ref_trailing_word_byte(bytes[end]) || bytes[end] == b'/');
             if start_ok && end_ok {
                 return true;
             }
@@ -2382,7 +2881,7 @@ fn draft_mentions_pr(draft: &str, pr_key: &PrKey, url: &str) -> bool {
         }
     }
 
-    // 2. Exact `owner/repo#N` slug with owner boundary before and non-digit after.
+    // 2. Exact `owner/repo#N` slug with owner boundary before and non-alphanumeric/non-`_` after.
     let slug_l = pr_key.slug().to_ascii_lowercase();
     {
         let mut offset = 0usize;
@@ -2390,7 +2889,7 @@ fn draft_mentions_pr(draft: &str, pr_key: &PrKey, url: &str) -> bool {
             let start = offset + rel;
             let end = start + slug_l.len();
             let start_ok = is_owner_start_boundary(bytes, start);
-            let end_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+            let end_ok = end == bytes.len() || !is_pr_ref_trailing_word_byte(bytes[end]);
             if start_ok && end_ok {
                 return true;
             }
@@ -2398,7 +2897,7 @@ fn draft_mentions_pr(draft: &str, pr_key: &PrKey, url: &str) -> bool {
         }
     }
 
-    // 3. Exact bare `#N` not preceded by word/`/`/`-`/`_`/`.` and NOT followed by another digit.
+    // 3. Exact bare `#N` not preceded by word/`/`/`-`/`_`/`.` and NOT followed by alphanumeric/`_`.
     let bare_hash = format!("#{}", pr_key.number());
     {
         let mut offset = 0usize;
@@ -2408,7 +2907,7 @@ fn draft_mentions_pr(draft: &str, pr_key: &PrKey, url: &str) -> bool {
             let start_ok = start == 0
                 || !(bytes[start - 1].is_ascii_alphanumeric()
                     || matches!(bytes[start - 1], b'/' | b'-' | b'_' | b'.'));
-            let end_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+            let end_ok = end == bytes.len() || !is_pr_ref_trailing_word_byte(bytes[end]);
             if start_ok && end_ok {
                 return true;
             }
@@ -2419,8 +2918,9 @@ fn draft_mentions_pr(draft: &str, pr_key: &PrKey, url: &str) -> bool {
     false
 }
 
-/// Masks URLs, `[verify ...]`/`[unverified ...]` markers, and PR references (`owner/repo#N`, `#N`)
-/// to spaces so metric omission matching never confuses a PR number or URL digit for a metric.
+/// Masks URLs, `[verify ...]`/`[unverified ...]` markers, and PR references (`owner/repo#N`, `#N`,
+/// including malformed suffixes like `#95abc`) to spaces so metric omission matching never confuses
+/// a PR number or URL digit for a metric.
 fn mask_non_metric_spans_for_omission(line: &str) -> String {
     let mut masked = line.as_bytes().to_vec();
     let protected = find_protected_spans(line);
@@ -2433,7 +2933,7 @@ fn mask_non_metric_spans_for_omission(line: &str) -> String {
     let mut scan = 0usize;
     while scan < bytes.len() {
         if is_owner_start_boundary(bytes, scan)
-            && let Some((end, _)) = try_match_pr_slug(line, scan)
+            && let Some((end, _, _)) = try_match_pr_slug_with_suffix(line, scan)
         {
             for b in &mut masked[scan..end] {
                 *b = b' ';
@@ -2452,6 +2952,9 @@ fn mask_non_metric_spans_for_omission(line: &str) -> String {
             while end < bytes.len() && bytes[end].is_ascii_digit() {
                 end += 1;
             }
+            while end < bytes.len() && is_pr_ref_trailing_word_byte(bytes[end]) {
+                end += 1;
+            }
             for b in &mut masked[scan..end] {
                 *b = b' ';
             }
@@ -2463,6 +2966,445 @@ fn mask_non_metric_spans_for_omission(line: &str) -> String {
     String::from_utf8(masked)
         .unwrap_or_else(|_| line.to_owned())
         .to_ascii_lowercase()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TeamCountAssoc {
+    team: String,
+    team_lower: String,
+    count: u32,
+    annotation_pos: usize,
+}
+
+#[derive(Debug, Clone)]
+enum TeamScanToken {
+    Team {
+        canonical: String,
+        lower: String,
+        start: usize,
+        end: usize,
+    },
+    Count {
+        value: u32,
+        start: usize,
+        end: usize,
+    },
+}
+
+fn is_non_merged_team_context(line_lower: &str) -> bool {
+    let has_merged_context = line_lower.contains("merged")
+        || line_lower.contains("shipped")
+        || line_lower.contains("landed")
+        || line_lower.contains("team breakdown");
+    let has_other_context = line_lower.contains("review")
+        || line_lower.contains("stuck")
+        || line_lower.contains("waiting")
+        || line_lower.contains("open")
+        || line_lower.contains("next");
+    has_other_context && !has_merged_context
+}
+
+fn can_pair_team_then_count(between: &str, after_count: &str) -> Option<bool> {
+    if between
+        .bytes()
+        .any(|b| matches!(b, b',' | b';' | b'.' | b')' | b'/' | b'|'))
+    {
+        return None;
+    }
+    let open_parens = between.bytes().filter(|&b| b == b'(').count();
+    if open_parens > 1 {
+        return None;
+    }
+    if open_parens == 1 {
+        let after_trim = after_count.trim_start_matches(['*', '_', '`', '~']);
+        if !after_trim.starts_with(')') {
+            return None;
+        }
+        let (before_paren, after_paren) = between.split_once('(')?;
+        if !before_paren
+            .chars()
+            .all(|c| c.is_ascii_whitespace() || matches!(c, '*' | '_' | '`' | '~'))
+            || !after_paren
+                .chars()
+                .all(|c| c.is_ascii_whitespace() || matches!(c, '*' | '_' | '`' | '~'))
+        {
+            return None;
+        }
+        return Some(true);
+    }
+
+    let cleaned: String = between
+        .chars()
+        .map(|c| {
+            if c.is_ascii_whitespace()
+                || matches!(
+                    c,
+                    '*' | '_' | '`' | '~' | ':' | '-' | '\u{2013}' | '\u{2014}' | '='
+                )
+            {
+                ' '
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() {
+        return Some(true);
+    }
+    if words.len() <= 2
+        && words.iter().all(|w| {
+            matches!(
+                *w,
+                "merged"
+                    | "shipped"
+                    | "landed"
+                    | "pr"
+                    | "prs"
+                    | "has"
+                    | "had"
+                    | "with"
+                    | "at"
+                    | "was"
+                    | "were"
+                    | "total"
+            )
+        })
+    {
+        return Some(false);
+    }
+    None
+}
+
+fn can_pair_count_then_team(between: &str) -> Option<bool> {
+    if between.chars().any(|c| {
+        matches!(
+            c,
+            ',' | ';' | '.' | '(' | ')' | ':' | '=' | '/' | '|' | '\u{2013}' | '\u{2014}'
+        )
+    }) {
+        return None;
+    }
+    let cleaned: String = between
+        .chars()
+        .map(|c| {
+            if c.is_ascii_whitespace() || matches!(c, '*' | '_' | '`' | '~') {
+                ' '
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
+    let words: Vec<&str> = cleaned.split_whitespace().collect();
+    if words.is_empty() {
+        return Some(true);
+    }
+    if words.len() <= 3
+        && words.iter().all(|w| {
+            matches!(
+                *w,
+                "for"
+                    | "in"
+                    | "on"
+                    | "from"
+                    | "by"
+                    | "pr"
+                    | "prs"
+                    | "merged"
+                    | "shipped"
+                    | "landed"
+                    | "pull"
+                    | "request"
+                    | "requests"
+                    | "team"
+            )
+        })
+    {
+        return Some(false);
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_team_count_associations(line: &str, allow: &FactAllowlist) -> Vec<TeamCountAssoc> {
+    if allow.team_merged_counts.is_empty() {
+        return Vec::new();
+    }
+
+    let mut team_patterns: Vec<(&str, String)> = allow
+        .team_merged_counts
+        .iter()
+        .map(|(t, _)| (t.as_str(), t.to_ascii_lowercase()))
+        .collect();
+    team_patterns.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.1.cmp(&b.1)));
+
+    let skip_spans = find_number_skip_spans(line, allow);
+    let mut masked_bytes = line.as_bytes().to_vec();
+    for (s, e) in skip_spans {
+        if s < e && e <= masked_bytes.len() {
+            for b in &mut masked_bytes[s..e] {
+                *b = b' ';
+            }
+        }
+    }
+    let masked = String::from_utf8(masked_bytes).unwrap_or_else(|_| line.to_owned());
+    let masked_lower = masked.to_ascii_lowercase();
+    let bytes = masked_lower.as_bytes();
+
+    // Scan left-to-right for team keys and standalone non-negative integer counts.
+    let mut tokens: Vec<TeamScanToken> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // 1. Match configured team key at clean word/hyphen/underscore boundaries.
+        let mut matched_team = None;
+        for (canonical, pat) in &team_patterns {
+            if !pat.is_empty()
+                && masked_lower[i..].starts_with(pat.as_str())
+                && (i == 0
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'-' | b'_')))
+            {
+                let end = i + pat.len();
+                if end == bytes.len()
+                    || !(bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'))
+                {
+                    matched_team = Some(((*canonical).to_owned(), pat.clone(), end));
+                    break;
+                }
+            }
+        }
+        if let Some((canonical, lower, end)) = matched_team {
+            tokens.push(TeamScanToken::Team {
+                canonical,
+                lower,
+                start: i,
+                end,
+            });
+            i = end;
+            continue;
+        }
+
+        // 2. Match standalone non-negative integer literal (not decimal, duration, ratio,
+        //    percentage, or negative number).
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit()
+                    || (bytes[end] == b','
+                        && end + 1 < bytes.len()
+                        && bytes[end + 1].is_ascii_digit()))
+            {
+                end += 1;
+            }
+            let preceded_by_neg = (start > 0
+                && bytes[start - 1] == b'-'
+                && (start == 1 || is_negative_sign_preceder(bytes[start - 2])))
+                || masked[..start].ends_with('\u{2212}')
+                || preceding_negative_word(&masked, start).is_some();
+            let before_ok = !preceded_by_neg
+                && (start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[start - 1], b'.' | b'#' | b'/')));
+            let after_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'%' | b'/')
+                    || (bytes[end] == b'.'
+                        && end + 1 < bytes.len()
+                        && bytes[end + 1].is_ascii_digit()));
+            if before_ok
+                && after_ok
+                && let Ok(val) = masked[start..end].replace(',', "").parse::<u32>()
+            {
+                tokens.push(TeamScanToken::Count {
+                    value: val,
+                    start,
+                    end,
+                });
+            }
+            i = end;
+            continue;
+        }
+
+        // 3. Match standalone small English cardinal number (`zero`..`twenty`).
+        if bytes[i].is_ascii_alphabetic()
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_')))
+        {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                end += 1;
+            }
+            let after_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'));
+            if after_ok
+                && preceding_negative_word(&masked, start).is_none()
+                && let Some(val) = english_cardinal_atom(&masked_lower[start..end])
+                && val <= 20
+                && let Ok(val_u32) = u32::try_from(val)
+            {
+                tokens.push(TeamScanToken::Count {
+                    value: val_u32,
+                    start,
+                    end,
+                });
+            }
+            i = end;
+            continue;
+        }
+
+        let Some(ch) = masked_lower[i..].chars().next() else {
+            break;
+        };
+        i += ch.len_utf8();
+    }
+
+    // Pair Team and Count tokens 1-to-1 greedily left-to-right so adjacent pairs like
+    // `API 3 WEB 2 KIT 1` associate `API -> 3`, `WEB -> 2`, `KIT -> 1` without cross-bleeding.
+    let mut assocs = Vec::new();
+    let mut k = 0usize;
+    while k < tokens.len() {
+        match (&tokens[k], tokens.get(k + 1)) {
+            (
+                TeamScanToken::Team {
+                    canonical,
+                    lower,
+                    end: team_end,
+                    ..
+                },
+                Some(TeamScanToken::Count {
+                    value,
+                    start: count_start,
+                    end: count_end,
+                }),
+            ) => {
+                let between = &masked[*team_end..*count_start];
+                let after_count = &masked[*count_end..];
+                if can_pair_team_then_count(between, after_count).is_some() {
+                    let annotation_pos = if between.contains('(') {
+                        after_count
+                            .find(')')
+                            .map_or(*count_end, |rel| *count_end + rel + 1)
+                    } else {
+                        *count_end
+                    };
+                    assocs.push(TeamCountAssoc {
+                        team: canonical.clone(),
+                        team_lower: lower.clone(),
+                        count: *value,
+                        annotation_pos,
+                    });
+                    k += 2;
+                    continue;
+                }
+            }
+            (
+                TeamScanToken::Count {
+                    value,
+                    end: count_end,
+                    ..
+                },
+                Some(TeamScanToken::Team {
+                    canonical,
+                    lower,
+                    start: team_start,
+                    end: team_end,
+                }),
+            ) => {
+                let between = &masked[*count_end..*team_start];
+                if let Some(ct_direct) = can_pair_count_then_team(between) {
+                    // When `Count` has connector words before `Team` (e.g. `6 PRs WEB 3`) AND
+                    // `Team` is immediately followed by its own direct count (`WEB 3`), leave
+                    // `Team` to pair with the count on its right.
+                    let team_has_direct_right_count = !ct_direct
+                        && matches!(tokens.get(k + 2), Some(TeamScanToken::Count { .. }))
+                        && if let Some(TeamScanToken::Count {
+                            start: next_start,
+                            end: next_end,
+                            ..
+                        }) = tokens.get(k + 2)
+                        {
+                            can_pair_team_then_count(
+                                &masked[*team_end..*next_start],
+                                &masked[*next_end..],
+                            ) == Some(true)
+                        } else {
+                            false
+                        };
+                    if !team_has_direct_right_count {
+                        assocs.push(TeamCountAssoc {
+                            team: canonical.clone(),
+                            team_lower: lower.clone(),
+                            count: *value,
+                            annotation_pos: *team_end,
+                        });
+                        k += 2;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+
+    assocs
+}
+
+/// Flags any draft line that associates a configured team key with a different merged count than
+/// `facts.metrics.team_merged_counts` (for example swapped `API 3 WEB 2 KIT 1` when expected is
+/// `WEB 3, API 2, KIT 1`).
+fn verify_team_counts_in_line(
+    line: &str,
+    allow: &FactAllowlist,
+    issues: &mut Vec<FactIssue>,
+) -> String {
+    if allow.team_merged_counts.is_empty() || is_non_merged_team_context(&line.to_ascii_lowercase())
+    {
+        return line.to_owned();
+    }
+
+    let expected: BTreeMap<String, u32> = allow
+        .team_merged_counts
+        .iter()
+        .map(|(team, count)| (team.to_ascii_lowercase(), *count))
+        .collect();
+
+    let assocs = extract_team_count_associations(line, allow);
+    let mut annotations: Vec<(usize, String)> = Vec::new();
+    for assoc in assocs {
+        if let Some(&exp_count) = expected.get(&assoc.team_lower)
+            && assoc.count != exp_count
+        {
+            if line[assoc.annotation_pos..]
+                .trim_start()
+                .starts_with("[verify ")
+            {
+                continue;
+            }
+            issues.push(FactIssue::UnverifiedNumber {
+                token: format!("{} {}", assoc.team, assoc.count),
+            });
+            annotations.push((assoc.annotation_pos, " [verify number]".to_owned()));
+        }
+    }
+
+    if annotations.is_empty() {
+        return line.to_owned();
+    }
+
+    let mut out = String::with_capacity(line.len() + annotations.len() * 16);
+    let mut last = 0usize;
+    for (pos, tag) in annotations {
+        if pos >= last && pos <= line.len() {
+            out.push_str(&line[last..pos]);
+            out.push_str(&tag);
+            last = pos;
+        }
+    }
+    out.push_str(&line[last..]);
+    out
 }
 
 fn line_has_exact_metric_token(masked_lower: &str, token: &str) -> bool {
@@ -2547,7 +3489,11 @@ fn line_has_count_value(masked_lower: &str, val: &str) -> bool {
 }
 
 #[allow(clippy::too_many_lines)]
-fn collect_omitted_facts(draft: &str, facts: &WeeklyReportFacts) -> Vec<String> {
+fn collect_omitted_facts(
+    draft: &str,
+    facts: &WeeklyReportFacts,
+    allow: &FactAllowlist,
+) -> Vec<String> {
     let mut omitted = Vec::new();
 
     // 1. Every Shipped, Reviewed, Stuck, and Next PR MUST appear with exact token boundaries.
@@ -2598,20 +3544,40 @@ fn collect_omitted_facts(draft: &str, facts: &WeeklyReportFacts) -> Vec<String> 
         }
     }
 
-    if !m.team_merged_counts.is_empty() {
-        let missing_teams: Vec<String> = m
+    let nonzero_teams: Vec<&(String, u32)> = m
+        .team_merged_counts
+        .iter()
+        .filter(|(_, count)| *count > 0)
+        .collect();
+    if !nonzero_teams.is_empty() {
+        let mut observed_pairs: BTreeSet<(String, u32)> = BTreeSet::new();
+        let mut had_team_mismatch = false;
+        let expected_team_map: BTreeMap<String, u32> = m
             .team_merged_counts
             .iter()
-            .filter(|(team, count)| {
-                let count_s = count.to_string();
-                !masked_lines
-                    .iter()
-                    .any(|l| line_has_word(l, team) && line_has_count_value(l, &count_s))
-            })
-            .map(|(team, count)| format!("{} {count}", ensure_markdown_escaped(team)))
+            .map(|(team, count)| (team.to_ascii_lowercase(), *count))
             .collect();
-        if !missing_teams.is_empty() {
-            omitted.push(format!("Team merged counts: {}", missing_teams.join(", ")));
+        for raw_line in draft.lines() {
+            if is_non_merged_team_context(&raw_line.to_ascii_lowercase()) {
+                continue;
+            }
+            for assoc in extract_team_count_associations(raw_line, allow) {
+                if expected_team_map.get(&assoc.team_lower) == Some(&assoc.count) {
+                    observed_pairs.insert((assoc.team_lower, assoc.count));
+                } else if expected_team_map.contains_key(&assoc.team_lower) {
+                    had_team_mismatch = true;
+                }
+            }
+        }
+        let any_missing = nonzero_teams
+            .iter()
+            .any(|(team, count)| !observed_pairs.contains(&(team.to_ascii_lowercase(), *count)));
+        if any_missing || had_team_mismatch {
+            let full_breakdown: Vec<String> = nonzero_teams
+                .iter()
+                .map(|(team, count)| format!("{} {count}", ensure_markdown_escaped(team)))
+                .collect();
+            omitted.push(format!("Team merged counts: {}", full_breakdown.join(", ")));
         }
     }
 
@@ -2927,9 +3893,21 @@ pub fn report_status_to_store_state(status: &ReportStatus) -> String {
     }
 }
 
+#[cfg(test)]
+struct TestWriteBarrier {
+    entered_before_write: Arc<tokio::sync::Notify>,
+    release_write: Arc<std::sync::Barrier>,
+}
+
 /// Saves a generated weekly report strictly locally under `reports_dir` (`0700` dir, `0600` file,
 /// symlink rejection, sibling lock file) with SHA-256 hand-edit protection, updating `reports` in
 /// SQLite.
+///
+/// Cancellation-safe: the entire locked critical section (owned intra-process mutex, owned `0600`
+/// sibling OS lock, `store.load_report`, digest check, atomic file write & fsync, and
+/// `store.upsert_report`) executes inside a shielded Tokio task so dropping or cancelling the
+/// caller's future mid-save can never release either lock while the blocking writer is still
+/// running or leave SQLite and disk out of sync.
 ///
 /// - If `YYYY-WNN.md` does not exist, creates it atomically (`0600`).
 /// - If `YYYY-WNN.md` exists AND matches `store.load_report(iso_week)` for that exact path AND its
@@ -2947,98 +3925,135 @@ pub async fn save_weekly_report_local(
     store: &SqliteStore,
     clock: &dyn Clock,
 ) -> Result<SavedReport, ReportError> {
+    save_weekly_report_local_inner(
+        reports_dir.to_path_buf(),
+        iso_week,
+        markdown,
+        status,
+        store.clone(),
+        clock.now(),
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn save_weekly_report_local_inner(
+    reports_dir: PathBuf,
+    iso_week: IsoWeek,
+    markdown: &str,
+    status: ReportStatus,
+    store: SqliteStore,
+    now: Timestamp,
+    #[cfg(test)] hook: Option<Arc<TestWriteBarrier>>,
+) -> Result<SavedReport, ReportError> {
     let week_str = iso_week.to_string();
     let clean_content = clean_multiline(markdown);
     let bytes = clean_content.as_bytes().to_vec();
     let new_sha = sha256_hex(&bytes);
+    let dir_for_join_err = reports_dir.clone();
 
-    // 1. Validate/create the 0700 reports directory off-worker and normalize its canonical lock key
-    //    so concurrent intra-process and cross-process writers coordinate on the exact same lock.
-    let dir_for_prep = reports_dir.to_path_buf();
-    let week_for_prep = week_str.clone();
-    let canon_lock_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, ReportError> {
-        ensure_safe_reports_dir_0700(&dir_for_prep)?;
-        let canon_dir = fs::canonicalize(&dir_for_prep).map_err(|source| ReportError::Io {
-            path: dir_for_prep.clone(),
-            source,
-        })?;
-        Ok(canon_dir.join(format!(".{week_for_prep}.md.riposte.lock")))
-    })
-    .await
-    .map_err(|err| ReportError::Io {
-        path: reports_dir.to_path_buf(),
-        source: io::Error::other(format!("report lock preparation failed: {err}")),
-    })??;
-
-    // 2. Acquire intra-process async mutex first (never blocking Tokio worker threads), then
-    //    acquire the cross-process 0600 OS exclusive file lock via `spawn_blocking`.
-    let in_proc_guard = in_process_report_lock(&canon_lock_path).lock_owned().await;
-    let lock_path_for_os = reports_dir.join(format!(".{week_str}.md.riposte.lock"));
-    let os_lock_file =
-        tokio::task::spawn_blocking(move || acquire_exclusive_lock_0600(&lock_path_for_os))
+    // Shield the entire locked critical section inside an independent spawned task so cancelling
+    // or dropping the caller's future mid-write NEVER releases the intra-process or OS file lock
+    // before both the blocking filesystem write and `store.upsert_report` complete atomically.
+    let handle = tokio::spawn(async move {
+        // 1. Validate/create the 0700 reports directory off-worker and normalize its canonical lock
+        //    key so concurrent intra-process and cross-process writers share the exact same lock.
+        let dir_for_prep = reports_dir.clone();
+        let week_for_prep = week_str.clone();
+        let canon_lock_path =
+            tokio::task::spawn_blocking(move || -> Result<PathBuf, ReportError> {
+                ensure_safe_reports_dir_0700(&dir_for_prep)?;
+                let canon_dir =
+                    fs::canonicalize(&dir_for_prep).map_err(|source| ReportError::Io {
+                        path: dir_for_prep.clone(),
+                        source,
+                    })?;
+                Ok(canon_dir.join(format!(".{week_for_prep}.md.riposte.lock")))
+            })
             .await
             .map_err(|err| ReportError::Io {
-                path: reports_dir.to_path_buf(),
-                source: io::Error::other(format!("report lock task failed: {err}")),
+                path: reports_dir.clone(),
+                source: io::Error::other(format!("report lock preparation failed: {err}")),
             })??;
 
-    // 3. Execute the ENTIRE critical section strictly under BOTH locks:
-    //    `store.load_report` -> inspect/hash on-disk file -> allocate path -> atomic write & fsync
-    //    -> `store.upsert_report`.
-    let critical_result: Result<SavedReport, ReportError> = async {
-        let stored = store.load_report(week_str.clone()).await?;
+        // 2. Acquire owned intra-process async mutex first (never blocking Tokio worker threads),
+        //    then acquire the owned cross-process 0600 OS exclusive file lock via `spawn_blocking`.
+        let in_proc_guard = in_process_report_lock(&canon_lock_path).lock_owned().await;
+        let lock_path_for_os = reports_dir.join(format!(".{week_str}.md.riposte.lock"));
+        let os_lock_file =
+            tokio::task::spawn_blocking(move || acquire_exclusive_lock_0600(&lock_path_for_os))
+                .await
+                .map_err(|err| ReportError::Io {
+                    path: reports_dir.clone(),
+                    source: io::Error::other(format!("report lock task failed: {err}")),
+                })??;
 
-        let dir_owned = reports_dir.to_path_buf();
-        let week_for_fs = week_str.clone();
-        let stored_for_fs = stored.clone();
-        let bytes_for_fs = bytes;
+        // 3. Execute the ENTIRE critical section strictly under BOTH locks:
+        //    `store.load_report` -> inspect/hash on-disk file -> allocate path -> atomic write &
+        //    fsync -> `store.upsert_report`.
+        let critical_result: Result<SavedReport, ReportError> = async {
+            let stored = store.load_report(week_str.clone()).await?;
 
-        let (saved_path, preserved_hand_edit) = tokio::task::spawn_blocking(move || {
-            write_report_file_while_locked(
-                &dir_owned,
-                &week_for_fs,
-                &bytes_for_fs,
-                stored_for_fs.as_ref(),
-            )
-        })
-        .await
-        .map_err(|err| ReportError::Io {
-            path: reports_dir.to_path_buf(),
-            source: io::Error::other(format!("report writer task failed: {err}")),
-        })??;
+            let dir_owned = reports_dir.clone();
+            let week_for_fs = week_str.clone();
+            let stored_for_fs = stored.clone();
+            let bytes_for_fs = bytes;
 
-        let now = clock.now();
-        let created_at = stored.map_or(now, |s| s.created_at);
-        store
-            .upsert_report(StoredReport {
-                iso_week: week_str,
-                local_path: saved_path.to_string_lossy().into_owned(),
-                sha256_hex: new_sha.clone(),
-                state: report_status_to_store_state(&status),
-                created_at,
-                updated_at: now,
+            let (saved_path, preserved_hand_edit) = tokio::task::spawn_blocking(move || {
+                write_report_file_while_locked(
+                    &dir_owned,
+                    &week_for_fs,
+                    &bytes_for_fs,
+                    stored_for_fs.as_ref(),
+                    #[cfg(test)]
+                    hook.as_deref(),
+                )
             })
-            .await?;
+            .await
+            .map_err(|err| ReportError::Io {
+                path: reports_dir.clone(),
+                source: io::Error::other(format!("report writer task failed: {err}")),
+            })??;
 
-        Ok(SavedReport {
-            path: saved_path,
-            sha256_hex: new_sha,
-            preserved_hand_edit,
-            status,
+            let created_at = stored.map_or(now, |s| s.created_at);
+            store
+                .upsert_report(StoredReport {
+                    iso_week: week_str,
+                    local_path: saved_path.to_string_lossy().into_owned(),
+                    sha256_hex: new_sha.clone(),
+                    state: report_status_to_store_state(&status),
+                    created_at,
+                    updated_at: now,
+                })
+                .await?;
+
+            Ok(SavedReport {
+                path: saved_path,
+                sha256_hex: new_sha,
+                preserved_hand_edit,
+                status,
+            })
+        }
+        .await;
+
+        // 4. Release the cross-process OS lock off the Tokio worker thread, then release the
+        //    intra-process coordination guard ONLY AFTER both disk and SQLite have finished.
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = os_lock_file.unlock();
+            drop(os_lock_file);
         })
-    }
-    .await;
+        .await;
+        drop(in_proc_guard);
 
-    // 4. Release the cross-process OS lock off the Tokio worker thread, then release intra-process
-    //    coordination guard cleanly whether the critical section succeeded or failed.
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = os_lock_file.unlock();
-        drop(os_lock_file);
-    })
-    .await;
-    drop(in_proc_guard);
+        critical_result
+    });
 
-    critical_result
+    handle.await.map_err(|err| ReportError::Io {
+        path: dir_for_join_err,
+        source: io::Error::other(format!("report persistence task failed: {err}")),
+    })?
 }
 
 fn write_report_file_while_locked(
@@ -3046,6 +4061,7 @@ fn write_report_file_while_locked(
     iso_week: &str,
     bytes: &[u8],
     stored: Option<&StoredReport>,
+    #[cfg(test)] hook: Option<&TestWriteBarrier>,
 ) -> Result<(PathBuf, bool), ReportError> {
     ensure_safe_reports_dir_0700(reports_dir)?;
 
@@ -3053,6 +4069,11 @@ fn write_report_file_while_locked(
     reject_symlink(&base_path)?;
 
     if !base_path.exists() {
+        #[cfg(test)]
+        if let Some(barrier) = hook {
+            barrier.entered_before_write.notify_one();
+            barrier.release_write.wait();
+        }
         create_new_file_atomic_0600(&base_path, bytes)?;
         return Ok((base_path, false));
     }
@@ -3067,6 +4088,12 @@ fn write_report_file_while_locked(
         paths_refer_to_same_file(Path::new(&rec.local_path), &base_path)
             && rec.sha256_hex == disk_sha
     });
+
+    #[cfg(test)]
+    if let Some(barrier) = hook {
+        barrier.entered_before_write.notify_one();
+        barrier.release_write.wait();
+    }
 
     if untouched_managed {
         replace_file_atomic_0600(&base_path, bytes)?;
@@ -4372,5 +5399,341 @@ No updates.\n";
             sha256_hex(&disk_bytes_b),
             "SQLite local_path and sha256_hex must exactly match the file on disk"
         );
+    }
+
+    #[test]
+    fn fact_checker_blocks_multiline_markdown_html_and_entity_obfuscated_links() {
+        let facts = sample_facts();
+
+        let payloads: [(&str, &str); 11] = [
+            (
+                "multiline image with HTML named entities",
+                "![tracker](\nhttps&colon;&sol;&sol;outside.example/pixel)\n",
+            ),
+            (
+                "multiline HTML img tag",
+                "<img\nsrc=\"https://outside.example/pixel.png\">\n",
+            ),
+            (
+                "multiline HTML anchor with decimal entities",
+                "<a\nhref=\"https&#58;&#47;&#47;outside.example\">click</a>\n",
+            ),
+            (
+                "multiline HTML anchor with semicolon-less hex/decimal entities",
+                "<a\nhref=\"https&#58&#47&#47outside.example/x\">click</a>\n",
+            ),
+            (
+                "multiline generic HTML tag with URL attribute",
+                "<div\nformaction=\"https&colon;&sol;&sol;outside.example/submit\">go</div>\n",
+            ),
+            ("multiline inline file link", "[notes](\nfile:/etc/hosts)\n"),
+            (
+                "multiline inline relative link",
+                "[notes](\n../secret.txt)\n",
+            ),
+            (
+                "multiline inline protocol-relative link",
+                "[notes](\n//outside.example/x)\n",
+            ),
+            (
+                "multiline reference definition with HTML entities",
+                "[ref]:\n  https&colon;&sol;&sol;outside.example/x\n",
+            ),
+            (
+                "multiline entity-obfuscated angle-bracket autolink",
+                "<https&colon;&sol;&sol;\n  outside.example/auto>\n",
+            ),
+            (
+                "bare entity-obfuscated URL",
+                "Check https&colon;&sol;&sol;outside.example/bare now.\n",
+            ),
+        ];
+
+        for (label, payload) in payloads {
+            let draft = format!("{}\n{payload}", render_facts_only_markdown(&facts));
+            let verified = verify_report_draft(&draft, &facts);
+            assert!(
+                verified.needs_review,
+                "{label}: MUST trigger needs_review == true, got clean markdown:\n{}",
+                verified.markdown
+            );
+            for forbidden in [
+                "outside.example",
+                "file:/etc/hosts",
+                "../secret.txt",
+                "![tracker]",
+                "<img",
+                "<a\n",
+                "formaction=",
+                "[ref]:",
+                "&colon;",
+                "&#58;",
+            ] {
+                assert!(
+                    !verified.markdown.contains(forbidden),
+                    "{label}: forbidden fragment {forbidden:?} survived in:\n{}",
+                    verified.markdown
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fact_checker_flags_markdown_formatted_negative_claims() {
+        let facts = sample_facts();
+        let cases = [
+            "Shipped **-3** PRs.\n",
+            "Shipped `-3` PRs.\n",
+            "Shipped _-3_ PRs.\n",
+            "Shipped (-3) PRs.\n",
+            "Shipped **minus three** PRs.\n",
+            "Shipped minus **3** PRs.\n",
+            "Shipped **minus** **three** PRs.\n",
+        ];
+
+        for case in cases {
+            let verified = verify_report_draft(case, &facts);
+            assert!(
+                verified.needs_review,
+                "{case:?} MUST return needs_review == true, got issues: {:?}",
+                verified.issues
+            );
+            assert!(
+                verified.markdown.contains("[verify number]"),
+                "{case:?} MUST annotate unverified negative number:\n{}",
+                verified.markdown
+            );
+        }
+    }
+
+    #[test]
+    fn fact_checker_rejects_malformed_pr_suffix_and_swapped_team_breakdowns() {
+        let facts = sample_facts();
+
+        // 1. `#95abc`, `acme/web-app#95abc`, `#95_1`, and `foo#95` MUST NOT satisfy `#95`!
+        let malformed_draft = "\
+## Shipped\n\
+Landed #95abc, acme/web-app#95abc, #95_1, and foo#95.\n\
+Summary: 6 merged (WEB 3, API 2, KIT 1); median ready to merged 4.2h; median first human review 1.1h; median rounds 1.5.\n\
+Agents' share: 14/18 rounds (78%), 5/6 PRs (83%), called you in 2.\n\
+## Reviewed\n\
+- [acme/api#121](https://github.com/acme/api/pull/121) — API-408 Export history\n\
+Reviews given: 9; median direct response time: 1.4h.\n\
+## Stuck\n\
+- [acme/api#110](https://github.com/acme/api/pull/110) — API-390 Backfill ledger\n";
+        let v_mal = verify_report_draft(malformed_draft, &facts);
+        assert!(v_mal.needs_review);
+        assert!(
+            v_mal.markdown.contains("#95abc [verify PR]"),
+            "malformed #95abc must be flagged:\n{}",
+            v_mal.markdown
+        );
+        assert!(
+            v_mal.markdown.contains("acme/web-app#95abc [verify PR]"),
+            "malformed acme/web-app#95abc must be flagged:\n{}",
+            v_mal.markdown
+        );
+        assert!(
+            v_mal.markdown.contains("#95_1 [verify PR]"),
+            "malformed #95_1 must be flagged:\n{}",
+            v_mal.markdown
+        );
+        assert!(
+            v_mal
+                .omitted_appended
+                .iter()
+                .any(|item| item.contains("acme/web-app#95")),
+            "omitted #95 must be detected and appended, got: {:?}",
+            v_mal.omitted_appended
+        );
+
+        // 2. Swapped team breakdown `Merged 6 PRs (API 3 WEB 2 KIT 1)` when expected is
+        //    `WEB 3, API 2, KIT 1` MUST fail verification AND append the verified breakdown!
+        let swapped_draft = "\
+# Weekly Report — Week 51 (14–20 Dec 2026)\n\
+## Shipped\n\
+- [acme/web-app#95](https://github.com/acme/web-app/pull/95) — WEB-311 Mark months held\n\
+Merged 6 PRs (API 3 WEB 2 KIT 1); ready to merged 4.2h; first human review 1.1h; rounds 1.5.\n\
+Agents' share: 14/18 rounds (78%), 5/6 PRs (83%), called you in 2.\n\
+## Reviewed\n\
+- [acme/api#121](https://github.com/acme/api/pull/121) — API-408 Export history\n\
+Reviews given: 9; median direct response time: 1.4h.\n\
+## Stuck\n\
+- [acme/api#110](https://github.com/acme/api/pull/110) — API-390 Backfill ledger\n";
+        let v_swap = verify_report_draft(swapped_draft, &facts);
+        assert!(
+            v_swap.needs_review,
+            "swapped team counts MUST return needs_review == true"
+        );
+        assert!(
+            v_swap.markdown.contains("API 3 [verify number]"),
+            "mismatched API 3 must be marked:\n{}",
+            v_swap.markdown
+        );
+        assert!(
+            v_swap.markdown.contains("WEB 2 [verify number]"),
+            "mismatched WEB 2 must be marked:\n{}",
+            v_swap.markdown
+        );
+        assert!(
+            v_swap
+                .omitted_appended
+                .iter()
+                .any(|item| item.contains("WEB 3")
+                    && item.contains("API 2")
+                    && item.contains("KIT 1")),
+            "verified WEB 3 / API 2 / KIT 1 breakdown must be surfaced, got: {:?}",
+            v_swap.omitted_appended
+        );
+
+        // 3. Valid varied team formatting styles MUST still pass cleanly with zero issues.
+        for valid_team_line in [
+            "Merged 6 PRs: WEB: 3, API: 2, KIT: 1; ready to merged 4.2h; first human review 1.1h; rounds 1.5.",
+            "Merged 6 PRs: **WEB** 3, **API** 2, **KIT** 1; ready to merged 4.2h; first human review 1.1h; rounds 1.5.",
+            "Merged 6 PRs: WEB (3), API (2), KIT (1); ready to merged 4.2h; first human review 1.1h; rounds 1.5.",
+            "Merged 6 PRs: WEB — 3, API — 2, KIT — 1; ready to merged 4.2h; first human review 1.1h; rounds 1.5.",
+            "Merged 6 PRs (3 for WEB, 2 in API, 1 for KIT); ready to merged 4.2h; first human review 1.1h; rounds 1.5.",
+        ] {
+            let clean_draft = format!(
+                "# Weekly Report — Week 51 (14–20 Dec 2026)\n\
+                - [acme/web-app#95](https://github.com/acme/web-app/pull/95) — WEB-311 Mark months held\n\
+                - [acme/api#121](https://github.com/acme/api/pull/121) — API-408 Export history\n\
+                - [acme/api#110](https://github.com/acme/api/pull/110) — API-390 Backfill ledger\n\
+                {valid_team_line}\n\
+                Agents' share: 14/18 rounds (78%), 5/6 PRs (83%), called you in 2.\n\
+                Reviews given: 9; median direct response time: 1.4h.\n"
+            );
+            let v_ok = verify_report_draft(&clean_draft, &facts);
+            assert!(
+                !v_ok.needs_review,
+                "valid team phrasing {valid_team_line:?} must pass, got issues: {:?}",
+                v_ok.issues
+            );
+            assert_eq!(
+                v_ok.omitted_appended,
+                Vec::<String>::new(),
+                "valid team phrasing {valid_team_line:?} must have zero omissions"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_report_save_mid_write_keeps_locks_held_and_disk_sqlite_consistent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reports_dir = dir.path().join("reports");
+        let store = SqliteStore::open(dir.path().join("cancel-safe.db"))
+            .await
+            .expect("open store");
+        let now = "2026-12-18T15:00:00Z".parse::<Timestamp>().expect("ts");
+        let clock0 = FakeClock::new(now);
+        let w51 = IsoWeek::parse("2026-W51").expect("w51");
+
+        // Seed initial untouched report `2026-W51.md`.
+        let seeded = save_weekly_report_local(
+            &reports_dir,
+            w51,
+            "# Weekly Report v0\n",
+            ReportStatus::Draft,
+            &store,
+            &clock0,
+        )
+        .await
+        .expect("seed v0");
+        assert_eq!(seeded.path, reports_dir.join("2026-W51.md"));
+
+        // Pause Save 1 strictly AFTER digest check and BEFORE atomic write, then cancel Save 1's
+        // caller future mid-save!
+        let hook = Arc::new(TestWriteBarrier {
+            entered_before_write: Arc::new(tokio::sync::Notify::new()),
+            release_write: Arc::new(std::sync::Barrier::new(2)),
+        });
+        let cancel_save1 = Arc::new(tokio::sync::Notify::new());
+        let cancel_rx = cancel_save1.clone();
+        let dir_1 = reports_dir.clone();
+        let store_1 = store.clone();
+        let hook_1 = hook.clone();
+        let ts1 = Timestamp::from_second(now.as_second() + 10).expect("ts1");
+        let save1_caller = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel_rx.notified() => Err("cancelled"),
+                res = save_weekly_report_local_inner(
+                    dir_1,
+                    w51,
+                    "# Weekly Report v1 (cancelled caller)\n",
+                    ReportStatus::Draft,
+                    store_1,
+                    ts1,
+                    Some(hook_1),
+                ) => res.map_err(|_| "io_err"),
+            }
+        });
+
+        // Wait until Save 1 holds both locks, checked the digest, and is paused before write.
+        hook.entered_before_write.notified().await;
+
+        // Drop/cancel Save 1's caller future while Save 1's blocking writer is still paused!
+        cancel_save1.notify_one();
+        let save1_res = save1_caller.await.expect("join save1 caller");
+        assert_eq!(save1_res, Err("cancelled"));
+
+        // Launch Save 2 immediately: MUST stay strictly blocked until Save 1 finishes both disk
+        // write AND SQLite upsert cleanly!
+        let dir_2 = reports_dir.clone();
+        let store_2 = store.clone();
+        let clock_2 = FakeClock::new(Timestamp::from_second(now.as_second() + 20).expect("ts2"));
+        let save2_task = tokio::spawn(async move {
+            save_weekly_report_local(
+                &dir_2,
+                w51,
+                "# Weekly Report v2 (second writer)\n",
+                ReportStatus::Draft,
+                &store_2,
+                &clock_2,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !save2_task.is_finished(),
+            "save 2 MUST NOT acquire report locks while cancelled save 1's blocking writer is still running"
+        );
+
+        // Release Save 1's barrier so Save 1 finishes atomically and then Save 2 proceeds.
+        let release_barrier = hook.release_write.clone();
+        tokio::task::spawn_blocking(move || {
+            release_barrier.wait();
+        })
+        .await
+        .expect("release barrier");
+
+        let saved2 = save2_task
+            .await
+            .expect("join save2")
+            .expect("save2 succeeds");
+        assert_eq!(saved2.path, reports_dir.join("2026-W51.md"));
+        assert!(
+            !saved2.preserved_hand_edit,
+            "save 2 must observe save 1's consistent disk+SQLite commit and replace in place"
+        );
+        assert!(!reports_dir.join("2026-W51-2.md").exists());
+
+        let stored = store
+            .load_report("2026-W51".to_owned())
+            .await
+            .expect("load stored report")
+            .expect("stored report exists");
+        let on_disk_bytes = fs::read(&stored.local_path).expect("read on-disk report");
+        assert_eq!(
+            String::from_utf8_lossy(&on_disk_bytes),
+            "# Weekly Report v2 (second writer)\n"
+        );
+        assert_eq!(
+            stored.sha256_hex,
+            sha256_hex(&on_disk_bytes),
+            "on-disk report bytes and SQLite sha256_hex MUST match 100% after mid-write cancellation"
+        );
+        assert_eq!(stored.sha256_hex, saved2.sha256_hex);
     }
 }
