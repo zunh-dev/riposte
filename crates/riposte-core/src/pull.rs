@@ -964,10 +964,13 @@ pub(crate) fn rollup_required_checks(pr: &PullRequest) -> CheckRollup {
 }
 
 /// Returns `true` when `pr` targets a non-default base branch (a stacked pull request).
+///
+/// Compares raw branch identities so distinct Git refs that collapse identically after display
+/// sanitization (for example `ma\u{200B}in` vs `main`) cannot bypass the stacked-base guard.
 pub fn is_stacked_base(pr: &PullRequest) -> bool {
-    let base = clean_single_line(&pr.base_branch);
-    let default = clean_single_line(&pr.default_branch);
-    !base.is_empty() && !default.is_empty() && base != default
+    !pr.base_branch.is_empty()
+        && !pr.default_branch.is_empty()
+        && pr.base_branch != pr.default_branch
 }
 
 /// Computes all active [`Blocker`]s preventing `pr` from being ready to merge.
@@ -2110,6 +2113,16 @@ mod tests {
             !detect_news(&pr, Role::Author, &viewer, None).contains(&PrNews::ReadyToMerge),
             "stacked PR must not emit ReadyToMerge news"
         );
+
+        // Distinct raw Git ref containing an invisible zero-width character must not bypass the
+        // stacked-base guard by collapsing to "main" after display sanitization.
+        pr.base_branch = "ma\u{200B}in".to_owned();
+        assert!(is_stacked_base(&pr));
+        assert!(!is_merge_ready(&pr));
+        assert!(blockers(&pr).contains(&Blocker::StackedBase {
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+        }));
     }
 
     #[test]

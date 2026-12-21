@@ -4,7 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -908,14 +908,15 @@ impl SessionSignal {
     }
 }
 
-/// Returns `true` if `heartbeat_at` is present and strictly younger than 90 seconds relative to
-/// `now`.
+/// Returns `true` if `heartbeat_at` is present and its precise elapsed duration relative to `now`
+/// falls within `[0, 90s)` (rejecting missing, future, and `>= 90s` stale heartbeats).
 pub fn is_heartbeat_fresh(heartbeat_at: Option<Timestamp>, now: Timestamp) -> bool {
     let Some(beat) = heartbeat_at else {
         return false;
     };
-    let elapsed = now.as_second().saturating_sub(beat.as_second());
-    elapsed < HEARTBEAT_STALE_AFTER_SECS
+    let elapsed = now.duration_since(beat);
+    elapsed >= SignedDuration::ZERO
+        && elapsed < SignedDuration::from_secs(HEARTBEAT_STALE_AFTER_SECS)
 }
 
 /// Resolves a linked [`AgentSessionState`] into a single [`SessionSignal`].
@@ -951,7 +952,7 @@ pub fn resolve_session_signal(session: &AgentSessionState, now: Timestamp) -> Se
         && hold.is_open()
         && hold.belongs_to(&session.session_id, &session.pr_key)
         && !session.stopped
-        && is_heartbeat_fresh(hold.heartbeat_at.or(session.heartbeat_at), now)
+        && is_heartbeat_fresh(hold.heartbeat_at, now)
     {
         return SessionSignal::Hold {
             provider: session.provider,
@@ -1191,6 +1192,31 @@ mod tests {
             resolve_session_signal(&session, now).status_sentence(),
             "Grok stopped. Open agent to resume."
         );
+
+        // Hold without its own heartbeat must NOT inherit a fresh watch heartbeat.
+        session.watching = true;
+        session.heartbeat_at = Some(now);
+        let mut hold_no_beat = sample_hold(now, HoldActionKind::Merge);
+        hold_no_beat.heartbeat_at = None;
+        session.open_hold = Some(hold_no_beat);
+        assert_eq!(
+            resolve_session_signal(&session, now).status_sentence(),
+            "Grok is watching"
+        );
+
+        // Future heartbeats are rejected.
+        assert!(!is_heartbeat_fresh(
+            Some(Timestamp::new(now.as_second() + 1, 0).expect("valid ts")),
+            now
+        ));
+
+        // Sub-second precision: 89.5 seconds elapsed across a second boundary stays fresh;
+        // exact 90.0 seconds is stale.
+        let beat_subsec = Timestamp::new(1_766_300_100, 700_000_000).expect("valid ts");
+        let now_89_5s = Timestamp::new(1_766_300_190, 200_000_000).expect("valid ts");
+        let now_90_0s = Timestamp::new(1_766_300_190, 700_000_000).expect("valid ts");
+        assert!(is_heartbeat_fresh(Some(beat_subsec), now_89_5s));
+        assert!(!is_heartbeat_fresh(Some(beat_subsec), now_90_0s));
     }
 
     #[test]
