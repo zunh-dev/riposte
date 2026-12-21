@@ -14,26 +14,31 @@ mod tests {
     use jiff::tz::TimeZone;
     use jiff::{SignedDuration, Timestamp};
     use riposte_app::flows::{
-        AskRequest, AskSettledRequest, DoneRequest, FlowError, HistoryRequest, HoldReadObservation,
-        HoldReadResult, HoldRequest, HoldVerificationTracker, SessionContext, StateRequest,
-        WatchCheckOutcome, WatchOutcome, WatchRequest, fetch_and_verify_hold_revision,
-        format_history_report, format_hold_outcome, format_state_report, format_watch_outcome,
-        parse_hold_plan_input, parse_pr_arg, parse_question_input, run_ask, run_ask_settled,
-        run_done, run_history, run_hold, run_state, run_watch, verify_hold_revision,
+        AskRequest, AskSettledRequest, DoneRequest, FlowError, HistoryRequest, HoldOutcome,
+        HoldReadObservation, HoldReadResult, HoldRequest, HoldVerificationTracker, SessionContext,
+        StateRequest, WatchCheckOutcome, WatchOutcome, WatchRequest,
+        fetch_and_verify_hold_revision, format_history_report, format_hold_outcome,
+        format_state_report, format_watch_outcome, link_or_update_session, parse_hold_plan_input,
+        parse_pr_arg, parse_question_input, run_ask, run_ask_settled, run_done, run_history,
+        run_hold, run_state, run_watch, verify_hold_revision,
     };
-    use riposte_app::github::{EventStreamSupport, FixtureReader};
-    use riposte_app::program::Clock;
+    use riposte_app::github::{
+        DetailResponse, EventStreamSupport, FixtureReader, GitHubError, GitHubReader,
+        OverviewResponse,
+    };
+    use riposte_app::program::{BoxFuture, Clock};
     use riposte_app::store::{
         HoldDecision, HoldDecisionOutcome, HoldDecisionRequest, QuestionAnswerOutcome,
-        QuestionAnswerRequest, SqliteStore,
+        QuestionAnswerRequest, SqliteStore, StoreError,
     };
     use riposte_core::agent::{
         AgentProvider, HoldActionKind, HoldRecord, HoldState, HoldVerification, MergeMethod,
-        MergePlan, QuestionAnswer, QuestionState, Role, SessionSignal, resolve_session_signal,
+        MergePlan, QuestionAnswer, QuestionState, Role, SessionSignal, StaleReason,
+        resolve_session_signal,
     };
     use riposte_core::pull::{
         CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-        PrNews, PullRequest, Review, ReviewVerdict, Viewer,
+        PrNews, PullRequest, Review, ReviewRequest, ReviewVerdict, Viewer,
     };
     use riposte_core::week::WorkingCalendar;
     use tokio_util::sync::CancellationToken;
@@ -901,6 +906,14 @@ mod tests {
                 },
             },
             PrEvent {
+                id: "ev-4b".to_owned(),
+                at: "2026-12-21T09:16:00Z".parse().expect("ts"),
+                kind: PrEventKind::ReviewDismissed {
+                    reviewer: Some("Mina".to_owned()),
+                    dismissed_by: Some("jonas".to_owned()),
+                },
+            },
+            PrEvent {
                 id: "ev-5".to_owned(),
                 at: "2026-12-21T09:30:00Z".parse().expect("ts"),
                 kind: PrEventKind::ReviewSubmitted {
@@ -1132,13 +1145,13 @@ mod tests {
     }
 
     fn obs(
-        generation: u64,
+        refresh_seq: u64,
         started: Timestamp,
         is_cached: bool,
         result: HoldReadResult,
     ) -> HoldReadObservation {
         HoldReadObservation {
-            generation,
+            refresh_seq,
             read_started_at: started,
             is_cached,
             result,
@@ -1151,6 +1164,9 @@ mod tests {
         let t0 = ts(1_766_320_000);
         let head = sha('f');
         let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+
+        let tracker = HoldVerificationTracker::new();
+        let pre_seq = tracker.allocate_refresh_seq(&store).await.expect("pre seq");
         let hold = store
             .upsert_hold_replacing_open(
                 make_merge_hold("h-verify", "sess-1", pr_key, &head, t0),
@@ -1158,17 +1174,13 @@ mod tests {
             )
             .await
             .expect("insert hold");
-
-        let tracker = HoldVerificationTracker::new();
-        let pre_gen = tracker.next_read_generation();
-        tracker.mark_hold_registered(&hold.id, hold.revision);
         let ready_pr = make_pr("acme/web-app#95", "jonas", &head, t0);
 
         let pre = verify_hold_revision(
             &store,
             &hold,
             obs(
-                pre_gen,
+                pre_seq,
                 t0,
                 false,
                 HoldReadResult::Detail(Some(Box::new(ready_pr.clone()))),
@@ -1180,11 +1192,12 @@ mod tests {
         .expect("pre-hold");
         assert_eq!(pre.verification, HoldVerification::CacheLag);
 
+        let cached_seq = tracker.allocate_refresh_seq(&store).await.expect("seq");
         let cached = verify_hold_revision(
             &store,
             &hold,
             obs(
-                tracker.next_read_generation(),
+                cached_seq,
                 ts(t0.as_second() + 1),
                 true,
                 HoldReadResult::Detail(Some(Box::new(ready_pr.clone()))),
@@ -1196,11 +1209,12 @@ mod tests {
         .expect("cached");
         assert_eq!(cached.verification, HoldVerification::CacheLag);
 
+        let off_seq = tracker.allocate_refresh_seq(&store).await.expect("seq");
         let off = verify_hold_revision(
             &store,
             &hold,
             obs(
-                tracker.next_read_generation(),
+                off_seq,
                 ts(t0.as_second() + 2),
                 false,
                 HoldReadResult::Offline,
@@ -1214,11 +1228,12 @@ mod tests {
 
         let mut incomplete = ready_pr;
         incomplete.checks = None;
+        let miss_seq = tracker.allocate_refresh_seq(&store).await.expect("seq");
         let miss = verify_hold_revision(
             &store,
             &hold,
             obs(
-                tracker.next_read_generation(),
+                miss_seq,
                 ts(t0.as_second() + 3),
                 false,
                 HoldReadResult::Detail(Some(Box::new(incomplete))),
@@ -1243,16 +1258,15 @@ mod tests {
             .expect("insert hold");
 
         let tracker = HoldVerificationTracker::new();
-        tracker.mark_hold_registered(&hold.id, hold.revision);
         let ready_pr = make_pr("acme/web-app#95", "jonas", &head, t0);
 
-        let g_old = tracker.next_read_generation();
-        let g_new = tracker.next_read_generation();
+        let seq_old = tracker.allocate_refresh_seq(&store).await.expect("old seq");
+        let seq_new = tracker.allocate_refresh_seq(&store).await.expect("new seq");
         let ok = verify_hold_revision(
             &store,
             &hold,
             obs(
-                g_new,
+                seq_new,
                 ts(t0.as_second() + 5),
                 false,
                 HoldReadResult::Detail(Some(Box::new(ready_pr))),
@@ -1269,7 +1283,7 @@ mod tests {
             &store,
             &hold,
             obs(
-                g_old,
+                seq_old,
                 ts(t0.as_second() + 4),
                 false,
                 HoldReadResult::Offline,
@@ -1340,11 +1354,12 @@ mod tests {
             let mut bad_pr = base_pr.clone();
             mutate(&mut bad_pr);
 
+            let seq1 = store.allocate_refresh_seq().await.expect("seq 1");
             let res = verify_hold_revision(
                 &store,
                 &hold,
                 HoldReadObservation {
-                    generation: 2,
+                    refresh_seq: seq1,
                     read_started_at: ts(t0.as_second() + 1),
                     is_cached: false,
                     result: HoldReadResult::Detail(Some(Box::new(bad_pr))),
@@ -1364,11 +1379,12 @@ mod tests {
             assert_eq!(reason.sentence(), expected_sentence);
 
             // Stays permanently Superseded even if a clean read arrives afterward.
+            let seq2 = store.allocate_refresh_seq().await.expect("seq 2");
             let later = verify_hold_revision(
                 &store,
                 &hold,
                 HoldReadObservation {
-                    generation: 3,
+                    refresh_seq: seq2,
                     read_started_at: ts(t0.as_second() + 2),
                     is_cached: false,
                     result: HoldReadResult::Detail(Some(Box::new(base_pr.clone()))),
@@ -1432,13 +1448,13 @@ mod tests {
 
         let hold = wait_for_open_verified_hold(&store).await;
         advance_and_settle(Duration::from_secs(60)).await;
+        let sess = store.load_sessions().await.expect("sessions").remove(0);
         let refreshed = store
             .load_hold(hold.id.clone())
             .await
             .expect("load")
             .expect("exists");
         assert!(refreshed.heartbeat_at.expect("hb").as_second() >= t0.as_second() + 60);
-        let sess = store.load_sessions().await.expect("sessions").remove(0);
         let sig =
             resolve_session_signal(&sess.into_agent_state(None, Some(refreshed)), clock.now());
         assert!(matches!(sig, SessionSignal::Hold { .. }));
@@ -1663,5 +1679,1475 @@ mod tests {
         .await
         .expect("run done");
         assert_eq!(done.summary.stopped_sessions, 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Deterministic concurrency & regression tests for PR #27 review findings
+    // -----------------------------------------------------------------------
+
+    #[derive(Debug)]
+    struct GateHandle {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct GatedGitHubReader {
+        inner: FixtureReader,
+        next_detail_gate: Arc<std::sync::Mutex<Option<GateHandle>>>,
+    }
+
+    impl GatedGitHubReader {
+        fn new(viewer: Viewer) -> Self {
+            Self {
+                inner: FixtureReader::new(viewer),
+                next_detail_gate: Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+
+        const fn inner(&self) -> &FixtureReader {
+            &self.inner
+        }
+
+        fn arm_next_detail_gate(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mut guard = self.next_detail_gate.lock().expect("gate lock");
+            *guard = Some(GateHandle {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            });
+            drop(guard);
+            (entered, release)
+        }
+    }
+
+    impl GitHubReader for GatedGitHubReader {
+        fn fetch_viewer(&self) -> BoxFuture<'_, Result<Viewer, GitHubError>> {
+            self.inner.fetch_viewer()
+        }
+
+        fn fetch_overview<'a>(
+            &'a self,
+            owners: &'a [String],
+            update_bots: &'a [String],
+        ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
+            self.inner.fetch_overview(owners, update_bots)
+        }
+
+        fn fetch_details_batch<'a>(
+            &'a self,
+            keys: &'a [PrKey],
+        ) -> BoxFuture<'a, Result<DetailResponse, GitHubError>> {
+            Box::pin(async move {
+                let gate = {
+                    let mut guard = self.next_detail_gate.lock().expect("gate lock");
+                    guard.take()
+                };
+                if let Some(handle) = gate {
+                    handle.entered.notify_one();
+                    handle.release.notified().await;
+                }
+                self.inner.fetch_details_batch(keys).await
+            })
+        }
+
+        fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
+            self.inner.detect_event_stream_support()
+        }
+    }
+
+    /// Finding #1: Same-SHA replacement registered while rev 1 is suspended in final GitHub
+    /// recheck MUST force rev 1 to return STALE and NEVER emit GO.
+    #[tokio::test(start_paused = true)]
+    async fn hold_same_sha_replacement_during_final_recheck_emits_stale_never_go() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
+        let head = sha('a');
+        let pr = make_pr("acme/web-app#95", "jonas", &head, t0);
+        reader.inner().set_detail(pr.clone());
+
+        let plan = parse_hold_plan_input(
+            "impact = \"Deploys web-app\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash WEB-311.\"\n",
+            Role::Author,
+        )
+        .expect("valid plan");
+
+        let cancel = CancellationToken::new();
+        let hold_handle = {
+            let (reader, store, clock, cancel, pr_key, head_sha) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                cancel.clone(),
+                pr.key.clone(),
+                head.clone(),
+            );
+            tokio::spawn(async move {
+                run_hold(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    HoldRequest {
+                        pr_key,
+                        role: Role::Author,
+                        head_sha,
+                        plan,
+                        session_ctx: SessionContext {
+                            provider: Some(AgentProvider::Claude),
+                            session_id: Some("sess-race".to_owned()),
+                            ..SessionContext::default()
+                        },
+                    },
+                )
+                .await
+            })
+        };
+
+        let rev1 = wait_for_open_verified_hold(&store).await;
+        assert_eq!(rev1.revision, 1);
+
+        // Suspend the upcoming final GitHub recheck read.
+        let (entered, release) = reader.arm_next_detail_gate();
+
+        let approved = store
+            .decide_hold(
+                HoldDecisionRequest {
+                    hold_id: rev1.id.clone(),
+                    revision: rev1.revision,
+                    session_id: rev1.session_id.clone(),
+                    pr_key: rev1.pr_key.clone(),
+                    head_sha: head.clone(),
+                    decision: HoldDecision::Go,
+                },
+                clock.now(),
+            )
+            .await
+            .expect("approve rev 1");
+        assert!(matches!(approved, HoldDecisionOutcome::Accepted(_)));
+
+        // Advance 2 s so rev 1 enters perform_final_go_recheck and pauses on the gate.
+        advance_and_settle(Duration::from_secs(2)).await;
+        entered.notified().await;
+
+        // While rev 1's final GitHub read is suspended, register rev 2 at the EXACT SAME SHA.
+        let rev2 = store
+            .upsert_hold_replacing_open(
+                make_merge_hold(
+                    "h-rev2",
+                    &rev1.session_id,
+                    rev1.pr_key.clone(),
+                    &head,
+                    clock.now(),
+                ),
+                clock.now(),
+            )
+            .await
+            .expect("register rev 2");
+        assert_eq!(rev2.revision, 2);
+
+        // Release the matching, passing GitHub read for rev 1.
+        release.notify_one();
+
+        let outcome = hold_handle
+            .await
+            .expect("join rev 1")
+            .expect("rev 1 returns STALE cleanly");
+        assert!(
+            matches!(
+                outcome,
+                HoldOutcome::Stale {
+                    reason: StaleReason::PlanChanged,
+                    ..
+                }
+            ),
+            "expected STALE(PlanChanged), got {outcome:?}"
+        );
+        let formatted = format_hold_outcome(&outcome);
+        assert!(formatted.starts_with("STALE\n"));
+        assert!(!formatted.contains("GO "));
+    }
+
+    async fn verify_once(
+        store: &SqliteStore,
+        hold: &HoldRecord,
+        at: Timestamp,
+        result: HoldReadResult,
+    ) -> HoldVerification {
+        let seq = store.allocate_refresh_seq().await.expect("seq");
+        verify_hold_revision(store, hold, obs(seq, at, false, result), None, at)
+            .await
+            .expect("verify")
+            .verification
+    }
+
+    /// Finding #2 (part 1): Replacing a passing check name or adding a new review from an
+    /// existing approver on the same head transitions the hold permanently to `Superseded`.
+    #[tokio::test]
+    async fn verify_hold_revision_detects_swapped_passing_check_and_new_review_from_approver() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let head = sha('4');
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+
+        let mut base_pr = make_pr("acme/web-app#95", "jonas", &head, t0);
+        base_pr.checks = Some(vec![CheckStatus::required(
+            "ci/build",
+            CheckConclusion::Passing,
+        )]);
+
+        let h_chk = store
+            .upsert_hold_replacing_open(
+                make_merge_hold("h-chk-swap", "sess-chk", pr_key.clone(), &head, t0),
+                t0,
+            )
+            .await
+            .expect("insert h_chk");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_chk,
+                ts(t0.as_second() + 1),
+                HoldReadResult::Detail(Some(Box::new(base_pr.clone()))),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+
+        let mut swapped_check_pr = base_pr.clone();
+        swapped_check_pr.checks = Some(vec![CheckStatus::required(
+            "ci/other",
+            CheckConclusion::Passing,
+        )]);
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_chk,
+                ts(t0.as_second() + 2),
+                HoldReadResult::Detail(Some(Box::new(swapped_check_pr))),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ChecksChanged,
+            }
+        );
+
+        let h_rev = store
+            .upsert_hold_replacing_open(
+                make_merge_hold("h-rev-new", "sess-rev", pr_key, &head, t0),
+                t0,
+            )
+            .await
+            .expect("insert h_rev");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_rev,
+                ts(t0.as_second() + 1),
+                HoldReadResult::Detail(Some(Box::new(base_pr.clone()))),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+
+        let mut new_review_pr = base_pr;
+        new_review_pr.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(t0.as_second() + 5),
+            is_bot: false,
+            commit_sha: Some(head),
+        });
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_rev,
+                ts(t0.as_second() + 6),
+                HoldReadResult::Detail(Some(Box::new(new_review_pr))),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+    }
+
+    fn detail_res(pr: PullRequest) -> HoldReadResult {
+        HoldReadResult::Detail(Some(Box::new(pr)))
+    }
+
+    async fn assert_latched_catches_change(
+        store: &SqliteStore,
+        id: &str,
+        base_pr: &PullRequest,
+        transient: (HoldReadResult, HoldVerification),
+        changed: (PullRequest, StaleReason),
+        t0: Timestamp,
+    ) {
+        let hold = store
+            .upsert_hold_replacing_open(
+                make_merge_hold(
+                    id,
+                    &format!("sess-{id}"),
+                    base_pr.key.clone(),
+                    &base_pr.head_sha,
+                    t0,
+                ),
+                t0,
+            )
+            .await
+            .expect("insert hold");
+        assert_eq!(
+            verify_once(
+                store,
+                &hold,
+                ts(t0.as_second() + 1),
+                detail_res(base_pr.clone())
+            )
+            .await,
+            HoldVerification::Verified
+        );
+        assert_eq!(
+            verify_once(store, &hold, ts(t0.as_second() + 2), transient.0).await,
+            transient.1
+        );
+        let meta = store
+            .load_hold_with_meta(id.to_owned())
+            .await
+            .expect("meta")
+            .expect("exists");
+        assert!(meta.verified_readiness_fingerprint.is_some());
+        assert_eq!(
+            verify_once(store, &hold, ts(t0.as_second() + 3), detail_res(changed.0)).await,
+            HoldVerification::Superseded { reason: changed.1 }
+        );
+    }
+
+    /// Finding #2 (part 2): Latched readiness fingerprint survives transient `Offline` and
+    /// `MissingEvidence` transitions and still catches subsequent check or review changes.
+    #[tokio::test]
+    async fn verify_hold_revision_latches_readiness_across_offline_and_missing_evidence() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let head = sha('4');
+
+        let mut base_pr = make_pr("acme/web-app#95", "jonas", &head, t0);
+        base_pr.checks = Some(vec![CheckStatus::required(
+            "ci/build",
+            CheckConclusion::Passing,
+        )]);
+        let mut swapped_check_pr = base_pr.clone();
+        swapped_check_pr.checks = Some(vec![CheckStatus::required(
+            "ci/other",
+            CheckConclusion::Passing,
+        )]);
+        let mut new_review_pr = base_pr.clone();
+        new_review_pr.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(t0.as_second() + 5),
+            is_bot: false,
+            commit_sha: Some(head),
+        });
+        let mut missing_pr = base_pr.clone();
+        missing_pr.checks = None;
+
+        assert_latched_catches_change(
+            &store,
+            "h-off-latch",
+            &base_pr,
+            (HoldReadResult::Offline, HoldVerification::Offline),
+            (swapped_check_pr, StaleReason::ChecksChanged),
+            t0,
+        )
+        .await;
+        assert_latched_catches_change(
+            &store,
+            "h-miss-latch",
+            &base_pr,
+            (detail_res(missing_pr), HoldVerification::MissingEvidence),
+            (new_review_pr, StaleReason::ReviewsChanged),
+            t0,
+        )
+        .await;
+    }
+
+    /// Finding #2 (end-to-end): `run_hold` final recheck catches passing check swap ("ci/build" ->
+    /// "ci/other") between user approval and GO -> emits STALE, NEVER GO!
+    #[tokio::test(start_paused = true)]
+    async fn hold_final_recheck_rejects_swapped_passing_check_name_as_stale() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let head = sha('4');
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let mut e2e_pr = make_pr("acme/web-app#96", "jonas", &head, t0);
+        e2e_pr.checks = Some(vec![CheckStatus::required(
+            "ci/build",
+            CheckConclusion::Passing,
+        )]);
+        reader.set_detail(e2e_pr.clone());
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let plan = parse_hold_plan_input(
+            "impact = \"Deploys web-app\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash.\"\n",
+            Role::Author,
+        )
+        .expect("plan");
+        let hold_cancel = CancellationToken::new();
+        let hold_handle = {
+            let (reader, store, clock, cancel, pr_key, head_sha) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                hold_cancel.clone(),
+                e2e_pr.key.clone(),
+                head.clone(),
+            );
+            tokio::spawn(async move {
+                run_hold(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    HoldRequest {
+                        pr_key,
+                        role: Role::Author,
+                        head_sha,
+                        plan,
+                        session_ctx: SessionContext {
+                            provider: Some(AgentProvider::Claude),
+                            session_id: Some("sess-e2e-fp".to_owned()),
+                            ..SessionContext::default()
+                        },
+                    },
+                )
+                .await
+            })
+        };
+
+        let open_e2e = wait_for_open_verified_hold(&store).await;
+        let dec = store
+            .decide_hold(
+                HoldDecisionRequest {
+                    hold_id: open_e2e.id,
+                    revision: open_e2e.revision,
+                    session_id: open_e2e.session_id,
+                    pr_key: open_e2e.pr_key,
+                    head_sha: head,
+                    decision: HoldDecision::Go,
+                },
+                clock.now(),
+            )
+            .await
+            .expect("approve e2e");
+        assert!(matches!(dec, HoldDecisionOutcome::Accepted(_)));
+
+        // Swap passing check before final recheck runs.
+        e2e_pr.checks = Some(vec![CheckStatus::required(
+            "ci/other",
+            CheckConclusion::Passing,
+        )]);
+        reader.set_detail(e2e_pr);
+
+        advance_and_settle(Duration::from_secs(2)).await;
+        let e2e_out = hold_handle
+            .await
+            .expect("join e2e")
+            .expect("e2e returns STALE");
+        assert!(matches!(
+            e2e_out,
+            HoldOutcome::Stale {
+                reason: StaleReason::ChecksChanged,
+                ..
+            }
+        ));
+        assert!(!format_hold_outcome(&e2e_out).contains("GO "));
+    }
+
+    /// Finding #3: Cancellation during final GitHub recheck marks hold Gone, exits 130, never GO.
+    #[tokio::test(start_paused = true)]
+    async fn hold_cancellation_during_final_recheck_marks_gone_exits_130_never_go() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
+        let head = sha('c');
+        let pr = make_pr("acme/web-app#95", "jonas", &head, t0);
+        reader.inner().set_detail(pr.clone());
+
+        let plan = parse_hold_plan_input(
+            "impact = \"Deploys web-app\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash WEB-311.\"\n",
+            Role::Author,
+        )
+        .expect("valid plan");
+
+        let cancel = CancellationToken::new();
+        let hold_handle = {
+            let (reader, store, clock, cancel, pr_key, head_sha) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                cancel.clone(),
+                pr.key.clone(),
+                head.clone(),
+            );
+            tokio::spawn(async move {
+                run_hold(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    HoldRequest {
+                        pr_key,
+                        role: Role::Author,
+                        head_sha,
+                        plan,
+                        session_ctx: SessionContext {
+                            provider: Some(AgentProvider::Claude),
+                            session_id: Some("sess-cancel-final".to_owned()),
+                            ..SessionContext::default()
+                        },
+                    },
+                )
+                .await
+            })
+        };
+
+        let open = wait_for_open_verified_hold(&store).await;
+        let (entered, release) = reader.arm_next_detail_gate();
+
+        let approved = store
+            .decide_hold(
+                HoldDecisionRequest {
+                    hold_id: open.id.clone(),
+                    revision: open.revision,
+                    session_id: open.session_id,
+                    pr_key: open.pr_key,
+                    head_sha: head,
+                    decision: HoldDecision::Go,
+                },
+                clock.now(),
+            )
+            .await
+            .expect("approve");
+        assert!(matches!(approved, HoldDecisionOutcome::Accepted(_)));
+
+        advance_and_settle(Duration::from_secs(2)).await;
+        entered.notified().await;
+
+        // Cancel while suspended inside final GitHub recheck, then release matching passing response.
+        cancel.cancel();
+        release.notify_one();
+
+        let err = hold_handle
+            .await
+            .expect("join")
+            .expect_err("must return Interrupted, never GO");
+        assert!(matches!(err, FlowError::Interrupted));
+        assert_eq!(err.exit_code(), 130);
+
+        let final_row = store
+            .load_hold(open.id)
+            .await
+            .expect("load hold")
+            .expect("exists");
+        assert!(matches!(final_row.state, HoldState::Gone { .. }));
+    }
+
+    /// Finding #4: `done` and `link_or_update_session` reject another PR's `session_id` without
+    /// deleting seen markers or modifying the other PR's session.
+    #[tokio::test]
+    async fn done_and_session_link_reject_other_pr_session_without_clobbering() {
+        let (_dir, store) = open_temp_store().await;
+        let now = ts(1_766_320_000);
+        let clock = TokioSyncedClock::new(now);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        let pr_a = make_pr("acme/web-app#95", "jonas", &sha('a'), now);
+        let pr_b = make_pr("acme/api#121", "jonas", &sha('b'), now);
+        reader.set_detail(pr_a.clone());
+        reader.set_detail(pr_b.clone());
+
+        // Seed seen marker on PR A under its own session, and active watching session on PR B.
+        mark_initial_state(
+            &reader,
+            &store,
+            &clock,
+            pr_a.key.clone(),
+            Role::Author,
+            SessionContext {
+                provider: Some(AgentProvider::Claude),
+                session_id: Some("sess-a".to_owned()),
+                ..SessionContext::default()
+            },
+        )
+        .await;
+        let _ = link_or_update_session(
+            &store,
+            &pr_b.key,
+            Role::Reviewer,
+            &SessionContext {
+                provider: Some(AgentProvider::Codex),
+                session_id: Some("sess-b".to_owned()),
+                ..SessionContext::default()
+            },
+            true,
+            now,
+        )
+        .await
+        .expect("link sess-b");
+
+        // `done` on PR A passing PR B's session_id MUST fail without touching PR A seen or PR B.
+        let done_err = run_done(
+            &store,
+            &clock,
+            DoneRequest {
+                pr_key: pr_a.key.clone(),
+                role: Some(Role::Author),
+                session_ctx: SessionContext {
+                    session_id: Some("sess-b".to_owned()),
+                    ..SessionContext::default()
+                },
+            },
+        )
+        .await
+        .expect_err("done must reject cross-PR session");
+        assert!(matches!(
+            done_err,
+            FlowError::Store(StoreError::SessionPrMismatch { .. })
+        ));
+        assert!(
+            store
+                .load_seen(pr_a.key.clone(), Role::Author)
+                .await
+                .expect("load PR A seen")
+                .is_some()
+        );
+
+        // Linking PR A with PR B's session_id MUST also fail instead of stealing sess-b.
+        let link_err = link_or_update_session(
+            &store,
+            &pr_a.key,
+            Role::Author,
+            &SessionContext {
+                session_id: Some("sess-b".to_owned()),
+                ..SessionContext::default()
+            },
+            false,
+            now,
+        )
+        .await
+        .expect_err("link must reject cross-PR session");
+        assert!(matches!(
+            link_err,
+            FlowError::Store(StoreError::SessionPrMismatch { .. })
+        ));
+
+        let sess_b = store
+            .load_sessions()
+            .await
+            .expect("sessions")
+            .into_iter()
+            .find(|s| s.session_id == "sess-b")
+            .expect("sess-b exists");
+        assert_eq!(sess_b.pr_key, pr_b.key);
+        assert!(sess_b.watching);
+        assert!(!sess_b.stopped);
+    }
+
+    /// Finding #5: Two independent callers sharing the same SQLite DB (no shared in-memory
+    /// tracker) enforce monotonic SQLite `refresh_seq` ordering atomically across processes.
+    #[tokio::test]
+    async fn multi_verifier_sqlite_refresh_seq_enforces_ordering_across_independent_callers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("shared-seq.db");
+        let store_a = SqliteStore::open(&db_path).await.expect("open store A");
+        let store_b = SqliteStore::open(&db_path).await.expect("open store B");
+
+        let t0 = ts(1_766_320_000);
+        let head = sha('5');
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+        let ready_pr = make_pr("acme/web-app#95", "jonas", &head, t0);
+
+        // Caller B starts a read BEFORE hold registration at the EXACT SAME timestamp t0.
+        let pre_seq = store_b.allocate_refresh_seq().await.expect("pre seq");
+        let hold = store_a
+            .upsert_hold_replacing_open(
+                make_merge_hold("h-shared", "sess-shared", pr_key, &head, t0),
+                t0,
+            )
+            .await
+            .expect("register hold");
+
+        let pre_res = verify_hold_revision(
+            &store_b,
+            &hold,
+            obs(
+                pre_seq,
+                t0,
+                false,
+                HoldReadResult::Detail(Some(Box::new(ready_pr.clone()))),
+            ),
+            None,
+            t0,
+        )
+        .await
+        .expect("pre-registration check");
+        assert_eq!(pre_res.verification, HoldVerification::CacheLag);
+        assert!(!pre_res.persisted);
+
+        // Caller B starts older read; Caller A starts newer read and applies it first.
+        let older_seq = store_b.allocate_refresh_seq().await.expect("older seq");
+        let newer_seq = store_a.allocate_refresh_seq().await.expect("newer seq");
+        assert!(newer_seq > older_seq);
+
+        let newer_res = verify_hold_revision(
+            &store_a,
+            &hold,
+            obs(
+                newer_seq,
+                ts(t0.as_second() + 1),
+                false,
+                HoldReadResult::Detail(Some(Box::new(ready_pr))),
+            ),
+            None,
+            ts(t0.as_second() + 1),
+        )
+        .await
+        .expect("apply newer");
+        assert_eq!(newer_res.verification, HoldVerification::Verified);
+        assert!(newer_res.persisted);
+
+        // Independent caller B tries to apply older_seq with Offline/Superseded -> discarded!
+        let older_res = verify_hold_revision(
+            &store_b,
+            &hold,
+            obs(
+                older_seq,
+                ts(t0.as_second() + 1),
+                false,
+                HoldReadResult::Offline,
+            ),
+            None,
+            ts(t0.as_second() + 2),
+        )
+        .await
+        .expect("reject older");
+        assert!(older_res.discarded_out_of_order);
+        assert!(!older_res.persisted);
+        assert_eq!(older_res.verification, HoldVerification::Verified);
+    }
+
+    fn spawn_gated_watch(
+        reader: &Arc<GatedGitHubReader>,
+        store: &SqliteStore,
+        clock: &Arc<TokioSyncedClock>,
+        cancel: CancellationToken,
+        pr_key: PrKey,
+        ctx: SessionContext,
+    ) -> tokio::task::JoinHandle<Result<WatchOutcome, FlowError>> {
+        let (reader, store, clock) = (Arc::clone(reader), store.clone(), Arc::clone(clock));
+        tokio::spawn(async move {
+            run_watch(
+                reader.as_ref(),
+                &store,
+                clock.as_ref(),
+                &cancel,
+                WatchRequest {
+                    pr_key,
+                    role: Role::Author,
+                    watch_checks: false,
+                    max_hours: Some(1),
+                    viewer: Viewer::new("jonas"),
+                    session_ctx: ctx,
+                },
+            )
+            .await
+        })
+    }
+
+    /// Finding #6 (part 1): Suspended GitHub reads never block `watch` 30 s heartbeats, 2 s
+    /// local answer polling, or `--max-hours` deadline exits.
+    #[tokio::test(start_paused = true)]
+    async fn watch_remains_responsive_to_answers_heartbeats_and_deadline_while_github_stalled() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
+        let pr = make_pr("acme/web-app#95", "jonas", &sha('6'), t0);
+        reader.inner().set_detail(pr.clone());
+
+        let ctx = SessionContext {
+            provider: Some(AgentProvider::Claude),
+            session_id: Some("sess-stalled".to_owned()),
+            ..SessionContext::default()
+        };
+        let q = run_ask(
+            &store,
+            clock.as_ref(),
+            AskRequest {
+                pr_key: pr.key.clone(),
+                role: Role::Author,
+                input: parse_question_input(
+                    "prompt = \"Continue?\"\n[[option]]\nid = \"yes\"\nlabel = \"Yes\"\n[[option]]\nid = \"no\"\nlabel = \"No\"\n",
+                )
+                .expect("question"),
+                session_ctx: ctx.clone(),
+            },
+        )
+        .await
+        .expect("ask");
+
+        let (watch_entered, _watch_never_released) = reader.arm_next_detail_gate();
+        let watch_handle = spawn_gated_watch(
+            &reader,
+            &store,
+            &clock,
+            CancellationToken::new(),
+            pr.key.clone(),
+            ctx.clone(),
+        );
+        watch_entered.notified().await;
+
+        advance_and_settle(Duration::from_secs(35)).await;
+        let beat = store
+            .load_sessions()
+            .await
+            .expect("sessions")
+            .into_iter()
+            .find(|s| s.session_id == "sess-stalled")
+            .expect("session")
+            .heartbeat_at
+            .expect("heartbeat");
+        assert!(beat.as_second() >= t0.as_second() + 30);
+
+        assert!(matches!(
+            store
+                .answer_question(
+                    QuestionAnswerRequest {
+                        question_id: q.id.clone(),
+                        revision: q.revision,
+                        session_id: q.session_id,
+                        answer: QuestionAnswer::Option {
+                            option_id: "yes".to_owned(),
+                        },
+                    },
+                    clock.now(),
+                )
+                .await
+                .expect("answer"),
+            QuestionAnswerOutcome::Accepted(_)
+        ));
+        advance_and_settle(Duration::from_secs(2)).await;
+        assert!(matches!(
+            watch_handle.await.expect("join").expect("wakes"),
+            WatchOutcome::UserAnswer { .. }
+        ));
+
+        let _ = run_ask_settled(
+            &store,
+            clock.as_ref(),
+            AskSettledRequest {
+                pr_key: pr.key.clone(),
+                question_id: q.id,
+                role: Some(Role::Author),
+                session_ctx: ctx.clone(),
+            },
+        )
+        .await
+        .expect("settle question");
+
+        let (timeout_entered, _timeout_never_released) = reader.arm_next_detail_gate();
+        let timeout_handle = spawn_gated_watch(
+            &reader,
+            &store,
+            &clock,
+            CancellationToken::new(),
+            pr.key.clone(),
+            ctx,
+        );
+        timeout_entered.notified().await;
+        advance_and_settle(Duration::from_secs(3_600)).await;
+        assert_eq!(
+            timeout_handle.await.expect("join").expect("timeout"),
+            WatchOutcome::TimedOut {
+                pr_key: pr.key,
+                max_hours: 1,
+            }
+        );
+    }
+
+    /// Finding #6 (part 2): Suspended GitHub reads never block `hold` 30 s hold heartbeats or
+    /// 2 s local decision polling (`NotYet`).
+    #[tokio::test(start_paused = true)]
+    async fn hold_remains_responsive_to_heartbeats_and_not_yet_while_github_stalled() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
+        let head = sha('6');
+        let pr = make_pr("acme/web-app#95", "jonas", &head, t0);
+        reader.inner().set_detail(pr.clone());
+
+        let (hold_entered, _hold_never_released) = reader.arm_next_detail_gate();
+        let plan = parse_hold_plan_input(
+            "impact = \"Deploys\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash.\"\n",
+            Role::Author,
+        )
+        .expect("plan");
+        let hold_cancel = CancellationToken::new();
+        let hold_handle = {
+            let (reader, store, clock, cancel, pr_key, head_sha) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                hold_cancel.clone(),
+                pr.key,
+                head.clone(),
+            );
+            tokio::spawn(async move {
+                run_hold(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    HoldRequest {
+                        pr_key,
+                        role: Role::Author,
+                        head_sha,
+                        plan,
+                        session_ctx: SessionContext {
+                            provider: Some(AgentProvider::Claude),
+                            session_id: Some("sess-hold-stalled".to_owned()),
+                            ..SessionContext::default()
+                        },
+                    },
+                )
+                .await
+            })
+        };
+
+        hold_entered.notified().await;
+        let hb_before = store.load_open_holds().await.expect("open holds")[0]
+            .heartbeat_at
+            .expect("initial hold hb");
+
+        advance_and_settle(Duration::from_secs(35)).await;
+        let open_hold = store.load_open_holds().await.expect("open holds").remove(0);
+        assert!(
+            open_hold.heartbeat_at.expect("updated hold hb").as_second()
+                >= hb_before.as_second() + 30
+        );
+
+        assert!(matches!(
+            store
+                .decide_hold(
+                    HoldDecisionRequest {
+                        hold_id: open_hold.id,
+                        revision: open_hold.revision,
+                        session_id: open_hold.session_id,
+                        pr_key: open_hold.pr_key,
+                        head_sha: head,
+                        decision: HoldDecision::NotYet {
+                            note: Some("Hold off".to_owned()),
+                        },
+                    },
+                    clock.now(),
+                )
+                .await
+                .expect("not yet"),
+            HoldDecisionOutcome::Accepted(_)
+        ));
+        advance_and_settle(Duration::from_secs(2)).await;
+        assert_eq!(
+            hold_handle.await.expect("join hold").expect("exits NotYet"),
+            HoldOutcome::NotYet {
+                note: Some("Hold off".to_owned()),
+            }
+        );
+    }
+
+    fn merged_pr_with_timeline(
+        slug: &str,
+        head: &str,
+        ready_at: Timestamp,
+        merged_at: Timestamp,
+        timeline: Vec<PrEvent>,
+    ) -> PullRequest {
+        let mut pr = make_pr(slug, "jonas", head, merged_at);
+        pr.state = PrLifecycleState::Merged;
+        pr.created_at = ready_at;
+        pr.ready_at = Some(ready_at);
+        pr.merged_at = Some(merged_at);
+        pr.timeline = timeline;
+        pr
+    }
+
+    fn review_event(id: &str, at: &str, author: &str, verdict: ReviewVerdict) -> PrEvent {
+        PrEvent {
+            id: id.to_owned(),
+            at: at.parse().expect("ts"),
+            kind: PrEventKind::ReviewSubmitted {
+                author: author.to_owned(),
+                verdict,
+                is_bot: false,
+                points_raised: 0,
+            },
+        }
+    }
+
+    /// Finding #7 (part 1): `history` never guesses resets from pushes between approvals and
+    /// counts explicit `ReviewDismissed` events accurately without double-counting.
+    #[tokio::test]
+    async fn history_counts_explicit_review_dismissals_without_guessing_from_pushes() {
+        let (_dir, store) = open_temp_store().await;
+        let fri_16 = "2026-12-18T16:00:00Z".parse::<Timestamp>().expect("ts");
+        let mon_10 = "2026-12-21T10:00:00Z".parse::<Timestamp>().expect("ts");
+        let clock = TokioSyncedClock::new(mon_10);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+
+        let no_dismiss_pr = merged_pr_with_timeline(
+            "acme/web-app#101",
+            &sha('1'),
+            fri_16,
+            mon_10,
+            vec![
+                review_event(
+                    "nodismiss-1",
+                    "2026-12-18T16:40:00Z",
+                    "Mina",
+                    ReviewVerdict::Approved,
+                ),
+                PrEvent {
+                    id: "nodismiss-2".to_owned(),
+                    at: "2026-12-21T09:15:00Z".parse().expect("ts"),
+                    kind: PrEventKind::CommitPushed {
+                        sha: sha('1'),
+                        author: "jonas".to_owned(),
+                    },
+                },
+                review_event(
+                    "nodismiss-3",
+                    "2026-12-21T09:30:00Z",
+                    "Mina",
+                    ReviewVerdict::Approved,
+                ),
+            ],
+        );
+        reader.set_detail(no_dismiss_pr.clone());
+        let rep_no_dismiss = run_history(
+            &reader,
+            &store,
+            &clock,
+            HistoryRequest {
+                pr_key: no_dismiss_pr.key,
+                role: Some(Role::Author),
+                calendar: WorkingCalendar::default_in(TimeZone::UTC),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("history without dismissal");
+        assert_eq!(rep_no_dismiss.summary.approvals, 2);
+        assert_eq!(rep_no_dismiss.summary.approval_resets, 0);
+
+        let dismissed_pr = merged_pr_with_timeline(
+            "acme/web-app#102",
+            &sha('2'),
+            fri_16,
+            mon_10,
+            vec![
+                review_event(
+                    "dm-1",
+                    "2026-12-18T16:40:00Z",
+                    "Mina",
+                    ReviewVerdict::Dismissed,
+                ),
+                PrEvent {
+                    id: "dm-2".to_owned(),
+                    at: "2026-12-21T09:16:00Z".parse().expect("ts"),
+                    kind: PrEventKind::ReviewDismissed {
+                        reviewer: Some("Mina".to_owned()),
+                        dismissed_by: Some("jonas".to_owned()),
+                    },
+                },
+                review_event(
+                    "dm-3",
+                    "2026-12-21T09:30:00Z",
+                    "Mina",
+                    ReviewVerdict::Approved,
+                ),
+            ],
+        );
+        reader.set_detail(dismissed_pr.clone());
+        let rep_dismissed = run_history(
+            &reader,
+            &store,
+            &clock,
+            HistoryRequest {
+                pr_key: dismissed_pr.key,
+                role: Some(Role::Author),
+                calendar: WorkingCalendar::default_in(TimeZone::UTC),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("history with dismissal");
+        assert_eq!(rep_dismissed.summary.approval_resets, 1);
+        assert!(
+            format_history_report(&rep_dismissed).contains("Review by Mina dismissed by jonas")
+        );
+    }
+
+    /// Finding #7 (part 2): Closed PRs without an observed closing timestamp report unknown
+    /// elapsed time instead of accruing up to `now`.
+    #[tokio::test]
+    async fn history_reports_unknown_elapsed_time_for_closed_pr_without_close_event() {
+        let (_dir, store) = open_temp_store().await;
+        let fri_16 = "2026-12-18T16:00:00Z".parse::<Timestamp>().expect("ts");
+        let mon_10 = "2026-12-21T10:00:00Z".parse::<Timestamp>().expect("ts");
+        let mon_15 = "2026-12-21T15:00:00Z".parse::<Timestamp>().expect("ts");
+        let clock = TokioSyncedClock::new(mon_15);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+
+        let mut closed_unknown_pr = make_pr("acme/web-app#103", "jonas", &sha('3'), mon_10);
+        closed_unknown_pr.state = PrLifecycleState::Closed;
+        closed_unknown_pr.created_at = fri_16;
+        closed_unknown_pr.ready_at = Some(fri_16);
+        closed_unknown_pr.merged_at = None;
+        closed_unknown_pr.timeline = Vec::new();
+        reader.set_detail(closed_unknown_pr.clone());
+
+        let rep_unknown = run_history(
+            &reader,
+            &store,
+            &clock,
+            HistoryRequest {
+                pr_key: closed_unknown_pr.key,
+                role: Some(Role::Author),
+                calendar: WorkingCalendar::default_in(TimeZone::UTC),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("history closed unknown");
+        assert_eq!(rep_unknown.summary.elapsed_working_secs, None);
+        assert!(format_history_report(&rep_unknown).contains("Elapsed working time: unknown"));
+
+        let mut closed_known_pr = make_pr("acme/web-app#104", "jonas", &sha('4'), mon_10);
+        closed_known_pr.state = PrLifecycleState::Closed;
+        closed_known_pr.created_at = fri_16;
+        closed_known_pr.ready_at = Some(fri_16);
+        closed_known_pr.merged_at = None;
+        closed_known_pr.timeline = vec![PrEvent {
+            id: "cl-1".to_owned(),
+            at: mon_10,
+            kind: PrEventKind::Closed,
+        }];
+        reader.set_detail(closed_known_pr.clone());
+
+        let rep_known = run_history(
+            &reader,
+            &store,
+            &clock,
+            HistoryRequest {
+                pr_key: closed_known_pr.key,
+                role: Some(Role::Author),
+                calendar: WorkingCalendar::default_in(TimeZone::UTC),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("history closed known");
+        assert_eq!(rep_known.summary.elapsed_working_secs, Some(2 * 3_600));
+        assert!(!rep_known.summary.elapsed_is_open);
+    }
+
+    /// Finding #8: Safe-preview validation rejects raw controls BEFORE trimming or lone-CR
+    /// normalization across BOTH TOML and Markdown formats.
+    #[test]
+    fn hold_plan_parser_rejects_raw_controls_before_normalization_in_toml_and_markdown() {
+        let toml_rejects = [
+            // Trailing escaped \n in impact
+            (
+                "action = \"approve\"\nimpact = \"Approves fix\\n\"\nreview = \"Looks good.\"\n",
+                Role::Reviewer,
+            ),
+            // Trailing escaped \r in impact
+            (
+                "action = \"approve\"\nimpact = \"Approves fix\\r\"\nreview = \"Looks good.\"\n",
+                Role::Reviewer,
+            ),
+            // Trailing escaped \n in merge.base_branch
+            (
+                "action = \"merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\\n\"\nsummary = \"Squash into main.\"\n",
+                Role::Author,
+            ),
+            // Lone \r in review_lines
+            (
+                "action = \"approve\"\nreview_lines = [\"Looks good.\\rSpoofed\"]\n",
+                Role::Reviewer,
+            ),
+            // Lone \r in review
+            (
+                "action = \"approve\"\nreview = \"Looks good.\\rSpoofed\"\n",
+                Role::Reviewer,
+            ),
+            // ANSI in impact
+            (
+                "action = \"approve\"\nimpact = \"Deploys \\u001b[31mprod\\u001b[0m\"\nreview = \"Looks good.\"\n",
+                Role::Reviewer,
+            ),
+            // BiDi in merge.base_branch
+            (
+                "action = \"merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\\u202E\"\nsummary = \"Squash into main.\"\n",
+                Role::Author,
+            ),
+            // ANSI in merge.summary
+            (
+                "action = \"merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash \\u001b[31mmain\\u001b[0m\"\n",
+                Role::Author,
+            ),
+            // BiDi in merge.summary
+            (
+                "action = \"merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash \\u202Emain\"\n",
+                Role::Author,
+            ),
+        ];
+        for (plan, role) in toml_rejects {
+            assert_eq!(
+                parse_hold_plan_input(plan, role)
+                    .expect_err(&format!("expected TOML rejection for: {plan:?}"))
+                    .exit_code(),
+                2
+            );
+        }
+
+        let md_rejects = [
+            // Lone \r in Markdown review lines
+            (
+                "Action: approve\nReview:\nLine 1\rSpoofed\n",
+                Role::Reviewer,
+            ),
+            // Trailing tab / C0 control in Markdown Impact
+            (
+                "Action: approve\nImpact: Approves fix\t\nReview:\nLooks good.\n",
+                Role::Reviewer,
+            ),
+            // ANSI in Markdown Impact
+            (
+                "Action: approve\nImpact: Approves \x1b[31mfix\x1b[0m\nReview:\nLooks good.\n",
+                Role::Reviewer,
+            ),
+            // BiDi in Markdown Base-Branch
+            (
+                "Action: merge\nMerge-Method: squash\nBase-Branch: main\u{202E}\nMerge-Summary: Squash into main.\n",
+                Role::Author,
+            ),
+            // ANSI in Markdown Merge-Summary
+            (
+                "Action: merge\nMerge-Method: squash\nBase-Branch: main\nMerge-Summary: Squash \x1b[31minto\x1b[0m main.\n",
+                Role::Author,
+            ),
+            // BiDi in Markdown Merge-Summary
+            (
+                "Action: merge\nMerge-Method: squash\nBase-Branch: main\nMerge-Summary: Squash \u{202E}into main.\n",
+                Role::Author,
+            ),
+            // BiDi in Markdown Review
+            (
+                "Action: approve\nReview:\nLooks \u{202E}good.\n",
+                Role::Reviewer,
+            ),
+            // Trailing ANSI on Markdown Base-Branch (previously stripped by .trim() if whitespace/controls)
+            (
+                "Action: merge\nMerge-Method: squash\nBase-Branch: main\x0b\nMerge-Summary: Squash into main.\n",
+                Role::Author,
+            ),
+        ];
+        for (plan, role) in md_rejects {
+            assert_eq!(
+                parse_hold_plan_input(plan, role)
+                    .expect_err(&format!("expected Markdown rejection for: {plan:?}"))
+                    .exit_code(),
+                2
+            );
+        }
+
+        // Valid CRLF line endings remain accepted in both TOML and Markdown.
+        let valid_crlf_md = "Action: approve\r\nImpact: Approves retry fix\r\n\r\nReview:\r\nLine 1.\r\nLine 2.\r\n";
+        let parsed_md = parse_hold_plan_input(valid_crlf_md, Role::Reviewer).expect("valid CRLF");
+        assert_eq!(parsed_md.review_lines, vec!["Line 1.", "Line 2."]);
+
+        let valid_crlf_toml = "action = \"approve\"\r\nreview = \"Line 1.\\r\\nLine 2.\"\r\n";
+        let parsed_toml =
+            parse_hold_plan_input(valid_crlf_toml, Role::Reviewer).expect("valid TOML CRLF");
+        assert_eq!(parsed_toml.review_lines, vec!["Line 1.", "Line 2."]);
+    }
+
+    /// Finding #9 (part 1): When viewer login is empty, `state` resolves viewer + teams via
+    /// `GitHubReader::fetch_viewer()` and matches direct and team review requests accurately.
+    #[tokio::test]
+    async fn state_resolves_viewer_and_teams_via_reader_when_unset() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = TokioSyncedClock::new(t0);
+        let reader = FixtureReader::new(Viewer::with_teams("aiko", vec!["platform".to_owned()]));
+
+        let mut direct_pr = make_pr("acme/api#201", "Mina", &sha('1'), t0);
+        direct_pr.reviews.clear();
+        direct_pr.review_requests = vec![ReviewRequest::Direct {
+            login: "aiko".to_owned(),
+            requested_at: Some(t0),
+        }];
+        reader.set_detail(direct_pr.clone());
+
+        let state_direct = run_state(
+            &reader,
+            &store,
+            &clock,
+            StateRequest {
+                pr_key: direct_pr.key.clone(),
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("state resolves direct viewer");
+        assert!(
+            state_direct
+                .news
+                .contains(&PrNews::ReviewRequested { direct: true })
+        );
+        assert_eq!(reader.viewer_calls(), 1);
+
+        let mut team_pr = make_pr("acme/api#202", "Mina", &sha('2'), t0);
+        team_pr.reviews.clear();
+        team_pr.review_requests = vec![ReviewRequest::Team {
+            team_slug: "platform".to_owned(),
+            requested_at: Some(t0),
+        }];
+        reader.set_detail(team_pr.clone());
+
+        let state_team = run_state(
+            &reader,
+            &store,
+            &clock,
+            StateRequest {
+                pr_key: team_pr.key,
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("state resolves team viewer");
+        assert!(
+            state_team
+                .news
+                .contains(&PrNews::ReviewRequested { direct: false })
+        );
+
+        reader.set_auth_error(true);
+        let state_auth = run_state(
+            &reader,
+            &store,
+            &clock,
+            StateRequest {
+                pr_key: direct_pr.key,
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect_err("state auth required");
+        assert_eq!(state_auth.exit_code(), 3);
+        assert!(matches!(state_auth, FlowError::AuthRequired(_)));
+    }
+
+    /// Finding #9 (part 2): `watch` resolves viewer + teams via `GitHubReader::fetch_viewer()`
+    /// when unset and propagates `AuthRequired` as exit code `3`.
+    #[tokio::test(start_paused = true)]
+    async fn watch_resolves_viewer_via_reader_and_propagates_auth_required_exit_3() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::with_teams(
+            "aiko",
+            vec!["platform".to_owned()],
+        )));
+
+        let mut watch_pr = make_pr("acme/api#203", "Mina", &sha('3'), t0);
+        watch_pr.reviews.clear();
+        watch_pr.review_requests = vec![ReviewRequest::Team {
+            team_slug: "platform".to_owned(),
+            requested_at: Some(t0),
+        }];
+        reader.set_detail(watch_pr.clone());
+
+        let cancel = CancellationToken::new();
+        let watch_handle = {
+            let (reader, store, clock, cancel, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                cancel.clone(),
+                watch_pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Reviewer,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new(""),
+                        session_ctx: SessionContext::default(),
+                    },
+                )
+                .await
+            })
+        };
+
+        advance_and_settle(Duration::from_secs(155)).await;
+        let watch_out = watch_handle
+            .await
+            .expect("join watch")
+            .expect("watch detects team request");
+        let WatchOutcome::News { news, .. } = watch_out else {
+            assert!(matches!(watch_out, WatchOutcome::News { .. }));
+            return;
+        };
+        assert!(news.contains(&PrNews::ReviewRequested { direct: false }));
+
+        reader.set_auth_error(true);
+        let watch_auth = run_watch(
+            reader.as_ref(),
+            &store,
+            clock.as_ref(),
+            &CancellationToken::new(),
+            WatchRequest {
+                pr_key: watch_pr.key,
+                role: Role::Reviewer,
+                watch_checks: false,
+                max_hours: Some(1),
+                viewer: Viewer::new(""),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect_err("watch auth required");
+        assert_eq!(watch_auth.exit_code(), 3);
+        assert!(matches!(watch_auth, FlowError::AuthRequired(_)));
     }
 }

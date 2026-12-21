@@ -1,6 +1,7 @@
 //! Local SQLite persistence in WAL mode, versioned embedded migrations, dedicated OS-thread actor,
 //! atomic decision acceptance, rolling GraphQL budget ledger, and cross-process change detection.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -16,7 +17,10 @@ use riposte_core::agent::{
     TerminalPrompt, is_valid_full_sha,
 };
 use riposte_core::clean::{clean_multiline, clean_single_line};
-use riposte_core::pull::{PrEvent, PrKey, PrLifecycleState, PullRequest, SeenMarker};
+use riposte_core::pull::{
+    CheckConclusion, Mergeability, PrEvent, PrKey, PrLifecycleState, PullRequest, ReviewProgress,
+    ReviewVerdict, SeenMarker, is_stacked_base, review_progress,
+};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -38,6 +42,9 @@ const INIT_RETRY_DEADLINE: Duration = Duration::from_secs(5);
 const INIT_RETRY_MIN_BACKOFF_MS: u64 = 10;
 const INIT_RETRY_MAX_BACKOFF_MS: u64 = 100;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+/// Latest embedded SQLite schema migration version.
+pub const LATEST_SCHEMA_VERSION: i64 = 2;
 
 /// Alias matching the trait/handle naming in `docs/architecture.md`.
 pub type StoreHandle = SqliteStore;
@@ -109,6 +116,16 @@ pub enum StoreError {
     /// JSON serialization or deserialization error for a structured column.
     #[error("store JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    /// Existing session belongs to a different pull request than the caller's target PR.
+    #[error("session {session_id:?} belongs to {actual_pr}, not {expected_pr}")]
+    SessionPrMismatch {
+        /// Conflicting session identifier.
+        session_id: String,
+        /// Pull request currently owning the session.
+        actual_pr: String,
+        /// Pull request targeted by the caller.
+        expected_pr: String,
+    },
     /// Stored value failed domain validation or conversion.
     #[error("corrupted or invalid stored record: {0}")]
     CorruptData(String),
@@ -264,6 +281,293 @@ pub enum HoldDecisionOutcome {
     Accepted(Box<HoldRecord>),
     /// Decision was rejected without mutating the hold.
     Rejected(HoldDecisionRejection),
+}
+
+/// Canonical review entry included in [`HoldReadinessFingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessReviewEntry {
+    /// Cleaned lowercase reviewer login.
+    pub author: String,
+    /// Review verdict.
+    pub verdict: ReviewVerdict,
+    /// Optional commit SHA targeted by this review.
+    pub commit_sha: Option<String>,
+    /// Submission timestamp.
+    pub submitted_at: Timestamp,
+    /// Whether the reviewer is a bot account.
+    pub is_bot: bool,
+}
+
+/// Canonical readiness evidence fingerprint latched on a hold row once it reaches `Verified`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HoldReadinessFingerprint {
+    /// Full head commit SHA pinned by this readiness snapshot.
+    pub head_sha: String,
+    /// Sorted required checks (`name`, `conclusion`).
+    pub required_checks: Vec<(String, CheckConclusion)>,
+    /// Sorted non-required checks (`name`, `conclusion`).
+    pub non_required_checks: Vec<(String, CheckConclusion)>,
+    /// Sorted effective latest non-comment, non-author review per reviewer.
+    pub effective_reviews: Vec<ReadinessReviewEntry>,
+    /// Sorted full list of non-author reviews (including comments and repeated approvals).
+    pub all_non_author_reviews: Vec<ReadinessReviewEntry>,
+    /// Active non-author approval count.
+    pub approval_count: u32,
+    /// Required approval count policy.
+    pub required_approvals: u32,
+    /// Resolved review threads count.
+    pub resolved_threads: u32,
+    /// Total review threads count.
+    pub total_threads: u32,
+    /// Unresolved review points count.
+    pub unresolved_points: u32,
+    /// Mergeability state observed on GitHub.
+    pub mergeability: Mergeability,
+    /// Target base branch name.
+    pub base_branch: String,
+    /// Repository default branch name.
+    pub default_branch: String,
+    /// Whether the PR targets a non-default stacked base branch.
+    pub stacked_base: bool,
+}
+
+const fn check_conclusion_rank(c: CheckConclusion) -> u8 {
+    match c {
+        CheckConclusion::Passing => 0,
+        CheckConclusion::Failing => 1,
+        CheckConclusion::Pending => 2,
+        CheckConclusion::Skipped => 3,
+        CheckConclusion::Neutral => 4,
+    }
+}
+
+const fn review_verdict_rank(v: ReviewVerdict) -> u8 {
+    match v {
+        ReviewVerdict::Approved => 0,
+        ReviewVerdict::ChangesRequested => 1,
+        ReviewVerdict::Commented => 2,
+        ReviewVerdict::Dismissed => 3,
+    }
+}
+
+impl HoldReadinessFingerprint {
+    /// Builds a canonical readiness fingerprint from a sanitized [`PullRequest`] whose checks
+    /// have been loaded (`pr.checks.is_some()`).
+    pub fn from_pr(pr: &PullRequest) -> Option<Self> {
+        let checks = pr.checks.as_ref()?;
+        let mut required_checks = Vec::new();
+        let mut non_required_checks = Vec::new();
+        for check in checks {
+            let entry = (clean_single_line(&check.name), check.conclusion);
+            if check.required {
+                required_checks.push(entry);
+            } else {
+                non_required_checks.push(entry);
+            }
+        }
+        required_checks.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| check_conclusion_rank(a.1).cmp(&check_conclusion_rank(b.1)))
+        });
+        non_required_checks.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| check_conclusion_rank(a.1).cmp(&check_conclusion_rank(b.1)))
+        });
+
+        let mut latest_by_reviewer: BTreeMap<String, ReadinessReviewEntry> = BTreeMap::new();
+        let mut all_non_author_reviews = Vec::new();
+        for review in &pr.reviews {
+            if review.author.eq_ignore_ascii_case(&pr.author) {
+                continue;
+            }
+            let author_key = clean_single_line(&review.author).to_ascii_lowercase();
+            let entry = ReadinessReviewEntry {
+                author: author_key.clone(),
+                verdict: review.verdict,
+                commit_sha: review.commit_sha.as_deref().map(clean_single_line),
+                submitted_at: review.submitted_at,
+                is_bot: review.is_bot,
+            };
+            all_non_author_reviews.push(entry.clone());
+            if review.verdict != ReviewVerdict::Commented {
+                let replace = latest_by_reviewer
+                    .get(&author_key)
+                    .is_none_or(|prev| entry.submitted_at >= prev.submitted_at);
+                if replace {
+                    latest_by_reviewer.insert(author_key, entry);
+                }
+            }
+        }
+
+        let effective_reviews: Vec<ReadinessReviewEntry> =
+            latest_by_reviewer.into_values().collect();
+        all_non_author_reviews.sort_by(|a, b| {
+            a.submitted_at
+                .cmp(&b.submitted_at)
+                .then_with(|| a.author.cmp(&b.author))
+                .then_with(|| review_verdict_rank(a.verdict).cmp(&review_verdict_rank(b.verdict)))
+                .then_with(|| a.commit_sha.cmp(&b.commit_sha))
+                .then_with(|| a.is_bot.cmp(&b.is_bot))
+        });
+
+        let approval_count = u32::try_from(
+            effective_reviews
+                .iter()
+                .filter(|r| r.verdict == ReviewVerdict::Approved)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let unresolved_points = review_progress(pr).map_or(0, ReviewProgress::unresolved);
+
+        Some(Self {
+            head_sha: clean_single_line(&pr.head_sha),
+            required_checks,
+            non_required_checks,
+            effective_reviews,
+            all_non_author_reviews,
+            approval_count,
+            required_approvals: pr.required_approvals,
+            resolved_threads: pr.resolved_threads,
+            total_threads: pr.total_threads,
+            unresolved_points,
+            mergeability: pr.mergeability,
+            base_branch: clean_single_line(&pr.base_branch),
+            default_branch: clean_single_line(&pr.default_branch),
+            stacked_base: is_stacked_base(pr),
+        })
+    }
+
+    /// Serializes this fingerprint into its deterministic canonical JSON string.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Json`] if serialization fails.
+    pub fn to_canonical_json(&self) -> Result<String, StoreError> {
+        Ok(serde_json::to_string(self)?)
+    }
+
+    /// Compares a previously latched fingerprint against a fresh fingerprint, returning the
+    /// specific [`StaleReason`] if any readiness evidence changed.
+    pub fn diff_stale_reason(&self, fresh: &Self) -> Option<StaleReason> {
+        if self == fresh {
+            return None;
+        }
+        if self.head_sha != fresh.head_sha {
+            return Some(StaleReason::NewCommit {
+                latest_head_sha: Some(fresh.head_sha.clone()),
+            });
+        }
+        if self.required_checks != fresh.required_checks
+            || self.non_required_checks != fresh.non_required_checks
+        {
+            return Some(StaleReason::ChecksChanged);
+        }
+        if self.effective_reviews != fresh.effective_reviews
+            || self.all_non_author_reviews != fresh.all_non_author_reviews
+            || self.approval_count != fresh.approval_count
+            || self.required_approvals != fresh.required_approvals
+            || self.resolved_threads != fresh.resolved_threads
+            || self.total_threads != fresh.total_threads
+            || self.unresolved_points != fresh.unresolved_points
+        {
+            return Some(StaleReason::ReviewsChanged);
+        }
+        Some(StaleReason::PlanChanged)
+    }
+}
+
+/// Compares a persisted canonical readiness fingerprint JSON string against an optional fresh
+/// fingerprint JSON string, classifying any difference into a specific [`StaleReason`].
+pub fn classify_readiness_fingerprint_diff(
+    latched_json: &str,
+    fresh_json: Option<&str>,
+) -> Option<StaleReason> {
+    let Some(fresh_str) = fresh_json else {
+        return Some(StaleReason::PlanChanged);
+    };
+    if latched_json == fresh_str {
+        return None;
+    }
+    match (
+        serde_json::from_str::<HoldReadinessFingerprint>(latched_json),
+        serde_json::from_str::<HoldReadinessFingerprint>(fresh_str),
+    ) {
+        (Ok(latched), Ok(fresh)) => latched
+            .diff_stale_reason(&fresh)
+            .or(Some(StaleReason::PlanChanged)),
+        _ => Some(StaleReason::PlanChanged),
+    }
+}
+
+/// Persisted hold record alongside SQLite verification sequencing and readiness latch metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHold {
+    /// Core domain hold record.
+    pub record: HoldRecord,
+    /// Strictly monotonic SQLite refresh sequence recorded atomically when this revision registered.
+    pub registration_seq: u64,
+    /// Highest SQLite refresh sequence accepted for this revision (`0` before any accepted read).
+    pub last_accepted_refresh_seq: u64,
+    /// Canonical readiness fingerprint latched the first time this revision reached `Verified`.
+    pub verified_readiness_fingerprint: Option<String>,
+    /// Timestamp when `GO` dispatch was atomically confirmed, if already dispatched.
+    pub dispatched_at: Option<Timestamp>,
+}
+
+/// Atomic SQLite-sequenced verification update for a specific hold revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldVerificationUpdate {
+    /// Opaque hold identifier.
+    pub hold_id: String,
+    /// Exact hold revision.
+    pub revision: u64,
+    /// Monotonic SQLite refresh sequence allocated via [`SqliteStore::allocate_refresh_seq`].
+    pub refresh_seq: u64,
+    /// Evaluated verification state for this observation.
+    pub verification: HoldVerification,
+    /// Optional readiness evidence to persist alongside verification.
+    pub readiness_evidence: Option<HoldReadinessEvidence>,
+    /// Fresh canonical readiness fingerprint JSON observed for this read, when available.
+    pub fresh_readiness_fingerprint: Option<String>,
+    /// When `true`, also permits verifying an undispatched `Approved` hold during final recheck.
+    pub allow_approved_recheck: bool,
+}
+
+/// Outcome of an atomic [`SqliteStore::apply_hold_verification`] transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldVerificationUpdateOutcome {
+    /// Update was atomically accepted and `last_accepted_refresh_seq` advanced.
+    Applied(Box<StoredHold>),
+    /// `refresh_seq <= registration_seq`: read started before hold registration (stays `CacheLag`).
+    PreRegistration(Box<StoredHold>),
+    /// `refresh_seq <= last_accepted_refresh_seq`: stale out-of-order read discarded.
+    OutOfOrder(Box<StoredHold>),
+    /// Hold was already permanently superseded before this read arrived.
+    AlreadySuperseded(Box<StoredHold>),
+    /// Hold is missing, replaced by another revision, or no longer eligible for verification.
+    NotEligible(Option<Box<StoredHold>>),
+}
+
+/// Outcome of atomically confirming that an approved hold revision is still dispatchable for `GO`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldDispatchOutcome {
+    /// Hold is still the latest undispatched `Approved` revision for its session and has been
+    /// atomically marked dispatched so `GO <head_sha>` may be emitted.
+    Confirmed,
+    /// Hold was superseded, replaced by a newer revision, or marked stale.
+    Stale {
+        /// Reason the hold cannot dispatch.
+        reason: StaleReason,
+    },
+    /// Hold was marked gone or removed.
+    Gone {
+        /// Optional reason.
+        reason: Option<String>,
+    },
+    /// Hold failed a final dispatch invariant (not approved, already dispatched, identity mismatch).
+    Rejected {
+        /// Plain-English explanation.
+        detail: String,
+    },
 }
 
 /// Conditional answer target for [`SqliteStore::answer_question`].
@@ -717,8 +1021,20 @@ impl SqliteStore {
         .await
     }
 
-    /// Atomically replaces any prior open hold for `hold.session_id` (marking prior open holds
-    /// superseded) and inserts the new hold with a strictly higher monotonic revision.
+    /// Allocates the next strictly increasing monotonic refresh sequence number from SQLite inside
+    /// `BEGIN IMMEDIATE` so refresh ordering is shared and linearizable across independent
+    /// processes and verifiers.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    pub async fn allocate_refresh_seq(&self) -> Result<u64, StoreError> {
+        self.call(|reply| StoreRequest::AllocateRefreshSeq { reply })
+            .await
+    }
+
+    /// Atomically replaces any prior open or undispatched approved hold for `hold.session_id`
+    /// (marking prior holds stale/superseded), records a fresh SQLite `registration_seq`, and
+    /// inserts the new hold with a strictly higher monotonic revision.
     ///
     /// # Errors
     /// Returns [`StoreError`] on SQLite or serialization failure.
@@ -735,8 +1051,30 @@ impl SqliteStore {
         .await
     }
 
+    /// Atomically applies a SQLite-sequenced hold verification update inside `BEGIN IMMEDIATE`,
+    /// enforcing `refresh_seq > registration_seq`, `refresh_seq > last_accepted_refresh_seq`,
+    /// permanent `Superseded`, and latching `verified_readiness_fingerprint` on first `Verified`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn apply_hold_verification(
+        &self,
+        update: HoldVerificationUpdate,
+        now: Timestamp,
+    ) -> Result<HoldVerificationUpdateOutcome, StoreError> {
+        self.call(|reply| StoreRequest::ApplyHoldVerification {
+            update: Box::new(update),
+            now,
+            reply,
+        })
+        .await
+    }
+
     /// Updates backend verification and optional readiness evidence for an open, non-superseded
-    /// hold revision.
+    /// hold revision by allocating a fresh post-registration refresh sequence atomically.
+    ///
+    /// Callers verifying asynchronous GitHub reads MUST use [`Self::allocate_refresh_seq`] before
+    /// starting the read and pass that sequence to [`Self::apply_hold_verification`].
     ///
     /// # Errors
     /// Returns [`StoreError`] on SQLite or serialization failure.
@@ -759,12 +1097,54 @@ impl SqliteStore {
         .await
     }
 
+    /// Atomically verifies inside `BEGIN IMMEDIATE` that `(hold_id, revision)` is STILL the latest
+    /// undispatched `Approved` hold for `session_id` (matching `pr_key`, `head_sha`, `Verified`,
+    /// and latched readiness fingerprint) and marks it dispatched before stdout writes `GO <sha>`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn confirm_hold_dispatchable(
+        &self,
+        hold_id: String,
+        revision: u64,
+        session_id: String,
+        pr_key: PrKey,
+        head_sha: String,
+        expected_readiness_fingerprint: Option<String>,
+        now: Timestamp,
+    ) -> Result<HoldDispatchOutcome, StoreError> {
+        self.call(|reply| StoreRequest::ConfirmHoldDispatchable {
+            hold_id,
+            revision,
+            session_id,
+            pr_key,
+            head_sha,
+            expected_readiness_fingerprint,
+            now,
+            reply,
+        })
+        .await
+    }
+
     /// Loads a hold record by opaque identifier.
     ///
     /// # Errors
     /// Returns [`StoreError`] on SQLite or deserialization failure.
     pub async fn load_hold(&self, hold_id: String) -> Result<Option<HoldRecord>, StoreError> {
         self.call(|reply| StoreRequest::LoadHold { hold_id, reply })
+            .await
+    }
+
+    /// Loads a hold record together with SQLite sequencing and readiness-fingerprint metadata.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or deserialization failure.
+    pub async fn load_hold_with_meta(
+        &self,
+        hold_id: String,
+    ) -> Result<Option<StoredHold>, StoreError> {
+        self.call(|reply| StoreRequest::LoadHoldWithMeta { hold_id, reply })
             .await
     }
 
@@ -1115,10 +1495,18 @@ enum StoreRequest {
         now: Timestamp,
         reply: oneshot::Sender<Result<bool, StoreError>>,
     },
+    AllocateRefreshSeq {
+        reply: oneshot::Sender<Result<u64, StoreError>>,
+    },
     UpsertHoldReplacingOpen {
         hold: Box<HoldRecord>,
         now: Timestamp,
         reply: oneshot::Sender<Result<HoldRecord, StoreError>>,
+    },
+    ApplyHoldVerification {
+        update: Box<HoldVerificationUpdate>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<HoldVerificationUpdateOutcome, StoreError>>,
     },
     UpdateHoldVerification {
         hold_id: String,
@@ -1128,9 +1516,23 @@ enum StoreRequest {
         now: Timestamp,
         reply: oneshot::Sender<Result<bool, StoreError>>,
     },
+    ConfirmHoldDispatchable {
+        hold_id: String,
+        revision: u64,
+        session_id: String,
+        pr_key: PrKey,
+        head_sha: String,
+        expected_readiness_fingerprint: Option<String>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<HoldDispatchOutcome, StoreError>>,
+    },
     LoadHold {
         hold_id: String,
         reply: oneshot::Sender<Result<Option<HoldRecord>, StoreError>>,
+    },
+    LoadHoldWithMeta {
+        hold_id: String,
+        reply: oneshot::Sender<Result<Option<StoredHold>, StoreError>>,
     },
     LoadOpenHolds {
         reply: oneshot::Sender<Result<Vec<HoldRecord>, StoreError>>,
@@ -1229,10 +1631,11 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_initial_schema",
-    sql: r"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_initial_schema",
+        sql: r"
 CREATE TABLE snapshots (
     pr_key TEXT PRIMARY KEY,
     owner TEXT NOT NULL,
@@ -1363,7 +1766,24 @@ CREATE TABLE graphql_budget (
 );
 CREATE INDEX idx_graphql_budget_recorded ON graphql_budget (recorded_at);
 ",
-}];
+    },
+    Migration {
+        version: 2,
+        name: "0002_hold_verification_hardening",
+        sql: r"
+CREATE TABLE refresh_seq (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    current_seq INTEGER NOT NULL
+);
+INSERT INTO refresh_seq (singleton, current_seq) VALUES (1, 0);
+
+ALTER TABLE holds ADD COLUMN registration_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE holds ADD COLUMN last_accepted_refresh_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE holds ADD COLUMN verified_readiness_fingerprint TEXT;
+ALTER TABLE holds ADD COLUMN dispatched_at INTEGER;
+",
+    },
+];
 
 // ---------------------------------------------------------------------------
 // Dedicated SQLite worker implementation
@@ -1736,8 +2156,20 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 let _ = reply.send(res);
                 ok
             }
+            StoreRequest::AllocateRefreshSeq { reply } => {
+                let res = handle_allocate_refresh_seq(&mut conn);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
             StoreRequest::UpsertHoldReplacingOpen { hold, now, reply } => {
                 let res = handle_upsert_hold_replacing_open(&mut conn, *hold, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::ApplyHoldVerification { update, now, reply } => {
+                let res = handle_apply_hold_verification(&mut conn, &update, now);
                 let ok = res.is_ok();
                 let _ = reply.send(res);
                 ok
@@ -1762,8 +2194,36 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 let _ = reply.send(res);
                 ok
             }
+            StoreRequest::ConfirmHoldDispatchable {
+                hold_id,
+                revision,
+                session_id,
+                pr_key,
+                head_sha,
+                expected_readiness_fingerprint,
+                now,
+                reply,
+            } => {
+                let res = handle_confirm_hold_dispatchable(
+                    &mut conn,
+                    &hold_id,
+                    revision,
+                    &session_id,
+                    &pr_key,
+                    &head_sha,
+                    expected_readiness_fingerprint.as_deref(),
+                    now,
+                );
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
             StoreRequest::LoadHold { hold_id, reply } => {
                 let _ = reply.send(handle_load_hold(&conn, &hold_id));
+                false
+            }
+            StoreRequest::LoadHoldWithMeta { hold_id, reply } => {
+                let _ = reply.send(handle_load_hold_with_meta(&conn, &hold_id));
                 false
             }
             StoreRequest::LoadOpenHolds { reply } => {
@@ -2200,6 +2660,24 @@ fn handle_clear_seen(conn: &mut Connection, pr_key: &PrKey) -> Result<(), StoreE
 
 fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Result<(), StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let target_slug = session.pr_key.slug();
+    let existing_pr: Option<String> = tx
+        .query_row(
+            "SELECT pr_key FROM sessions WHERE session_id = ?1",
+            params![session.session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(actual_pr) = existing_pr
+        && actual_pr != target_slug
+    {
+        return Err(StoreError::SessionPrMismatch {
+            session_id: session.session_id.clone(),
+            actual_pr,
+            expected_pr: target_slug,
+        });
+    }
+
     let activity_json = session
         .activity
         .as_ref()
@@ -2218,7 +2696,6 @@ fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Resu
                                created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(session_id) DO UPDATE SET
-            pr_key = excluded.pr_key,
             provider = excluded.provider,
             role = excluded.role,
             finish_mode = excluded.finish_mode,
@@ -2233,7 +2710,7 @@ fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Resu
             updated_at = excluded.updated_at",
         params![
             session.session_id,
-            session.pr_key.slug(),
+            target_slug,
             session.provider.id(),
             session.role.as_str(),
             session.finish_mode.as_str(),
@@ -2409,7 +2886,8 @@ fn handle_mark_hold_stale(
     let updated = tx.execute(
         "UPDATE holds
          SET state_kind = 'stale', state_json = ?1, verification_json = ?2, updated_at = ?3
-         WHERE id = ?4 AND revision = ?5 AND state_kind IN ('open', 'approved')",
+         WHERE id = ?4 AND revision = ?5 AND state_kind IN ('open', 'approved')
+               AND dispatched_at IS NULL",
         params![stale_state, superseded_ver, now_nanos, hold_id, rev_i64],
     )?;
     tx.commit()?;
@@ -2436,7 +2914,8 @@ fn handle_mark_hold_gone(
     let updated = tx.execute(
         "UPDATE holds
          SET state_kind = 'gone', state_json = ?1, updated_at = ?2
-         WHERE id = ?3 AND revision = ?4 AND state_kind IN ('open', 'approved')",
+         WHERE id = ?3 AND revision = ?4 AND state_kind IN ('open', 'approved')
+               AND dispatched_at IS NULL",
         params![gone_state, now_nanos, hold_id, rev_i64],
     )?;
     tx.commit()?;
@@ -2480,6 +2959,28 @@ const fn question_state_kind(state: QuestionState) -> &'static str {
     }
 }
 
+fn allocate_refresh_seq_tx(tx: &rusqlite::Transaction<'_>) -> Result<u64, StoreError> {
+    tx.execute(
+        "INSERT INTO refresh_seq (singleton, current_seq) VALUES (1, 1)
+         ON CONFLICT(singleton) DO UPDATE SET current_seq = current_seq + 1",
+        [],
+    )?;
+    let seq_i64: i64 = tx.query_row(
+        "SELECT current_seq FROM refresh_seq WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )?;
+    u64::try_from(seq_i64)
+        .map_err(|_| StoreError::CorruptData(format!("invalid refresh_seq {seq_i64}")))
+}
+
+fn handle_allocate_refresh_seq(conn: &mut Connection) -> Result<u64, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let seq = allocate_refresh_seq_tx(&tx)?;
+    tx.commit()?;
+    Ok(seq)
+}
+
 fn handle_upsert_hold_replacing_open(
     conn: &mut Connection,
     mut hold: HoldRecord,
@@ -2496,6 +2997,8 @@ fn handle_upsert_hold_replacing_open(
     let min_next = u64::try_from(max_rev).unwrap_or(0).saturating_add(1);
     hold.revision = hold.revision.max(min_next);
 
+    // Supersede both open and undispatched approved holds for this session so an in-flight final
+    // recheck for an earlier revision at the same SHA can never emit GO after replacement.
     let superseded_state = serde_json::to_string(&HoldState::Stale {
         reason: StaleReason::PlanChanged,
     })?;
@@ -2505,9 +3008,13 @@ fn handle_upsert_hold_replacing_open(
     tx.execute(
         "UPDATE holds
          SET state_kind = 'stale', state_json = ?1, verification_json = ?2, updated_at = ?3
-         WHERE session_id = ?4 AND state_kind = 'open'",
+         WHERE session_id = ?4 AND state_kind IN ('open', 'approved') AND dispatched_at IS NULL",
         params![superseded_state, superseded_ver, now_nanos, hold.session_id],
     )?;
+
+    let registration_seq = allocate_refresh_seq_tx(&tx)?;
+    let reg_seq_i64 = i64::try_from(registration_seq)
+        .map_err(|_| StoreError::CorruptData("registration_seq exceeds i64".to_owned()))?;
 
     let rev_i64 = i64::try_from(hold.revision)
         .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
@@ -2530,8 +3037,9 @@ fn handle_upsert_hold_replacing_open(
         "INSERT INTO holds (id, revision, session_id, pr_key, head_sha, action_kind,
                             review_lines_json, merge_plan_json, impact, readiness_evidence_json,
                             state_kind, state_json, verification_json, heartbeat_at,
-                            created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                            created_at, updated_at, registration_seq, last_accepted_refresh_seq,
+                            verified_readiness_fingerprint, dispatched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 0, NULL, NULL)
          ON CONFLICT(id) DO UPDATE SET
             revision = excluded.revision,
             session_id = excluded.session_id,
@@ -2546,7 +3054,11 @@ fn handle_upsert_hold_replacing_open(
             state_json = excluded.state_json,
             verification_json = excluded.verification_json,
             heartbeat_at = excluded.heartbeat_at,
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at,
+            registration_seq = excluded.registration_seq,
+            last_accepted_refresh_seq = 0,
+            verified_readiness_fingerprint = NULL,
+            dispatched_at = NULL",
         params![
             hold.id,
             rev_i64,
@@ -2564,10 +3076,161 @@ fn handle_upsert_hold_replacing_open(
             opt_ts_to_nanos(hold.heartbeat_at)?,
             ts_to_nanos(hold.created_at)?,
             now_nanos,
+            reg_seq_i64,
         ],
     )?;
     tx.commit()?;
     Ok(hold)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_hold_verification_update_sql(
+    tx: &rusqlite::Transaction<'_>,
+    hold_id: &str,
+    rev_i64: i64,
+    ver_json: &str,
+    readiness_evidence: Option<&HoldReadinessEvidence>,
+    latch_fp: Option<&str>,
+    seq_i64: i64,
+    now_nanos: i64,
+    approved_target: bool,
+) -> Result<usize, StoreError> {
+    let state_predicate = if approved_target {
+        "state_kind = 'approved' AND dispatched_at IS NULL"
+    } else {
+        "state_kind = 'open'"
+    };
+    if let Some(ev) = readiness_evidence {
+        let ev_json = serde_json::to_string(ev)?;
+        let sql = format!(
+            "UPDATE holds
+             SET verification_json = ?1,
+                 readiness_evidence_json = ?2,
+                 verified_readiness_fingerprint = COALESCE(verified_readiness_fingerprint, ?3),
+                 last_accepted_refresh_seq = ?4,
+                 updated_at = ?5
+             WHERE id = ?6 AND revision = ?7 AND {state_predicate}"
+        );
+        Ok(tx.execute(
+            &sql,
+            params![
+                ver_json, ev_json, latch_fp, seq_i64, now_nanos, hold_id, rev_i64
+            ],
+        )?)
+    } else {
+        let sql = format!(
+            "UPDATE holds
+             SET verification_json = ?1,
+                 verified_readiness_fingerprint = COALESCE(verified_readiness_fingerprint, ?2),
+                 last_accepted_refresh_seq = ?3,
+                 updated_at = ?4
+             WHERE id = ?5 AND revision = ?6 AND {state_predicate}"
+        );
+        Ok(tx.execute(
+            &sql,
+            params![ver_json, latch_fp, seq_i64, now_nanos, hold_id, rev_i64],
+        )?)
+    }
+}
+
+fn handle_apply_hold_verification(
+    conn: &mut Connection,
+    update: &HoldVerificationUpdate,
+    now: Timestamp,
+) -> Result<HoldVerificationUpdateOutcome, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(mut existing) = load_hold_with_meta_tx(&tx, &update.hold_id)? else {
+        return Ok(HoldVerificationUpdateOutcome::NotEligible(None));
+    };
+
+    if existing.record.revision != update.revision {
+        return Ok(HoldVerificationUpdateOutcome::NotEligible(Some(Box::new(
+            existing,
+        ))));
+    }
+    if existing.record.verification.is_superseded() {
+        return Ok(HoldVerificationUpdateOutcome::AlreadySuperseded(Box::new(
+            existing,
+        )));
+    }
+    let approved_target = update.allow_approved_recheck
+        && existing.record.state == HoldState::Approved
+        && existing.dispatched_at.is_none();
+    if !existing.record.is_open() && !approved_target {
+        return Ok(HoldVerificationUpdateOutcome::NotEligible(Some(Box::new(
+            existing,
+        ))));
+    }
+
+    if update.refresh_seq <= existing.registration_seq {
+        return Ok(HoldVerificationUpdateOutcome::PreRegistration(Box::new(
+            existing,
+        )));
+    }
+    if update.refresh_seq <= existing.last_accepted_refresh_seq {
+        return Ok(HoldVerificationUpdateOutcome::OutOfOrder(Box::new(
+            existing,
+        )));
+    }
+
+    // Defensive linearizable check inside BEGIN IMMEDIATE: if a concurrent verifier already
+    // latched a readiness fingerprint, a different fresh fingerprint cannot verify this revision.
+    let effective_verification = if update.verification == HoldVerification::Verified
+        && let Some(latched) = existing.verified_readiness_fingerprint.as_deref()
+        && let Some(reason) = classify_readiness_fingerprint_diff(
+            latched,
+            update.fresh_readiness_fingerprint.as_deref(),
+        ) {
+        HoldVerification::Superseded { reason }
+    } else {
+        update.verification.clone()
+    };
+
+    // Latch verified_readiness_fingerprint the first time this revision reaches Verified; never
+    // erase or overwrite it on subsequent Offline or MissingEvidence observations.
+    let latch_fp = if existing.verified_readiness_fingerprint.is_none()
+        && effective_verification == HoldVerification::Verified
+    {
+        update.fresh_readiness_fingerprint.clone()
+    } else {
+        None
+    };
+
+    let ver_json = serde_json::to_string(&effective_verification)?;
+    let rev_i64 = i64::try_from(update.revision)
+        .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
+    let seq_i64 = i64::try_from(update.refresh_seq)
+        .map_err(|_| StoreError::CorruptData("refresh_seq exceeds i64".to_owned()))?;
+    let now_nanos = ts_to_nanos(now)?;
+
+    let updated = execute_hold_verification_update_sql(
+        &tx,
+        &update.hold_id,
+        rev_i64,
+        &ver_json,
+        update.readiness_evidence.as_ref(),
+        latch_fp.as_deref(),
+        seq_i64,
+        now_nanos,
+        approved_target,
+    )?;
+
+    if updated != 1 {
+        return Ok(HoldVerificationUpdateOutcome::NotEligible(Some(Box::new(
+            existing,
+        ))));
+    }
+
+    tx.commit()?;
+    existing.record.verification = effective_verification;
+    if let Some(ev) = &update.readiness_evidence {
+        existing.record.readiness_evidence = Some(ev.clone());
+    }
+    if existing.verified_readiness_fingerprint.is_none() {
+        existing.verified_readiness_fingerprint = latch_fp;
+    }
+    existing.last_accepted_refresh_seq = update.refresh_seq;
+    Ok(HoldVerificationUpdateOutcome::Applied(Box::new(existing)))
 }
 
 fn handle_update_hold_verification(
@@ -2578,39 +3241,130 @@ fn handle_update_hold_verification(
     readiness_evidence: Option<&HoldReadinessEvidence>,
     now: Timestamp,
 ) -> Result<bool, StoreError> {
+    let refresh_seq = handle_allocate_refresh_seq(conn)?;
+    let outcome = handle_apply_hold_verification(
+        conn,
+        &HoldVerificationUpdate {
+            hold_id: hold_id.to_owned(),
+            revision,
+            refresh_seq,
+            verification: verification.clone(),
+            readiness_evidence: readiness_evidence.cloned(),
+            fresh_readiness_fingerprint: None,
+            allow_approved_recheck: false,
+        },
+        now,
+    )?;
+    Ok(matches!(outcome, HoldVerificationUpdateOutcome::Applied(_)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_confirm_hold_dispatchable(
+    conn: &mut Connection,
+    hold_id: &str,
+    revision: u64,
+    session_id: &str,
+    pr_key: &PrKey,
+    head_sha: &str,
+    expected_readiness_fingerprint: Option<&str>,
+    now: Timestamp,
+) -> Result<HoldDispatchOutcome, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let Some(existing) = load_hold_tx(&tx, hold_id)? else {
-        return Ok(false);
+    let Some(stored) = load_hold_with_meta_tx(&tx, hold_id)? else {
+        return Ok(HoldDispatchOutcome::Gone {
+            reason: Some("Hold record removed".to_owned()),
+        });
     };
-    if !existing.is_open() || existing.revision != revision || existing.verification.is_superseded()
-    {
-        return Ok(false);
+
+    match &stored.record.state {
+        HoldState::Stale { reason } => {
+            return Ok(HoldDispatchOutcome::Stale {
+                reason: reason.clone(),
+            });
+        }
+        HoldState::Gone { reason } => {
+            return Ok(HoldDispatchOutcome::Gone {
+                reason: reason.clone(),
+            });
+        }
+        _ => {}
     }
 
-    let ver_json = serde_json::to_string(verification)?;
+    if let HoldVerification::Superseded { reason } = &stored.record.verification {
+        return Ok(HoldDispatchOutcome::Stale {
+            reason: reason.clone(),
+        });
+    }
+
+    let max_rev_i64: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(revision), 0) FROM holds WHERE session_id = ?1",
+        params![session_id],
+        |r| r.get(0),
+    )?;
+    let max_rev = u64::try_from(max_rev_i64).unwrap_or(0);
+    if stored.record.revision != revision || max_rev != revision {
+        return Ok(HoldDispatchOutcome::Stale {
+            reason: StaleReason::PlanChanged,
+        });
+    }
+
+    if stored.record.session_id != session_id
+        || &stored.record.pr_key != pr_key
+        || !is_valid_full_sha(head_sha)
+        || stored.record.head_sha != head_sha
+    {
+        return Ok(HoldDispatchOutcome::Rejected {
+            detail: "Hold identity or commit SHA no longer matches target. Nothing sent."
+                .to_owned(),
+        });
+    }
+
+    if stored.record.state != HoldState::Approved || stored.dispatched_at.is_some() {
+        return Ok(HoldDispatchOutcome::Rejected {
+            detail: "Hold is no longer awaiting final go-ahead dispatch. Nothing sent.".to_owned(),
+        });
+    }
+
+    if stored.record.verification != HoldVerification::Verified {
+        return Ok(HoldDispatchOutcome::Rejected {
+            detail: "Hold is no longer verified for dispatch. Nothing sent.".to_owned(),
+        });
+    }
+
+    if let Some(latched) = stored.verified_readiness_fingerprint.as_deref()
+        && let Some(reason) =
+            classify_readiness_fingerprint_diff(latched, expected_readiness_fingerprint)
+    {
+        return Ok(HoldDispatchOutcome::Stale { reason });
+    }
+
     let rev_i64 = i64::try_from(revision)
         .map_err(|_| StoreError::CorruptData("hold revision exceeds i64".to_owned()))?;
     let now_nanos = ts_to_nanos(now)?;
+    let updated = tx.execute(
+        "UPDATE holds
+         SET dispatched_at = ?1, updated_at = ?1
+         WHERE id = ?2 AND revision = ?3 AND session_id = ?4 AND pr_key = ?5
+               AND head_sha = ?6 AND state_kind = 'approved' AND dispatched_at IS NULL",
+        params![
+            now_nanos,
+            hold_id,
+            rev_i64,
+            session_id,
+            pr_key.slug(),
+            head_sha,
+        ],
+    )?;
 
-    let updated = if let Some(ev) = readiness_evidence {
-        let ev_json = serde_json::to_string(ev)?;
-        tx.execute(
-            "UPDATE holds
-             SET verification_json = ?1, readiness_evidence_json = ?2, updated_at = ?3
-             WHERE id = ?4 AND revision = ?5 AND state_kind = 'open'",
-            params![ver_json, ev_json, now_nanos, hold_id, rev_i64],
-        )?
-    } else {
-        tx.execute(
-            "UPDATE holds
-             SET verification_json = ?1, updated_at = ?2
-             WHERE id = ?3 AND revision = ?4 AND state_kind = 'open'",
-            params![ver_json, now_nanos, hold_id, rev_i64],
-        )?
-    };
+    if updated != 1 {
+        return Ok(HoldDispatchOutcome::Rejected {
+            detail: "Hold state changed before go-ahead could be confirmed. Nothing sent."
+                .to_owned(),
+        });
+    }
 
     tx.commit()?;
-    Ok(updated == 1)
+    Ok(HoldDispatchOutcome::Confirmed)
 }
 
 fn decode_hold_row(row: &rusqlite::Row<'_>) -> Result<HoldRecord, StoreError> {
@@ -2664,23 +3418,60 @@ fn decode_hold_row(row: &rusqlite::Row<'_>) -> Result<HoldRecord, StoreError> {
     })
 }
 
-fn load_hold_tx(conn: &Connection, hold_id: &str) -> Result<Option<HoldRecord>, StoreError> {
+fn decode_stored_hold_row(row: &rusqlite::Row<'_>) -> Result<StoredHold, StoreError> {
+    let record = decode_hold_row(row)?;
+    let reg_seq_i64: i64 = row.get(14)?;
+    let last_seq_i64: i64 = row.get(15)?;
+    let verified_readiness_fingerprint: Option<String> = row.get(16)?;
+    let dispatched_nanos: Option<i64> = row.get(17)?;
+
+    let registration_seq = u64::try_from(reg_seq_i64)
+        .map_err(|_| StoreError::CorruptData(format!("invalid registration_seq {reg_seq_i64}")))?;
+    let last_accepted_refresh_seq = u64::try_from(last_seq_i64).map_err(|_| {
+        StoreError::CorruptData(format!("invalid last_accepted_refresh_seq {last_seq_i64}"))
+    })?;
+
+    Ok(StoredHold {
+        record,
+        registration_seq,
+        last_accepted_refresh_seq,
+        verified_readiness_fingerprint,
+        dispatched_at: opt_nanos_to_ts(dispatched_nanos)?,
+    })
+}
+
+fn load_hold_with_meta_tx(
+    conn: &Connection,
+    hold_id: &str,
+) -> Result<Option<StoredHold>, StoreError> {
     let mut stmt = conn.prepare(
         "SELECT id, revision, session_id, pr_key, head_sha, action_kind, review_lines_json,
                 merge_plan_json, impact, readiness_evidence_json, state_json, verification_json,
-                heartbeat_at, created_at
+                heartbeat_at, created_at, registration_seq, last_accepted_refresh_seq,
+                verified_readiness_fingerprint, dispatched_at
          FROM holds WHERE id = ?1",
     )?;
     let mut rows = stmt.query(params![hold_id])?;
     if let Some(row) = rows.next()? {
-        Ok(Some(decode_hold_row(row)?))
+        Ok(Some(decode_stored_hold_row(row)?))
     } else {
         Ok(None)
     }
 }
 
+fn load_hold_tx(conn: &Connection, hold_id: &str) -> Result<Option<HoldRecord>, StoreError> {
+    Ok(load_hold_with_meta_tx(conn, hold_id)?.map(|s| s.record))
+}
+
 fn handle_load_hold(conn: &Connection, hold_id: &str) -> Result<Option<HoldRecord>, StoreError> {
     load_hold_tx(conn, hold_id)
+}
+
+fn handle_load_hold_with_meta(
+    conn: &Connection,
+    hold_id: &str,
+) -> Result<Option<StoredHold>, StoreError> {
+    load_hold_with_meta_tx(conn, hold_id)
 }
 
 fn handle_load_open_holds(conn: &Connection) -> Result<Vec<HoldRecord>, StoreError> {
@@ -2988,6 +3779,26 @@ fn handle_finish_workflow_for_pr(
     let slug = pr_key.slug();
     let now_nanos = ts_to_nanos(now)?;
 
+    // Verify explicit session ownership before clearing seen markers or touching holds/questions.
+    if let Some(sid) = session_id {
+        let existing_pr: Option<String> = tx
+            .query_row(
+                "SELECT pr_key FROM sessions WHERE session_id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(actual_pr) = existing_pr
+            && actual_pr != slug
+        {
+            return Err(StoreError::SessionPrMismatch {
+                session_id: sid.to_owned(),
+                actual_pr,
+                expected_pr: slug,
+            });
+        }
+    }
+
     let cleared_seen = tx.execute("DELETE FROM seen WHERE pr_key = ?1", params![slug])?;
 
     let gone_state = serde_json::to_string(&HoldState::Gone {
@@ -2999,7 +3810,8 @@ fn handle_finish_workflow_for_pr(
         let holds = tx.execute(
             "UPDATE holds
              SET state_kind = 'gone', state_json = ?1, updated_at = ?2
-             WHERE pr_key = ?3 AND session_id = ?4 AND state_kind IN ('open', 'approved')",
+             WHERE pr_key = ?3 AND session_id = ?4
+                   AND state_kind IN ('open', 'approved') AND dispatched_at IS NULL",
             params![gone_state, now_nanos, slug, sid],
         )?;
         let questions = tx.execute(
@@ -3012,15 +3824,15 @@ fn handle_finish_workflow_for_pr(
             "UPDATE sessions
              SET watching = 0, stopped = 1, activity_json = NULL,
                  state_changed_at = ?1, updated_at = ?1
-             WHERE session_id = ?2",
-            params![now_nanos, sid],
+             WHERE session_id = ?2 AND pr_key = ?3",
+            params![now_nanos, sid, slug],
         )?;
         (holds, questions, sessions)
     } else {
         let holds = tx.execute(
             "UPDATE holds
              SET state_kind = 'gone', state_json = ?1, updated_at = ?2
-             WHERE pr_key = ?3 AND state_kind IN ('open', 'approved')",
+             WHERE pr_key = ?3 AND state_kind IN ('open', 'approved') AND dispatched_at IS NULL",
             params![gone_state, now_nanos, slug],
         )?;
         let questions = tx.execute(
@@ -3611,7 +4423,10 @@ mod tests {
         let db_path = data_dir.join("riposte.db");
 
         let store = SqliteStore::open(&db_path).await.expect("open store");
-        assert_eq!(store.schema_version().await.expect("schema version"), 1);
+        assert_eq!(
+            store.schema_version().await.expect("schema version"),
+            LATEST_SCHEMA_VERSION
+        );
 
         let now = ts(1_766_300_000);
         let pr = sample_pr("acme/web-app#95");
@@ -3622,7 +4437,10 @@ mod tests {
 
         drop(store);
         let reopened = SqliteStore::open(&db_path).await.expect("reopen store");
-        assert_eq!(reopened.schema_version().await.expect("schema version"), 1);
+        assert_eq!(
+            reopened.schema_version().await.expect("schema version"),
+            LATEST_SCHEMA_VERSION
+        );
         assert_eq!(reopened.load_snapshots().await.expect("snapshots").len(), 1);
         assert_eq!(
             reopened
@@ -4405,5 +5223,276 @@ mod tests {
         let final_sessions = store.load_sessions().await.expect("sessions");
         assert!(!final_sessions[0].watching);
         assert!(final_sessions[0].stopped);
+    }
+
+    #[tokio::test]
+    async fn migration_v1_to_v2_preserves_existing_records_and_enables_hold_hardening() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy-v1.db");
+        let now = ts(1_766_300_000);
+        let now_nanos = ts_to_nanos(now).expect("nanos");
+        let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+
+        // Create a genuine v1 schema database with pre-existing session and hold records.
+        {
+            let conn = Connection::open(&db_path).expect("open raw v1 db");
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at INTEGER NOT NULL
+                );",
+            )
+            .expect("create schema_migrations");
+            conn.execute_batch(MIGRATIONS[0].sql)
+                .expect("apply v1 schema");
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, ?1, ?2)",
+                params![MIGRATIONS[0].name, now_nanos],
+            )
+            .expect("record v1 migration");
+
+            let hold = sample_hold("legacy-hold", "sess-legacy", pr_key.clone(), now);
+            conn.execute(
+                "INSERT INTO holds (id, revision, session_id, pr_key, head_sha, action_kind,
+                                    review_lines_json, merge_plan_json, impact,
+                                    readiness_evidence_json, state_kind, state_json,
+                                    verification_json, heartbeat_at, created_at, updated_at)
+                 VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10, ?11, ?12, ?12, ?12)",
+                params![
+                    hold.id,
+                    hold.session_id,
+                    hold.pr_key.slug(),
+                    hold.head_sha,
+                    serde_json::to_string(&hold.action_kind).expect("json"),
+                    serde_json::to_string(&hold.review_lines).expect("json"),
+                    serde_json::to_string(&hold.merge_plan).expect("json"),
+                    hold.impact,
+                    serde_json::to_string(&hold.readiness_evidence).expect("json"),
+                    serde_json::to_string(&hold.state).expect("json"),
+                    serde_json::to_string(&hold.verification).expect("json"),
+                    now_nanos,
+                ],
+            )
+            .expect("insert v1 hold");
+        }
+
+        let store = SqliteStore::open(&db_path).await.expect("upgrade v1 -> v2");
+        assert_eq!(
+            store.schema_version().await.expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
+
+        let loaded = store
+            .load_hold_with_meta("legacy-hold".to_owned())
+            .await
+            .expect("load legacy hold")
+            .expect("exists");
+        assert_eq!(loaded.record.id, "legacy-hold");
+        assert_eq!(loaded.registration_seq, 0);
+        assert_eq!(loaded.last_accepted_refresh_seq, 0);
+        assert!(loaded.verified_readiness_fingerprint.is_none());
+        assert!(loaded.dispatched_at.is_none());
+
+        let s1 = store.allocate_refresh_seq().await.expect("seq 1");
+        let s2 = store.allocate_refresh_seq().await.expect("seq 2");
+        assert!(s1 >= 1);
+        assert!(s2 > s1);
+
+        let replacement = store
+            .upsert_hold_replacing_open(
+                sample_hold("new-hold", "sess-legacy", pr_key, ts(now.as_second() + 10)),
+                ts(now.as_second() + 10),
+            )
+            .await
+            .expect("insert new hold");
+        assert_eq!(replacement.revision, 2);
+        let meta = store
+            .load_hold_with_meta("new-hold".to_owned())
+            .await
+            .expect("load new")
+            .expect("exists");
+        assert!(meta.registration_seq > s2);
+    }
+
+    #[tokio::test]
+    async fn upsert_hold_supersedes_approved_hold_and_confirm_dispatchable_rejects_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let pr_key = PrKey::parse("acme/web-app#95").expect("valid key");
+
+        let h1 = store
+            .upsert_hold_replacing_open(sample_hold("h1", "sess-grok", pr_key.clone(), now), now)
+            .await
+            .expect("insert h1");
+        assert!(matches!(
+            store
+                .decide_hold(
+                    go_req(&h1.id, h1.revision, pr_key.clone()),
+                    ts(now.as_second() + 1)
+                )
+                .await
+                .expect("approve h1"),
+            HoldDecisionOutcome::Accepted(_)
+        ));
+
+        // Register rev 2 at the exact same SHA while h1 is Approved (undispatched).
+        let h2 = store
+            .upsert_hold_replacing_open(
+                sample_hold("h2", "sess-grok", pr_key.clone(), ts(now.as_second() + 2)),
+                ts(now.as_second() + 2),
+            )
+            .await
+            .expect("insert h2");
+        assert_eq!(h2.revision, 2);
+
+        let h1_after = store
+            .load_hold("h1".to_owned())
+            .await
+            .expect("load h1")
+            .expect("exists");
+        assert_eq!(
+            h1_after.state,
+            HoldState::Stale {
+                reason: StaleReason::PlanChanged,
+            }
+        );
+        assert!(h1_after.verification.is_superseded());
+        assert_eq!(
+            store
+                .confirm_hold_dispatchable(
+                    h1.id,
+                    h1.revision,
+                    h1.session_id,
+                    pr_key.clone(),
+                    full_sha(),
+                    None,
+                    ts(now.as_second() + 3),
+                )
+                .await
+                .expect("confirm h1"),
+            HoldDispatchOutcome::Stale {
+                reason: StaleReason::PlanChanged,
+            }
+        );
+
+        // Approve h2 -> confirm_hold_dispatchable succeeds once, then rejects duplicate dispatch.
+        assert!(matches!(
+            store
+                .decide_hold(
+                    go_req(&h2.id, h2.revision, pr_key.clone()),
+                    ts(now.as_second() + 4)
+                )
+                .await
+                .expect("approve h2"),
+            HoldDecisionOutcome::Accepted(_)
+        ));
+        assert_eq!(
+            store
+                .confirm_hold_dispatchable(
+                    h2.id.clone(),
+                    h2.revision,
+                    h2.session_id.clone(),
+                    pr_key.clone(),
+                    full_sha(),
+                    None,
+                    ts(now.as_second() + 5),
+                )
+                .await
+                .expect("confirm h2"),
+            HoldDispatchOutcome::Confirmed
+        );
+        assert!(matches!(
+            store
+                .confirm_hold_dispatchable(
+                    h2.id,
+                    h2.revision,
+                    h2.session_id,
+                    pr_key,
+                    full_sha(),
+                    None,
+                    ts(now.as_second() + 6),
+                )
+                .await
+                .expect("duplicate confirm"),
+            HoldDispatchOutcome::Rejected { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn session_upsert_and_done_reject_cross_pr_session_id_without_clobbering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let now = ts(1_766_300_000);
+        let pr_a = PrKey::parse("acme/web-app#95").expect("pr A");
+        let pr_b = PrKey::parse("acme/api#121").expect("pr B");
+
+        store
+            .upsert_session(sample_session("sess-b", pr_b.clone(), now))
+            .await
+            .expect("insert sess-b for PR B");
+        store
+            .upsert_seen(
+                pr_a.clone(),
+                Role::Author,
+                SeenMarker::from_pr(&sample_pr("acme/web-app#95"), now),
+            )
+            .await
+            .expect("seed PR A seen");
+        let _ = store
+            .upsert_hold_replacing_open(sample_hold("hold-b", "sess-b", pr_b.clone(), now), now)
+            .await
+            .expect("seed PR B hold");
+
+        // Attempting to move sess-b onto PR A via upsert_session MUST fail.
+        let move_err = store
+            .upsert_session(sample_session(
+                "sess-b",
+                pr_a.clone(),
+                ts(now.as_second() + 1),
+            ))
+            .await
+            .expect_err("must reject session PR mismatch");
+        assert!(matches!(
+            move_err,
+            StoreError::SessionPrMismatch {
+                ref session_id,
+                ref actual_pr,
+                ref expected_pr,
+            } if session_id == "sess-b" && actual_pr == "acme/api#121" && expected_pr == "acme/web-app#95"
+        ));
+
+        // Attempting `finish_workflow_for_pr` on PR A with PR B's session_id MUST fail BEFORE
+        // deleting PR A's seen markers or touching PR B's session/holds.
+        let done_err = store
+            .finish_workflow_for_pr(
+                pr_a.clone(),
+                Some("sess-b".to_owned()),
+                ts(now.as_second() + 2),
+            )
+            .await
+            .expect_err("done must reject cross-PR session");
+        assert!(matches!(done_err, StoreError::SessionPrMismatch { .. }));
+
+        assert!(
+            store
+                .load_seen(pr_a, Role::Author)
+                .await
+                .expect("load PR A seen")
+                .is_some(),
+            "PR A seen markers must remain intact after rejected done"
+        );
+        let sessions = store.load_sessions().await.expect("load sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, "sess-b");
+        assert_eq!(sessions[0].pr_key, pr_b);
+        assert!(sessions[0].watching);
+        assert!(!sessions[0].stopped);
+        assert_eq!(store.load_open_holds().await.expect("open holds").len(), 1);
     }
 }

@@ -7,8 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::Path;
+use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +31,7 @@ use riposte_core::pull::{
 };
 use riposte_core::week::{WorkingCalendar, format_duration_words};
 use thiserror::Error;
-use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
+use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 use toml_edit::{Document, Item, TableLike};
 use tracing::debug;
@@ -40,8 +42,10 @@ use crate::github::{
 };
 use crate::program::Clock;
 use crate::store::{
-    BudgetDecision, DoneCleanupSummary, SettleQuestionOutcome, StoreError, StoreHandle,
-    StoredSession, StoredSnapshot, StoredStoryEvent,
+    BudgetDecision, DoneCleanupSummary, HoldDispatchOutcome, HoldReadinessFingerprint,
+    HoldVerificationUpdate, HoldVerificationUpdateOutcome, SettleQuestionOutcome, StoreError,
+    StoreHandle, StoredHold, StoredSession, StoredSnapshot, StoredStoryEvent,
+    classify_readiness_fingerprint_diff,
 };
 
 /// Heartbeat interval emitted into SQLite while `watch` or `hold` waits (`30 s`).
@@ -265,6 +269,7 @@ pub async fn link_or_update_session(
     now: Timestamp,
 ) -> Result<StoredSession, FlowError> {
     let existing_sessions = store.load_sessions().await?;
+    validate_explicit_session_ownership(&existing_sessions, pr_key, ctx)?;
     let matched = find_matching_session(&existing_sessions, pr_key, ctx);
 
     let provider = ctx
@@ -322,13 +327,33 @@ pub async fn link_or_update_session(
     Ok(session)
 }
 
+fn validate_explicit_session_ownership(
+    sessions: &[StoredSession],
+    pr_key: &PrKey,
+    ctx: &SessionContext,
+) -> Result<(), FlowError> {
+    if let Some(explicit_id) = &ctx.session_id
+        && let Some(existing) = sessions.iter().find(|s| &s.session_id == explicit_id)
+        && &existing.pr_key != pr_key
+    {
+        return Err(FlowError::Store(StoreError::SessionPrMismatch {
+            session_id: explicit_id.clone(),
+            actual_pr: existing.pr_key.slug(),
+            expected_pr: pr_key.slug(),
+        }));
+    }
+    Ok(())
+}
+
 fn find_matching_session<'a>(
     sessions: &'a [StoredSession],
     pr_key: &PrKey,
     ctx: &SessionContext,
 ) -> Option<&'a StoredSession> {
     if let Some(explicit_id) = &ctx.session_id
-        && let Some(found) = sessions.iter().find(|s| &s.session_id == explicit_id)
+        && let Some(found) = sessions
+            .iter()
+            .find(|s| &s.session_id == explicit_id && &s.pr_key == pr_key)
     {
         return Some(found);
     }
@@ -555,6 +580,8 @@ pub async fn run_state(
     )
     .await?;
 
+    let effective_viewer = resolve_viewer_via_reader(reader, &request.viewer).await?;
+
     let (pr, from_cache) =
         match fetch_pr_detail_budgeted(reader, store, clock, &request.pr_key, false).await? {
             PrDetailFetch::Fetched(Some(pr)) => (*pr, false),
@@ -578,7 +605,6 @@ pub async fn run_state(
     let prev_seen = store
         .load_seen(request.pr_key.clone(), request.role)
         .await?;
-    let effective_viewer = resolve_effective_viewer(&request.viewer, request.role, &pr);
     let news = if request.all {
         detect_news(&pr, request.role, &effective_viewer, None)
     } else {
@@ -614,14 +640,39 @@ pub async fn run_state(
     })
 }
 
-fn resolve_effective_viewer(viewer: &Viewer, role: Role, pr: &PullRequest) -> Viewer {
-    if !viewer.login.is_empty() {
-        return viewer.clone();
+async fn resolve_viewer_via_reader(
+    reader: &dyn GitHubReader,
+    requested: &Viewer,
+) -> Result<Viewer, FlowError> {
+    let cleaned_login = clean_single_line(&requested.login);
+    if !cleaned_login.is_empty() {
+        let cleaned_teams: Vec<String> = requested
+            .teams
+            .iter()
+            .map(|t| clean_single_line(t))
+            .filter(|t| !t.is_empty())
+            .collect();
+        return Ok(Viewer::with_teams(cleaned_login, cleaned_teams));
     }
-    if role == Role::Author {
-        return Viewer::with_teams(pr.author.clone(), viewer.teams.clone());
+    let mut fetched = reader.fetch_viewer().await?;
+    for team in &requested.teams {
+        let cleaned_team = clean_single_line(team);
+        if !cleaned_team.is_empty() && !fetched.is_in_team(&cleaned_team) {
+            fetched.teams.push(cleaned_team);
+        }
     }
-    viewer.clone()
+    Ok(fetched)
+}
+
+async fn poll_optional_future<F>(opt: &mut Option<Pin<Box<F>>>) -> F::Output
+where
+    F: Future + ?Sized,
+{
+    std::future::poll_fn(|cx| {
+        opt.as_mut()
+            .map_or_else(|| std::task::Poll::Pending, |fut| fut.as_mut().poll(cx))
+    })
+    .await
 }
 
 /// Formats a [`StateReport`] into clean, sanitized plain-English output.
@@ -816,6 +867,21 @@ pub async fn run_watch(
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchFetchKind {
+    Initial,
+    Periodic,
+    SettleVerify,
+}
+
+struct WatchPollOutput {
+    eval: WatchPollEval,
+    resolved_viewer: Option<Viewer>,
+}
+
+type InFlightWatchFetch<'a> =
+    Pin<Box<dyn Future<Output = (WatchFetchKind, Result<WatchPollOutput, FlowError>)> + Send + 'a>>;
+
 #[allow(clippy::too_many_lines)]
 async fn run_watch_inner(
     reader: &dyn GitHubReader,
@@ -840,7 +906,12 @@ async fn run_watch_inner(
         .load_seen(request.pr_key.clone(), request.role)
         .await?;
     let settle_window = settle_window_for_role(request.role);
-    let github_cadence = match reader.detect_event_stream_support().await {
+    let event_support = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(FlowError::Interrupted),
+        support = reader.detect_event_stream_support() => support,
+    };
+    let github_cadence = match event_support {
         EventStreamSupport::Available { .. } => EVENT_STREAM_SAFETY_POLL_INTERVAL,
         EventStreamSupport::PollingFallback { interval } => interval,
     };
@@ -850,53 +921,60 @@ async fn run_watch_inner(
         .max_hours
         .map(|h| start_tokio + Duration::from_secs(h.saturating_mul(3_600)));
 
+    let mut resolved_viewer: Option<Viewer> = {
+        let cleaned_login = clean_single_line(&request.viewer.login);
+        (!cleaned_login.is_empty()).then(|| {
+            let cleaned_teams: Vec<String> = request
+                .viewer
+                .teams
+                .iter()
+                .map(|t| clean_single_line(t))
+                .filter(|t| !t.is_empty())
+                .collect();
+            Viewer::with_teams(cleaned_login, cleaned_teams)
+        })
+    };
+
     let mut settling: Option<WatchSettlingState> = None;
+    let mut settle_verify_pending: Option<WatchSettlingState> = None;
 
-    // Initial read-only poll so news that arrived while the agent was working starts settling now.
-    match poll_watch_github(reader, store, clock, request, baseline_seen.as_ref()).await? {
-        WatchPollEval::Immediate(outcome) => return Ok(outcome),
-        WatchPollEval::Burst {
-            pr,
-            news,
-            fingerprint,
-        } => {
-            settling = Some(WatchSettlingState {
-                deadline: TokioInstant::now() + settle_window,
-                fingerprint,
-                latest_pr: pr,
-                accumulated_news: news,
-            });
-        }
-        WatchPollEval::Quiet => {}
-    }
+    // Launch initial read-only GitHub poll as a non-blocking in-flight future so 2 s answer
+    // polling, 30 s heartbeats, --max-hours deadlines, and SIGINT never stall on slow GitHub reads.
+    let mut in_flight: Option<InFlightWatchFetch<'_>> = Some(launch_watch_fetch(
+        WatchFetchKind::Initial,
+        reader,
+        store,
+        clock,
+        request,
+        baseline_seen.as_ref(),
+        resolved_viewer.clone(),
+    ));
 
-    let mut heartbeat_tick =
-        tokio::time::interval_at(start_tokio + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
-    heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-    let mut sqlite_tick =
-        tokio::time::interval_at(start_tokio + SQLITE_POLL_INTERVAL, SQLITE_POLL_INTERVAL);
-    sqlite_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-    let mut github_tick = tokio::time::interval_at(start_tokio + github_cadence, github_cadence);
-    github_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut next_heartbeat = start_tokio + HEARTBEAT_INTERVAL;
+    let mut next_sqlite = start_tokio + SQLITE_POLL_INTERVAL;
+    let mut next_github = start_tokio + github_cadence;
 
     loop {
         let settle_deadline = settling.as_ref().map(|s| s.deadline);
+        let has_in_flight = in_flight.is_some();
 
         tokio::select! {
             biased;
 
             () = cancel.cancelled() => {
+                drop(in_flight);
                 return Err(FlowError::Interrupted);
             }
 
             () = wait_optional_deadline(max_deadline), if max_deadline.is_some() => {
-                if let Some(pending) = settling {
+                drop(in_flight);
+                if let Some(pending) = settling.or(settle_verify_pending) {
                     let pr = pending.latest_pr;
+                    let viewer = resolved_viewer.as_ref().unwrap_or(&request.viewer);
                     let news = compute_final_watch_news(
                         &pr,
                         request,
+                        viewer,
                         baseline_seen.as_ref(),
                         pending.accumulated_news,
                     );
@@ -919,108 +997,208 @@ async fn run_watch_inner(
                 });
             }
 
-            _ = heartbeat_tick.tick() => {
+            () = tokio::time::sleep_until(next_heartbeat) => {
+                next_heartbeat = TokioInstant::now() + HEARTBEAT_INTERVAL;
                 let _ = store
                     .update_session_heartbeat(session.session_id.clone(), Some(true), clock.now())
                     .await?;
             }
 
-            _ = sqlite_tick.tick() => {
+            () = tokio::time::sleep_until(next_sqlite) => {
+                next_sqlite = TokioInstant::now() + SQLITE_POLL_INTERVAL;
                 let _ = store.data_version().await?;
                 if let Some(answered) =
                     find_answered_question(store, &request.pr_key, &session.session_id).await?
                 {
+                    drop(in_flight);
                     return Ok(WatchOutcome::UserAnswer { question: answered });
                 }
             }
 
-            () = wait_optional_deadline(settle_deadline), if settle_deadline.is_some() => {
-                let Some(mut state) = settling.take() else {
-                    continue;
-                };
-                match poll_watch_github(reader, store, clock, request, baseline_seen.as_ref()).await? {
-                    WatchPollEval::Immediate(outcome) => return Ok(outcome),
-                    WatchPollEval::Burst { pr, news, fingerprint } => {
-                        if fingerprint == state.fingerprint {
-                            // Quiet for the entire settling window: commit seen marker and return.
-                            let final_news = compute_final_watch_news(
-                                &pr,
-                                request,
-                                baseline_seen.as_ref(),
-                                state.accumulated_news,
-                            );
-                            store
-                                .upsert_seen(
-                                    request.pr_key.clone(),
-                                    request.role,
-                                    SeenMarker::from_pr(&pr, clock.now()),
-                                )
-                                .await?;
-                            return Ok(WatchOutcome::News {
-                                pr,
-                                news: final_news,
-                                checks: None,
-                            });
-                        }
-                        // Additional activity arrived during the settling window: reset timer.
-                        state.fingerprint = fingerprint;
-                        state.latest_pr = pr;
-                        state.accumulated_news = news;
-                        state.deadline = TokioInstant::now() + settle_window;
-                        settling = Some(state);
-                    }
-                    WatchPollEval::Quiet => {
-                        let pr = state.latest_pr;
-                        let final_news = compute_final_watch_news(
-                            &pr,
-                            request,
-                            baseline_seen.as_ref(),
-                            state.accumulated_news,
-                        );
-                        store
-                            .upsert_seen(
-                                request.pr_key.clone(),
-                                request.role,
-                                SeenMarker::from_pr(&pr, clock.now()),
-                            )
-                            .await?;
-                        return Ok(WatchOutcome::News {
-                            pr,
-                            news: final_news,
-                            checks: None,
-                        });
-                    }
+            (fetch_kind, poll_res) = poll_optional_future(&mut in_flight), if has_in_flight => {
+                in_flight = None;
+                let output = poll_res?;
+                if let Some(viewer) = output.resolved_viewer {
+                    resolved_viewer = Some(viewer);
                 }
-            }
+                let eval = output.eval;
 
-            _ = github_tick.tick() => {
-                match poll_watch_github(reader, store, clock, request, baseline_seen.as_ref()).await? {
-                    WatchPollEval::Immediate(outcome) => return Ok(outcome),
-                    WatchPollEval::Burst { pr, news, fingerprint } => {
-                        match &mut settling {
-                            Some(state) => {
-                                if fingerprint != state.fingerprint {
-                                    state.fingerprint = fingerprint;
-                                    state.latest_pr = pr;
-                                    state.accumulated_news = news;
-                                    state.deadline = TokioInstant::now() + settle_window;
+                match fetch_kind {
+                    WatchFetchKind::SettleVerify => {
+                        let Some(mut state) = settle_verify_pending.take() else {
+                            continue;
+                        };
+                        match eval {
+                            WatchPollEval::Immediate(outcome) => return Ok(outcome),
+                            WatchPollEval::Burst { pr, news, fingerprint } => {
+                                if fingerprint == state.fingerprint {
+                                    let viewer =
+                                        resolved_viewer.as_ref().unwrap_or(&request.viewer);
+                                    let final_news = compute_final_watch_news(
+                                        &pr,
+                                        request,
+                                        viewer,
+                                        baseline_seen.as_ref(),
+                                        state.accumulated_news,
+                                    );
+                                    store
+                                        .upsert_seen(
+                                            request.pr_key.clone(),
+                                            request.role,
+                                            SeenMarker::from_pr(&pr, clock.now()),
+                                        )
+                                        .await?;
+                                    return Ok(WatchOutcome::News {
+                                        pr,
+                                        news: final_news,
+                                        checks: None,
+                                    });
                                 }
+                                state.fingerprint = fingerprint;
+                                state.latest_pr = pr;
+                                state.accumulated_news = news;
+                                state.deadline = TokioInstant::now() + settle_window;
+                                settling = Some(state);
                             }
-                            None => {
-                                settling = Some(WatchSettlingState {
-                                    deadline: TokioInstant::now() + settle_window,
-                                    fingerprint,
-                                    latest_pr: pr,
-                                    accumulated_news: news,
+                            WatchPollEval::Quiet => {
+                                let pr = state.latest_pr;
+                                let viewer = resolved_viewer.as_ref().unwrap_or(&request.viewer);
+                                let final_news = compute_final_watch_news(
+                                    &pr,
+                                    request,
+                                    viewer,
+                                    baseline_seen.as_ref(),
+                                    state.accumulated_news,
+                                );
+                                store
+                                    .upsert_seen(
+                                        request.pr_key.clone(),
+                                        request.role,
+                                        SeenMarker::from_pr(&pr, clock.now()),
+                                    )
+                                    .await?;
+                                return Ok(WatchOutcome::News {
+                                    pr,
+                                    news: final_news,
+                                    checks: None,
                                 });
                             }
                         }
                     }
-                    WatchPollEval::Quiet => {}
+                    WatchFetchKind::Initial | WatchFetchKind::Periodic => {
+                        match eval {
+                            WatchPollEval::Immediate(outcome) => return Ok(outcome),
+                            WatchPollEval::Burst { pr, news, fingerprint } => {
+                                if let Some(mut pending) = settle_verify_pending.take() {
+                                    if fingerprint == pending.fingerprint {
+                                        // Settling window elapsed while a prior fetch was in-flight;
+                                        // run a fresh post-deadline read to verify quietness.
+                                        settle_verify_pending = Some(pending);
+                                        in_flight = Some(launch_watch_fetch(
+                                            WatchFetchKind::SettleVerify,
+                                            reader,
+                                            store,
+                                            clock,
+                                            request,
+                                            baseline_seen.as_ref(),
+                                            resolved_viewer.clone(),
+                                        ));
+                                    } else {
+                                        pending.fingerprint = fingerprint;
+                                        pending.latest_pr = pr;
+                                        pending.accumulated_news = news;
+                                        pending.deadline = TokioInstant::now() + settle_window;
+                                        settling = Some(pending);
+                                    }
+                                } else {
+                                    match &mut settling {
+                                        Some(state) => {
+                                            if fingerprint != state.fingerprint {
+                                                state.fingerprint = fingerprint;
+                                                state.latest_pr = pr;
+                                                state.accumulated_news = news;
+                                                state.deadline =
+                                                    TokioInstant::now() + settle_window;
+                                            }
+                                        }
+                                        None => {
+                                            settling = Some(WatchSettlingState {
+                                                deadline: TokioInstant::now() + settle_window,
+                                                fingerprint,
+                                                latest_pr: pr,
+                                                accumulated_news: news,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            WatchPollEval::Quiet => {
+                                if settle_verify_pending.is_some() {
+                                    in_flight = Some(launch_watch_fetch(
+                                        WatchFetchKind::SettleVerify,
+                                        reader,
+                                        store,
+                                        clock,
+                                        request,
+                                        baseline_seen.as_ref(),
+                                        resolved_viewer.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            () = wait_optional_deadline(settle_deadline), if settle_deadline.is_some() => {
+                if let Some(state) = settling.take() {
+                    settle_verify_pending = Some(state);
+                    if in_flight.is_none() {
+                        in_flight = Some(launch_watch_fetch(
+                            WatchFetchKind::SettleVerify,
+                            reader,
+                            store,
+                            clock,
+                            request,
+                            baseline_seen.as_ref(),
+                            resolved_viewer.clone(),
+                        ));
+                    }
+                }
+            }
+
+            () = tokio::time::sleep_until(next_github) => {
+                next_github = TokioInstant::now() + github_cadence;
+                if in_flight.is_none() {
+                    in_flight = Some(launch_watch_fetch(
+                        WatchFetchKind::Periodic,
+                        reader,
+                        store,
+                        clock,
+                        request,
+                        baseline_seen.as_ref(),
+                        resolved_viewer.clone(),
+                    ));
                 }
             }
         }
     }
+}
+
+fn launch_watch_fetch<'a>(
+    kind: WatchFetchKind,
+    reader: &'a dyn GitHubReader,
+    store: &'a StoreHandle,
+    clock: &'a dyn Clock,
+    request: &'a WatchRequest,
+    baseline_seen: Option<&'a SeenMarker>,
+    cached_viewer: Option<Viewer>,
+) -> InFlightWatchFetch<'a> {
+    Box::pin(async move {
+        let res =
+            poll_watch_github(reader, store, clock, request, baseline_seen, cached_viewer).await;
+        (kind, res)
+    })
 }
 
 struct WatchSettlingState {
@@ -1073,21 +1251,44 @@ async fn poll_watch_github(
     clock: &dyn Clock,
     request: &WatchRequest,
     baseline_seen: Option<&SeenMarker>,
-) -> Result<WatchPollEval, FlowError> {
+    cached_viewer: Option<Viewer>,
+) -> Result<WatchPollOutput, FlowError> {
+    let effective_viewer = if let Some(viewer) = cached_viewer {
+        viewer
+    } else {
+        match resolve_viewer_via_reader(reader, &request.viewer).await {
+            Ok(viewer) => viewer,
+            Err(FlowError::AuthRequired(msg)) => return Err(FlowError::AuthRequired(msg)),
+            Err(FlowError::GitHub(err)) => {
+                debug!(error = %err, pr = %request.pr_key, "transient viewer lookup error during watch; will retry");
+                return Ok(WatchPollOutput {
+                    eval: WatchPollEval::Quiet,
+                    resolved_viewer: None,
+                });
+            }
+            Err(other) => return Err(other),
+        }
+    };
+
     let pr = match fetch_pr_detail_budgeted(reader, store, clock, &request.pr_key, false).await {
         Ok(PrDetailFetch::Fetched(Some(pr))) => *pr,
         Ok(PrDetailFetch::Fetched(None) | PrDetailFetch::BudgetDeferred) => {
-            return Ok(WatchPollEval::Quiet);
+            return Ok(WatchPollOutput {
+                eval: WatchPollEval::Quiet,
+                resolved_viewer: Some(effective_viewer),
+            });
         }
         Err(FlowError::AuthRequired(msg)) => return Err(FlowError::AuthRequired(msg)),
         Err(FlowError::GitHub(err)) => {
             debug!(error = %err, pr = %request.pr_key, "transient GitHub poll error during watch; will retry");
-            return Ok(WatchPollEval::Quiet);
+            return Ok(WatchPollOutput {
+                eval: WatchPollEval::Quiet,
+                resolved_viewer: Some(effective_viewer),
+            });
         }
         Err(other) => return Err(other),
     };
 
-    let effective_viewer = resolve_effective_viewer(&request.viewer, request.role, &pr);
     let news = detect_news(&pr, request.role, &effective_viewer, baseline_seen);
     let terminal_lifecycle = news
         .iter()
@@ -1101,11 +1302,14 @@ async fn poll_watch_github(
                 SeenMarker::from_pr(&pr, clock.now()),
             )
             .await?;
-        return Ok(WatchPollEval::Immediate(WatchOutcome::News {
-            pr,
-            news,
-            checks: None,
-        }));
+        return Ok(WatchPollOutput {
+            eval: WatchPollEval::Immediate(WatchOutcome::News {
+                pr,
+                news,
+                checks: None,
+            }),
+            resolved_viewer: Some(effective_viewer),
+        });
     }
 
     if request.watch_checks
@@ -1118,22 +1322,31 @@ async fn poll_watch_github(
                 SeenMarker::from_pr(&pr, clock.now()),
             )
             .await?;
-        return Ok(WatchPollEval::Immediate(WatchOutcome::News {
-            pr,
-            news,
-            checks: Some(check_outcome),
-        }));
+        return Ok(WatchPollOutput {
+            eval: WatchPollEval::Immediate(WatchOutcome::News {
+                pr,
+                news,
+                checks: Some(check_outcome),
+            }),
+            resolved_viewer: Some(effective_viewer),
+        });
     }
 
     if news.is_empty() {
-        return Ok(WatchPollEval::Quiet);
+        return Ok(WatchPollOutput {
+            eval: WatchPollEval::Quiet,
+            resolved_viewer: Some(effective_viewer),
+        });
     }
 
     let fingerprint = pr_activity_fingerprint(&pr);
-    Ok(WatchPollEval::Burst {
-        pr,
-        news,
-        fingerprint,
+    Ok(WatchPollOutput {
+        eval: WatchPollEval::Burst {
+            pr,
+            news,
+            fingerprint,
+        },
+        resolved_viewer: Some(effective_viewer),
     })
 }
 
@@ -1193,11 +1406,11 @@ fn pr_activity_fingerprint(pr: &PullRequest) -> String {
 fn compute_final_watch_news(
     pr: &PullRequest,
     request: &WatchRequest,
+    effective_viewer: &Viewer,
     baseline_seen: Option<&SeenMarker>,
     fallback: Vec<PrNews>,
 ) -> Vec<PrNews> {
-    let effective_viewer = resolve_effective_viewer(&request.viewer, request.role, pr);
-    let computed = detect_news(pr, request.role, &effective_viewer, baseline_seen);
+    let computed = detect_news(pr, request.role, effective_viewer, baseline_seen);
     if computed.is_empty() {
         fallback
     } else {
@@ -1276,10 +1489,13 @@ pub struct HistorySummary {
     pub points: Option<ReviewProgress>,
     /// Observed approval review submissions.
     pub approvals: u32,
-    /// Observed approval dismissals or post-push re-approval resets.
+    /// Observed explicit review dismissals (never guessed from pushes between approvals).
     pub approval_resets: u32,
-    /// Elapsed working seconds from ready/open to merge/close/now (`None` when unobserved).
+    /// Elapsed working seconds from ready/open to observed merge/close (or `now` while open);
+    /// `None` when the PR is closed/merged without an observed closing timestamp or never ready.
     pub elapsed_working_secs: Option<u64>,
+    /// `true` when `elapsed_working_secs` reflects an open pull request measured up to `now`.
+    pub elapsed_is_open: bool,
 }
 
 /// Single formatted local-time entry in a condensed pull request history.
@@ -1415,39 +1631,70 @@ fn compute_history_summary(
 
     let points = snapshot.and_then(review_progress);
 
-    let (mut approvals, approval_resets) = count_approvals_and_resets(timeline);
-    if approvals == 0
-        && let Some(pr) = snapshot
-    {
-        let from_reviews = pr
-            .reviews
-            .iter()
-            .filter(|r| {
-                !r.author.eq_ignore_ascii_case(&pr.author) && r.verdict == ReviewVerdict::Approved
-            })
-            .count();
-        approvals = u32::try_from(from_reviews).unwrap_or(u32::MAX);
+    let (mut approvals, mut approval_resets) = count_approvals_and_resets(timeline);
+    if let Some(pr) = snapshot {
+        if approvals == 0 {
+            let from_reviews = pr
+                .reviews
+                .iter()
+                .filter(|r| {
+                    !r.author.eq_ignore_ascii_case(&pr.author)
+                        && r.verdict == ReviewVerdict::Approved
+                })
+                .count();
+            approvals = u32::try_from(from_reviews).unwrap_or(u32::MAX);
+        }
+        if approval_resets == 0 && timeline.is_empty() {
+            let dismissed = pr
+                .reviews
+                .iter()
+                .filter(|r| {
+                    !r.author.eq_ignore_ascii_case(&pr.author)
+                        && r.verdict == ReviewVerdict::Dismissed
+                })
+                .count();
+            approval_resets = u32::try_from(dismissed).unwrap_or(u32::MAX);
+        }
     }
 
-    let elapsed_working_secs = snapshot.and_then(|pr| {
-        let start = pr
+    let (elapsed_working_secs, elapsed_is_open) = snapshot.map_or((None, false), |pr| {
+        let Some(start) = pr
             .ready_at
-            .or_else(|| (pr.state != PrLifecycleState::Draft).then_some(pr.created_at))?;
-        let end = pr
-            .merged_at
-            .or_else(|| {
-                if pr.state == PrLifecycleState::Closed {
+            .or_else(|| (pr.state != PrLifecycleState::Draft).then_some(pr.created_at))
+        else {
+            return (None, false);
+        };
+        match pr.state {
+            PrLifecycleState::Merged => {
+                let end = pr.merged_at.or_else(|| {
                     timeline
                         .iter()
                         .rev()
-                        .find(|ev| matches!(ev.kind, PrEventKind::Closed))
+                        .find(|ev| matches!(ev.kind, PrEventKind::Merged { .. }))
                         .map(|ev| ev.at)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(now);
-        Some(calendar.working_seconds_between(start, end))
+                });
+                (
+                    end.map(|at| calendar.working_seconds_between(start, at)),
+                    false,
+                )
+            }
+            PrLifecycleState::Closed => {
+                // Only compute elapsed working time when an explicit closing timestamp was observed;
+                // never accrue closed PR time up to `now`.
+                let end = timeline
+                    .iter()
+                    .rev()
+                    .find(|ev| matches!(ev.kind, PrEventKind::Closed))
+                    .map(|ev| ev.at);
+                (
+                    end.map(|at| calendar.working_seconds_between(start, at)),
+                    false,
+                )
+            }
+            PrLifecycleState::Open | PrLifecycleState::Draft => {
+                (Some(calendar.working_seconds_between(start, now)), true)
+            }
+        }
     });
 
     HistorySummary {
@@ -1456,6 +1703,7 @@ fn compute_history_summary(
         approvals,
         approval_resets,
         elapsed_working_secs,
+        elapsed_is_open,
     }
 }
 
@@ -1486,39 +1734,34 @@ fn count_rounds_from_events_only(timeline: &[PrEvent]) -> u32 {
 
 fn count_approvals_and_resets(timeline: &[PrEvent]) -> (u32, u32) {
     let mut approvals = 0u32;
-    let mut resets = 0u32;
-    let mut active_approvers: BTreeSet<String> = BTreeSet::new();
-    let mut reset_pending_after_push: BTreeSet<String> = BTreeSet::new();
+    let mut explicit_dismissals = 0u32;
+    let mut dismissed_review_states = 0u32;
 
     for ev in timeline {
         match &ev.kind {
-            PrEventKind::ReviewSubmitted {
-                author, verdict, ..
-            } => {
-                let key = author.to_ascii_lowercase();
-                match verdict {
-                    ReviewVerdict::Approved => {
-                        approvals = approvals.saturating_add(1);
-                        if reset_pending_after_push.remove(&key) {
-                            resets = resets.saturating_add(1);
-                        }
-                        active_approvers.insert(key);
-                    }
-                    ReviewVerdict::Dismissed => {
-                        resets = resets.saturating_add(1);
-                        active_approvers.remove(&key);
-                        reset_pending_after_push.remove(&key);
-                    }
-                    ReviewVerdict::ChangesRequested | ReviewVerdict::Commented => {}
+            PrEventKind::ReviewSubmitted { verdict, .. } => match verdict {
+                ReviewVerdict::Approved => {
+                    approvals = approvals.saturating_add(1);
                 }
-            }
-            PrEventKind::CommitPushed { .. } if !active_approvers.is_empty() => {
-                reset_pending_after_push.extend(active_approvers.iter().cloned());
-                active_approvers.clear();
+                ReviewVerdict::Dismissed => {
+                    dismissed_review_states = dismissed_review_states.saturating_add(1);
+                }
+                ReviewVerdict::ChangesRequested | ReviewVerdict::Commented => {}
+            },
+            PrEventKind::ReviewDismissed { .. } => {
+                explicit_dismissals = explicit_dismissals.saturating_add(1);
             }
             _ => {}
         }
     }
+
+    // Prefer explicit ReviewDismissedEvent entries to avoid double-counting when GitHub also
+    // marks the original PullRequestReview node as DISMISSED.
+    let resets = if explicit_dismissals > 0 {
+        explicit_dismissals
+    } else {
+        dismissed_review_states
+    };
 
     (approvals, resets)
 }
@@ -1604,6 +1847,25 @@ fn format_timeline_event_kind(kind: &PrEventKind) -> String {
                 base
             }
         }
+        PrEventKind::ReviewDismissed {
+            reviewer,
+            dismissed_by,
+        } => {
+            let clean_rev = reviewer
+                .as_deref()
+                .map(clean_single_line)
+                .filter(|s| !s.is_empty());
+            let clean_by = dismissed_by
+                .as_deref()
+                .map(clean_single_line)
+                .filter(|s| !s.is_empty());
+            match (clean_rev, clean_by) {
+                (Some(rev), Some(by)) => format!("Review by {rev} dismissed by {by}"),
+                (Some(rev), None) => format!("Review dismissed ({rev})"),
+                (None, Some(by)) => format!("Review dismissed by {by}"),
+                (None, None) => "Review dismissed".to_owned(),
+            }
+        }
         PrEventKind::CommentAdded { author, .. } => {
             format!("Commented by {}", clean_single_line(author))
         }
@@ -1679,12 +1941,24 @@ pub fn format_history_report(report: &HistoryReport) -> String {
     }
     let _ = writeln!(out, "  Approvals: {}", report.summary.approvals);
     let _ = writeln!(out, "  Resets: {}", report.summary.approval_resets);
-    if let Some(elapsed) = report.summary.elapsed_working_secs {
-        let _ = writeln!(
-            out,
-            "  Elapsed working time: {}",
-            format_duration_words(elapsed)
-        );
+    match report.summary.elapsed_working_secs {
+        Some(elapsed) if report.summary.elapsed_is_open => {
+            let _ = writeln!(
+                out,
+                "  Elapsed working time: {} (open)",
+                format_duration_words(elapsed)
+            );
+        }
+        Some(elapsed) => {
+            let _ = writeln!(
+                out,
+                "  Elapsed working time: {}",
+                format_duration_words(elapsed)
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  Elapsed working time: unknown");
+        }
     }
 
     out
@@ -2172,11 +2446,12 @@ pub enum HoldReadResult {
     Deferred,
 }
 
-/// Timestamped, generation-ordered observation passed into [`verify_hold_revision`].
+/// Timestamped, SQLite-sequenced observation passed into [`verify_hold_revision`].
 #[derive(Debug, Clone)]
 pub struct HoldReadObservation {
-    /// Strictly monotonic generation assigned when this read started.
-    pub generation: u64,
+    /// Strictly monotonic SQLite refresh sequence allocated via [`StoreHandle::allocate_refresh_seq`]
+    /// before starting the GitHub read.
+    pub refresh_seq: u64,
     /// Wall-clock timestamp when this read started (must be post-hold to establish verification).
     pub read_started_at: Timestamp,
     /// `true` if this observation came from a cached snapshot rather than a live post-hold read.
@@ -2192,6 +2467,8 @@ pub struct HoldVerificationOutcome {
     pub verification: HoldVerification,
     /// Readiness evidence captured for `hold.head_sha`, when applicable.
     pub readiness_evidence: Option<HoldReadinessEvidence>,
+    /// Canonical readiness fingerprint observed or latched for this verification.
+    pub readiness_fingerprint: Option<String>,
     /// `true` if the observation was discarded as out-of-order relative to a newer read.
     pub discarded_out_of_order: bool,
     /// `true` if the SQLite hold row was updated by this call.
@@ -2202,18 +2479,21 @@ pub struct HoldVerificationOutcome {
 
 #[derive(Debug, Default)]
 struct TrackedRevisionState {
-    registered_generation: u64,
-    last_applied_generation: u64,
+    registered_seq: u64,
+    last_applied_seq: u64,
     last_applied_started_at: Option<Timestamp>,
 }
 
-/// Shared concurrency-safe generation tracker preventing pre-hold reads and out-of-order refresh
-/// results from establishing or overwriting hold verification state.
+/// Concurrency-safe verification coordinator backed by SQLite's monotonic `refresh_seq` sequence.
 ///
 /// Both `riposte hold` and `UiBackend` (`#13`) use this tracker with [`verify_hold_revision`].
+/// Authoritative ordering (`refresh_seq > registration_seq` and
+/// `refresh_seq > last_accepted_refresh_seq`) is enforced atomically in SQLite inside
+/// `BEGIN IMMEDIATE`, so independent processes or trackers sharing one database can never apply
+/// pre-registration or out-of-order reads.
 #[derive(Debug, Default)]
 pub struct HoldVerificationTracker {
-    next_generation: AtomicU64,
+    last_seen_seq: AtomicU64,
     revisions: Mutex<HashMap<(String, u64), TrackedRevisionState>>,
 }
 
@@ -2223,31 +2503,34 @@ impl HoldVerificationTracker {
         Self::default()
     }
 
-    /// Allocates the next strictly monotonic generation number for a starting read.
-    pub fn next_read_generation(&self) -> u64 {
-        self.next_generation.fetch_add(1, Ordering::SeqCst) + 1
+    /// Allocates the next strictly increasing refresh sequence from SQLite BEFORE starting a
+    /// GitHub read, keeping cross-process ordering linearizable.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] if SQLite sequence allocation fails.
+    pub async fn allocate_refresh_seq(&self, store: &StoreHandle) -> Result<u64, StoreError> {
+        let seq = store.allocate_refresh_seq().await?;
+        self.last_seen_seq.fetch_max(seq, Ordering::SeqCst);
+        Ok(seq)
     }
 
-    /// Records the generation barrier at which `(hold_id, revision)` was registered.
-    ///
-    /// Any in-flight read started earlier (`generation <= barrier`) cannot establish `Verified`
-    /// or `Superseded` for this hold revision, even when wall clocks match under frozen test time.
-    pub fn mark_hold_registered(&self, hold_id: &str, revision: u64) -> u64 {
-        let barrier = self.next_read_generation();
+    /// Synchronizes the local mirror with a hold's SQLite `registration_seq`.
+    pub fn sync_hold_registration(&self, hold_id: &str, revision: u64, registration_seq: u64) {
+        self.last_seen_seq
+            .fetch_max(registration_seq, Ordering::SeqCst);
         if let Ok(mut guard) = self.revisions.lock() {
             let entry = guard.entry((hold_id.to_owned(), revision)).or_default();
-            entry.registered_generation = entry.registered_generation.max(barrier);
+            entry.registered_seq = entry.registered_seq.max(registration_seq);
         }
-        barrier
     }
 
-    fn registered_generation(&self, hold_id: &str, revision: u64) -> u64 {
+    fn registered_seq(&self, hold_id: &str, revision: u64) -> u64 {
         self.revisions
             .lock()
             .ok()
             .and_then(|g| {
                 g.get(&(hold_id.to_owned(), revision))
-                    .map(|s| s.registered_generation)
+                    .map(|s| s.registered_seq)
             })
             .unwrap_or(0)
     }
@@ -2259,7 +2542,7 @@ impl HoldVerificationTracker {
         let Some(state) = guard.get(&(hold_id.to_owned(), revision)) else {
             return false;
         };
-        if obs.generation < state.last_applied_generation {
+        if state.last_applied_seq > 0 && obs.refresh_seq <= state.last_applied_seq {
             return true;
         }
         if let Some(prev_started) = state.last_applied_started_at
@@ -2271,9 +2554,11 @@ impl HoldVerificationTracker {
     }
 
     fn record_applied(&self, hold_id: &str, revision: u64, obs: &HoldReadObservation) {
+        self.last_seen_seq
+            .fetch_max(obs.refresh_seq, Ordering::SeqCst);
         if let Ok(mut guard) = self.revisions.lock() {
             let entry = guard.entry((hold_id.to_owned(), revision)).or_default();
-            entry.last_applied_generation = entry.last_applied_generation.max(obs.generation);
+            entry.last_applied_seq = entry.last_applied_seq.max(obs.refresh_seq);
             entry.last_applied_started_at = Some(
                 entry
                     .last_applied_started_at
@@ -2283,15 +2568,18 @@ impl HoldVerificationTracker {
     }
 }
 
-/// Verifies a specific `(hold.id, hold.revision)` against a timestamped, generation-ordered read
-/// observation and persists the resulting verification and readiness evidence to SQLite.
+/// Verifies a specific `(hold.id, hold.revision)` against a SQLite-sequenced read observation.
 ///
-/// Exported for BOTH `riposte hold` and `UiBackend` (`#13`):
-/// - Cached snapshots and reads started before hold registration yield [`HoldVerification::CacheLag`].
-/// - Out-of-order refresh results are discarded without mutating SQLite.
+/// Persists verification, readiness evidence, and latched readiness fingerprint inside
+/// `BEGIN IMMEDIATE`. Exported for BOTH `riposte hold` and `UiBackend` (`#13`):
+/// - Cached snapshots and reads started before hold registration (`refresh_seq <= registration_seq`
+///   or `read_started_at < created_at`) yield [`HoldVerification::CacheLag`].
+/// - Out-of-order refresh results (`refresh_seq <= last_accepted_refresh_seq`) are atomically
+///   discarded without mutating SQLite, even across independent processes.
 /// - Once [`HoldVerification::Superseded`], the revision stays permanently superseded.
-/// - [`HoldVerification::Verified`] is persisted ONLY when fresh post-hold evidence matches the
-///   full 40-character `head_sha` and satisfies [`HoldRecord::validate_for_go`].
+/// - [`HoldVerification::Verified`] latches `verified_readiness_fingerprint` on the hold row; any
+///   later change to checks, reviews, approval policy, threads, or merge evidence — even after an
+///   intervening `Offline` or `MissingEvidence` — transitions the hold permanently to `Superseded`.
 ///
 /// # Errors
 /// Returns [`FlowError::Store`] if SQLite reads or updates fail.
@@ -2314,60 +2602,76 @@ async fn verify_hold_revision_internal(
     now: Timestamp,
     allow_approved_recheck: bool,
 ) -> Result<HoldVerificationOutcome, FlowError> {
-    let stored = store.load_hold(hold.id.clone()).await?;
+    let stored = store.load_hold_with_meta(hold.id.clone()).await?;
     let Some(current) = stored else {
         return Ok(HoldVerificationOutcome {
             verification: HoldVerification::Superseded {
                 reason: StaleReason::PlanChanged,
             },
             readiness_evidence: None,
+            readiness_fingerprint: None,
             discarded_out_of_order: false,
             persisted: false,
             observed_pr: None,
         });
     };
 
-    if current.revision != hold.revision {
+    if current.record.revision != hold.revision {
         return Ok(HoldVerificationOutcome {
             verification: HoldVerification::Superseded {
                 reason: StaleReason::PlanChanged,
             },
             readiness_evidence: None,
+            readiness_fingerprint: None,
             discarded_out_of_order: false,
             persisted: false,
             observed_pr: None,
         });
     }
 
-    if current.verification.is_superseded() {
+    if current.record.verification.is_superseded() {
         return Ok(HoldVerificationOutcome {
-            verification: current.verification,
-            readiness_evidence: current.readiness_evidence,
+            verification: current.record.verification,
+            readiness_evidence: current.record.readiness_evidence,
+            readiness_fingerprint: current.verified_readiness_fingerprint,
             discarded_out_of_order: false,
             persisted: false,
             observed_pr: None,
         });
     }
 
-    let eligible_state =
-        current.is_open() || (allow_approved_recheck && current.state == HoldState::Approved);
+    let eligible_state = current.record.is_open()
+        || (allow_approved_recheck
+            && current.record.state == HoldState::Approved
+            && current.dispatched_at.is_none());
     if !eligible_state {
+        let verification = match &current.record.state {
+            HoldState::Stale { reason } => HoldVerification::Superseded {
+                reason: reason.clone(),
+            },
+            _ => current.record.verification,
+        };
         return Ok(HoldVerificationOutcome {
-            verification: current.verification,
-            readiness_evidence: current.readiness_evidence,
+            verification,
+            readiness_evidence: current.record.readiness_evidence,
+            readiness_fingerprint: current.verified_readiness_fingerprint,
             discarded_out_of_order: false,
             persisted: false,
             observed_pr: None,
         });
     }
 
-    // Discard out-of-order refresh results so older reads can never overwrite newer verification.
-    if let Some(tr) = tracker
-        && tr.is_out_of_order(&current.id, current.revision, &observation)
-    {
+    // Discard out-of-order refresh results before evaluation (SQLite also enforces atomically).
+    let stale_seq = current.last_accepted_refresh_seq > 0
+        && observation.refresh_seq <= current.last_accepted_refresh_seq;
+    let stale_local = tracker.is_some_and(|tr| {
+        tr.is_out_of_order(&current.record.id, current.record.revision, &observation)
+    });
+    if stale_seq || stale_local {
         return Ok(HoldVerificationOutcome {
-            verification: current.verification,
-            readiness_evidence: current.readiness_evidence,
+            verification: current.record.verification,
+            readiness_evidence: current.record.readiness_evidence,
+            readiness_fingerprint: current.verified_readiness_fingerprint,
             discarded_out_of_order: true,
             persisted: false,
             observed_pr: None,
@@ -2375,19 +2679,20 @@ async fn verify_hold_revision_internal(
     }
 
     // A cached snapshot or an in-flight read started before hold registration cannot establish
-    // Verified or Superseded.
-    let reg_barrier = tracker.map_or(0, |tr| {
-        tr.registered_generation(&current.id, current.revision)
-    });
+    // Verified or Superseded, even when wall clocks match under frozen test time.
+    let reg_barrier = current.registration_seq.max(tracker.map_or(0, |tr| {
+        tr.registered_seq(&current.record.id, current.record.revision)
+    }));
     let started_before_hold = observation.is_cached
-        || observation.read_started_at < current.created_at
-        || (reg_barrier > 0 && observation.generation <= reg_barrier);
+        || observation.read_started_at < current.record.created_at
+        || (reg_barrier > 0 && observation.refresh_seq <= reg_barrier);
 
     if started_before_hold {
-        if current.verification.can_confirm() {
+        if current.record.verification.can_confirm() {
             return Ok(HoldVerificationOutcome {
-                verification: current.verification,
-                readiness_evidence: current.readiness_evidence,
+                verification: current.record.verification,
+                readiness_evidence: current.record.readiness_evidence,
+                readiness_fingerprint: current.verified_readiness_fingerprint,
                 discarded_out_of_order: true,
                 persisted: false,
                 observed_pr: None,
@@ -2395,102 +2700,219 @@ async fn verify_hold_revision_internal(
         }
         return Ok(HoldVerificationOutcome {
             verification: HoldVerification::CacheLag,
-            readiness_evidence: current.readiness_evidence,
+            readiness_evidence: current.record.readiness_evidence,
+            readiness_fingerprint: current.verified_readiness_fingerprint,
             discarded_out_of_order: false,
             persisted: false,
             observed_pr: None,
         });
     }
 
-    let (verification, readiness_evidence, observed_pr) =
-        evaluate_fresh_hold_read(&current, observation.result.clone());
+    let evaluated = evaluate_fresh_hold_read(&current, observation.result.clone())?;
 
-    if let Some(tr) = tracker {
-        tr.record_applied(&current.id, current.revision, &observation);
+    let apply_outcome = store
+        .apply_hold_verification(
+            HoldVerificationUpdate {
+                hold_id: current.record.id.clone(),
+                revision: current.record.revision,
+                refresh_seq: observation.refresh_seq,
+                verification: evaluated.verification,
+                readiness_evidence: evaluated.readiness_evidence,
+                fresh_readiness_fingerprint: evaluated.fresh_readiness_fingerprint.clone(),
+                allow_approved_recheck,
+            },
+            now,
+        )
+        .await?;
+
+    match apply_outcome {
+        HoldVerificationUpdateOutcome::Applied(updated) => {
+            if let Some(tr) = tracker {
+                tr.sync_hold_registration(
+                    &updated.record.id,
+                    updated.record.revision,
+                    updated.registration_seq,
+                );
+                tr.record_applied(&updated.record.id, updated.record.revision, &observation);
+            }
+            Ok(HoldVerificationOutcome {
+                verification: updated.record.verification,
+                readiness_evidence: updated.record.readiness_evidence,
+                readiness_fingerprint: evaluated
+                    .fresh_readiness_fingerprint
+                    .or(updated.verified_readiness_fingerprint),
+                discarded_out_of_order: false,
+                persisted: true,
+                observed_pr: evaluated.observed_pr,
+            })
+        }
+        HoldVerificationUpdateOutcome::PreRegistration(stored_now) => {
+            if stored_now.record.verification.can_confirm() {
+                Ok(HoldVerificationOutcome {
+                    verification: stored_now.record.verification,
+                    readiness_evidence: stored_now.record.readiness_evidence,
+                    readiness_fingerprint: stored_now.verified_readiness_fingerprint,
+                    discarded_out_of_order: true,
+                    persisted: false,
+                    observed_pr: None,
+                })
+            } else {
+                Ok(HoldVerificationOutcome {
+                    verification: HoldVerification::CacheLag,
+                    readiness_evidence: stored_now.record.readiness_evidence,
+                    readiness_fingerprint: stored_now.verified_readiness_fingerprint,
+                    discarded_out_of_order: false,
+                    persisted: false,
+                    observed_pr: None,
+                })
+            }
+        }
+        HoldVerificationUpdateOutcome::OutOfOrder(stored_now) => Ok(HoldVerificationOutcome {
+            verification: stored_now.record.verification,
+            readiness_evidence: stored_now.record.readiness_evidence,
+            readiness_fingerprint: stored_now.verified_readiness_fingerprint,
+            discarded_out_of_order: true,
+            persisted: false,
+            observed_pr: None,
+        }),
+        HoldVerificationUpdateOutcome::AlreadySuperseded(stored_now) => {
+            Ok(HoldVerificationOutcome {
+                verification: stored_now.record.verification,
+                readiness_evidence: stored_now.record.readiness_evidence,
+                readiness_fingerprint: stored_now.verified_readiness_fingerprint,
+                discarded_out_of_order: false,
+                persisted: false,
+                observed_pr: evaluated.observed_pr,
+            })
+        }
+        HoldVerificationUpdateOutcome::NotEligible(stored_opt) => {
+            let verification = match stored_opt.as_deref() {
+                Some(s) if s.record.revision != hold.revision => HoldVerification::Superseded {
+                    reason: StaleReason::PlanChanged,
+                },
+                Some(s) => match &s.record.state {
+                    HoldState::Stale { reason } => HoldVerification::Superseded {
+                        reason: reason.clone(),
+                    },
+                    _ => s.record.verification.clone(),
+                },
+                None => HoldVerification::Superseded {
+                    reason: StaleReason::PlanChanged,
+                },
+            };
+            Ok(HoldVerificationOutcome {
+                verification,
+                readiness_evidence: stored_opt
+                    .as_ref()
+                    .and_then(|s| s.record.readiness_evidence.clone()),
+                readiness_fingerprint: stored_opt.and_then(|s| s.verified_readiness_fingerprint),
+                discarded_out_of_order: false,
+                persisted: false,
+                observed_pr: evaluated.observed_pr,
+            })
+        }
     }
+}
 
-    let persisted = if current.is_open() {
-        store
-            .update_hold_verification(
-                current.id.clone(),
-                current.revision,
-                verification.clone(),
-                readiness_evidence.clone(),
-                now,
-            )
-            .await?
-    } else {
-        false
-    };
-
-    Ok(HoldVerificationOutcome {
-        verification,
-        readiness_evidence,
-        discarded_out_of_order: false,
-        persisted,
-        observed_pr,
-    })
+struct EvaluatedHoldRead {
+    verification: HoldVerification,
+    readiness_evidence: Option<HoldReadinessEvidence>,
+    fresh_readiness_fingerprint: Option<String>,
+    observed_pr: Option<PullRequest>,
 }
 
 fn evaluate_fresh_hold_read(
-    hold: &HoldRecord,
+    stored: &StoredHold,
     result: HoldReadResult,
-) -> (
-    HoldVerification,
-    Option<HoldReadinessEvidence>,
-    Option<PullRequest>,
-) {
+) -> Result<EvaluatedHoldRead, FlowError> {
     match result {
-        HoldReadResult::Deferred => (
-            HoldVerification::CacheLag,
-            hold.readiness_evidence.clone(),
-            None,
-        ),
-        HoldReadResult::Offline => (
-            HoldVerification::Offline,
-            hold.readiness_evidence.clone(),
-            None,
-        ),
-        HoldReadResult::Detail(None) => (
-            HoldVerification::Superseded {
+        HoldReadResult::Deferred => Ok(EvaluatedHoldRead {
+            verification: HoldVerification::CacheLag,
+            readiness_evidence: stored.record.readiness_evidence.clone(),
+            fresh_readiness_fingerprint: None,
+            observed_pr: None,
+        }),
+        HoldReadResult::Offline => Ok(EvaluatedHoldRead {
+            verification: HoldVerification::Offline,
+            readiness_evidence: stored.record.readiness_evidence.clone(),
+            fresh_readiness_fingerprint: None,
+            observed_pr: None,
+        }),
+        HoldReadResult::Detail(None) => Ok(EvaluatedHoldRead {
+            verification: HoldVerification::Superseded {
                 reason: StaleReason::PlanChanged,
             },
-            hold.readiness_evidence.clone(),
-            None,
-        ),
+            readiness_evidence: stored.record.readiness_evidence.clone(),
+            fresh_readiness_fingerprint: None,
+            observed_pr: None,
+        }),
         HoldReadResult::Detail(Some(pr)) => {
-            let (verification, evidence) = evaluate_pr_against_hold(hold, &pr);
-            (verification, evidence, Some(*pr))
+            let (verification, readiness_evidence, fresh_readiness_fingerprint) =
+                evaluate_pr_against_hold(stored, &pr)?;
+            Ok(EvaluatedHoldRead {
+                verification,
+                readiness_evidence,
+                fresh_readiness_fingerprint,
+                observed_pr: Some(*pr),
+            })
         }
     }
 }
 
 fn evaluate_pr_against_hold(
-    hold: &HoldRecord,
+    stored: &StoredHold,
     pr: &PullRequest,
-) -> (HoldVerification, Option<HoldReadinessEvidence>) {
+) -> Result<
+    (
+        HoldVerification,
+        Option<HoldReadinessEvidence>,
+        Option<String>,
+    ),
+    FlowError,
+> {
+    let hold = &stored.record;
     if let Some(early) = check_hold_lifecycle_head_and_base(hold, pr) {
-        return (early, hold.readiness_evidence.clone());
+        return Ok((early, hold.readiness_evidence.clone(), None));
     }
 
-    let was_verified = hold.verification.can_confirm();
-    let checks_summary = match evaluate_hold_checks(pr, was_verified) {
+    // Treat any previously Verified revision (including after transient Offline or MissingEvidence)
+    // as anchored to its latched readiness baseline.
+    let was_ever_verified =
+        hold.verification.can_confirm() || stored.verified_readiness_fingerprint.is_some();
+
+    let checks_summary = match evaluate_hold_checks(pr, was_ever_verified) {
         Ok(summary) => summary,
-        Err(ver) => return (ver, hold.readiness_evidence.clone()),
+        Err(ver) => return Ok((ver, hold.readiness_evidence.clone(), None)),
     };
 
     let (approvers, unresolved_points) =
-        match evaluate_hold_reviews(hold, pr, was_verified, &checks_summary) {
+        match evaluate_hold_reviews(hold, pr, was_ever_verified, &checks_summary) {
             Ok(pair) => pair,
-            Err(ver) => return (ver, hold.readiness_evidence.clone()),
+            Err(ver) => return Ok((ver, hold.readiness_evidence.clone(), None)),
         };
 
     // Unknown mergeability (including truncated review history failing closed) -> MissingEvidence.
     if pr.mergeability == Mergeability::Unknown {
-        return (
+        return Ok((
             HoldVerification::MissingEvidence,
             hold.readiness_evidence.clone(),
-        );
+            None,
+        ));
+    }
+
+    let fresh_fp_json = HoldReadinessFingerprint::from_pr(pr)
+        .map(|fp| fp.to_canonical_json())
+        .transpose()?;
+
+    if let Some(latched_fp) = stored.verified_readiness_fingerprint.as_deref()
+        && let Some(reason) =
+            classify_readiness_fingerprint_diff(latched_fp, fresh_fp_json.as_deref())
+    {
+        return Ok((
+            HoldVerification::Superseded { reason },
+            hold.readiness_evidence.clone(),
+            fresh_fp_json,
+        ));
     }
 
     let evidence = HoldReadinessEvidence {
@@ -2511,14 +2933,15 @@ fn evaluate_pr_against_hold(
         .validate_for_go(&hold.id, hold.revision, &hold.session_id, &hold.head_sha)
         .is_ok()
     {
-        (HoldVerification::Verified, Some(evidence))
+        Ok((HoldVerification::Verified, Some(evidence), fresh_fp_json))
     } else {
-        (
+        Ok((
             HoldVerification::Superseded {
                 reason: StaleReason::PlanChanged,
             },
             Some(evidence),
-        )
+            fresh_fp_json,
+        ))
     }
 }
 
@@ -2691,7 +3114,7 @@ async fn fetch_and_verify_hold_internal(
     tracker: &HoldVerificationTracker,
     allow_approved_recheck: bool,
 ) -> Result<HoldVerificationOutcome, FlowError> {
-    let generation = tracker.next_read_generation();
+    let refresh_seq = tracker.allocate_refresh_seq(store).await?;
     let read_started_at = clock.now();
 
     let result = match fetch_pr_detail_budgeted(reader, store, clock, &hold.pr_key, true).await {
@@ -2705,7 +3128,7 @@ async fn fetch_and_verify_hold_internal(
     };
 
     let obs = HoldReadObservation {
-        generation,
+        refresh_seq,
         read_started_at,
         is_cached: false,
         result,
@@ -2820,9 +3243,15 @@ pub fn parse_hold_plan_input(raw: &str, role: Role) -> Result<ParsedHoldPlan, Fl
 }
 
 fn ensure_safe_preview_multiline(raw: &str, field_name: &str) -> Result<String, FlowError> {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let cleaned = clean_multiline(&normalized);
-    if cleaned != normalized {
+    // Normalize only explicit CRLF line endings; reject lone CR and every escape/control/BiDi char.
+    let crlf_normalized = raw.replace("\r\n", "\n");
+    if crlf_normalized.contains('\r') {
+        return Err(FlowError::InvalidInput(format!(
+            "hold plan {field_name} contains a lone carriage return that differs from the safe preview"
+        )));
+    }
+    let cleaned = clean_multiline(&crlf_normalized);
+    if cleaned != crlf_normalized {
         return Err(FlowError::InvalidInput(format!(
             "hold plan {field_name} contains unsafe escape, control, or bidirectional characters that differ from the safe preview"
         )));
@@ -2831,23 +3260,25 @@ fn ensure_safe_preview_multiline(raw: &str, field_name: &str) -> Result<String, 
 }
 
 fn ensure_safe_preview_single_line(raw: &str, field_name: &str) -> Result<String, FlowError> {
-    let trimmed = raw.trim();
-    if trimmed.contains('\n') || trimmed.contains('\r') {
+    // Validate the decoded raw field BEFORE any trimming so trailing `\n`, `\r`, `\t`, C0/C1,
+    // BiDi, or escape characters cannot be normalized away prior to comparison.
+    if raw.contains('\n') || raw.contains('\r') {
         return Err(FlowError::InvalidInput(format!(
             "hold plan {field_name} must be a single line"
         )));
     }
-    let cleaned = clean_multiline(trimmed);
-    if cleaned != trimmed {
+    let cleaned = clean_multiline(raw);
+    if cleaned != raw {
         return Err(FlowError::InvalidInput(format!(
             "hold plan {field_name} contains unsafe escape, control, or bidirectional characters that differ from the safe preview"
         )));
     }
-    Ok(clean_single_line(trimmed))
+    Ok(cleaned.trim_matches(' ').to_owned())
 }
 
 fn parse_action_kind_str(raw: &str) -> Result<HoldActionKind, FlowError> {
-    match clean_single_line(raw).to_ascii_lowercase().as_str() {
+    let safe = ensure_safe_preview_single_line(raw, "action")?;
+    match safe.to_ascii_lowercase().as_str() {
         "merge" => Ok(HoldActionKind::Merge),
         "approve" => Ok(HoldActionKind::Approve),
         "approve_and_merge" | "approve-and-merge" | "approve and merge" => {
@@ -2860,7 +3291,8 @@ fn parse_action_kind_str(raw: &str) -> Result<HoldActionKind, FlowError> {
 }
 
 fn parse_merge_method_str(raw: &str) -> Result<MergeMethod, FlowError> {
-    match clean_single_line(raw).to_ascii_lowercase().as_str() {
+    let safe = ensure_safe_preview_single_line(raw, "merge method")?;
+    match safe.to_ascii_lowercase().as_str() {
         "merge" => Ok(MergeMethod::Merge),
         "squash" => Ok(MergeMethod::Squash),
         "rebase" => Ok(MergeMethod::Rebase),
@@ -3019,7 +3451,15 @@ enum HoldMdSection {
 }
 
 fn parse_hold_plan_markdown(raw: &str, role: Role) -> Result<ParsedHoldPlan, FlowError> {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    // Normalize only explicit CRLF line endings; reject lone CR anywhere in the hold plan.
+    let crlf_normalized = raw.replace("\r\n", "\n");
+    if crlf_normalized.contains('\r') {
+        return Err(FlowError::InvalidInput(
+            "hold plan contains a lone carriage return that differs from the safe preview"
+                .to_owned(),
+        ));
+    }
+
     let mut action_kind: Option<HoldActionKind> = None;
     let mut method: Option<MergeMethod> = None;
     let mut base_branch: Option<String> = None;
@@ -3028,59 +3468,61 @@ fn parse_hold_plan_markdown(raw: &str, role: Role) -> Result<ParsedHoldPlan, Flo
     let mut impact: Option<String> = None;
     let mut section = HoldMdSection::None;
 
-    for line in normalized.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed.to_ascii_lowercase();
+    for line in crlf_normalized.split('\n') {
+        // Strip only leading ASCII spaces when checking headers so trailing controls, escapes,
+        // tabs, and BiDi characters remain intact for raw preview validation.
+        let header_candidate = line.trim_start_matches(' ');
+        let lower_heading = header_candidate.trim_end_matches(' ').to_ascii_lowercase();
 
-        if let Some(rest) = strip_key_prefix(trimmed, "action:") {
+        if let Some(rest) = strip_key_prefix(header_candidate, "action:") {
             action_kind = Some(parse_action_kind_str(rest)?);
             section = HoldMdSection::None;
             continue;
         }
-        if let Some(rest) = strip_key_prefix(trimmed, "merge-method:")
-            .or_else(|| strip_key_prefix(trimmed, "merge_method:"))
-            .or_else(|| strip_key_prefix(trimmed, "method:"))
+        if let Some(rest) = strip_key_prefix(header_candidate, "merge-method:")
+            .or_else(|| strip_key_prefix(header_candidate, "merge_method:"))
+            .or_else(|| strip_key_prefix(header_candidate, "method:"))
         {
             method = Some(parse_merge_method_str(rest)?);
             section = HoldMdSection::None;
             continue;
         }
-        if let Some(rest) = strip_key_prefix(trimmed, "base-branch:")
-            .or_else(|| strip_key_prefix(trimmed, "base_branch:"))
-            .or_else(|| strip_key_prefix(trimmed, "base:"))
+        if let Some(rest) = strip_key_prefix(header_candidate, "base-branch:")
+            .or_else(|| strip_key_prefix(header_candidate, "base_branch:"))
+            .or_else(|| strip_key_prefix(header_candidate, "base:"))
         {
             base_branch = Some(ensure_safe_preview_single_line(rest, "merge base_branch")?);
             section = HoldMdSection::None;
             continue;
         }
-        if let Some(rest) = strip_key_prefix(trimmed, "impact:") {
+        if let Some(rest) = strip_key_prefix(header_candidate, "impact:") {
             let safe = ensure_safe_preview_single_line(rest, "impact")?;
             impact = (!safe.is_empty()).then_some(safe);
             section = HoldMdSection::None;
             continue;
         }
-        if let Some(rest) = strip_key_prefix(trimmed, "merge-summary:")
-            .or_else(|| strip_key_prefix(trimmed, "merge_summary:"))
-            .or_else(|| strip_key_prefix(trimmed, "summary:"))
+        if let Some(rest) = strip_key_prefix(header_candidate, "merge-summary:")
+            .or_else(|| strip_key_prefix(header_candidate, "merge_summary:"))
+            .or_else(|| strip_key_prefix(header_candidate, "summary:"))
         {
             section = HoldMdSection::MergeSummary;
-            if !rest.trim().is_empty() {
-                merge_summary_lines.push(rest.trim().to_owned());
+            if !rest.trim_matches(' ').is_empty() {
+                merge_summary_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
             }
             continue;
         }
-        if lower == "## merge summary" || lower == "# merge summary" {
+        if lower_heading == "## merge summary" || lower_heading == "# merge summary" {
             section = HoldMdSection::MergeSummary;
             continue;
         }
-        if let Some(rest) = strip_key_prefix(trimmed, "review:") {
+        if let Some(rest) = strip_key_prefix(header_candidate, "review:") {
             section = HoldMdSection::Review;
-            if !rest.trim().is_empty() {
-                review_raw_lines.push(rest.trim().to_owned());
+            if !rest.trim_matches(' ').is_empty() {
+                review_raw_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
             }
             continue;
         }
-        if lower == "## review" || lower == "# review" {
+        if lower_heading == "## review" || lower_heading == "# review" {
             section = HoldMdSection::Review;
             continue;
         }
@@ -3109,7 +3551,7 @@ fn parse_hold_plan_markdown(raw: &str, role: Role) -> Result<ParsedHoldPlan, Flo
         })?;
         let summary_joined = merge_summary_lines.join("\n");
         let safe_summary = ensure_safe_preview_multiline(&summary_joined, "merge summary")?;
-        let trimmed_summary = safe_summary.trim().to_owned();
+        let trimmed_summary = safe_summary.trim_matches('\n').trim_matches(' ').to_owned();
         Some(MergePlan {
             method: m,
             base_branch: base,
@@ -3196,6 +3638,9 @@ fn finalize_hold_plan(
     })
 }
 
+type InFlightHoldVerify<'a> =
+    Pin<Box<dyn Future<Output = Result<HoldVerificationOutcome, FlowError>> + Send + 'a>>;
+
 /// Executes `riposte hold <pr> --role <role> --head <sha> --text-file <path>`.
 ///
 /// Registers a versioned commit-pinned hold starting in [`HoldVerification::CacheLag`], runs an
@@ -3256,70 +3701,29 @@ pub async fn run_hold(
 
     let saved = store.upsert_hold_replacing_open(hold_in, now).await?;
     let tracker = HoldVerificationTracker::new();
-    tracker.mark_hold_registered(&saved.id, saved.revision);
-
-    // Immediate prioritized post-hold verification read so the dashboard can unlock confirmation.
-    let initial_ver =
-        match fetch_and_verify_hold_revision(reader, store, clock, &saved, &tracker).await {
-            Ok(outcome) => outcome,
-            Err(FlowError::AuthRequired(msg)) => {
-                let _ = store
-                    .mark_hold_gone(
-                        saved.id.clone(),
-                        saved.revision,
-                        Some("GitHub sign-in required".to_owned()),
-                        clock.now(),
-                    )
-                    .await;
-                return Err(FlowError::AuthRequired(msg));
-            }
-            Err(other) => {
-                let _ = store
-                    .mark_hold_gone(
-                        saved.id.clone(),
-                        saved.revision,
-                        Some(clean_single_line(&other.to_string())),
-                        clock.now(),
-                    )
-                    .await;
-                return Err(other);
-            }
-        };
-
-    if let HoldVerification::Superseded { reason } = initial_ver.verification {
-        let _ = store
-            .mark_hold_stale(
-                saved.id.clone(),
-                saved.revision,
-                reason.clone(),
-                clock.now(),
-            )
-            .await?;
-        return Ok(HoldOutcome::Stale {
-            reason,
-            detail: None,
-            updated_pr: initial_ver.observed_pr.map(Box::new),
-        });
+    if let Some(meta) = store.load_hold_with_meta(saved.id.clone()).await? {
+        tracker.sync_hold_registration(&saved.id, saved.revision, meta.registration_seq);
     }
 
+    // Launch the immediate prioritized post-hold verification read inside the select! loop so
+    // 30 s hold heartbeats, 2 s SQLite decision polling, and SIGINT never block on slow GitHub reads.
+    let mut in_flight: Option<InFlightHoldVerify<'_>> = Some(Box::pin(
+        fetch_and_verify_hold_revision(reader, store, clock, &saved, &tracker),
+    ));
+
     let start_tokio = TokioInstant::now();
-    let mut heartbeat_tick =
-        tokio::time::interval_at(start_tokio + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
-    heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-    let mut sqlite_tick =
-        tokio::time::interval_at(start_tokio + SQLITE_POLL_INTERVAL, SQLITE_POLL_INTERVAL);
-    sqlite_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
-    let mut github_tick =
-        tokio::time::interval_at(start_tokio + WATCH_POLL_INTERVAL, WATCH_POLL_INTERVAL);
-    github_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut next_heartbeat = start_tokio + HEARTBEAT_INTERVAL;
+    let mut next_sqlite = start_tokio + SQLITE_POLL_INTERVAL;
+    let mut next_github = start_tokio + WATCH_POLL_INTERVAL;
 
     loop {
+        let has_in_flight = in_flight.is_some();
+
         tokio::select! {
             biased;
 
             () = cancel.cancelled() => {
+                drop(in_flight);
                 let _ = store
                     .mark_hold_gone(
                         saved.id.clone(),
@@ -3331,7 +3735,8 @@ pub async fn run_hold(
                 return Err(FlowError::Interrupted);
             }
 
-            _ = heartbeat_tick.tick() => {
+            () = tokio::time::sleep_until(next_heartbeat) => {
+                next_heartbeat = TokioInstant::now() + HEARTBEAT_INTERVAL;
                 let beat_now = clock.now();
                 let _ = store
                     .update_hold_heartbeat(saved.id.clone(), saved.revision, beat_now)
@@ -3341,14 +3746,17 @@ pub async fn run_hold(
                     .await?;
             }
 
-            _ = sqlite_tick.tick() => {
+            () = tokio::time::sleep_until(next_sqlite) => {
+                next_sqlite = TokioInstant::now() + SQLITE_POLL_INTERVAL;
                 let _ = store.data_version().await?;
                 let Some(current) = store.load_hold(saved.id.clone()).await? else {
+                    drop(in_flight);
                     return Ok(HoldOutcome::Gone {
                         reason: Some("Hold record removed".to_owned()),
                     });
                 };
                 if current.revision != saved.revision {
+                    drop(in_flight);
                     return Ok(HoldOutcome::Stale {
                         reason: StaleReason::PlanChanged,
                         detail: None,
@@ -3359,6 +3767,7 @@ pub async fn run_hold(
                 match current.state {
                     HoldState::Open => {
                         if let HoldVerification::Superseded { reason } = current.verification {
+                            drop(in_flight);
                             let _ = store
                                 .mark_hold_stale(
                                     saved.id.clone(),
@@ -3375,9 +3784,11 @@ pub async fn run_hold(
                         }
                     }
                     HoldState::Deferred { note } => {
+                        drop(in_flight);
                         return Ok(HoldOutcome::NotYet { note });
                     }
                     HoldState::Stale { reason } => {
+                        drop(in_flight);
                         return Ok(HoldOutcome::Stale {
                             reason,
                             detail: None,
@@ -3385,31 +3796,28 @@ pub async fn run_hold(
                         });
                     }
                     HoldState::Gone { reason } => {
+                        drop(in_flight);
                         return Ok(HoldOutcome::Gone { reason });
                     }
                     HoldState::Approved => {
+                        drop(in_flight);
                         return perform_final_go_recheck(
                             reader,
                             store,
                             clock,
+                            cancel,
                             &saved,
                             &tracker,
+                            &session.session_id,
                         )
                         .await;
                     }
                 }
             }
 
-            _ = github_tick.tick() => {
-                let poll_ver = match fetch_and_verify_hold_revision(
-                    reader,
-                    store,
-                    clock,
-                    &saved,
-                    &tracker,
-                )
-                .await
-                {
+            ver_res = poll_optional_future(&mut in_flight), if has_in_flight => {
+                in_flight = None;
+                let outcome = match ver_res {
                     Ok(out) => out,
                     Err(FlowError::AuthRequired(msg)) => {
                         let _ = store
@@ -3422,10 +3830,20 @@ pub async fn run_hold(
                             .await;
                         return Err(FlowError::AuthRequired(msg));
                     }
-                    Err(other) => return Err(other),
+                    Err(other) => {
+                        let _ = store
+                            .mark_hold_gone(
+                                saved.id.clone(),
+                                saved.revision,
+                                Some(clean_single_line(&other.to_string())),
+                                clock.now(),
+                            )
+                            .await;
+                        return Err(other);
+                    }
                 };
 
-                if let HoldVerification::Superseded { reason } = poll_ver.verification {
+                if let HoldVerification::Superseded { reason } = outcome.verification {
                     let _ = store
                         .mark_hold_stale(
                             saved.id.clone(),
@@ -3437,33 +3855,189 @@ pub async fn run_hold(
                     return Ok(HoldOutcome::Stale {
                         reason,
                         detail: None,
-                        updated_pr: poll_ver.observed_pr.map(Box::new),
+                        updated_pr: outcome.observed_pr.map(Box::new),
                     });
+                }
+            }
+
+            () = tokio::time::sleep_until(next_github) => {
+                next_github = TokioInstant::now() + WATCH_POLL_INTERVAL;
+                if in_flight.is_none() {
+                    in_flight = Some(Box::pin(fetch_and_verify_hold_revision(
+                        reader, store, clock, &saved, &tracker,
+                    )));
                 }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn perform_final_go_recheck(
     reader: &dyn GitHubReader,
     store: &StoreHandle,
     clock: &dyn Clock,
+    cancel: &CancellationToken,
     saved: &HoldRecord,
     tracker: &HoldVerificationTracker,
+    session_id: &str,
 ) -> Result<HoldOutcome, FlowError> {
-    let final_ver =
-        fetch_and_verify_hold_internal(reader, store, clock, saved, tracker, true).await?;
+    if cancel.is_cancelled() {
+        let _ = store
+            .mark_hold_gone(
+                saved.id.clone(),
+                saved.revision,
+                Some("Interrupted".to_owned()),
+                clock.now(),
+            )
+            .await;
+        return Err(FlowError::Interrupted);
+    }
+
+    let mut next_heartbeat = TokioInstant::now() + HEARTBEAT_INTERVAL;
+
+    let recheck_fut = fetch_and_verify_hold_internal(reader, store, clock, saved, tracker, true);
+    tokio::pin!(recheck_fut);
+
+    let final_res = loop {
+        tokio::select! {
+            biased;
+
+            () = cancel.cancelled() => {
+                let _ = store
+                    .mark_hold_gone(
+                        saved.id.clone(),
+                        saved.revision,
+                        Some("Interrupted".to_owned()),
+                        clock.now(),
+                    )
+                    .await;
+                return Err(FlowError::Interrupted);
+            }
+
+            () = tokio::time::sleep_until(next_heartbeat) => {
+                next_heartbeat = TokioInstant::now() + HEARTBEAT_INTERVAL;
+                let _ = store
+                    .update_session_heartbeat(session_id.to_owned(), None, clock.now())
+                    .await?;
+            }
+
+            res = &mut recheck_fut => {
+                break res;
+            }
+        }
+    };
+
+    // Re-check cancellation immediately after the GitHub read completes so a concurrent SIGINT
+    // can never race past into GO.
+    if cancel.is_cancelled() {
+        let _ = store
+            .mark_hold_gone(
+                saved.id.clone(),
+                saved.revision,
+                Some("Interrupted".to_owned()),
+                clock.now(),
+            )
+            .await;
+        return Err(FlowError::Interrupted);
+    }
+
+    let final_ver = match final_res {
+        Ok(ver) => ver,
+        Err(FlowError::AuthRequired(msg)) => {
+            let _ = store
+                .mark_hold_gone(
+                    saved.id.clone(),
+                    saved.revision,
+                    Some("GitHub sign-in required".to_owned()),
+                    clock.now(),
+                )
+                .await;
+            return Err(FlowError::AuthRequired(msg));
+        }
+        Err(other) => {
+            let _ = store
+                .mark_hold_gone(
+                    saved.id.clone(),
+                    saved.revision,
+                    Some(clean_single_line(&other.to_string())),
+                    clock.now(),
+                )
+                .await;
+            return Err(other);
+        }
+    };
 
     if final_ver.verification == HoldVerification::Verified
+        && !final_ver.discarded_out_of_order
         && let Some(pr) = &final_ver.observed_pr
         && pr.state == PrLifecycleState::Open
         && pr.head_sha == saved.head_sha
         && is_valid_full_sha(&saved.head_sha)
     {
-        return Ok(HoldOutcome::Go {
-            head_sha: saved.head_sha.clone(),
-        });
+        if cancel.is_cancelled() {
+            let _ = store
+                .mark_hold_gone(
+                    saved.id.clone(),
+                    saved.revision,
+                    Some("Interrupted".to_owned()),
+                    clock.now(),
+                )
+                .await;
+            return Err(FlowError::Interrupted);
+        }
+
+        match store
+            .confirm_hold_dispatchable(
+                saved.id.clone(),
+                saved.revision,
+                saved.session_id.clone(),
+                saved.pr_key.clone(),
+                saved.head_sha.clone(),
+                final_ver.readiness_fingerprint.clone(),
+                clock.now(),
+            )
+            .await?
+        {
+            HoldDispatchOutcome::Confirmed => {
+                return Ok(HoldOutcome::Go {
+                    head_sha: saved.head_sha.clone(),
+                });
+            }
+            HoldDispatchOutcome::Stale { reason } => {
+                let _ = store
+                    .mark_hold_stale(
+                        saved.id.clone(),
+                        saved.revision,
+                        reason.clone(),
+                        clock.now(),
+                    )
+                    .await?;
+                return Ok(HoldOutcome::Stale {
+                    reason,
+                    detail: None,
+                    updated_pr: final_ver.observed_pr.map(Box::new),
+                });
+            }
+            HoldDispatchOutcome::Gone { reason } => {
+                return Ok(HoldOutcome::Gone { reason });
+            }
+            HoldDispatchOutcome::Rejected { detail } => {
+                let _ = store
+                    .mark_hold_stale(
+                        saved.id.clone(),
+                        saved.revision,
+                        StaleReason::PlanChanged,
+                        clock.now(),
+                    )
+                    .await?;
+                return Ok(HoldOutcome::Stale {
+                    reason: StaleReason::PlanChanged,
+                    detail: Some(detail),
+                    updated_pr: final_ver.observed_pr.map(Box::new),
+                });
+            }
+        }
     }
 
     let (reason, detail) = match final_ver.verification {
@@ -3606,6 +4180,7 @@ pub async fn run_done(
 ) -> Result<DoneReport, FlowError> {
     let now = clock.now();
     let sessions = store.load_sessions().await?;
+    validate_explicit_session_ownership(&sessions, &request.pr_key, &request.session_ctx)?;
     let matched_id = find_matching_session(&sessions, &request.pr_key, &request.session_ctx)
         .map(|s| s.session_id.clone())
         .or_else(|| request.session_ctx.session_id.clone());

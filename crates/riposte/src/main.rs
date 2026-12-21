@@ -247,6 +247,7 @@ impl CliEnv {
             "RIPOSTE_AGENT",
             "RIPOSTE_SESSION_ID",
             "RIPOSTE_VIEWER",
+            "RIPOSTE_VIEWER_TEAMS",
             "CLAUDE_SESSION_ID",
             "AGY_CONVERSATION_ID",
             "CODEX_THREAD_ID",
@@ -292,6 +293,35 @@ fn load_optional_config(config_override: Option<&Path>, env: &CliEnv) -> Option<
     )
     .ok()?;
     Config::load_from_path(&path).ok()
+}
+
+fn build_initial_viewer(env: &CliEnv, config: Option<&Config>) -> Viewer {
+    let login = env
+        .get_var("RIPOSTE_VIEWER")
+        .map(|raw| clean_single_line(&raw))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+
+    let mut teams: Vec<String> = Vec::new();
+    let mut push_unique = |candidate: &str| {
+        let cleaned = clean_single_line(candidate);
+        if !cleaned.is_empty() && !teams.iter().any(|t| t.eq_ignore_ascii_case(&cleaned)) {
+            teams.push(cleaned);
+        }
+    };
+
+    if let Some(raw_teams) = env.get_var("RIPOSTE_VIEWER_TEAMS") {
+        for part in raw_teams.split(',') {
+            push_unique(part);
+        }
+    }
+    if let Some(cfg) = config {
+        for key in cfg.team_keys() {
+            push_unique(&key);
+        }
+    }
+
+    Viewer::with_teams(login, teams)
 }
 
 fn build_session_ctx(
@@ -801,11 +831,7 @@ fn main() -> ExitCode {
                     .as_ref()
                     .map_or_else(WorkingSchedule::default, |c| c.me.working_schedule());
                 let calendar = WorkingCalendar::new(schedule, TimeZone::system());
-                let viewer = env
-                    .get_var("RIPOSTE_VIEWER")
-                    .map(|login| clean_single_line(&login))
-                    .filter(|login| !login.is_empty())
-                    .map_or_else(|| Viewer::new(""), Viewer::new);
+                let viewer = build_initial_viewer(&env, loaded_cfg.as_ref());
                 let cancel = CancellationToken::new();
                 spawn_signal_watcher(cancel.clone());
 
@@ -1504,5 +1530,47 @@ summary = "Squash WEB-311 into main."
         assert_eq!(res.exit, CliExit::Ok);
         assert_eq!(res.stderr, "");
         assert_eq!(res.stdout.trim(), format!("GO {head}"));
+    }
+
+    #[tokio::test]
+    async fn cli_state_resolves_viewer_via_reader_when_env_unset_and_exits_3_on_auth_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = ts(1_766_320_000);
+        let head = sha('e');
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+
+        let env = CliEnv::default(); // RIPOSTE_VIEWER unset
+        deps.viewer = build_initial_viewer(&env, None);
+        assert_eq!(deps.viewer.login, "");
+
+        reader.set_viewer(Viewer::with_teams("aiko", vec!["platform".to_owned()]));
+        let mut pr = sample_ready_pr("acme/web-app#95", &head, now);
+        pr.author = "Mina".to_owned();
+        pr.reviews.clear();
+        pr.review_requests = vec![riposte_core::pull::ReviewRequest::Team {
+            team_slug: "platform".to_owned(),
+            requested_at: Some(now),
+        }];
+        reader.set_detail(pr);
+
+        let res = run_cli_async(
+            &["riposte", "state", "acme/web-app#95", "--role", "reviewer"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(res.exit, CliExit::Ok);
+        assert!(res.stdout.contains("Your team was asked to review"));
+        assert_eq!(reader.viewer_calls(), 1);
+
+        // When fetch_viewer fails with AuthRequired, CLI returns exit code 3.
+        reader.set_auth_error(true);
+        let auth_res = run_cli_async(
+            &["riposte", "state", "acme/web-app#95", "--role", "reviewer"],
+            &env,
+            &deps,
+        )
+        .await;
+        assert_eq!(auth_res.exit, CliExit::AuthRequired);
     }
 }

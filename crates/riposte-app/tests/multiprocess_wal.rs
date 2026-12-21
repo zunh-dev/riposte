@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use riposte_app::program::{ProgramRunner, ProgramSpec, SystemProgramRunner};
-use riposte_app::store::{SqliteStore, StoredStoryEvent};
+use riposte_app::store::{LATEST_SCHEMA_VERSION, SqliteStore, StoredStoryEvent};
 use riposte_core::pull::{PrEvent, PrEventKind, PrKey};
 
 const CHILD_DB_ENV: &str = "RIPOSTE_WAL_TEST_DB";
@@ -174,7 +174,10 @@ async fn multiprocess_cold_start_initializes_brand_new_wal_without_busy_errors()
         let verifier = SqliteStore::open(&db_path)
             .await
             .expect("parent open after cold-start");
-        assert_eq!(verifier.schema_version().await.expect("schema version"), 1);
+        assert_eq!(
+            verifier.schema_version().await.expect("schema version"),
+            LATEST_SCHEMA_VERSION
+        );
         let events = verifier
             .load_story_events(PrKey::parse("acme/web-app#95").expect("valid key"))
             .await
