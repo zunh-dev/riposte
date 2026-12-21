@@ -1,0 +1,62 @@
+---
+source: crates/riposte-tui/tests/golden_week.rs
+expression: content
+---
+meta: size=70x16 breakpoint=Medium mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 | Needs you · Auto enabled for 2 scopes. Press ! to review.            |
+01 |╭─ 🤺 Riposte   Week 51   14–20 Dec 2026  ← Older  Newer →  Esc Back ╮|
+02 |├────────────────────────────────────────────────────────────────────┤|
+03 |│ Your PRs ───────────────────────────────────────────────────────── │|
+04 |│                                                                    │|
+05 |│   Merged                  6     ▂▄▃▅▃█▄▆                           │|
+06 |│   WEB 3   API 2   KIT 1                                            │|
+07 |│                                                                    │|
+08 |│   Ready to merged      4.2h     ▅▆▄█▃▅▃▂  faster                   │|
+09 |│   First human review   1.1h     ▃▄█▃▂▃▂▂  steady                   │|
+10 |├────────────────────────────────────────────────────────────────────┤|
+11 |│ Report Not written yet  [ r Write report ]    Claude · local only  │|
+12 |│ Shipped      Reviewed      Stuck      Next                         │|
+13 |│                                                                    │|
+14 |├────────────────────────────────────────────────────────────────────┤|
+15 |╰ ←→ Change week  Enter Write report  w Back  ? Help                 ╯|
+style_runs:
+00: [1..58:fg=#FFD270 bg=- mod=B]
+01: [0..2:fg=#A3ACBA bg=- mod=-] [2..16:fg=#EBEDF2 bg=- mod=-] [16..40:fg=#EBEDF2 bg=- mod=U] [40..51:fg=#EBEDF2 bg=- mod=-] [51..58:fg=#B5BDCA bg=- mod=-] [58..60:fg=#EBEDF2 bg=- mod=-] [60..68:fg=#B5BDCA bg=- mod=-] [68..69:fg=#EBEDF2 bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+02: [0..70:fg=#A3ACBA bg=- mod=-]
+03: [0..1:fg=#A3ACBA bg=- mod=-] [2..10:fg=#EBEDF2 bg=- mod=B] [10..68:fg=#A3ACBA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..29:fg=#EBEDF2 bg=- mod=B] [29..42:fg=#EBEDF2 bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#EBEDF2 bg=- mod=-] [4..8:fg=#B5BDCA bg=- mod=-] [8..9:fg=#EBEDF2 bg=- mod=-] [9..16:fg=#B5BDCA bg=- mod=-] [16..17:fg=#EBEDF2 bg=- mod=-] [17..24:fg=#B5BDCA bg=- mod=-] [24..25:fg=#EBEDF2 bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..29:fg=#EBEDF2 bg=- mod=B] [29..42:fg=#EBEDF2 bg=- mod=-] [42..50:fg=#76D89B bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..29:fg=#EBEDF2 bg=- mod=B] [29..42:fg=#EBEDF2 bg=- mod=-] [42..50:fg=#B5BDCA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+10: [0..70:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [2..9:fg=#EBEDF2 bg=- mod=B] [9..24:fg=#B5BDCA bg=- mod=-] [24..26:fg=#EBEDF2 bg=- mod=-] [26..44:fg=#EBEDF2 bg=- mod=B] [44..48:fg=#EBEDF2 bg=- mod=-] [48..54:fg=#98BEFF bg=- mod=-] [54..67:fg=#B5BDCA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [2..44:fg=#B5BDCA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+13: [0..1:fg=#A3ACBA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+14: [0..70:fg=#A3ACBA bg=- mod=-]
+15: [0..1:fg=#A3ACBA bg=- mod=-] [2..52:fg=#B5BDCA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+hit_rects:
+[0, 70) x [0, 1) Notice -> Notice { index: 0, exposure_id: Some(7) }
+[14, 23) x [1, 2) Board -> TeamTab { index: 0 }
+[23, 32) x [1, 2) Board -> TeamTab { index: 1 }
+[32, 41) x [1, 2) Board -> TeamTab { index: 2 }
+[41, 50) x [1, 2) Board -> TeamTab { index: 3 }
+[1, 69) x [4, 6) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 69) x [6, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[2, 11) x [8, 9) Board -> FocusDetails
+[2, 9) x [15, 16) Board -> FooterAction { action: Down }
+[11, 18) x [15, 16) Board -> FooterAction { action: NextTeam }
+[20, 33) x [15, 16) Board -> FooterAction { action: Details }
+[35, 41) x [15, 16) Board -> FooterAction { action: Find }
+[43, 49) x [15, 16) Board -> FooterAction { action: Week }
+[51, 60) x [15, 16) Board -> FooterAction { action: Refresh }
+[62, 68) x [15, 16) Board -> FooterAction { action: Help }
+[42, 49) x [1, 2) Overlay -> WeekOlder
+[60, 68) x [1, 2) Overlay -> ModalBack
+[26, 44) x [11, 12) Overlay -> WeekWriteReport
+[18, 36) x [15, 16) Overlay -> WeekWriteReport
+[38, 44) x [15, 16) Overlay -> ModalBack
+[46, 52) x [15, 16) Overlay -> FooterAction { action: Help }

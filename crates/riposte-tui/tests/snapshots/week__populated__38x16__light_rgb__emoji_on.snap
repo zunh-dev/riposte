@@ -1,0 +1,45 @@
+---
+source: crates/riposte-tui/tests/golden_week.rs
+expression: content
+---
+meta: size=38x16 breakpoint=Narrow mode=TrueColorLight selected_bg=#DEE0E5 cursor_reversed=false emoji=true ambiguous_wide=false
+cursor: none
+rows:
+00 |╭─ Week 51 · 14–20 Dec ── 3 need you ╮|
+01 |│ Back   Older  Newer ▲ more  ▼ more │|
+02 |├────────────────────────────────────┤|
+03 |│ Your PRs     WEB 3   API 2   KIT 1 │|
+04 |│ Merged          6 ▂▄▃▅▃█▄▆         │|
+05 |│ To merge     4.2h ▅▆▄█▃▅▃▂ faster  │|
+06 |│ First review 1.1h ▃▄█▃▂▃▂▂ steady  │|
+07 |│ Rounds        1.5 ▄▃█▃▃▂▂▂ steady  │|
+08 |│                                    │|
+09 |│ Your reviews    9 ▃▄▃█▃▆▄▇         │|
+10 |│ Response     1.4h ▄▅▃█▄▃▂▁ faster  │|
+11 |│                                    │|
+12 |│ Agents’ share · 14/18 rounds · 5/6 │|
+13 |╭────────────────────────────────────╮|
+14 |│            Write report            │|
+15 |╰────────────────────────────────────╯|
+style_runs:
+00: [0..2:fg=#59606C bg=- mod=-] [2..3:fg=#1C2028 bg=- mod=-] [3..22:fg=#1C2028 bg=- mod=U] [22..23:fg=#1C2028 bg=- mod=-] [23..25:fg=#59606C bg=- mod=-] [25..37:fg=#785000 bg=- mod=B] [37..38:fg=#59606C bg=- mod=-]
+01: [0..1:fg=#59606C bg=- mod=-] [2..6:fg=#1C2028 bg=- mod=-] [9..14:fg=#1C2028 bg=- mod=-] [16..21:fg=#515A67 bg=- mod=-] [22..28:fg=#515A67 bg=- mod=-] [30..36:fg=#1C2028 bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+02: [0..38:fg=#59606C bg=- mod=-]
+03: [0..1:fg=#59606C bg=- mod=-] [2..10:fg=#1C2028 bg=- mod=B] [10..15:fg=#1C2028 bg=- mod=-] [15..36:fg=#515A67 bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+04: [0..1:fg=#59606C bg=- mod=-] [2..14:fg=#515A67 bg=- mod=-] [14..19:fg=#1C2028 bg=- mod=B] [19..28:fg=#1C2028 bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+05: [0..1:fg=#59606C bg=- mod=-] [2..14:fg=#515A67 bg=- mod=-] [14..19:fg=#1C2028 bg=- mod=B] [19..28:fg=#1C2028 bg=- mod=-] [28..35:fg=#136339 bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+06: [0..1:fg=#59606C bg=- mod=-] [2..14:fg=#515A67 bg=- mod=-] [14..19:fg=#1C2028 bg=- mod=B] [19..28:fg=#1C2028 bg=- mod=-] [28..35:fg=#515A67 bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+07: [0..1:fg=#59606C bg=- mod=-] [2..14:fg=#515A67 bg=- mod=-] [14..19:fg=#1C2028 bg=- mod=B] [19..28:fg=#1C2028 bg=- mod=-] [28..35:fg=#515A67 bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+08: [0..1:fg=#59606C bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+09: [0..1:fg=#59606C bg=- mod=-] [2..14:fg=#515A67 bg=- mod=-] [14..19:fg=#1C2028 bg=- mod=B] [19..28:fg=#1C2028 bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+10: [0..1:fg=#59606C bg=- mod=-] [2..14:fg=#515A67 bg=- mod=-] [14..19:fg=#1C2028 bg=- mod=B] [19..28:fg=#1C2028 bg=- mod=-] [28..35:fg=#136339 bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+11: [0..1:fg=#59606C bg=- mod=-] [37..38:fg=#59606C bg=- mod=-]
+12: [0..1:fg=#59606C bg=- mod=-] [2..36:fg=#1C2028 bg=- mod=B] [37..38:fg=#59606C bg=- mod=-]
+13: [0..38:fg=#59606C bg=- mod=-]
+14: [0..1:fg=#59606C bg=- mod=-] [13..25:fg=#1C2028 bg=- mod=B] [37..38:fg=#59606C bg=- mod=-]
+15: [0..38:fg=#59606C bg=- mod=-]
+hit_rects:
+[1, 8) x [0, 3) Overlay -> ModalBack
+[8, 15) x [0, 3) Overlay -> WeekOlder
+[29, 37) x [0, 3) Overlay -> ModalPageDown
+[0, 38) x [13, 16) Overlay -> WeekWriteReport

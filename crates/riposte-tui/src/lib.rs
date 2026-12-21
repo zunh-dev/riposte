@@ -9,6 +9,7 @@ pub mod interaction;
 pub mod terminal;
 pub mod theme;
 pub mod views;
+pub mod week_view;
 
 pub use app::{
     CrosstermEventSource, EventSource, PendingEffect, TuiApp, UiState, detect_tap_only_from_env,
