@@ -500,6 +500,16 @@ pub enum PrEventKind {
         /// Number of review points raised in this review.
         points_raised: u32,
     },
+    /// Previous review was explicitly dismissed.
+    ReviewDismissed {
+        /// Reviewer whose review was dismissed, if observed.
+        reviewer: Option<String>,
+        /// Actor who dismissed the review, if observed.
+        dismissed_by: Option<String>,
+        /// Previous review state before dismissal, when observed from GitHub (`previousReviewState`).
+        #[serde(default)]
+        previous_verdict: Option<ReviewVerdict>,
+    },
     /// Standalone comment or new review thread added.
     CommentAdded {
         /// Comment author login.
@@ -1207,7 +1217,8 @@ pub fn count_rounds(pr: &PullRequest) -> u32 {
                     awaiting_fix = false;
                 }
             }
-            PrEventKind::ReviewRequested { .. }
+            PrEventKind::ReviewDismissed { .. }
+            | PrEventKind::ReviewRequested { .. }
             | PrEventKind::ThreadResolved { .. }
             | PrEventKind::MarkedReadyForReview
             | PrEventKind::ConvertedToDraft
@@ -1386,6 +1397,21 @@ fn collect_timeline_news(
                         author: clean_single_line(author),
                         verdict: *verdict,
                         is_bot: *is_bot,
+                        at: ev.at,
+                    });
+                }
+            }
+            PrEventKind::ReviewDismissed { reviewer, .. } => {
+                let who = reviewer
+                    .as_deref()
+                    .map(clean_single_line)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "reviewer".to_owned());
+                if !who.eq_ignore_ascii_case(&pr.author) {
+                    news.push(PrNews::ReviewSubmitted {
+                        author: who,
+                        verdict: ReviewVerdict::Dismissed,
+                        is_bot: false,
                         at: ev.at,
                     });
                 }

@@ -275,10 +275,10 @@ Every third-party crate earns its place, passes `cargo-deny` (advisories, licens
 |---|---|---|
 | `serde` | `riposte-core`, `riposte-app` *(planned: `riposte`)* | Domain model serialization, validating `PrKey` and `WorkHours` deserialization, and snapshot/JSON decoding |
 | `thiserror` | `riposte-core`, `riposte-app` *(planned: `riposte-tui`)* | Typed domain and edge errors |
-| `jiff` (`tzdb-bundle-always`, no OS clock in core) | `riposte-core`, `riposte-app` | Pure DST-safe working-hours calendar, explicit timestamps, and ISO week arithmetic |
+| `jiff` (`tzdb-bundle-always`, no OS clock in core) | `riposte-core`, `riposte-app`, `riposte` | Pure DST-safe working-hours calendar, explicit timestamps, and ISO week arithmetic |
 | `unicode-width`, `unicode-segmentation` | `riposte-core` *(planned: `riposte-tui`)* | Grapheme-safe truncation and exact terminal cell-width measurement |
 | `serde_json` | `riposte-app`, `riposte-core` *(dev)* *(planned: `riposte`)* | SQLite structured JSON columns, GitHub GraphQL payload decoding, and round-trip tests |
-| `tokio`, `tokio-util` | `riposte-app` *(planned: `riposte-tui`, `riposte`)* | Async orchestration, cancellation tokens, subprocess/timer control, and SQLite actor channels |
+| `tokio`, `tokio-util` | `riposte-app`, `riposte` *(planned: `riposte-tui`)* | Async orchestration, cancellation tokens, subprocess/timer/signal control, and SQLite actor channels |
 | `rusqlite` (`bundled`) | `riposte-app` | Local SQLite WAL persistence, atomic decision/budget transactions, and embedded versioned migrations |
 | `toml_edit` | `riposte-app` | Span-aware TOML config parsing, line-numbered diagnostics, and comment-preserving setup appends |
 | `tracing` | `riposte-app` *(planned: `riposte`)* | Opt-in structured diagnostics (redacting sensitive fields) |
