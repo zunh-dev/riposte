@@ -209,6 +209,63 @@ mod tests {
         }
     }
 
+    async fn wait_for_session_heartbeat_at_least(
+        store: &SqliteStore,
+        session_id: &str,
+        min_second: i64,
+    ) -> Timestamp {
+        for _ in 0..200 {
+            if let Some(beat) = store
+                .load_sessions()
+                .await
+                .expect("sessions")
+                .into_iter()
+                .find(|s| s.session_id == session_id)
+                .and_then(|s| s.heartbeat_at)
+                && beat.as_second() >= min_second
+            {
+                return beat;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store
+            .load_sessions()
+            .await
+            .expect("sessions")
+            .into_iter()
+            .find(|s| s.session_id == session_id)
+            .expect("session")
+            .heartbeat_at
+            .expect("heartbeat")
+    }
+
+    async fn wait_for_hold_heartbeat_at_least(
+        store: &SqliteStore,
+        hold_id: &str,
+        min_second: i64,
+    ) -> HoldRecord {
+        for _ in 0..200 {
+            if let Some(hold) = store
+                .load_hold(hold_id.to_owned())
+                .await
+                .expect("load hold")
+                && hold
+                    .heartbeat_at
+                    .is_some_and(|hb| hb.as_second() >= min_second)
+            {
+                return hold;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        store
+            .load_hold(hold_id.to_owned())
+            .await
+            .expect("load hold")
+            .expect("hold exists")
+    }
+
     async fn mark_initial_state(
         reader: &FixtureReader,
         store: &SqliteStore,
@@ -428,9 +485,8 @@ mod tests {
         );
 
         advance_and_settle(Duration::from_secs(30)).await;
-        let beat_30 = store.load_sessions().await.expect("sessions")[0]
-            .heartbeat_at
-            .expect("heartbeat");
+        let beat_30 =
+            wait_for_session_heartbeat_at_least(&store, "sess-author", t0.as_second() + 30).await;
         assert!(beat_30.as_second() >= t0.as_second() + 30);
 
         pr.total_threads = 1;
@@ -1449,12 +1505,9 @@ mod tests {
 
         let hold = wait_for_open_verified_hold(&store).await;
         advance_and_settle(Duration::from_secs(60)).await;
+        let refreshed =
+            wait_for_hold_heartbeat_at_least(&store, &hold.id, t0.as_second() + 60).await;
         let sess = store.load_sessions().await.expect("sessions").remove(0);
-        let refreshed = store
-            .load_hold(hold.id.clone())
-            .await
-            .expect("load")
-            .expect("exists");
         assert!(refreshed.heartbeat_at.expect("hb").as_second() >= t0.as_second() + 60);
         let sig =
             resolve_session_signal(&sess.into_agent_state(None, Some(refreshed)), clock.now());
@@ -2514,15 +2567,8 @@ mod tests {
         watch_entered.notified().await;
 
         advance_and_settle(Duration::from_secs(35)).await;
-        let beat = store
-            .load_sessions()
-            .await
-            .expect("sessions")
-            .into_iter()
-            .find(|s| s.session_id == "sess-stalled")
-            .expect("session")
-            .heartbeat_at
-            .expect("heartbeat");
+        let beat =
+            wait_for_session_heartbeat_at_least(&store, "sess-stalled", t0.as_second() + 30).await;
         assert!(beat.as_second() >= t0.as_second() + 30);
 
         assert!(matches!(
@@ -2632,12 +2678,13 @@ mod tests {
         };
 
         hold_entered.notified().await;
-        let hb_before = store.load_open_holds().await.expect("open holds")[0]
-            .heartbeat_at
-            .expect("initial hold hb");
+        let initial_hold = store.load_open_holds().await.expect("open holds").remove(0);
+        let hb_before = initial_hold.heartbeat_at.expect("initial hold hb");
 
         advance_and_settle(Duration::from_secs(35)).await;
-        let open_hold = store.load_open_holds().await.expect("open holds").remove(0);
+        let open_hold =
+            wait_for_hold_heartbeat_at_least(&store, &initial_hold.id, hb_before.as_second() + 30)
+                .await;
         assert!(
             open_hold.heartbeat_at.expect("updated hold hb").as_second()
                 >= hb_before.as_second() + 30
