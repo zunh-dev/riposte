@@ -1,0 +1,28 @@
+name: Feature or Capability
+description: Propose a capability backed by an OpenSpec change
+labels: ["type:feature"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: User outcome
+      description: What problem does this solve, and for whom?
+    validations:
+      required: true
+  - type: input
+    id: openspec
+    attributes:
+      label: OpenSpec change slug
+      placeholder: e.g. multi-agent-adapters
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable behaviors that can be verified by tests and OpenSpec scenarios.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Risks and Rust considerations
+      description: Concurrency, terminal lifecycle, cross-platform, or dependency implications.

@@ -1,0 +1,13 @@
+gitignore: true
+globs: ["**/*.md"]
+ignores:
+  - ".agents/**"
+  - ".claude/**"
+  - ".grok/**"
+  - "target/**"
+config:
+  MD013: false # line length: let the editor wrap
+  MD024: { siblings_only: true }
+  MD033: { allowed_elements: [picture, source, img, p, br, div, details, summary] }
+  MD041: false
+  MD060: false # padding in tables

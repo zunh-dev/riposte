@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report broken or unexpected behavior
+labels: ["type:bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Use invented repository names (for example acme/web-app) instead of private names.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: macOS / Linux, terminal (Rex, Ghostty, iTerm2, ...), riposte version

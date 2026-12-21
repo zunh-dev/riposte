@@ -1,0 +1,15 @@
+[package]
+name = "riposte-core"
+description = "Pure domain rules for Riposte (pull requests, attention groups, alerts, working-hour metrics, sanitization)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

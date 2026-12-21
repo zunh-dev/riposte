@@ -1,0 +1,25 @@
+name: Prove-First Spike
+description: Validate an external assumption before building a feature on top of it
+labels: ["type:spike", "prove-first"]
+body:
+  - type: textarea
+    id: hypothesis
+    attributes:
+      label: Assumption to prove
+      description: What external tool, protocol, or platform behavior must be verified?
+    validations:
+      required: true
+  - type: textarea
+    id: experiment
+    attributes:
+      label: Verification method
+      description: Exact command, environment, or prototype test to run.
+    validations:
+      required: true
+  - type: textarea
+    id: fallback
+    attributes:
+      label: Fallback if unsupported
+      description: How Riposte degrades gracefully if the assumption does not hold.
+    validations:
+      required: true

@@ -1,0 +1,16 @@
+[package]
+name = "riposte-app"
+description = "Frontend-agnostic application workflows, multi-agent adapters, configuration, and read-only edges for Riposte"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+riposte-core = { workspace = true }
+
+[lints]
+workspace = true

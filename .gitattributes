@@ -1,0 +1,8 @@
+* text=auto eol=lf
+Cargo.lock linguist-generated
+mise.lock linguist-generated
+.mise/** linguist-generated
+.agents/skills/openspec*/** linguist-vendored
+.claude/skills/openspec*/** linguist-vendored
+.grok/skills/openspec*/** linguist-vendored
+*.snap text eol=lf -diff

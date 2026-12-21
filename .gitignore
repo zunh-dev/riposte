@@ -1,0 +1,28 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local builds & release artifacts
+/bin/
+/dist/
+
+# Coverage & profiling
+/lcov.info
+/coverage/
+*.profraw
+*.profdata
+
+# OS & editors
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+!.vscode/extensions.json
+
+# Environment & local secrets
+.env
+.env.*
+!.env.example

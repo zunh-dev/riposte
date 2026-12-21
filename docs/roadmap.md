@@ -1,0 +1,102 @@
+# Roadmap & GitHub issue organization
+
+How all work on Riposte is planned, tracked in GitHub issues and milestones, and driven through OpenSpec changes.
+
+## Issue workflow (Spec-Driven Development)
+
+Every behavior change follows a single predictable loop:
+
+1. **GitHub issue** defines the user outcome (or a **prove-first** assumption to verify) and assigns a milestone and area label.
+2. **OpenSpec change** (`openspec/changes/<slug>/`) specifies observable requirements, scenarios, design decisions, and ordered tasks before writing application code.
+3. **Pull request(s)** implement tasks with tests and reference both the GitHub issue and the OpenSpec change slug.
+4. **Archive & close:** The final PR archives the OpenSpec change into `openspec/specs/` and closes the GitHub issue.
+
+Small bug fixes that preserve existing specification behavior only need a GitHub issue and regression test, without a new OpenSpec change.
+
+## Label taxonomy
+
+### Type
+
+| Label | Color | Meaning |
+|---|---|---|
+| `type:feature` | `#0E8A16` | New user-facing capability backed by an OpenSpec change |
+| `type:spike` | `#5319E7` | Time-boxed research or verification task |
+| `type:bug` | `#D73A4A` | Broken or incorrect behavior |
+| `type:chore` | `#CFD3D7` | Tooling, CI, dependency maintenance, or refactoring |
+| `type:docs` | `#0075CA` | Documentation and specification updates |
+
+### Area
+
+| Label | Color | Meaning |
+|---|---|---|
+| `area:core` | `#1D76DB` | `riposte-core` pure domain rules |
+| `area:app` | `#006B75` | `riposte-app` workflows, SQLite store, GitHub client, config |
+| `area:agents` | `#7057FF` | Multi-agent adapters (`claude`, `agy`, `codex`, `grok`) and embedded skills |
+| `area:tui` | `#FBCA04` | `riposte-tui` terminal screens, theme, phone layout, UX overhaul |
+| `area:cli` | `#C5DEF5` | `riposte` CLI binary and subcommands |
+| `area:gui` | `#E99695` | Future desktop GUI workstream (separate spec track) |
+| `area:security` | `#B60205` | Threat model, sanitization, read-only guards, supply chain |
+
+### Special workflow flags
+
+| Label | Color | Meaning |
+|---|---|---|
+| `prove-first` | `#D93F0B` | Must complete and update `docs/architecture.md` before dependent issues start |
+| `openspec` | `#0052CC` | Requires an OpenSpec proposal prior to implementation |
+| `security` | `#B60205` | Security advisory or vulnerability fix |
+
+## Milestones
+
+| Milestone | Theme | Exit gate |
+|---|---|---|
+| **0.1 Core & Engine** | Pure rules, read-only GitHub client, SQLite WAL store, config, and core skill CLI (`state`, `watch`, `hold`, `ask`, `history`, `done`) | All engine specs archived in `openspec/specs/`; skills can drive real PRs via `riposte` CLI |
+| **0.2 Multi-Agent & Skills** | First-class adapters for Claude Code, Antigravity, Codex, and Grok Build; embedded `/attack`, `/defend`, `/fleche`, `/riposte` skills; `setup` & `doctor` | All 4 agents verified end-to-end with safe skill installation and `riposte doctor` |
+| **0.3 TUI Dashboard** | Full responsive Ratatui dashboard (desktop + Rex phone), `--demo` mode, alerts, Rex integration, hold/question dialogs, `list` | Verified at 120/80/42 cols in dark/light/`NO_COLOR`, Rex (macOS + phone), and 2+ terminals |
+| **0.4 The Week & Reports** | Working-hours metrics, 8-week trends, GitHub history backfill, fact-checked multi-agent weekly reports | Week view + `riposte week` verified across DST and all configured agents |
+| **0.5 TUI UX Overhaul** | Dedicated TUI visual and interaction polish pass (hierarchy, multi-agent cues, ergonomics, golden snapshots) | Overhauled screens reviewed and locked with visual snapshot tests |
+| **1.0 Public Release** | Cross-platform release packaging (macOS & Linux Intel/ARM), checksums, docs polish, performance benchmark gates | Tagged signed release passing full `check`, `audit`, and clean install test |
+| **GUI (Future Workstream)** | Separate product, design (ChatGPT Astra 6.3 research), and tech (Rust GUI framework selection, e.g. Rune) specs + desktop client | Independent spec approval prior to creating `crates/riposte-gui` |
+
+## Initial issue backlog
+
+### Milestone 0.1 — Core & Engine
+
+1. **`[Spike] Prove GitHub GraphQL two-step refresh budget and gh event listen behavior`** (`type:spike`, `prove-first`, `area:app`) — Measure exact GraphQL point cost for overview + detail queries and verify `gh event listen` availability and fallback cadence; update Prove-First table in `docs/architecture.md`.
+2. **`Implement pure text sanitization and validated PR identifiers`** (`type:feature`, `openspec`, `area:core`, `area:security`) — `riposte-core::clean` (ANSI/OSC/CSI/BiDi/control stripping + property/fuzz tests) and strict `PrKey` validation + canonical `github.com` URL construction.
+3. **`Implement TOML configuration parser, line-precise diagnostics, and config CLI`** (`type:feature`, `openspec`, `area:app`, `area:cli`) — XDG config resolution, full schema including `[agent]` and per-team/repo overrides, Levenshtein typo suggestions, live file watching, and `riposte config docs|path|check`.
+4. **`Implement SQLite WAL store, versioned migrations, and cross-process actor`** (`type:feature`, `openspec`, `area:app`) — Bundled SQLite WAL store isolated off Tokio worker threads, `0700`/`0600` permissions, change-counter polling, and concurrent multi-process tests.
+5. **`Implement strictly read-only GitHub client and two-step refresh engine`** (`type:feature`, `openspec`, `area:app`, `area:security`) — Sanctioned `riposte-app::program` subprocess runner, `ReadOnlyQuery` guard rejecting mutations, two-step GraphQL refresh, rate-limit backoff, and cached startup snapshots.
+6. **`Implement pure PR state, blockers, news, rounds, and board classification rules`** (`type:feature`, `openspec`, `area:core`) — Pure deterministic `pull` and `board` rules covering Author, Reviewer, and Lander roles, attention groups, overdue tracking, and plain-English status sentences.
+7. **`Implement skill workflow CLI: state, watch, history, hold, ask, done`** (`type:feature`, `openspec`, `area:app`, `area:cli`) — Settling windows, commit-pinned holds with 30 s heartbeats, non-blocking `ask` questions, timeline condensation, and clean `SIGINT` shutdown.
+
+### Milestone 0.2 — Multi-Agent & Skills
+
+1. **`[Spike] Prove CLI launch, status, skill paths, and tool-free print mode for Claude, Antigravity, Codex, and Grok`** (`type:spike`, `prove-first`, `area:agents`) — Verify exact CLI flags and capabilities across `claude`, `agy`, `codex`, and `grok`; record results in `docs/architecture.md`.
+2. **`Implement AgentAdapter layer for Claude Code, Antigravity, Codex, and Grok Build`** (`type:feature`, `openspec`, `area:agents`, `area:app`) — Tiered capability adapters, session linking/heartbeats, Rex and non-Rex launch/attach/stop, and `riposte start|sessions|go|stop`.
+3. **`Author embedded multi-agent skills (/attack, /defend, /fleche, /riposte) and safe installer`** (`type:feature`, `openspec`, `area:agents`, `area:cli`) — Embedded skills compiled via `include_str!`, multi-agent target directory installer with diff review and backups, version-mismatch hints, and `riposte skills install|status`.
+4. **`Implement riposte setup and riposte doctor`** (`type:feature`, `openspec`, `area:app`, `area:cli`) — Auto-discovery of recent PRs, local clones, installed agent CLIs, and Rex sessions; comment-preserving append; full diagnostic checks.
+
+### Milestone 0.3 — TUI Dashboard
+
+1. **`[Spike] Prove OSC 11 terminal probing and Rex status, resume, palette, and phone tap protocols`** (`type:spike`, `prove-first`, `area:tui`, `area:app`) — Verify non-blocking terminal background detection (< 100 ms) and Rex protocol behavior across desktop and mobile; record findings in `docs/architecture.md`.
+2. **`Implement UiBackend boundary, DemoBackend, and riposte list`** (`type:feature`, `openspec`, `area:app`, `area:cli`) — Frontend-agnostic snapshot/action actor trait (ready for both TUI and future GUI), deterministic invented demo world, and `riposte list [--json] [--team] [--known]`.
+3. **`Implement baseline Ratatui dashboard, RAII terminal lifecycle, and accessible themes`** (`type:feature`, `openspec`, `area:tui`) — `TerminalGuard` + panic-safe restoration + child-attach suspend/resume, WCAG >= 5:1 dark/light/256/16/`NO_COLOR` palettes, responsive 110+/70–109/38–69 breakpoints, and golden snapshot tests.
+4. **`Implement interactive dialogs, no-accidents invariants, and phone layout`** (`type:feature`, `openspec`, `area:tui`) — Calling-you-in question modal, commit-pinned go-ahead confirmation dialog, `finish = "auto"` warning banner, tap-friendly mobile layout, and 500 ms tap stability guard.
+5. **`Implement alerts engine, quiet hours, and Rex/OS host integration`** (`type:feature`, `openspec`, `area:core`, `area:app`, `area:tui`) — Three-reason alert rules, deduplication, coalescing, quiet hours, single-channel audio/notification routing, `riposte alert`, and `riposte palette`.
+
+### Milestone 0.4 — The Week & Reports
+
+1. **`Implement working-hours calendar, weekly metrics, and eight-week trends`** (`type:feature`, `openspec`, `area:core`, `area:app`) — Timezone/DST-safe `jiff` working-hours math, medians, agent-share metrics, GitHub historical backfill, and Week TUI screen.
+2. **`Implement fact-checked multi-agent weekly report generator`** (`type:feature`, `openspec`, `area:app`, `area:agents`, `area:cli`) — Sandboxed tool-free print invocation across any configured agent, strict PR/URL/number fact verification, hand-edit protection, Friday afternoon reminder, and `riposte week`.
+
+### Milestone 0.5 — TUI UX Overhaul
+
+1. **`TUI UI/UX overhaul: visual hierarchy, multi-agent clarity, and interaction ergonomics`** (`type:feature`, `openspec`, `area:tui`) — Dedicated design and implementation pass elevating the baseline TUI with sharper multi-agent differentiation, denser scannable details, streamlined fuzzy filtering/agent switching, and updated visual snapshots.
+
+### Milestone 1.0 — Public Release
+
+1. **`Harden performance benchmarks, release archives, and documentation for 1.0`** (`type:chore`, `area:cli`, `area:security`) — Automated startup (< 100 ms) and frame (< 16 ms) benchmarks in CI, cross-platform macOS/Linux release verification, immutable signed releases, and install guides.
+
+### Future Workstream — Desktop GUI
+
+1. **`[Future] Desktop GUI UI/UX research (with ChatGPT Astra 6.3) and dedicated product/design/tech specs`** (`type:spike`, `area:gui`) — Separate post-TUI workstream: conduct fresh desktop GUI UI research, evaluate modern Rust GUI frameworks (including Rune), and author standalone GUI product, design, and tech specs before introducing `crates/riposte-gui`.

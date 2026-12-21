@@ -1,0 +1,46 @@
+schema: spec-driven
+skillsScope: project
+
+context: |
+  Riposte is a personal Rust terminal dashboard and CLI workflow engine for pull requests.
+  It shows which pull requests need you and launches /attack, /defend, and /fleche workflows
+  across Claude Code, Antigravity, Codex, and Grok Build.
+
+  One fact, one home:
+  - openspec/ defines WHAT the system does as testable, observable behavior.
+  - docs/product.md explains why and for whom, docs/design.md how it looks and speaks,
+    docs/configuration.md every setting, docs/architecture.md how the Rust workspace is built,
+    docs/security.md what could go wrong, and docs/roadmap.md how milestones and issues are organized.
+  Link between them instead of duplicating details.
+
+  Vocabulary used in specs:
+  - Groups: "needs you", "with agent", "waiting", "done today".
+  - Workflows: "attack" reviews a teammate's PR, "defend" gets your own PR merged,
+    "flèche" lands a bot-authored package update.
+  - "hold" means an agent pauses for your explicit "go-ahead" before approving or merging.
+
+  Workspace boundaries:
+  - crates/riposte-core stays pure (no I/O, no async, no wall clock; takes time explicitly).
+  - crates/riposte-app owns frontend-agnostic workflows, SQLite WAL store, strictly read-only
+    GitHub access, multi-agent adapters, and the single sanctioned subprocess runner.
+  - crates/riposte-tui owns the Ratatui terminal interface; a future GUI client is a separate
+    workstream specced independently later.
+
+  Privacy invariant:
+  - Never include names of employers, customers, colleagues, private repositories, or real
+    issue keys anywhere in specs, code, tests, fixtures, commits, or issues.
+  - Use invented examples: acme/web-app, acme/api, acme/design-kit, teams WEB, API, KIT,
+    and people Mina, Jonas, and Aiko.
+
+rules:
+  specs:
+    - Describe externally observable behavior only. Avoid crate, struct, function, or SQL table names.
+    - Include exact numbers whenever behavior depends on a threshold, cadence, or limit.
+    - Keep each requirement concise (under 500 characters); split large requirements.
+  design:
+    - Cover only decisions not already settled in docs/architecture.md; link to it for shared architecture.
+    - Explicitly call out Rust-specific concerns (panic/terminal cleanup, async vs blocking SQLite,
+      subprocess kill_on_drop, Unicode width/sanitization) whenever relevant.
+  tasks:
+    - Include only work completed and verified inside the repository; list manual checks in the PR.
+    - Order tasks from pure domain rules and tests, to edge adapters, to CLI or TUI surfaces.

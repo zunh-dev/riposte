@@ -1,0 +1,111 @@
+# Every tool this project needs, pinned. `mise install` is the whole setup.
+min_version = "2026.12.0"
+
+[settings]
+# Record exact download URLs and checksums in mise.lock, and refuse releases younger than three days.
+lockfile = true
+minimum_release_age = "3d"
+
+[tools]
+rust = "1.100.0"
+cargo-nextest = "0.9.154"
+cargo-deny = "0.22.3"
+"github:Boshen/cargo-shear" = "1.14.0"
+taplo = "0.10.0"
+lefthook = "2.3.3"
+gitleaks = "8.30.1"
+actionlint = "1.7.12"
+shellcheck = "0.11.0"
+zizmor = "1.33.1"
+typos = "1.53.0"
+markdownlint-cli2 = "0.24.2"
+lychee = "0.24.2"
+node = "24.22.1"                       # only for OpenSpec
+"npm:@fission-ai/openspec" = "2.4.1"
+
+[env]
+OPENSPEC_TELEMETRY = "0"
+
+[tasks.setup]
+description = "Install the Git hooks (run once after cloning)"
+run = "lefthook install"
+
+[tasks.check]
+description = "Everything CI checks"
+depends = ["lint", "test", "build", "spec", "docs"]
+
+[tasks.dev]
+description = "Run Riposte locally"
+run = "cargo run --bin riposte"
+
+[tasks.build]
+description = "Build all workspace crates"
+run = "cargo build --workspace --locked"
+
+[tasks.install]
+description = "Install the riposte binary into ~/.cargo/bin"
+run = "cargo install --path crates/riposte --locked"
+
+[tasks.test]
+description = "Run unit, integration, and doc tests across the workspace"
+run = [
+  "cargo nextest run --workspace --locked --no-tests=pass",
+  "cargo test --doc --workspace --locked",
+]
+
+[tasks.lint]
+description = "Check Rust formatting, Clippy lints, unused dependencies, and TOML formatting"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets --locked -- -D warnings",
+  "cargo shear",
+  "taplo fmt --check",
+  "taplo check",
+]
+
+[tasks.fmt]
+description = "Format Rust and TOML files"
+run = ["cargo fmt --all", "taplo fmt"]
+
+[tasks.spec]
+description = "Validate OpenSpec specs and active changes"
+run = "openspec validate --all --strict --no-interactive"
+
+[tasks.docs]
+description = "Check spelling, Markdown style, and local links"
+run = [
+  "typos",
+  "markdownlint-cli2",
+  "lychee --offline --no-progress --include-fragments '**/*.md'",
+]
+
+[tasks.audit]
+description = "Check Rust advisories, licenses, bans, secrets, and GitHub Actions security"
+run = [
+  "cargo deny check",
+  "gitleaks git --no-banner --redact",
+  "actionlint",
+  "zizmor --offline .github",
+]
+
+[tasks.release-try]
+description = "Build a release binary without publishing"
+run = "cargo build --release --locked --bin riposte"
+
+[tasks.release]
+description = "Release what is on main: mise run release 0.1.0"
+run = "scripts/release.sh"
+
+[tasks.outdated]
+description = "Show available updates for Cargo dependencies and mise tools"
+run = ["cargo update --dry-run", "mise outdated --bump"]
+
+[tasks.update]
+description = "Update Cargo dependencies and mise tools, then verify everything passes"
+run = [
+  "cargo update",
+  "mise upgrade --bump",
+  "mise lock",
+  "mise run check",
+  "mise run audit",
+]

@@ -1,0 +1,190 @@
+# Configuration
+
+Everything personal to your setup lives in one file: `~/.config/riposte/config.toml` (or `$XDG_CONFIG_HOME/riposte/config.toml` when `XDG_CONFIG_HOME` is set). It is plain [TOML](https://toml.io), meant to be edited comfortably by hand.
+
+## Make it, change it, check it
+
+| You want to | Do this |
+|---|---|
+| Create the file | Run `riposte setup`. It inspects your recent PRs, local clones, installed agents, and Rex sessions, previews the file, and writes it after confirmation. |
+| Add new repos or teams later | Run `riposte setup` again. It appends only missing entries without touching existing lines or comments. |
+| Change a setting | Edit `config.toml` in any editor and save. A running dashboard reloads automatically within a second. |
+| Validate it | Run `riposte config check`. It checks syntax, unknown keys, agent binaries, and local repository folders. |
+| Let an agent update it | Ask your coding agent (for example, "add this repo to riposte" or "mark next week as days off") using the embedded `/riposte` skill. |
+| Start fresh | Move the existing file aside and run `riposte setup`. |
+
+Symlinked dotfile setups are supported: `riposte setup` follows symlinks when appending.
+
+### Updating with the `/riposte` skill
+
+`riposte skills install` installs `/riposte` into your configured coding agents. The skill reads `riposte config docs` for your installed version, makes minimal comment-preserving edits, and runs `riposte config check`.
+
+An agent may only enable `finish = "auto"` (or add a repository to an `auto` team) when you explicitly ask for that exact change. Whenever `finish = "auto"` becomes active while the dashboard is running, Riposte displays a persistent warning banner until you explicitly dismiss it.
+
+## The smallest valid file
+
+```toml
+owners = ["acme"]
+```
+
+That alone shows your pull requests. Adding `[[team]]` creates team tabs; adding `[[repo]]` enables launching coding agents in local checkouts.
+
+## A complete file
+
+```toml
+owners = ["acme"]
+update_bots = ["acme-renovate"]
+
+[agent]
+default = "claude"         # claude | antigravity | codex | grok
+report = "claude"          # optional separate agent for weekly reports
+
+[me]
+work_days = ["mon", "tue", "wed", "thu", "fri"]
+work_hours = "09:00-17:00"
+respond_within = "8h"      # working hours before a PR is marked overdue
+days_off = ["2026-12-24", "2026-12-25"]
+
+[[team]]
+key = "WEB"                # issue key prefix in PR titles
+repos = ["acme/web-app"]   # fallback for PRs without a known issue key
+finish = "hold"            # ask before approving or merging
+agent = "antigravity"      # optional team-level agent override
+
+[[team]]
+key = "API"
+repos = ["acme/api"]
+finish = "auto"            # allow agent to approve/merge automatically
+agent = "codex"
+
+[[repo]]
+name = "acme/web-app"
+folder = "~/code/web-app"
+
+[[repo]]
+name = "acme/api"
+folder = "~/code/api"
+rex_session = "backend"    # defaults to the repository name
+agent = "grok"             # optional repo-level agent override
+
+[alerts]
+notify = true
+sound = true
+phone = false
+quiet = "18:00-08:30"
+
+[look]
+emoji = true
+motion = true
+
+[keys]
+browser = "b"
+```
+
+## Settings reference
+
+Only `owners` is required. Every other field has a sensible default.
+
+### Top-level scope
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `owners` | *(required)* | GitHub organizations or users whose repositories are tracked. PRs elsewhere are ignored. |
+| `update_bots` | `[]` | Additional GitHub logins treated as package update bots alongside Renovate and Dependabot. |
+
+### `[agent]`: coding agents
+
+Supported provider values are `"claude"`, `"antigravity"`, `"codex"`, and `"grok"`.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `default` | `"claude"` | Default coding agent launched for `/attack`, `/defend`, and `/fleche`. |
+| `report` | inherits `default` | Coding agent used in tool-free print mode when drafting the weekly report. |
+
+Resolution precedence when launching a workflow on a PR: explicit CLI `--agent` flag or dashboard picker → `[[repo]].agent` → `[[team]].agent` → `[agent].default`.
+
+### `[me]`: working time
+
+Controls overdue thresholds and [weekly flow numbers](product.md#the-week).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `work_days` | `["mon", "tue", "wed", "thu", "fri"]` | Working days (`mon` through `sun`). |
+| `work_hours` | `"09:00-17:00"` | Two-digit 24-hour range within one calendar day. The weekly report reminder fires 3 hours before the end of your last working day. |
+| `respond_within` | `"8h"` | Maximum working-time wait before a PR in **Needs you** is marked overdue (e.g., `"8h"`, `"90m"`, `"1h30m"`). |
+| `days_off` | `[]` | ISO dates (`YYYY-MM-DD`) excluded from working-hours calculations. |
+
+### `[[team]]`: header tabs
+
+Defined in tab display order (`1`–`9` map in file order). Tabs are hidden when fewer than two teams are configured.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `key` | *(required)* | Issue key prefix matched in PR titles (for example, `WEB` matches `WEB-311 Mark months`). |
+| `repos` | `[]` | Repositories assigned to this team when the PR title has no recognized key. |
+| `finish` | `"hold"` | `"hold"` pauses before approval/merge; `"auto"` completes automatically. Lowercase keys (`a`, `d`, `f`) always hold; uppercase (`A`, `D`, `F`) always auto. |
+| `agent` | inherits `[agent].default` | Optional default coding agent for this team. |
+
+### `[[repo]]`: local clones
+
+Required only for repositories where you want Riposte to launch coding agent sessions. Pull requests from unmapped repositories still appear on the board.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `name` | *(required)* | `owner/repo` slug (for example `"acme/web-app"`). |
+| `folder` | *(required)* | Local path to the primary Git clone (starts with `/` or `~/`). |
+| `rex_session` | repository name | Rex session name where agent tabs open (created if absent). |
+| `agent` | inherits team / default | Optional coding agent override for this repository. |
+
+### `[alerts]`: interruptions
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `notify` | `true` | Enable alerts for the three interrupt events. In Rex, `false` disables Rex alert notifications and sounds. |
+| `sound` | `true` | Play a short sound on non-Rex terminals (in Rex, Rex's own sound settings govern). |
+| `phone` | `false` | Allow agent sessions to also send their own notifications while the dashboard is open. |
+| `quiet` | none | Quiet window such as `"18:00-08:30"` (may cross midnight). Pending items summarize once quiet hours end. |
+
+### `[look]`: appearance
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `emoji` | `true` | Set `false` to omit emojis while keeping all plain-English labels. |
+| `motion` | `true` | Set `false` to disable transition highlights when PRs move between groups. |
+
+### `[keys]`: custom keybindings
+
+Map any action name to a single character or named key (`enter`, `space`, `tab`, `up`, `down`, `left`, `right`). Uppercase and lowercase are distinct; binding an action replaces all default keys for that action, and duplicate bindings are rejected.
+
+| Action | Default | Action | Default |
+|---|---|---|---|
+| `up` | `↑`, `k` | `browser` | `o` |
+| `down` | `↓`, `j` | `stop` | `x` |
+| `previous_team` | `←`, `Shift+Tab` | `find` | `/` |
+| `next_team` | `→`, `Tab` | `more` | `m` |
+| `main` | `Enter` | `week` | `w` |
+| `go_ahead` | `g` | `refresh` | `r` |
+| `not_yet` | `n` | `help` | `?` |
+| `start` | `a`, `d` | `quit` | `q` |
+| `start_auto` | `A`, `D` | `agent` | `t` |
+| `fleche` | `f` | `pick_agent` | `p` |
+| `fleche_auto` | `F` | | |
+
+## Diagnostics and common fixes
+
+Invalid settings never fall back silently. Riposte names the exact file, line number, and closest valid key:
+
+```text
+~/.config/riposte/config.toml has a mistake:
+  line 8: unknown setting "me.respond_witin". Did you mean "respond_within"?
+```
+
+While the dashboard is running, saving an invalid edit preserves the last good configuration and shows the error banner until fixed.
+
+| Symptom | Cause |
+|---|---|
+| No team tabs in header | Fewer than two `[[team]]` entries are configured |
+| Expected PR is missing | Repository owner is not in `owners`, or you are not involved in the PR |
+| PR appears only under `All` | PR title lacks a configured team key and its repo is not listed under any `[[team]].repos` |
+| Starting an agent reports missing folder | Add a `[[repo]]` entry or run `riposte setup` |
+| Everything shows overdue after time off | Add those dates to `[me].days_off` |

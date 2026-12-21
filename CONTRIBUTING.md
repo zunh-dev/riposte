@@ -1,0 +1,44 @@
+# Contributing
+
+## Set up
+
+Install [mise](https://mise.jdx.dev). It pins Rust and every verification tool with checksums.
+
+```sh
+mise trust
+mise install
+mise run setup   # installs lefthook Git hooks
+mise run check   # runs everything CI checks
+```
+
+Without mise, install Rust `1.100.0` (matching [`rust-toolchain.toml`](rust-toolchain.toml)) and the tools listed in [`mise.toml`](mise.toml), then run the task commands directly.
+
+## Everyday commands
+
+| Command | Does |
+|---|---|
+| `mise run check` | Everything CI checks (`lint`, `test`, `build`, `spec`, `docs`) |
+| `mise run lint` | `rustfmt`, `clippy -D warnings`, `cargo shear`, and `taplo` |
+| `mise run test` | Workspace tests with `cargo-nextest` plus doc tests |
+| `mise run fmt` | Formats Rust and TOML files |
+| `mise run spec` | Validates OpenSpec specs and active changes strictly |
+| `mise run docs` | Runs `typos`, `markdownlint-cli2`, and offline `lychee` link checks |
+| `mise run audit` | Runs `cargo-deny`, `gitleaks`, `actionlint`, and `zizmor` |
+| `mise run outdated` | Lists available Cargo and mise updates |
+| `mise run update` | Updates Cargo and mise dependencies, refreshes `mise.lock`, and re-runs `check` and `audit` |
+| `mise run release-try` | Builds the release binary locally without publishing |
+
+## From issue to release
+
+1. **Issue:** Describes the user outcome or prove-first assumption (see [`docs/roadmap.md`](docs/roadmap.md)).
+2. **OpenSpec change:** Behavior changes start as a proposal under `openspec/changes/<slug>/`. Small bug fixes that preserve existing spec behavior do not require a new change.
+3. **Pull request:** Implements tasks with tests proving observable behavior. Multi-PR changes archive the OpenSpec change in the final PR.
+4. **Release:** Milestones map to versioned releases created from `main` via `mise run release <version>`.
+
+## Rules that matter
+
+- **Keep domain rules pure.** Anything in `riposte-core` must be deterministic and free of I/O or hidden clocks.
+- **Test behavior, not internals.** Every bug fix includes a regression test that fails without the fix.
+- **Keep dependencies lean.** Every added crate requires a clear rationale in the pull request and an entry in [`docs/architecture.md`](docs/architecture.md#dependencies).
+- **Never commit private work details.** Use invented examples (`acme/web-app`, `WEB-311`, Mina, Jonas, Aiko). Add local private terms to `.git/info/private-words` (one per line) so the pre-commit hook blocks accidental leaks.
+- **Signed commits** with clear messages describing what changes for the user.

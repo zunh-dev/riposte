@@ -1,0 +1,22 @@
+[package]
+name = "riposte"
+description = "Know which pull requests need you. Let your coding agents do the rounds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "riposte"
+path = "src/main.rs"
+
+[dependencies]
+riposte-app = { workspace = true }
+riposte-core = { workspace = true }
+riposte-tui = { workspace = true }
+
+[lints]
+workspace = true

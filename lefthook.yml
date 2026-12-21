@@ -1,0 +1,28 @@
+min_version: 2.3.0
+
+pre-commit:
+  parallel: true
+  jobs:
+    - name: private words
+      run: scripts/private-words.sh
+    - name: secrets
+      run: gitleaks git --staged --no-banner --redact
+    - name: lint
+      glob: "{*.rs,Cargo.toml,Cargo.lock,clippy.toml,rustfmt.toml,deny.toml}"
+      run: mise run lint
+    - name: docs
+      glob: "*.md"
+      run: mise run docs
+    - name: spec
+      glob: "openspec/**"
+      run: mise run spec
+
+commit-msg:
+  jobs:
+    - name: private words
+      run: scripts/private-words.sh {1}
+
+pre-push:
+  jobs:
+    - name: check
+      run: mise run check

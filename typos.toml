@@ -1,0 +1,19 @@
+[files]
+extend-exclude = [
+  ".agents/",
+  ".claude/",
+  ".grok/",
+  ".mise/",
+  "mise.lock",
+  "Cargo.lock",
+  "target/",
+]
+
+[default.extend-words]
+# Rust crate and tool names that look like English typos.
+ratatui = "ratatui"
+
+[default.extend-identifiers]
+# Intentional typos used in configuration diagnostics documentation and tests.
+respond_witin = "respond_witin"
+finsh = "finsh"
