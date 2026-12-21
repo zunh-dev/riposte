@@ -12,20 +12,26 @@ use std::io::{self, Write};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crossterm::cursor::{Hide, Show};
+use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
 };
 use crossterm::execute;
+use crossterm::style::{
+    Attribute, Color as CtColor, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::Backend;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use riposte_app::backend::BackendError;
 use riposte_app::host::HostError;
 use riposte_app::program::{ProgramError, ProgramRunner, ProgramSpec};
+use riposte_core::clean::clean_single_line;
+use riposte_core::pull::PrKey;
 use thiserror::Error;
 
 /// Global flag tracking whether the live process stdout terminal currently has raw/alt-screen mode
@@ -122,10 +128,61 @@ pub trait TerminalOps: fmt::Debug + Send {
     /// Returns an I/O error if flushing fails.
     fn flush(&mut self) -> io::Result<()>;
 
+    /// Emits a positioned `OSC 8` clickable pull request hyperlink strictly on verified hosts.
+    ///
+    /// The caller MUST gate invocations behind `HostCapabilities::osc8_hyperlinks == true` and
+    /// construct URLs exclusively via [`PrKey::github_url`]. Default implementation is a no-op so
+    /// unverified hosts and minimal test doubles emit zero escape sequences.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing to the terminal sink fails.
+    fn emit_osc8_link(
+        &mut self,
+        _col: u16,
+        _row: u16,
+        _pr_key: &PrKey,
+        _label: &str,
+        _style: Style,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Returns `true` when this ops implementation controls the live process terminal tracked by
     /// the global panic hook.
     fn tracks_global_live_terminal(&self) -> bool {
         false
+    }
+}
+
+/// Formats an `OSC 8` hyperlink escape sequence strictly from [`PrKey::github_url`] and sanitized
+/// single-line `label` text.
+pub fn format_osc8_pr_link(pr_key: &PrKey, label: &str) -> String {
+    let url = pr_key.github_url();
+    let safe_label = clean_single_line(label);
+    format!("\x1b]8;;{url}\x1b\\{safe_label}\x1b]8;;\x1b\\")
+}
+
+const fn ratatui_to_ct_color(color: Color) -> CtColor {
+    match color {
+        Color::Reset => CtColor::Reset,
+        Color::Black => CtColor::Black,
+        Color::Red => CtColor::DarkRed,
+        Color::Green => CtColor::DarkGreen,
+        Color::Yellow => CtColor::DarkYellow,
+        Color::Blue => CtColor::DarkBlue,
+        Color::Magenta => CtColor::DarkMagenta,
+        Color::Cyan => CtColor::DarkCyan,
+        Color::Gray => CtColor::Grey,
+        Color::DarkGray => CtColor::DarkGrey,
+        Color::LightRed => CtColor::Red,
+        Color::LightGreen => CtColor::Green,
+        Color::LightYellow => CtColor::Yellow,
+        Color::LightBlue => CtColor::Blue,
+        Color::LightMagenta => CtColor::Magenta,
+        Color::LightCyan => CtColor::Cyan,
+        Color::White => CtColor::White,
+        Color::Rgb(r, g, b) => CtColor::Rgb { r, g, b },
+        Color::Indexed(idx) => CtColor::AnsiValue(idx),
     }
 }
 
@@ -210,6 +267,33 @@ impl<W: Write + Send> TerminalOps for CrosstermOps<W> {
         self.writer.flush()
     }
 
+    fn emit_osc8_link(
+        &mut self,
+        col: u16,
+        row: u16,
+        pr_key: &PrKey,
+        label: &str,
+        style: Style,
+    ) -> io::Result<()> {
+        execute!(self.writer, MoveTo(col, row))?;
+        if let Some(fg) = style.fg.map(ratatui_to_ct_color) {
+            execute!(self.writer, SetForegroundColor(fg))?;
+        }
+        if let Some(bg) = style.bg.map(ratatui_to_ct_color) {
+            execute!(self.writer, SetBackgroundColor(bg))?;
+        }
+        if style.add_modifier.contains(Modifier::BOLD) {
+            execute!(self.writer, SetAttribute(Attribute::Bold))?;
+        }
+        if style.add_modifier.contains(Modifier::UNDERLINED) {
+            execute!(self.writer, SetAttribute(Attribute::Underlined))?;
+        }
+        let seq = format_osc8_pr_link(pr_key, label);
+        self.writer.write_all(seq.as_bytes())?;
+        execute!(self.writer, SetAttribute(Attribute::Reset), ResetColor)?;
+        self.writer.flush()
+    }
+
     fn tracks_global_live_terminal(&self) -> bool {
         self.live_stdout
     }
@@ -250,6 +334,11 @@ impl<O: TerminalOps> TerminalGuard<O> {
     /// Returns a shared reference to the underlying [`TerminalOps`].
     pub const fn ops(&self) -> &O {
         &self.ops
+    }
+
+    /// Returns a mutable reference to the underlying [`TerminalOps`].
+    pub const fn ops_mut(&mut self) -> &mut O {
+        &mut self.ops
     }
 
     /// Re-enters full TUI terminal modes after a temporary [`Self::restore`] (for example after
