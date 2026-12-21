@@ -1,182 +1,308 @@
 # Design spec
 
-How Riposte's terminal interface looks, moves, and speaks. Functional requirements live in the [product spec](product.md) and [`openspec/`](../openspec); technical implementation lives in the [tech spec](architecture.md).
+How Riposte's terminal interface looks, moves, and speaks. Functional behavior is defined in the [product spec](product.md) and [`openspec/`](../openspec); technical implementation lives in the [tech spec](architecture.md); key and appearance settings live in [configuration](configuration.md).
 
 ## Three rules
 
 1. **Glance, then act.** Answering "does anything need me?" takes one second from across the desk. Answering "what exactly?" takes one more.
-2. **Color and emoji assist; words carry meaning.** Strip every color and emoji away and zero facts are lost.
-3. **Calm by default.** Strong color means something waits on you. Nothing blinks, spins, or celebrates longer than a glance.
+2. **Color and emoji assist; words carry meaning.** Take all color and emoji away and zero facts disappear, because plain words carry every state.
+3. **Calm by default.** Strong color means something waits on you right now. Nothing blinks, spins, or celebrates for longer than a glance.
 
-## Baseline TUI architecture
+## Baseline TUI layout
 
-### The main screen
+### Main dashboard (wide viewport, >= 110 columns)
 
-- **Header:** Team tabs in configuration order, each showing its **Needs you** count alongside `All`, plus a data freshness indicator (`up to date`, `updated 4 min ago`, `from 08:12`, or `offline since 14:02`). A thick underline marks the active team.
-- **List:** Three active groups always in fixed priority order — 🔔 **Needs you**, 🤖 **With agent**, ⏳ **Waiting** — followed by a compact 🎉 **Done today** section.
-- **Details:** Selected pull request metadata, a compact status table (`✓` in order, `✗` not in order, `○` pending/undecided), active agent provider and activity (or pending hold/question), concise newest-first history, and contextual action buttons where only the primary action carries an accent border.
-- **Footer:** Only keys valid in the current state and focus context. PR-specific actions also appear as labeled buttons with their shortcut keys.
+```text
+🤺 Riposte   All (3)   WEB (1)   API (1)   KIT (1)                    up to date
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🔔 Needs you                                  │ WEB-311 Mark months held at…
+▸ WEB-311 Mark months…    ███░ 3/3  20m       │ acme/web-app#95 · head 3f9c2ab
+  Ready to merge · Claude holds   web-app #95 │
+                                              │ ✓ Checks passing
+  API-408 Export archived… ██░ 2/3  45m       │ ✓ Approved by Mina
+  Antigravity asks: Should…  Mina  api #121   │ ✓ No merge conflicts
+                                              │ ✓ 3/3 review points resolved
+  Update tokens-cli v4.2.1          9h        │
+  Package update ready   renovate  kit #64    │ Claude holds before merge:
+                                              │ Squash into main (deploys web)
+🤖 With agent                                 │
+  API-402 Retry webhook…  █░░ 1/3   15m       │ History
+  Codex: re-reviewing…     Jonas   api #118   │ 14:39  ✅ Mina approved
+                                              │ 14:22  🔧 Claude fixed 3 pts
+  WEB-319 Date picker…    ██ 2/2    10m       │ 13:55  👀 Mina reviewed (3 pts)
+  Grok is watching             web-app #98    │
+                                              │ ┌──────────────┐ ┌───────────┐
+⏳ Waiting                                    │ │ g Go ahead   │ │ n Not yet │
+  WEB-324 Sidebar width             5m        │ └──────────────┘ └───────────┘
+  CI is running                web-app #99    │  t Claude   o Browser   x Stop
+                                              │
+🎉 Done today                                 │
+  KIT-88 High-contrast focus rings  Aiko  #61 │
+──────────────────────────────────────────────┴─────────────────────────────────
+↑/↓ move  ←/→ team  g go ahead  n not yet  t agent  p pick agent  w week  ? help
+```
 
-### Row layout
+- **Header:** Team tabs in configuration order (`All`, then each `[[team]]` when two or more exist), each showing its live **Needs you** count, plus data freshness (`up to date`, `updated 4 min ago`, `from 08:12`, or `offline since 14:02`). A thick underline sits under the active tab.
+- **List:** Fixed group order — 🔔 **Needs you**, 🤖 **With agent**, ⏳ **Waiting**, and compact 🎉 **Done today**.
+- **Details:** Title, repository/number/head commit, quiet readiness table (`✓` ok, `✗` problem, `○` pending), active agent hold or question card, newest-first condensed history, and contextual buttons where only the single primary button gets a colored border.
+- **Footer:** Displays only keys valid right now; PR-specific actions also appear as clickable buttons in the details pane.
 
-Each open PR row uses two clean lines and two crisp vertical edges:
+### Row anatomy and progressive shedding
 
-- **Left column:** Sanitized PR title on line 1; plain-English status sentence (never truncated — wraps if needed) on line 2.
-- **Right column:** Review progress bar (`resolved/total`) and elapsed wait age on line 1; author name (omitted for your own PRs), repository name, and PR number on line 2.
-- **Agent badge:** When a coding agent is linked to a PR, the row displays the active agent name (`Claude`, `Antigravity`, `Codex`, or `Grok`) cleanly alongside its activity so multi-agent sessions are distinguishable at a glance without clutter.
+Every open PR row occupies two crisp lines with two aligned outer edges:
 
-**Done today** displays up to the five newest merged PRs as calm one-line rows (`m` expands the rest). Navigating downward past open PRs enters Done today seamlessly so you can inspect any merged PR's history and summary.
+- **Left edge (scannable vertical column):** Sanitized title on line 1; plain-English status sentence on line 2.
+- **Right edge (quiet metadata):** Review progress bar (`resolved/total`) and elapsed wait age on line 1; author name (omitted for your own PRs), short repo name, and `#number` on line 2.
 
-### Window and tab identity
+When horizontal width shrinks, fields shed in strict priority order:
 
-The terminal title updates dynamically to `🤺 (N) Riposte` whenever `N > 0` pull requests need you, or `🤺 Riposte` when clear.
+1. Graphical progress bar (numeric `2/3` stays)
+2. Author name
+3. Repository name (`#number` stays)
+4. Tail of the PR title (`…`)
+
+The status sentence is **never truncated** — it wraps cleanly onto an additional line when needed.
+
+**Done today** displays up to the five newest merged PRs as calm one-line rows (`m` expands the rest). Moving down past the last open PR enters Done today smoothly so you can review merged timelines and summaries.
+
+### Multi-agent visual identity
+
+All four supported agents (**Claude**, **Antigravity**, **Codex**, **Grok**) share the semantic `Agent` color role (`#8AB4FF` dark / `#2456B8` light) so the dashboard stays calm rather than turning into a rainbow:
+
+- **In rows:** The agent name prefixes its status cleanly (`Claude holds`, `Antigravity asks: …`, `Codex: re-reviewing fixes`, `Grok is watching`).
+- **In details:** A quiet metadata line shows `Agent: Codex · reviewer · hold` (or `Agent: none · default Claude`).
+- **Agent picker (`p`):** Opens a compact inline menu listing installed providers (`1 Claude`, `2 Antigravity`, `3 Codex`, `4 Grok`) with availability cues (`✓ ready`, `○ not installed`), letting you switch the provider for the next launch without editing `config.toml`.
+
+### Window and tab title
+
+The terminal tab title updates to `🤺 (N) Riposte` when `N > 0` pull requests need you, and `🤺 Riposte` when zero need you.
 
 ### Fixed emoji vocabulary
 
-Only unambiguous two-column terminal emojis are permitted (never ambiguous-width symbols such as `⚠️` or `⚔️` that break grid alignment across terminal emulators):
+Only unambiguous two-column terminal emojis are used (never ambiguous-width characters like `⚠️` or `⚔️` that misalign columns across terminals):
 
-| In the list | Meaning | In details & history | Meaning |
+| List groups | Meaning | Details & history | Meaning |
 |---|---|---|---|
-| 🔔 | Needs you | 🙋 | Agent calls you in |
+| 🔔 | Needs you | 🙋 | Agent asks you something |
 | 🤖 | With agent | ✅ ❌ | Approved / changes requested |
 | ⏳ | Waiting | 👀 | Reviewed |
 | 🎉 | Done today | 🔧 | Fixed or pushed |
-| 🧊 | Stuck (in week view) | 💬 | Commented |
+| 🧊 | Stuck (week screen) | 💬 | Commented |
 | | | 🚀 | Merged |
 
-In the details readiness table, quiet typographic marks replace emojis (`✓`, `✗`, `○`) to prevent visual noise.
+The details readiness table uses quiet typographic marks (`✓`, `✗`, `○`) instead of stacked emojis.
 
-## Responsive sizes
+## Responsive breakpoints
 
-The layout adapts live on terminal resize — including switching between desktop monitors and a phone connected through Rex:
+The layout adapts continuously as the terminal resizes or moves between desktop and phone:
 
-| Terminal width | Layout |
+| Width | Layout |
 |---|---|
-| `>= 110` columns | Two-pane split: list on left, details on right |
-| `70` to `109` columns | Stacked split: list on top, details below |
-| `38` to `69` columns | Single column: list view; selecting a PR opens full-screen details with `Esc` / back target |
-| `< 38` columns or `< 16` rows | Calm message requesting a larger viewport |
+| `>= 110` columns | Two-column split: list left, details right |
+| `70` to `109` columns | Stacked vertical split: list top, details bottom |
+| `38` to `69` columns | Single column: list view; selecting a PR opens full-screen details with a clear back target |
+| `< 38` columns or `< 16` rows | Calm message requesting a slightly larger viewport |
 
-When horizontal space tightens, elements gracefully shed in fixed priority order: progress bar graphic (numbers remain) → author name → repository name (PR number remains) → title tail (`…`). The status sentence is never truncated; it wraps cleanly.
+## Phone layout (via Rex, 38–69 columns)
 
-## Phone layout (via Rex)
+```text
+List view (42 cols)                       PR detail view (42 cols)
+────────────────────────────────────────  ────────────────────────────────────────
+🤺 Riposte  All(3) WEB(1) API(1)          ← Back                      web-app #95
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🔔 Needs you                              WEB-311 Mark months held at the floor
+┌──────────────────────────────────────┐  ✓ Checks  ✓ Approved (Mina)  ✓ Clean
+│ WEB-311 Mark months held…       20m  │  Claude holds before merge (3f9c2ab):
+│ Ready to merge · Claude holds   #95  │  Squash into main (deploys web)
+└──────────────────────────────────────┘
+┌──────────────────────────────────────┐  ┌──────────────────────────────────────┐
+│ API-408 Export archived…        45m  │  │               Go ahead               │
+│ Antigravity asks: Should…      #121  │  └──────────────────────────────────────┘
+└──────────────────────────────────────┘  ┌──────────────────────────────────────┐
+                                          │               Not yet                │
+▼ more                                    └──────────────────────────────────────┘
+                                          ┌──────────────────┐ ┌─────────────────┐
+                                          │    Open agent    │ │   Open browser  │
+                                          └──────────────────┘ └─────────────────┘
+                                          ┌──────────────────────────────────────┐
+                                          │            Stop session              │
+                                          └──────────────────────────────────────┘
+```
 
-- **Touch targets:** Open PR cards are at least 3 rows tall plus a 1-row gap, clickable across the entire card surface. Done today cards are 2 rows tall plus gap.
-- **Full-width buttons:** 3 rows tall, spanning the viewport width, omitting keyboard shortcut letters.
-- **Safety spacing:** **Go ahead** sits prominently above other actions and physically separated from **Stop**.
-- **Tap-only navigation:** No hover states, drags, long presses, or modifier keys required. Scroll works via swipe or tapping `▲ more` / `▼ more`.
-- **Native links:** Real OSC 8 terminal hyperlinks open PR URLs directly in the phone browser.
-- **Optional typing:** **Not yet** offers preset reasons (*wait for me*, *after the release*, *I want to look first*) before a custom text input option.
+- **Fingertip targets:** Open PR cards are at least 3 rows tall plus a 1-row gap, tappable across the full card. Done today cards are 2 rows tall plus gap.
+- **Full-width buttons:** 3 rows tall without keyboard letter prefixes.
+- **Safety separation:** **Go ahead** sits at the top, clearly separated from **Stop session** at the bottom.
+- **Zero keyboard dependency:** Scrolling supports swipe plus tappable `▲ more` / `▼ more` edges; links use OSC 8 terminal hyperlinks so taps open in the phone's browser; **Not yet** presents preset reasons (*wait for me*, *after the release*, *I want to look first*) with free text optional.
 
 ## Calling you in (agent question view)
 
-- The PR remains under 🔔 **Needs you** displaying the question text directly in the list.
-- Opening it shows the full question (never truncated), concise rationale for why human judgement is required, and 2–4 option buttons with the agent's recommended option first.
-- In wide mode, number keys switch teams while focus is on the list; pressing `Enter` focuses the question so `1`–`4` pick an option, `r` opens custom reply input, and `l` delegates back to the agent.
-- A footer line states what the agent is continuing to do in the background so urgency is clear.
-- Permission or sign-in prompts show a single action (**Go to agent**) because those prompts must be resolved inside the agent's terminal session.
+```text
+┌─ 🙋 Antigravity asks on API-408 (acme/api#121) ──────────┐
+│ Should the export include archived items?                │
+│                                                          │
+│ Mina expects them, and the issue does not specify. The   │
+│ existing export excludes them, and two integrations      │
+│ parse that CSV format.                                   │
+│                                                          │
+│ 1  Leave them out (recommended)                          │
+│    Keeps existing integrations unchanged                 │
+│ 2  Include them                                          │
+│    Matches Mina's expectation                            │
+│                                                          │
+│ r  Write your own answer    l  Let Antigravity decide    │
+│                                                          │
+│ Meanwhile: Antigravity is continuing tests on other pts. │
+└──────────────────────────────────────────────────────────┘
+```
+
+- Questions remain under 🔔 **Needs you** and are never truncated in the detail/modal view.
+- Up to 4 options appear with the agent's recommendation first.
+- In wide layout, number keys select teams while the list has focus; `Enter` focuses the question so `1`–`4` pick an answer, `r` opens custom text entry, and `l` delegates back to the agent.
+- Permission or login requests render a single focused button (**Open agent**) because those prompts must be answered inside the agent's terminal.
 
 ## Go-ahead confirmation dialog
 
-Approving or merging is the highest-impact action in Riposte:
+```text
+┌─ Confirm merge: WEB-311 (acme/web-app#95) ───────────────┐
+│ Action   Squash and merge into main                      │
+│ Commit   3f9c2ab (matches latest refreshed PR head)      │
+│ Checks   ✓ All required checks passing                   │
+│ Reviews  ✓ Approved by Mina                              │
+│ Impact   Deploys web-app production after merge          │
+│                                                          │
+│ Note: Riposte signals Claude to run the merge; Riposte   │
+│ never writes to GitHub directly.                         │
+│                                                          │
+│            [ y  Confirm go ahead ]    [ Esc  Cancel ]    │
+└──────────────────────────────────────────────────────────┘
+```
 
-- Always requires explicit confirmation; `Enter` never triggers go-ahead.
-- Displays exact target commit SHA, branch direction, approving reviewers, checks status, and the exact approval comment or deployment note provided by the agent.
-- If the dashboard list holds an older commit SHA than the hold record, the dialog warns explicitly that approvals and checks for the newer commit have not yet refreshed.
-- Confirming sends the decision to the waiting agent; once merged, the PR moves calmly to 🎉 **Done today**.
+- Triggered only via `g` (or tapping **Go ahead**) — **never** `Enter`.
+- For approvals (`/attack`), displays the exact review text that will be posted in your name.
+- For package updates (`/fleche`), displays both the approval text and merge details under one confirmation.
+- If the dashboard's cached PR head SHA lags behind the hold's commit SHA, the dialog explicitly warns that checks and approvals for the newer commit are not yet reflected in the list.
 
 ## No-accidents invariants
 
-1. **Selection stability:** Background refreshes never hijack your selection after initial load. If the selected PR disappears or merges, selection moves to its nearest open neighbor. Actions operate strictly on visible filtered items.
-2. **Dialogs never auto-dismiss:** If a hold or question becomes stale while a dialog is open, the dialog states that clearly and waits for you to dismiss it — preventing typed characters from executing dashboard hotkeys.
-3. **Tap grace window:** If the list rearranges asynchronously within 500 ms of a tap, the tap resolves against the prior frame or ignores destructive transitions, and double-taps never trigger a different secondary action.
-4. **Commit-pinned decisions:** Go-ahead always binds to the verified commit SHA.
-5. **Graceful quit:** Pending dispatches flush before exiting so a quick `g` → `y` → `q` never drops an action.
-6. **Explicit `auto` config acknowledgement:** If `config.toml` changes while running to enable `finish = "auto"` for any team or repo, a yellow banner remains pinned at the top until explicitly dismissed (`Esc` as lowest-priority dismissal, or tap).
-7. **Disabled keys explain why:** Pressing an unavailable shortcut displays a concise footer explanation rather than failing silently.
+1. **You own the cursor:** Background refreshes never move your selection after initial load. If the selected PR vanishes or merges, selection moves to its nearest open neighbor. Keys act strictly on visible items under the active team/search filter.
+2. **Dialogs never auto-close:** If a hold goes stale or a question settles while a dialog is open, the dialog states what changed and waits for explicit dismissal so mid-sentence typing can never fire dashboard hotkeys.
+3. **Tap stability window (500 ms):** If an async update shifts rows within 500 ms of a tap, the tap resolves against the pre-shift layout or cancels safely; double-taps never trigger a different secondary action.
+4. **Commit-pinned confirmation:** Go-ahead always passes the exact verified commit SHA.
+5. **Flush before quit:** Quitting right after confirming an action waits briefly to flush the decision before exiting.
+6. **Persistent `finish = "auto"` banner:** If reloading `config.toml` introduces `finish = "auto"` for any team or repo, a yellow banner remains pinned across all screens until explicitly dismissed (`Esc` as lowest-priority action, or tap).
+7. **Unavailable keys explain why:** Pressing an inapplicable key shows a clear one-line footer message.
 
 ## The week screen
 
-- Four sections: **Your PRs**, **Your reviews**, **Agents' share**, and **Stuck**.
-- Eight-week Unicode sparkline bars paired with plain words (`faster`, `slower`, `steady`) rather than ambiguous percentages. Only improvements use green; regressions are stated calmly without alarm styling.
-- Cached numbers display immediately while recent GitHub history refreshes in the background. On first run, an informative progress note explains the ~15–20 second initial backfill.
-- `←` / `→` navigate weeks; `r` drafts the weekly report; `o` opens it in your editor; `Esc` returns to the dashboard.
-- On the last working day afternoon, a subtle banner above the main list reminds you the weekly report is ready to draft, disappearing once viewed or generated.
+```text
+🤺 Riposte · Week 51 (14 Dec – 20 Dec)                ← prev  next →   Esc back
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Your PRs                                  Your reviews
+  Merged        6 (WEB 3 · API 2 · KIT 1)   Given            9
+  Ready→Merged  4.2h   ▅▆▄▇▃▅▃▂  faster     Response time    1.4h  ▄▅▃▆▄▃▂▁ faster
+  First review  1.1h   ▃▄▅▃▂▃▂▂  steady
+  Rounds        1.5    ▄▃▅▃▃▂▂▂  steady   Agents' share
+                                            Rounds handled   78%  (14/18)
+🧊 Stuck                                    Called you in    2 times
+  API-390 Backfill ledger  6d  waiting on Jonas
+
+Report: not written yet   [ Enter / r  Write report ]   [ o  Open ]
+```
+
+- Eight-week sparklines always pair with plain trend words (`faster`, `slower`, `steady`). Only improvements use green; regressions are stated calmly without alarm styling.
+- Cached historical metrics display immediately while recent GitHub events refresh behind them; on the very first run, a brief note explains the ~15–20 s backfill.
+- On the last working day afternoon, a quiet top banner reminds you it is report time and disappears once you visit the week screen or write the report.
 
 ## Color system and accessibility
 
-Riposte preserves your terminal's native background color and adapts between dark and light semantic palettes (with automatic degradation to 256-color, 16-color, and `NO_COLOR`):
+Riposte preserves your terminal's own background and selects dark or light semantic colors to match (gracefully falling back to 256-color, 16-color, and `NO_COLOR`):
 
 | Semantic role | Dark hex | Light hex | Usage |
 |---|---|---|---|
 | Needs you | `#F5C04E` | `#855300` | Anything waiting on you |
-| Agent | `#8AB4FF` | `#2456B8` | Active agent sessions and badges |
-| Yours | `#56D4DD` | `#0A6670` | Your own PR indicators |
+| Agent | `#8AB4FF` | `#2456B8` | Active coding agents and badges |
+| Yours | `#56D4DD` | `#0A6670` | Your own PR markers |
 | Others | `#FF8AD8` | `#A8207F` | Teammate author names |
-| Good | `#5FD68B` | `#17703D` | Passing checks, progress, "Go ahead" |
-| Bad | `#FF7B72` | `#B42318` | Failures and overdue items |
+| Good | `#5FD68B` | `#17703D` | Passing checks, progress, "Go ahead", positive trends |
+| Bad | `#FF7B72` | `#B42318` | Failures and overdue markers |
 | Quiet | `#9BA3AF` | `#5B6470` | Ages, metadata, waiting states |
-| Text | `#E6E8EB` | `#1B1F24` | Primary text |
+| Text | `#E6E8EB` | `#1B1F24` | Primary content |
 | Lines | `#4A515C` | `#B4BAC4` | Rules and borders (never text) |
 
-- Every text role enforces **>= 5.0:1** WCAG contrast against pure black/white and common terminal themes, verified by automated unit tests. Selected-row contrast enforces **>= 4.5:1**.
-- Yellow is reserved exclusively for **Needs you** so attention cues remain unmistakable.
-- Selected rows mix 8% foreground tint into the terminal background when truecolor is available, paired with a crisp leading selection marker (`▸`) and bold typography so selection remains clear even under `NO_COLOR`.
+- Every text role enforces **>= 5.0:1** WCAG contrast against black, white, and six common terminal themes — verified by automated unit tests. Selected rows enforce **>= 4.5:1** contrast.
+- Selected rows blend 8% foreground tint into the terminal background when supported, backed by the leading `▸` indicator and bold text so selection remains clear under `NO_COLOR`.
+- Yellow is reserved exclusively for **Needs you**.
 
 ## Motion
 
-- Zero continuous spinners or idle animations — zero CPU and visual calm when nothing changes.
-- Brief (~1 second) subtle row highlight when a PR transitions between groups; disabled completely when `look.motion = false`.
+- Zero continuous spinners or idle animations (0 redraws while idle).
+- A brief (~1 s) highlight marks a PR moving between groups; disabled completely when `look.motion = false`.
 
-## Default keymap
+## Keys
 
-Every action is reachable via keyboard, mouse click, and phone tap, and rebindable under `[keys]` in `config.toml`:
+Every action has keyboard, mouse, and tap equivalents, and every key can be rebound in `[keys]`:
 
 | Key | Action | Key | Action |
 |---|---|---|---|
 | `↑` `↓` / `k` `j` | Move selection | `g` | Go ahead (confirm dialog) |
 | `Enter` | Primary action (never go-ahead) | `n` | Not yet / send back |
-| `a` / `A` | Attack (hold / auto) | `t` | Jump to agent session |
+| `a` / `A` | Attack (hold / auto) | `t` | Go to agent session |
 | `d` / `D` | Defend (hold / auto) | `o` | Open PR in browser |
-| `f` / `F` | Flèche package update (hold / auto) | `p` | Pick agent provider for next launch |
-| `←` `→` / `Tab` | Previous / next team | `x` | Stop active session (asks first) |
-| `1`–`9`, `0` | Jump to team / All | `r` | Refresh |
-| `/` | Filter / find | `?` | Keybinding help |
+| `f` / `F` | Flèche (hold / auto) | `p` | Pick coding agent for next launch |
+| `←` `→` / `Tab` | Previous / next team | `x` | Stop session (asks first) |
+| `1`–`9`, `0` | Jump to team / All | `r` | Refresh (or write report in Week) |
+| `/` | Find / filter | `?` | Keybinding help |
 | `m` | Expand all Done today | `q` | Quit |
-| `w` | Toggle Week view | `PgUp` / `PgDn` | Scroll details |
-| `Esc` | Back / dismiss | | |
+| `w` | Toggle Week screen | `PgUp` / `PgDn` | Scroll details |
+| `Esc` | Back / cancel / dismiss banner | | |
 
 ## States and error voice
 
 | State | Presentation |
 |---|---|
-| Starting | Cached snapshot immediately ("from 08:12") while refreshing |
-| Nothing waiting on you | "✨ Nobody's waiting for you." with remaining groups visible below |
-| No PRs at all | "No open pull requests." |
-| Offline | Last known list preserved; header shows "offline since 14:02" in yellow |
-| Signed out of GitHub | Actionable top banner naming `gh auth login` |
-| Unconfigured repo folder | PR listed normally; starting explains the exact missing `[[repo]]` entry |
-| Agent stopped | Grouped under Needs you ("Codex stopped"); `Enter` jumps to its session |
-| Unexpected `finish = "auto"` | Pinned yellow banner until explicitly acknowledged |
+| **Starting** | Cached list immediately (`from 08:12`) while fresh data loads |
+| **Nothing waiting** | `✨ Nobody's waiting for you.` with remaining groups shown below |
+| **No open PRs** | `No open pull requests.` |
+| **Offline** | Cached list stays; header shows `offline since 14:02` in yellow |
+| **Signed out** | Actionable top banner naming `gh auth login` |
+| **Repo missing folder** | PR listed normally; start explains exact missing `[[repo]]` entry |
+| **Agent binary missing** | Clear footer/dialog naming the binary (e.g., `codex`, `agy`, `grok`, `claude`) and how to install or switch agents |
+| **Agent stopped** | Grouped under Needs you (`Codex stopped`); `Enter` jumps to its session |
+| **`finish = "auto"` enabled** | Pinned yellow banner listing affected teams/repos until confirmed |
 
-**Voice guide:** Short, plain, specific. Never print raw error codes without naming what happened, what still works, and what command fixes it. Workflow names ("attack", "defend", "flèche") appear only locally as keys/buttons and never leak into comments sent to teammates.
+### Copy guide
 
-## Accessibility and verification matrix
+Short, plain, specific — always state what happened, what still works, and what to do next:
 
-- Full keyboard, mouse, and tap parity.
-- `look.emoji = false` strips emojis while keeping every plain-English label intact.
-- `riposte list` outputs the identical board as plain text for screen readers and scripts.
-- Before any TUI milestone closes, every screen is verified at **120**, **80**, and **42** columns, in **dark**, **light**, and **`NO_COLOR`** modes, in Rex (macOS + phone), and in at least two additional terminal emulators (e.g., Ghostty, iTerm2, Alacritty).
+| Instead of | Write |
+|---|---|
+| `PR status: CHANGES_REQUESTED (3 unresolved)` | `3 points to answer` |
+| `Awaiting reviewer action` | `Waiting for a review from Aiko` |
+| `Agent blocked: permission_required` | `Claude asks for permission` |
+| `Error: ENOENT: codex` | `Codex CLI isn't installed or isn't on your PATH (press p to pick another agent)` |
+| `🔥 Crushed it!` | `Merged at 11:20, after 3 rounds and 2 days` |
 
-## Planned TUI UI/UX overhaul
+Workflow names (`attack`, `defend`, `flèche`) stay strictly local to keys and buttons and never appear in text posted to teammates.
 
-Once the baseline TUI milestone (`0.3`) is functioning end-to-end against live data, Milestone **0.5 (TUI UX Overhaul)** is dedicated to elevating craft and clarity beyond the baseline layout:
+## Accessibility and verification checklist
 
-- Richer multi-agent visual identity (subtle provider glyphs/tags, session phase indicators, and frictionless per-PR agent selection).
-- Improved spatial hierarchy, scannability, and diff/review-thread context inside the details pane.
-- Streamlined command palette / fuzzy filter ergonomics and responsive spacing polish.
-- Golden visual regression snapshots reviewed like code at desktop, compact, and phone viewports.
+- Full parity across keyboard, mouse, and touch taps.
+- `look.emoji = false` strips emojis while preserving all plain-English labels.
+- `riposte list` emits the identical board as plain text for screen readers and scripts.
+- Every TUI milestone verifies all screens at **120**, **80**, and **42** columns, in **dark**, **light**, and **`NO_COLOR`** modes, in Rex on macOS and phone, and in at least two additional terminal emulators (e.g., Ghostty, iTerm2, Alacritty).
+
+## Planned TUI UI/UX overhaul (Milestone 0.5)
+
+After the baseline TUI (`0.3`) is running cleanly on live multi-agent workflows, Milestone **0.5 (TUI UX Overhaul)** conducts a focused craft pass:
+
+- **Sharper information hierarchy:** Refine row spacing, typography weights, inline review-thread previews, and diff-stat cues inside the details pane.
+- **First-class multi-agent ergonomics:** Make switching agents per launch (`p`), seeing which agent owns which PR, and comparing provider activity effortless without adding visual noise.
+- **Faster navigation:** Upgrade `/` search to instant fuzzy filtering across titles, authors, repos, and agents, plus a clean in-app command palette.
+- **Visual regression discipline:** Lock every overhauled screen at 120, 80, and 42 columns with golden snapshot tests reviewed like code.
 
 ## Future GUI design (separate workstream)
 
-A native desktop GUI client will **not** simply translate terminal panes into desktop widgets. It is explicitly deferred as a separate workstream with its own future design specification, starting with fresh desktop UI/UX research (including design exploration with ChatGPT Astra 6.3) to achieve native visual quality, typography, motion, and multi-agent spatial orchestration tailored to desktop screens.
+The planned native desktop GUI client is a **separate design workstream** and will **not** simply copy terminal panes into desktop chrome:
+
+- Before authoring the standalone GUI design spec, we will run dedicated desktop UI/UX research (including design exploration with ChatGPT Astra 6.3) targeting best-in-class native typography, spatial layout, motion, multi-agent session oversight, and macOS/Linux ergonomics.
+- The GUI design spec will live alongside its own dedicated GUI product and technical specs once the TUI foundation is complete.

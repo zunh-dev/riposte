@@ -1,221 +1,287 @@
 # Tech spec
 
-How Riposte is architected in Rust, how it integrates cleanly across four coding agents, what Rust-specific engineering challenges it must solve, and how it stays verifiable from day one. Product goals live in [`docs/product.md`](product.md), visual design in [`docs/design.md`](design.md), configuration in [`docs/configuration.md`](configuration.md), and threat analysis in [`docs/security.md`](security.md).
+How Riposte is architected in Rust, how it enforces strict purity and security boundaries at compile time, how it integrates cleanly across four coding agents, what Rust-specific engineering challenges it must solve, and how it prepares cleanly for a future native GUI client. Product goals live in [`docs/product.md`](product.md), visual design in [`docs/design.md`](design.md), configuration in [`docs/configuration.md`](configuration.md), and threat analysis in [`docs/security.md`](security.md).
 
 ## Architectural overview
 
-Riposte compiles to a single local Rust binary with two primary runtime faces (plus a clean boundary reserved for a future native desktop GUI crate):
+Riposte compiles to one local Rust binary serving two faces today (plus a clean boundary reserved for a future native desktop GUI crate):
 
 1. **Interactive terminal dashboard** (`riposte`, `riposte --demo`) for you.
-2. **Read-only CLI commands** (`state`, `watch`, `hold`, `ask`, `history`, `done`, `config`) invoked by your coding agents running `/attack`, `/defend`, `/fleche`, and `/riposte`.
+2. **Read-only workflow CLI** (`state`, `watch`, `hold`, `ask`, `history`, `done`, `config`) invoked by your coding agents running `/attack`, `/defend`, `/fleche`, and `/riposte`.
 
-Both faces share the exact same pure domain rules and local SQLite database in WAL mode, with zero background daemon required.
+Both faces share the same pure domain rules and local SQLite database in WAL mode. There is no background daemon to install or supervise: active coding agent sessions keep following their pull requests independently when the dashboard closes.
 
 ```mermaid
 flowchart LR
-  you([You]) --> tui["riposte-tui (Ratatui)"]
+  you([You]) --> tui["riposte-tui (Ratatui + Crossterm)"]
   futureGui["Future: riposte-gui (separate workstream)"] -.-> backend
-  agents(["Coding agents<br>Claude · Antigravity · Codex · Grok"]) --> cli["riposte CLI"]
+  agents(["Coding agents<br>Claude · Antigravity · Codex · Grok"]) --> cli["riposte CLI (clap)"]
 
-  tui --> backend["riposte-app::backend (UiBackend)"]
+  tui --> backend["riposte-app::backend (UiBackend actor)"]
   cli --> app["riposte-app (Flows & Edges)"]
   backend --> app
 
   app --> core["riposte-core (Pure Rust rules, zero I/O)"]
-  app --> db[(SQLite WAL)]
-  app -->|strictly read-only| gh[GitHub via gh CLI]
-  app -->|tabs, status, notifications| host[Rex or standard terminal]
+  app --> db[(SQLite WAL actor)]
+  app -->|strictly read-only| gh["GitHub via gh CLI"]
+  app -->|tabs, status, resume, alerts| host["Rex or OS host"]
   host --> agents
 ```
 
 ## Cargo workspace and crate boundaries
 
-Using a multi-crate Cargo workspace enforces architectural layering **at compile time** via the crate dependency graph — making boundary violations structurally impossible rather than relying solely on convention.
+A four-crate Cargo workspace enforces architectural layering **at compile time** through the crate DAG — boundary erosion fails compilation instead of relying on discipline alone.
 
-| Crate / Path | Layer | Allowed dependencies | Responsibility |
+| Crate / Path | Layer | Dependency rule | Responsibility |
 |---|---|---|---|
-| `crates/riposte-core` | Rules (pure) | `std` (+ pure data crates like `serde`, `thiserror`, `jiff`, `unicode-width`, `unicode-segmentation`) | Pull request state, blockers, news, rounds, attention grouping, alert rules, working-hours metrics, external text sanitization (`clean`). Zero I/O, zero async, zero wall-clock calls. |
-| `crates/riposte-app` | Flows & Edges | `riposte-core` + I/O, SQLite, TOML, Tokio, tracing | Frontend-agnostic `UiBackend` boundary, config loader & validator, SQLite WAL store & migrations, strictly read-only GitHub client, multi-agent CLI adapters, Rex & OS host integration, sanctioned subprocess runner (`program`), embedded skills, demo backend, workflows (`gather`, `follow`, `hold`, `question`, `session`, `setup`, `doctor`, `weekly`). |
-| `crates/riposte-tui` | Face (TUI) | `riposte-core`, `riposte-app` (via `UiBackend`), `ratatui`, `crossterm` | Terminal lifecycle guard, accessible palettes, responsive views (desktop, compact, phone, week), unified key/mouse/tap action dispatch. |
-| `crates/riposte` | Main binary | `riposte-core`, `riposte-app`, `riposte-tui`, `clap` | CLI parsing, exit codes, wiring live or demo backends into TUI and subcommands. |
-| `skills/` | Content | None | Embedded Markdown skill definitions (`/attack`, `/defend`, `/fleche`, `/riposte`), compiled into `riposte-app` via `include_str!`. |
-| `crates/riposte-gui` *(future)* | Face (GUI) | `riposte-core`, `riposte-app` (via `UiBackend`), chosen GUI framework | Separate future workstream specced independently later (see [Future GUI client boundary](#future-gui-client-boundary-separate-workstream)). |
+| `crates/riposte-core` | Rules (pure) | `std` + pure data/math crates only (`serde`, `thiserror`, `jiff`, `unicode-width`, `unicode-segmentation`). Zero I/O, zero async, zero wall-clock, zero UI. | Pull request state, blockers, news, rounds, attention grouping, alert deduplication/quiet rules, working-hours metrics & trends, external text sanitization (`clean`), validated `PrKey`. |
+| `crates/riposte-app` | Flows & Edges | `riposte-core` + `tokio`, `rusqlite`, `toml`/`toml_edit`, `directories`, `tracing`. Zero UI crates. | Frontend-agnostic `UiBackend` actor boundary, TOML config loader & validator, SQLite WAL actor & migrations, strictly read-only GitHub client, multi-agent `AgentAdapter` implementations, Rex & OS host integration, single sanctioned subprocess runner (`program`), embedded skills, `DemoBackend`, and workflows (`gather`, `follow`, `hold`, `question`, `session`, `setup`, `doctor`, `weekly`). |
+| `crates/riposte-tui` | Face (TUI) | `riposte-core`, `riposte-app` (via `UiBackend`), `ratatui`, `crossterm`. | RAII terminal lifecycle, panic safety, child-attach suspend/resume, accessible palettes, responsive views (110+ / 70–109 / 38–69 / phone / week), unified key/mouse/tap action dispatch. |
+| `crates/riposte` | Main binary | `riposte-core`, `riposte-app`, `riposte-tui`, `clap`. | CLI parsing, deterministic exit codes, wiring live or demo backends into TUI and subcommands. |
+| `skills/` | Embedded content | None | Markdown workflow skills (`/attack`, `/defend`, `/fleche`, `/riposte`) embedded into `riposte-app` via `include_str!`. |
+| `crates/riposte-gui` *(future)* | Face (GUI) | `riposte-core`, `riposte-app` (via `UiBackend`), chosen Rust GUI framework. | Separate post-TUI workstream specced independently later (see [Future GUI client boundary](#future-gui-client-boundary-separate-workstream)). |
 
-### Compile-time safety invariants
+### Workspace-enforced safety invariants
 
-1. **`unsafe_code = "forbid"`** across the entire workspace.
-2. **`unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`** in production code (tests allow `expect` via `clippy.toml`).
-3. **Single subprocess boundary:** `clippy.toml` forbids `std::process::Command` and `tokio::process::Command` workspace-wide via `disallowed-types`. Only `riposte-app::program` opts in with an explicit `#[expect(clippy::disallowed_types)]`, ensuring no shell strings (`sh -c`) and strict argv-only execution everywhere.
-4. **Pure rules guarantee:** `riposte-core` carries no runtime, filesystem, network, or process dependencies and accepts timestamps/timezones as explicit function parameters.
+1. **`unsafe_code = "forbid"`** across all crates.
+2. **`unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `unimplemented = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`, `exit = "deny"`** in production code (tests allow `expect` via `clippy.toml`). CLI commands write through `&mut dyn std::io::Write` so output is directly unit-testable.
+3. **Single subprocess boundary:** `clippy.toml` forbids `std::process::Command` and `tokio::process::Command` workspace-wide via `disallowed-types`. Only `riposte-app::program` opts in with `#[expect(clippy::disallowed_types)]`, guaranteeing argv-only invocation (never `sh -c`), `kill_on_drop(true)` for streams, and explicit timeouts.
+4. **Explicit time injection:** Pure rules in `riposte-core` take `jiff::Zoned` / `jiff::Timestamp` as arguments; async flows in `riposte-app` inject a `Clock` trait so hours of simulated time execute in milliseconds.
+
+## Core trait boundaries
+
+Each external side effect sits behind a small, focused trait in `riposte-app` so flows and screens stay testable without GitHub, a terminal, or live agent CLIs:
+
+| Trait | Role | Implementations |
+|---|---|---|
+| `UiBackend` | Frontend boundary: `subscribe() -> watch::Receiver<DashboardSnapshot>` + `dispatch(UserAction) -> Result<ActionOutcome>` + `attach_handoff()` | `LiveBackend` (actor-backed), `DemoBackend` (deterministic invented data) |
+| `AgentAdapter` | Provider-specific launch, session inspection, attach/stop, tool-free report print mode, and skill install paths | `ClaudeAdapter`, `AntigravityAdapter`, `CodexAdapter`, `GrokAdapter` |
+| `GitHubReader` | Read-only overview query, per-PR detail query, history backfill query, and optional `gh event listen` stream | `GhCliReader` (guarded by `ReadOnlyQuery`), `FixtureReader` (tests) |
+| `StoreHandle` | Async handle communicating with the dedicated single-threaded SQLite WAL worker over `mpsc` + `oneshot` | `SqliteStore` (real temp files in tests too) |
+| `TerminalHost` | Rex tab creation/focus/status/resume, OS notifications & audio, browser/editor opening | `RexHost`, `StandardTerminalHost`, `NoopHost` (tests) |
+| `TerminalProbe` | Startup capability probe (`OSC 11` background luminance, Rex protocol support) with hard <= 100 ms deadline | `TtyProbe`, `StubProbe` (tests) |
+| `Clock` | Wall-clock and monotonic time source | `SystemClock`, `FakeClock` (tests + `tokio::time::pause()`) |
 
 ## CLI command surface
 
 | Command | Caller | Purpose |
 |---|---|---|
 | `riposte [--demo]` | You | Opens the TUI dashboard (or deterministic demo mode) |
-| `riposte list [--json] [--team WEB] [--known]` | You / scripts | Prints the board as plain sentences or structured JSON |
-| `riposte start <attack\|defend\|fleche> <pr> [--auto] [--agent <provider>]` | You / scripts | Starts an agent workflow using default or overridden provider |
-| `riposte sessions` | You | Lists active coding-agent sessions linked to pull requests |
+| `riposte list [--json] [--team WEB] [--known] [--demo]` | You / scripts | Prints the board as plain sentences or structured JSON |
+| `riposte start <attack\|defend\|fleche> <pr> [--auto] [--agent <provider>]` | You / scripts | Launches a coding agent session using resolved or explicit provider |
+| `riposte sessions` | You | Lists active agent sessions linked to PRs |
 | `riposte go <pr>` / `riposte stop <pr>` | You / scripts | Focuses/attaches to the PR's session, or stops it after confirmation |
 | `riposte week [YYYY-WNN]` | You | Prints weekly numbers or drafts the fact-checked weekly report |
 | `riposte setup` / `riposte doctor` | You | Proposes initial configuration / verifies prerequisites, agents, and skills |
-| `riposte skills install\|status [--agent <provider>]` | You | Installs or checks embedded skills across configured agent directories |
-| `riposte config docs\|path\|check` | You / `/riposte` | Prints embedded config docs, resolves config path, or validates TOML |
+| `riposte skills install\|status [--agent <provider>]` | You | Installs or verifies embedded skills across configured agent directories |
+| `riposte config docs\|path\|check` | You / `/riposte` | Prints embedded config docs, resolves path, or validates TOML |
 | `riposte state <pr> --role <author\|reviewer\|lander> [--all]` | Skills | Prints outstanding items and marks them seen for that role |
-| `riposte watch <pr> --role <author\|reviewer\|lander> [--checks] [--max-hours N]` | Skills | Blocks until settled news or user answer arrives, then prints it |
-| `riposte history <pr>` | Skills | Prints condensed local-time PR timeline for final reports |
+| `riposte watch <pr> --role … [--checks] [--max-hours N]` | Skills | Blocks until settled news or user answer arrives, then prints it |
+| `riposte history <pr>` | Skills | Prints condensed local-time PR timeline for completion reports |
 | `riposte hold <pr> --role … --head <sha> --text-file <path>` | Skills | Registers commit-pinned hold and blocks until `GO`, `NOT YET`, `STALE`, or `GONE` |
-| `riposte ask <pr> --role … --text-file <path>` | Skills | Records question + options and returns immediately (`--settled <id>` closes it) |
-| `riposte done <pr>` | Skills | Marks workflow complete and clears watch/seen tracking |
-| `riposte alert [needed\|new\|merged]` | You | Previews notification and sound behavior |
+| `riposte ask <pr> --role … --text-file <path>` | Skills | Records question + 2–4 options and exits immediately (`--settled <id>` closes it) |
+| `riposte done <pr>` | Skills | Marks workflow complete and clears watch/seen state |
+| `riposte alert [needed\|new\|merged]` | You | Previews notification and sound routing |
 | `riposte palette list\|choose <pr>` | Rex | Backs Rex command palette integration |
 
-**Exit codes:** `0` success, `1` failure, `2` usage error, `3` GitHub sign-in required (`gh auth login`), `130` interrupted (`SIGINT`).
+**Exit codes:** `0` ok, `1` error, `2` invalid CLI usage, `3` GitHub sign-in required (`gh auth login`), `130` interrupted (`SIGINT`).
 
 ## Multi-agent adapter architecture
 
-Riposte treats **Claude Code**, **Antigravity**, **Codex**, and **Grok Build** as first-class providers behind an `AgentAdapter` trait in `riposte-app::agent`.
+Riposte supports **Claude Code** (`claude`), **Antigravity** (`agy`), **OpenAI Codex** (`codex`), and **Grok Build** (`grok`) through a tiered integration model so no provider becomes a second-class citizen.
 
-### Tiered integration model
+### Tiered capability design
 
-Because every agent runs inside a terminal (or Rex tab) and invokes the same `riposte` CLI commands, the **core lifecycle works uniformly across all four providers**:
-
-- **Tier 1 (Universal — all 4 agents):** Linking a session to a PR, renewing heartbeats every 30 s inside `watch` and `hold`, asking questions (`ask`), holding for go-ahead (`hold`), and reporting activity transitions all flow through SQLite + `riposte` CLI commands. Even hand-started sessions show up automatically.
-- **Tier 2 (Provider introspection & lifecycle):** Each `AgentAdapter` implements provider-specific launch arguments, session ID extraction, live status polling (where supported, gracefully falling back to Riposte heartbeats + Rex tab state where not), and non-Rex background/attach/stop commands.
-- **Tier 3 (Sandboxed weekly report writer):** Each adapter declares its tool-free, non-interactive print-mode invocation so any configured agent can draft the weekly report prose safely without tool access or workspace side effects.
+- **Tier 1 — Universal CLI & SQLite protocol (identical across all 4 agents):** Every agent runs inside a Rex tab or standard terminal and calls `riposte state`, `watch`, `hold`, `ask`, `history`, and `done`. Those commands record the provider, session ID (when available in env), Rex block ID (`REX_BLOCK`), and a 30 s process heartbeat into SQLite. Consequently, hand-started sessions, questions, commit-pinned holds, and stopped-session detection work identically across all four agents.
+- **Tier 2 — Provider-specific lifecycle & status:** Each `AgentAdapter` declares explicit capability flags (`has_native_status_json`, `has_native_background`, `supports_session_id_flag`, `supports_print_report`). Where a provider offers structured live status (for example `claude agents --json`) or native background attach/stop (`claude --bg`/`attach`/`stop`, `grok persist`), Riposte uses it; otherwise Riposte falls back seamlessly to Rex tab lifecycle + 30 s SQLite heartbeats without degrading the user's core workflow.
+- **Tier 3 — Sandboxed tool-free print mode (weekly report writer):** Each adapter defines the exact non-interactive, tool-disabled invocation used to turn Riposte's deterministic weekly facts into prose without risking prompt-injected tool execution.
 
 ### Provider capability matrix
 
-| Provider | Binary | Interactive launch (Rex / terminal) | Session / background control (non-Rex) | Live status source | Tool-free print mode (weekly report) | Skill install path |
+| Provider | Binary | Interactive launch (Rex / terminal) | Non-Rex background / resume | Live status source | Sandboxed print mode (weekly report) | Skill target path(s) |
 |---|---|---|---|---|---|---|
-| **Claude Code** | `claude` | `claude --session-id <uuid> <prompt>` | `claude --bg` / `claude attach` / `claude stop` | `claude agents --json` + Riposte heartbeat | `claude --print --bare --tools ""` *(verify exact isolation flags in spike)* | `~/.claude/skills/<name>/SKILL.md` |
-| **Antigravity** | `agy` | `agy --prompt-interactive <prompt>` | `agy conversations` / Rex tab *(verify detached launch in spike)* | Riposte heartbeat + Rex tab status *(verify `agy agents` / ACP status)* | `agy --print --output-format text --disable-slash-commands` *(verify tool-free isolation)* | `~/.agents/skills/<name>/SKILL.md` |
-| **OpenAI Codex** | `codex` | `codex <prompt>` | `codex resume <id>` / `codex agents` *(verify detached launch in spike)* | Riposte heartbeat + Rex tab status *(verify app-server/agents output)* | `codex exec -s read-only` *(verify tool-free isolation)* | `~/.codex/skills/<name>/SKILL.md` + `~/.agents/skills/` |
-| **Grok Build** | `grok` | `grok --session-id <uuid> <prompt>` | `grok persist list\|attach\|stop` / `grok sessions` | Riposte heartbeat + Rex tab status *(verify `grok persist list` / `sessions` JSON)* | `grok --single --no-memory --no-subagents --disallowed-tools <all>` *(verify tool-free isolation)* | `~/.agents/skills/<name>/SKILL.md` *(verify `~/.grok` skill discovery)* |
+| **Claude Code** | `claude` | `claude --session-id <uuid> <prompt>` | `claude --bg`, `claude attach`, `claude stop` | `claude agents --json` + Riposte heartbeat | `claude --print --bare --tools ""` *(verify exact isolation in spike `#8`)* | `~/.claude/skills/<name>/SKILL.md` |
+| **Antigravity** | `agy` | `agy --prompt-interactive <prompt>` | Rex tab or `agy --conversation <id>` *(verify detached launch in spike `#8`)* | Riposte heartbeat + Rex tab status *(verify `agy agents` / `conversations` JSON)* | `agy --print --output-format text --disable-slash-commands` *(verify tool-free isolation)* | `~/.agents/skills/<name>/SKILL.md` |
+| **OpenAI Codex** | `codex` | `codex <prompt>` | Rex tab or `codex resume <id>` *(verify detached launch in spike `#8`)* | Riposte heartbeat + Rex tab status *(verify `codex agents` / app-server status)* | `codex exec -s read-only` *(verify tool-free isolation)* | `~/.codex/skills/<name>/SKILL.md` (+ `~/.agents/skills/`) |
+| **Grok Build** | `grok` | `grok --session-id <uuid> <prompt>` | `grok persist list\|attach\|stop` / `grok --resume <id>` | Riposte heartbeat + Rex tab status *(verify `grok persist list` / `sessions` JSON)* | `grok --single --no-memory --no-subagents --disallowed-tools <all>` *(verify tool-free isolation)* | `~/.agents/skills/<name>/SKILL.md` *(verify `~/.grok` skill discovery)* |
 
-Every unverified flag or machine-readable output format is gated by an explicit **Prove-first** spike before implementation (see [Prove first](#prove-first)).
+### Agent state resolution rules
 
-## Core mechanics
+| Observed signal | Dashboard group & status |
+|---|---|
+| Native status reports permission / login prompt | 🔔 **Needs you:** `<Agent> asks for permission` / `<Agent> needs sign-in` |
+| Open `riposte ask` row in SQLite | 🔔 **Needs you:** question text (even while agent continues other work) |
+| Active `riposte hold` row with fresh heartbeat | 🔔 **Needs you:** `Ready to merge` / `Ready to approve` |
+| Native status busy OR recent non-idle activity | 🤖 **With agent:** `<Agent>: <activity>` |
+| Active `riposte watch` heartbeat (< 90 s old) | 🤖 **With agent:** `<Agent> is watching` |
+| Linked session idle with no active `watch` or `hold` heartbeat | 🔔 **Needs you:** `<Agent> stopped` |
 
-### Strictly read-only GitHub refresh
+## Core runtime flows
 
-- Riposte delegates GitHub authentication and requests to the `gh` CLI (`gh api graphql`, `gh event listen`) so Riposte never handles or stores raw OAuth tokens.
-- **Read-only enforcement:** Every GraphQL document passes through a `ReadOnlyQuery` guard that tokenizes outside strings/comments and rejects any `mutation` or `subscription` keyword; automated tests scan the codebase to verify zero mutation code paths exist.
-- **Two-step GraphQL budget:**
-  1. Overview query for all candidate PRs (excluding comment bodies): ~2–3 GraphQL points.
-  2. Per-PR detail query only for PRs whose overview changed, plus up to 4 stale PRs (> 5 min old) per refresh to catch resolved threads and mergeability updates.
-  - Refresh cadence: every 60 s when focused, every 5 min unfocused, plus immediate on manual `r`, terminal focus gain, or session state transition.
-  - Steady-state rate stays under **500 points/hour** (out of GitHub's 5,000/hour budget). Below 500 remaining points, polling backs off and the header reports rate-limit throttling.
-- **Local startup cache:** Last known sanitized PR metadata (never comment bodies) is stored in SQLite so startup renders immediately (< 100 ms) while fresh data loads.
+### Two-step read-only GitHub refresh
 
-### Watching, calling you in, and go-ahead holds
+Fetching full PR threads for every PR on every tick exhausts GitHub's shared 5,000-point hourly GraphQL limit. Riposte therefore refreshes in two stages:
 
-- **`watch`:** Subscribes to `gh event listen` when available with a 5-minute full-state safety poll (or 90 s fallback if events are unavailable). Applies comment-burst settling (60 s for authors, 150 s for reviewers) and polls SQLite every 2 s for user answers from `riposte ask`.
-- **`ask`:** Writes a validated question + 2–4 options to SQLite and exits immediately so the agent can continue independent work. The dashboard detects the SQLite change counter within 500 ms.
-- **`hold`:** Records a commit-pinned hold (`head_sha`, role, planned approval/merge summary) renewed by a 30 s process heartbeat. On user confirmation in the dashboard, `hold` re-verifies against GitHub that the PR head still matches `head_sha` and remains ready before printing `GO <sha>` to the agent (or `STALE` / `NOT YET <note>` / `GONE`).
+1. **Overview query (~2–3 points):** Fetches all candidate PR metadata without comment bodies.
+2. **Incremental detail query (~1 point each):** Runs only for PRs whose overview fingerprint changed, plus up to **4 stale PRs** last detailed >= 5 minutes ago (catching resolved review threads and delayed mergeability calculations).
 
-### Cross-process SQLite storage
+- **Cadence:** Every 60 s while focused, every 5 min unfocused, plus immediately on `r`, focus gain, or a SQLite state change from a linked session.
+- **Budget guard:** Steady state stays below **500 points/hour**. Below 500 remaining points, cadence backs off automatically and the header reports rate-limit throttling. Below 1,000 remaining points, historical week backfill defers to protect the live dashboard.
+- **Read-only guard:** `ReadOnlyQuery` scans every GraphQL document outside comments and string literals, rejecting any `mutation` or `subscription` operation before calling `gh api graphql`.
 
-All processes (dashboard + active agent CLI invocations) share `$XDG_DATA_HOME/riposte/riposte.db` (default `~/.local/share/riposte/riposte.db`) in **WAL mode**:
+### Go-ahead hold flow
 
-| Table | Purpose | Retention |
+```mermaid
+sequenceDiagram
+  participant A as Coding agent<br>(Claude / Agy / Codex / Grok)
+  participant H as riposte hold
+  participant DB as SQLite WAL
+  participant T as Dashboard (TUI / future GUI)
+  participant G as GitHub (read-only)
+
+  A->>H: riposte hold <pr> --head 3f9c2ab --text-file plan.txt
+  H->>DB: INSERT hold (head=3f9c2ab, heartbeat)
+  T->>DB: PRAGMA data_version poll (<= 500 ms)
+  T->>T: User presses g, verifies commit & impact, confirms
+  T->>DB: UPDATE hold decision = GO (head=3f9c2ab)
+  H->>DB: Poll decision (<= 2 s)
+  H->>G: Re-verify head == 3f9c2ab and still ready
+  alt Still matches and ready
+    H->>A: stdout: GO 3f9c2ab
+    A->>G: Approve / merge with --match-head-commit 3f9c2ab
+  else PR changed or pushed
+    H->>A: stdout: STALE + updated state
+  end
+```
+
+### Interactive attach handoff (non-Rex terminals)
+
+When focusing a background session outside Rex (e.g., `claude attach`, `codex resume`, `grok persist attach`), the TUI must cleanly surrender `/dev/tty` and reclaim it afterward:
+
+```mermaid
+sequenceDiagram
+  participant T as riposte-tui
+  participant E as EventStream
+  participant P as riposte-app::program
+  participant C as Agent CLI child
+
+  T->>E: Drop EventStream (releases stdin reader)
+  T->>T: Disable mouse capture, leave alt screen, disable raw mode
+  T->>P: Spawn interactive child inheriting stdio
+  P->>C: Run until user detaches / exits
+  C-->>P: Exit status
+  T->>T: Re-enable raw mode, enter alt screen, enable mouse capture
+  T->>T: terminal.clear() + immediate backend refresh
+  T->>E: Recreate EventStream
+```
+
+### Cross-process SQLite WAL storage
+
+All processes share `$XDG_DATA_HOME/riposte/riposte.db` (default `~/.local/share/riposte/riposte.db`) configured with:
+
+- `PRAGMA journal_mode = WAL;`
+- `PRAGMA busy_timeout = 5000;`
+- `PRAGMA synchronous = NORMAL;`
+- `PRAGMA foreign_keys = ON;`
+- Short `BEGIN IMMEDIATE` write transactions — no process ever holds an open transaction while waiting on network or user input.
+- Dashboard polls `PRAGMA data_version` twice per second (sub-millisecond local read) to detect cross-process writes from `watch`, `hold`, `ask`, and `state`.
+
+| Table | Contents | Retention |
 |---|---|---|
-| `snapshots`, `refreshed` | Cached PR summaries (no comment bodies) and last full refresh time | While PR is active |
-| `seen` | Per-role high-water markers of already-reported events | Until `done` |
-| `sessions` | Linked PR ↔ agent provider, session ID, Rex block ID, heartbeat | 1 year |
-| `holds` | Open and resolved go-ahead holds pinned to commit SHA | 1 year |
+| `snapshots`, `refreshed` | Sanitized PR metadata (never comment bodies) and last complete refresh timestamp | While PR is active |
+| `seen` | Per-role seen markers for `state` and `watch` | Until `done` |
+| `sessions` | PR ↔ provider, session ID, Rex block ID, last heartbeat | 1 year |
+| `holds` | Open and resolved commit-pinned go-ahead records | 1 year |
 | `questions` | Open, answered, and settled `ask` items | 1 year |
-| `stories`, `past` | Historical PR events (who, what, when — no comment text) and backfill range | 1 year |
+| `stories`, `past` | Raw historical PR events (who, what, when — no comment bodies) and backfill watermark | 1 year |
 | `reports` | Generated weekly report paths and SHA-256 checksums (protects hand edits) | Indefinite |
-| `alerted` | Active deduplicated alert keys | While condition remains true |
+| `alerted` | Active deduplicated alert keys | While condition holds |
 
-Directories are created `0700` and database/report files `0600`. Derived metrics are never persisted — only raw events — so rule refinements immediately recalculate past weeks cleanly.
+Derived metrics are never persisted — only raw events — so rule improvements retroactively recalculate all eight weeks cleanly.
 
 ### Alerts and Rex integration
 
-- **Alert routing priority** (strictly one channel makes sound):
-  1. Terminal status protocol (Rex open status protocol, probed at startup) — provides badge, count, notification, and click-to-focus tab using Rex's native settings.
-  2. OS native alerts (`osascript` + `afplay` on macOS with argv-only parameter passing; `notify-send` + `pw-play`/`paplay`/`aplay` on Linux; synthesized short PCM tones embedded/generated without external audio assets).
-  3. Terminal BEL fallback (e.g., over plain SSH).
-- **Rex extras:** Window/tab creation in the repo's Rex session, cross-session tab focus (`session.select` when Remote Control is enabled, friendly fallback message when disabled), resume protocol support, and optional Lua command palette hook invoking `riposte palette list|choose`.
+Exactly one notification channel produces sound, chosen in priority order:
 
-### Weekly numbers and fact-checked reports
+1. **Terminal status protocol** (Rex open status protocol, detected at startup): emits one record per active alert so Rex controls badge, count, desktop/mobile notification, sound, and click-to-focus tab.
+2. **OS native tools:** `osascript` + `afplay` on macOS (arguments passed via argv, never interpolated into AppleScript source); `notify-send` + `pw-play`/`paplay`/`aplay` on Linux, using synthesized short PCM tones.
+3. **Terminal BEL fallback:** Used over SSH or headless terminals where OS desktop tools would fire nowhere.
 
-- **Counting is 100% deterministic Rust** (`riposte-core::week`), using configured working days, working hours, and `days_off` with exact local timezone & DST handling.
-- **Drafting is sandboxed prose:** Riposte renders verified facts, invokes the configured report agent in tool-free print mode with a 45 s timeout, then parses every PR reference, URL, and number (including spelled-out numbers) in the returned draft. Unverified claims are marked for human review, unauthorized URLs are stripped, omitted PRs/numbers are appended, and if the agent times out or is unavailable, the structured facts file itself is written.
+Additional Rex integrations: tab creation inside the repo's Rex session, cross-session focus via `session.select` (gracefully showing the target session name when Remote Control is disabled), Rex resume protocol support, and a tiny optional Lua snippet calling `riposte palette list|choose` from Rex's command palette.
 
 ## Rust-specific engineering challenges and mitigations
 
-Building a responsive, multi-process, security-sensitive terminal application in Rust introduces specific pitfalls that we design for explicitly upfront:
+Every known and anticipated Rust-specific pitfall for a multi-process, terminal-heavy, multi-agent CLI/TUI is engineered around explicitly:
 
-| # | Challenge | Why it matters in Rust | Concrete mitigation |
+| # | Challenge | Why it bites in Rust | Concrete mitigation |
 |---|---|---|---|
-| 1 | **Terminal raw mode, panic safety, and session attach/resume** | If the TUI panics, receives `SIGTERM`/`SIGINT`, or suspends to run an interactive child (`claude attach`, `codex resume`, `grok persist attach`), failing to restore raw mode / alternate screen / mouse capture leaves the terminal unusable — and `crossterm::event::EventStream` keeps reading stdin if not dropped before spawning the child. | Use an RAII `TerminalGuard` plus a chained panic hook; keep `panic = "unwind"` in `[profile.release]` so `Drop` guards execute even on panic; implement an explicit suspend/resume protocol that drops the event reader, restores cooked mode, runs the child to completion, then re-enters raw mode and calls `terminal.clear()`. |
-| 2 | **Async Tokio event loop vs synchronous `rusqlite` FFI** | `rusqlite` wraps C SQLite synchronously. Calling queries directly on Tokio worker threads blocks frame rendering (breaking the 16 ms budget) and causes UI stalls during WAL checkpoints or lock waits. | Isolate SQLite behind a dedicated single-threaded DB actor (or bounded `spawn_blocking` worker) communicating over Tokio `mpsc` + `oneshot` channels. Never hold a DB connection or lock across `.await` points. |
-| 3 | **Cross-process SQLite locking, bundled ABI, and file permissions** | Multiple processes (dashboard + N agents running `watch`/`hold`) write concurrently. System `libsqlite3` versions differ across macOS/Linux; WAL/SHM sidecar files can inherit overly broad permissions. | Compile with `rusqlite` (`bundled` feature) for a deterministic, reproducible SQLite version; configure `journal_mode = WAL`, `busy_timeout = 5000`, `synchronous = NORMAL`, and short `BEGIN IMMEDIATE` write transactions; enforce `0700` parent directories and `0600` file permissions on DB creation. |
-| 4 | **SQL correctness without heavy ORM or offline cache friction** | `sqlx` compile-time macros require live DBs or committed `.sqlx/` query caches and pull async pool complexity; raw unchecked SQL strings drift silently from migrations. | Keep plain, readable SQL queries alongside embedded versioned migrations in `riposte-app::store`, paired with mandatory integration tests running every query against fresh migrated temp SQLite files in CI. |
-| 5 | **Unicode grapheme clusters, emoji cell width, and hostile ANSI/BiDi input** | Rust `str::len()` counts UTF-8 bytes and `.chars().count()` counts Unicode scalars — neither equals terminal display columns. Combining marks, ZWJ emojis, and terminal width mismatches break Ratatui borders, while ANSI/OSC/BiDi characters enable terminal spoofing. | Sanitize every external string at ingestion through `riposte-core::clean` (stripping CSI/OSC/ESC, C0/C1 controls, BiDi overrides/isolates, zero-width formatters) with fuzz/property tests; measure and truncate exclusively by grapheme cluster (`unicode-segmentation`) + display width (`unicode-width`); restrict UI emojis to verified deterministic 2-cell codepoints. |
-| 6 | **Terminal capability probing (`OSC 11`, Rex protocols) without hanging** | Querying background color or Rex support reads escape responses from `/dev/tty`. Inside tmux, non-interactive pipes, or slow SSH links, blocking reads hang startup or race with `crossterm`'s input parser. | Probe terminal capabilities once *before* initializing `crossterm`'s event loop with a hard <= 100 ms timeout and non-TTY detection; abstract behind a `TerminalProbe` trait so headless tests never touch `/dev/tty`. |
-| 7 | **Deterministic time and DST testing in pure + async Rust** | Working-hours math across DST transitions, midnight-spanning quiet hours, 60 s/150 s burst settling, and 30 s hold heartbeats become flaky or slow if tied to `SystemTime::now()`. | Pass `jiff::Zoned` / `jiff::Timestamp` explicitly into all `riposte-core` functions (using `jiff` for IANA TZ & DST correctness); drive `riposte-app` async flows via an injectable `Clock` trait and `tokio::time::pause()` / `advance()`. |
-| 8 | **Subprocess lifecycle, orphan children, and cancellation** | Dropping a `tokio::process::Child` does **not** kill the OS child process by default — risking leaked `gh event listen` processes after exit or cancellation. | Centralize all spawning in `riposte-app::program` (enforced by Clippy `disallowed-types`), always enable `kill_on_drop(true)` on long-lived child handles, enforce explicit timeouts on short commands, and propagate `tokio_util::sync::CancellationToken` on `SIGINT`/`SIGTERM`. |
-| 9 | **Line-precise TOML error diagnostics and comment preservation** | Standard `serde` deserialization into structs gives terse errors for unknown fields without helpful spelling suggestions, and serializing structs back to TOML destroys user comments. | Use span-aware TOML parsing (`toml` / `toml_edit`) with custom Levenshtein "Did you mean …?" diagnostics for unknown keys and values; never rewrite `config.toml` programmatically (only `setup` appends new sections cleanly). |
-| 10 | **Cross-agent CLI heterogeneity without brittle coupling** | Claude Code exposes `claude agents --json`, whereas Antigravity, Codex, and Grok Build have different flags, session tracking commands, skill directories, and print-mode isolation semantics. | Encapsulate differences behind `AgentAdapter` with explicit capability flags (`has_native_status_json`, `has_native_background`, `supports_print_report`) so heartbeat-based status works identically everywhere and provider-specific capabilities are opt-in and prove-first verified. |
-| 11 | **Compile times, dependency bloat, supply chain, and cross-platform builds** | Large Rust dep graphs (`reqwest` + OpenSSL, proc-macro sprawl) slow incremental builds, bloat binaries, and widen CVE surface; `bundled` SQLite needs a C compiler on each target. | Keep dependencies strictly minimal (zero OpenSSL — delegate HTTP/auth to `gh`); run `cargo-shear` in `lint` and `cargo-deny` in `audit`; build macOS ARM64/x86_64 and Linux x86_64/ARM64 release binaries on native GitHub Actions runners without caches. |
-| 12 | **Preparing cleanly for a future native Rust GUI** | Desktop Rust GUI frameworks (e.g., Rune, Iced, GPUI, Slint) enforce main-thread UI ownership (especially on macOS AppKit) and retained/reactive rendering, unlike Ratatui's immediate-mode terminal loop. | Decouple `riposte-tui` completely from business state via `riposte-app::backend::UiBackend` (`Command` channel + immutable `DashboardSnapshot` stream). A future `riposte-gui` crate can own the OS main thread and subscribe to snapshots without touching `riposte-core` or rewriting workflows. |
+| 1 | **Terminal raw mode, panic safety, and child-attach handoff** | Panics, `SIGINT`/`SIGTERM`, or spawning an interactive child (`claude attach`, `codex resume`, `grok persist attach`) can leave the terminal stuck in raw mode / alternate screen / mouse capture — and a live `crossterm::event::EventStream` races with the child for stdin. | Use an RAII `TerminalGuard` plus a chained `std::panic::set_hook` restoring terminal state before printing panic output; keep `panic = "unwind"` in `[profile.release]` so `Drop` guards always run; strictly drop `EventStream` and restore cooked mode before spawning interactive children, then call `terminal.clear()` on return. |
+| 2 | **Async Tokio event loop vs synchronous `rusqlite` FFI** | `rusqlite` calls C SQLite synchronously. Running queries on Tokio worker threads blocks rendering (violating the 16 ms frame budget) and risks stalls during WAL checkpoints or `SQLITE_BUSY` retries. | Isolate all SQLite access inside one dedicated OS thread (`SqliteStore` actor communicating via Tokio `mpsc` + `oneshot` channels). Never hold a connection or lock across an `.await` point. |
+| 3 | **Cross-process SQLite concurrency, bundled ABI, and permissions** | Dashboard + N agent sessions write concurrently. System `libsqlite3` varies across macOS and Linux; `-wal` and `-shm` files can inherit broad umask permissions. | Enable `rusqlite`'s `bundled` feature for a deterministic SQLite build; use `WAL` + `busy_timeout = 5000` + short `BEGIN IMMEDIATE` transactions; enforce `0700` parent directories and `0600` permissions on DB and sidecar files; verify with multi-process concurrency tests. |
+| 4 | **SQL safety without ORM bloat or offline-cache friction** | `sqlx` macros require live DBs or committed `.sqlx/` query caches and add async pool machinery; unchecked raw SQL drifts from migrations silently. | Keep plain, readable SQL queries alongside embedded versioned migrations in `riposte-app::store`, paired with integration tests executing every query against freshly migrated temporary SQLite files in CI. |
+| 5 | **Unicode grapheme clusters, emoji widths, and terminal spoofing** | `str::len()` is bytes and `.chars().count()` is Unicode scalars — neither matches terminal display columns. Combining marks, ZWJ emojis, and inconsistent emoji widths break Ratatui borders, while ANSI/OSC/BiDi characters enable UI spoofing. | Route every external string through `riposte-core::clean` (stripping CSI/OSC/ESC, C0/C1 controls, BiDi overrides/isolates, zero-width formatters) backed by `proptest`/fuzz tests; truncate strictly by grapheme cluster (`unicode-segmentation`) + display width (`unicode-width`); restrict UI emojis to verified 2-column symbols. |
+| 6 | **Non-blocking terminal probing (`OSC 11`, Rex protocols)** | Querying terminal background color or Rex capabilities reads escape responses from `/dev/tty`. Inside tmux, pipes, or sluggish SSH links, blocking reads stall startup or collide with `crossterm`. | Probe once *before* starting `EventStream` with non-TTY detection and a hard <= 100 ms timeout; abstract behind `TerminalProbe` so headless tests never touch `/dev/tty`. |
+| 7 | **Working-hours DST transitions and deterministic virtual time** | Spring-forward gaps, fall-back ambiguous local hours, midnight-spanning quiet hours, 60 s/150 s settling windows, and 30 s heartbeats cause subtle bugs and flaky tests if tied to `SystemTime::now()`. | Use `jiff` (`Zoned` / IANA TZ database) passed explicitly into pure `riposte-core` rules; drive async flows via an injectable `Clock` trait and `tokio::time::pause()` / `advance()`. |
+| 8 | **Subprocess orphans, process groups, and signal teardown** | Dropping a `tokio::process::Child` does **not** kill the OS child process by default — risking leaked `gh event listen` processes after exit or cancellation. | Restrict all spawning to `riposte-app::program` (via `clippy.toml` `disallowed-types`), enable `kill_on_drop(true)` on stream children, enforce timeouts on short calls, and wire `SIGINT`/`SIGTERM` to a shared `tokio_util::sync::CancellationToken`. |
+| 9 | **Zero-CPU idle TUI loop** | Polling at a tight fixed interval burns CPU and battery while nothing changes. | Drive the TUI event loop purely via `tokio::select!` over terminal input events, `UiBackend` snapshot updates, and targeted one-shot timers (e.g., 1 s motion highlight end); render strictly when state changes (0 redraws while idle). |
+| 10 | **Span-accurate TOML diagnostics without destroying comments** | Standard `serde` struct errors lack fuzzy suggestions for unknown fields, and writing structs back to TOML strips user comments. | Use span-aware TOML parsing (`toml` / `toml_edit`) with custom Levenshtein "Did you mean …?" diagnostics; never rewrite existing `config.toml` programmatically (only `setup` appends new entries cleanly). |
+| 11 | **Heterogeneous multi-agent CLIs without brittle breakage** | `claude`, `agy`, `codex`, and `grok` evolve independently with different flags, status outputs, and skill directories. | Isolate every provider behind `AgentAdapter` with explicit capability flags and graceful heartbeat fallback, gating all CLI flags behind Prove-First spikes and recorded fixture tests. |
+| 12 | **Compile times, dependency bloat, supply chain, and cross-builds** | Proc-macro sprawl and OpenSSL (`reqwest`) bloat builds and CVE exposure; bundled SQLite requires a C compiler per target. | Keep the crate graph minimal (zero OpenSSL — delegate HTTP/auth to `gh`), run `cargo-shear` in `lint` and `cargo-deny` in `audit`, pin `mise.lock` + `Cargo.lock`, and build release binaries on native macOS/Linux runners without caches. |
+| 13 | **Future native GUI main-thread ownership** | Desktop Rust GUI frameworks (e.g., Rune, Iced, GPUI, Slint) require owning the OS main thread (mandatory on macOS AppKit) and use reactive/retained state trees, unlike Ratatui's immediate-mode loop. | Keep `riposte-core` 100% pure synchronous Rust and isolate Tokio + SQLite behind `riposte-app::backend::UiBackend` (`mpsc` commands + `watch::Receiver<DashboardSnapshot>`). Any GUI crate can own the main thread cleanly without touching core or app logic. |
 
 ## Future GUI client boundary (separate workstream)
 
-A native desktop GUI client is a planned separate workstream that will be specced independently (product, design, and technical architecture) after the TUI is established.
+A native desktop GUI client is explicitly scoped as a **separate future workstream** with its own independent product, design (ChatGPT Astra 6.3 UI research), and technical specs:
 
-- **Framework selection deferred:** Modern Rust GUI frameworks such as **Rune** (among other contenders) will be evaluated in their own dedicated tech spec once GUI design research is complete.
-- **Zero premature GUI dependencies:** No GUI crates, windowing libraries, or GPU toolkits are added to the TUI workspace today.
-- **Clean seam preserved:** `riposte-core` (pure rules) and `riposte-app` (async backend actor, SQLite store, GitHub read-only client, multi-agent adapters) remain 100% frontend-agnostic so a future `crates/riposte-gui` plugs directly into `UiBackend`.
+- **Framework selection deferred:** Modern Rust GUI frameworks (such as **Rune** and peers) will be evaluated in the dedicated GUI tech spec once desktop UX research completes.
+- **Zero premature GUI dependencies:** No windowing, GPU, or desktop toolkit crates enter the workspace during TUI milestones.
+- **Guaranteed seam:** `crates/riposte-core` and `crates/riposte-app` expose everything needed through `UiBackend` so a future `crates/riposte-gui` plugs in as a sibling frontend crate alongside `crates/riposte-tui`.
 
 ## Architectural choices
 
-| # | Choice | Rationale | Trade-off |
+| # | Choice | Why | What we accept |
 |---|---|---|---|
-| 1 | **Multi-crate Cargo workspace** | Compile-time enforcement of pure rules (`riposte-core`) vs I/O (`riposte-app`) vs UI (`riposte-tui`, future `riposte-gui`). | Slightly more `Cargo.toml` boilerplate upfront. |
-| 2 | **Ratatui + Crossterm for TUI** | Mature, fast immediate-mode Rust TUI with headless `TestBackend` for deterministic viewport testing at 120, 80, and 42 columns. | Terminal probing and raw-mode suspend/resume must be managed carefully. |
-| 3 | **Strictly read-only toward GitHub** | Makes accidental merges or approvals from Riposte bugs impossible. | Approving/merging requires a live agent session. |
-| 4 | **No persistent background daemon** | Nothing to install, supervise, or debug; active agent sessions keep following PRs when the dashboard closes. | Alerts only fire while the dashboard is open (or via agent notifications). |
-| 5 | **Delegate to `gh`, `git`, `rex`, and agent CLIs** | Reuses battle-tested auth, keychains, and CLI protocols; Riposte never stores tokens. | Few milliseconds of process spawn overhead per call. |
-| 6 | **Bundled SQLite in WAL mode (events, not aggregates)** | Single local file, zero system library mismatch, safe cross-process sharing, rules can evolve and recompute history. | Requires C toolchain on build hosts (`cc`). |
-| 7 | **Embedded skills via `include_str!`** | Installed skills and CLI commands stay version-locked; zero external asset lookup failures. | Skill edits require rebuilding (mitigated by `--from <dir>` during development). |
+| 1 | **Multi-crate Cargo workspace** | Compile-time enforcement of pure rules vs I/O vs TUI (and future GUI). | Slightly more manifest setup upfront. |
+| 2 | **Ratatui + Crossterm** | Fast, mature Rust TUI with deterministic headless `TestBackend` rendering at any viewport size. | Explicit terminal guard, probe, and suspend/resume management. |
+| 3 | **Strictly read-only toward GitHub** | Makes accidental approvals or merges from Riposte bugs structurally impossible. | Final write actions require an active coding agent session. |
+| 4 | **No background daemon** | Nothing to install, supervise, or troubleshoot; agent sessions keep following PRs independently. | Dashboard alerts fire only while open (or via agent notifications). |
+| 5 | **Delegate to `gh`, `git`, `rex`, and agent CLIs** | Reuses OS keychains, auth flows, and evolving protocols; Riposte never handles raw tokens. | Milliseconds of process spawn overhead per call. |
+| 6 | **Bundled SQLite in WAL mode (events, not aggregates)** | Deterministic SQLite version, safe multi-process sharing, rules evolve without losing history. | Requires a C compiler (`cc`) on build hosts. |
+| 7 | **Embedded skills via `include_str!`** | Installed skills and CLI commands always match the running binary version. | Editing skills requires rebuilding (`--from <dir>` aids development). |
 
 ## Dependencies
 
-Every third-party crate must earn its place, pass `cargo-deny` (licenses, advisories, bans, sources), and be listed here before adoption.
+Every third-party crate earns its place, passes `cargo-deny` (advisories, licenses, bans, sources), and is recorded here before merging.
 
 ### Active in skeleton
 
-None. The initial four-crate skeleton compiles with the Rust standard library alone.
+None — the four-crate skeleton compiles with `std` alone.
 
-### Planned for TUI milestones (added per OpenSpec change)
+### Planned for TUI milestones (introduced per OpenSpec change)
 
 | Crate | Target crate(s) | Purpose |
 |---|---|---|
-| `serde`, `serde_json` | `riposte-core`, `riposte-app`, `riposte` | Serialization for snapshots, CLI JSON output, GitHub/agent JSON parsing |
+| `serde`, `serde_json` | `riposte-core`, `riposte-app`, `riposte` | Snapshot/JSON serialization and GitHub/agent payload decoding |
 | `thiserror` | `riposte-core`, `riposte-app`, `riposte-tui` | Typed domain and edge errors |
-| `jiff` | `riposte-core`, `riposte-app` | Timezone- and DST-aware working-hours arithmetic and ISO week math |
-| `unicode-width`, `unicode-segmentation` | `riposte-core`, `riposte-tui` | Accurate grapheme truncation and terminal column width measurement |
-| `tokio`, `tokio-util` | `riposte-app`, `riposte-tui`, `riposte` | Async orchestration, cancellation tokens, subprocess/timer management |
-| `rusqlite` (`bundled`) | `riposte-app` | Local SQLite WAL persistence and embedded migrations |
-| `toml` / `toml_edit` | `riposte-app` | Span-aware TOML configuration parsing and comment-preserving appends |
-| `directories` | `riposte-app` | XDG-compliant config/data path resolution |
-| `tracing`, `tracing-subscriber` | `riposte-app`, `riposte` | Structured opt-in diagnostic logging (redacting sensitive fields) |
-| `ratatui`, `crossterm` | `riposte-tui` | Responsive TUI rendering, mouse/tap events, headless `TestBackend` |
-| `clap` | `riposte` | Typed CLI flags, subcommands, and shell completions |
-| `insta`, `proptest` *(dev only)* | Workspace tests | Golden TUI frame snapshots and property/fuzz testing of `clean` & rules |
+| `jiff` | `riposte-core`, `riposte-app` | DST-safe working-hours calendar and ISO week arithmetic |
+| `unicode-width`, `unicode-segmentation` | `riposte-core`, `riposte-tui` | Grapheme-safe truncation and exact terminal cell-width measurement |
+| `tokio`, `tokio-util` | `riposte-app`, `riposte-tui`, `riposte` | Async orchestration, cancellation tokens, subprocess/timer control |
+| `rusqlite` (`bundled`) | `riposte-app` | Local SQLite WAL persistence and embedded versioned migrations |
+| `toml`, `toml_edit` | `riposte-app` | Span-aware config validation and comment-preserving setup appends |
+| `directories` | `riposte-app` | XDG-compliant config and data directory resolution |
+| `tracing`, `tracing-subscriber` | `riposte-app`, `riposte` | Opt-in structured diagnostics (redacting sensitive fields) |
+| `ratatui`, `crossterm` | `riposte-tui` | Responsive terminal rendering, mouse/tap events, headless `TestBackend` |
+| `clap` | `riposte` | Typed CLI parsing, help output, and shell completions |
+| `insta`, `proptest` *(dev only)* | Workspace tests | Golden TUI frame snapshots and property/fuzz testing |
 
 ## Testing and quality strategy
 
-| Layer | Coverage | Mechanism |
+| Layer | Scope | Technique |
 |---|---|---|
 | Pure domain rules (`riposte-core`) | Blockers, news, attention groups, alerts, working hours, DST, trends | Table-driven unit tests + `proptest`; near-100% branch coverage |
-| Async & time flows (`riposte-app`) | Settling windows, quiet hours, 30 s heartbeats, stale holds | `tokio::time::pause()` + injectable `Clock` (hours simulated in ms) |
-| External edges | GitHub GraphQL payloads, Rex events, Claude/Antigravity/Codex/Grok CLI outputs | Recorded sanitized fixtures with invented names (`acme/*`, Mina, Jonas, Aiko) |
-| SQLite concurrency | Multi-process WAL writes, migrations, `SQLITE_BUSY` retry | Real temporary SQLite files tested across concurrent processes/threads |
+| Async & time flows (`riposte-app`) | Settling windows, quiet hours, 30 s heartbeats, stale holds | `tokio::time::pause()` + `FakeClock` (hours run in milliseconds) |
+| External edges | GitHub GraphQL payloads, Rex events, Claude/Antigravity/Codex/Grok CLI outputs | Recorded sanitized fixtures using invented names (`acme/*`, Mina, Jonas, Aiko) |
+| SQLite concurrency | Multi-process WAL writes, migrations, `SQLITE_BUSY` retry | Real temporary SQLite files across concurrent processes |
 | TUI screens | 120, 80, and 42 columns; dark, light, and `NO_COLOR` | Ratatui `TestBackend` + `insta` golden snapshots reviewed like code |
 | Hostile input | ANSI/OSC/CSI escapes, BiDi spoofing, odd Unicode widths | `proptest` + fuzz targets on `riposte-core::clean` |
 | Security invariants | Zero GitHub mutations, zero shell spawning, WCAG >= 5:1 contrast | Dedicated automated tests + `clippy.toml` `disallowed-types` |
@@ -230,26 +296,28 @@ None. The initial four-crate skeleton compiles with the Rust standard library al
 | Memory footprint | < 40 MB dashboard, < 15 MB per waiting skill command |
 | GitHub GraphQL usage | < 500 points / hour steady state |
 
-## Toolchain, CI, and release workflow
+Startup and frame-render budgets are enforced by automated benchmarks before 1.0.
 
-`mise install` provisions the pinned Rust toolchain and every check/audit/docs/OpenSpec tool with checksum verification in `mise.lock` and a 3-day `minimum_release_age`.
+## Toolchain, CI, and releases
 
-- **`mise run check`** (runs on every push & PR): `rustfmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo shear`, `taplo fmt --check && taplo check`, `cargo nextest`, `cargo test --doc`, `cargo build --workspace --locked`, `openspec validate --all --strict --no-interactive`, `typos`, `markdownlint-cli2`, and offline `lychee`.
-- **`mise run audit`** (runs daily + on dependency/workflow changes): `cargo deny check` (advisories, licenses, bans, sources), `gitleaks`, `actionlint`, and `zizmor --offline .github`.
-- **Automated dependency updates:** Renovate opens one grouped weekly PR for Cargo, mise, and pinned GitHub Actions (respecting the 3-day cooldown), while security advisories open immediately.
-- **Releases:** `mise run release <version>` verifies `main` is green, pushes a signed tag, and GitHub Actions builds macOS (ARM64, Intel) and Linux (x86_64, ARM64) binaries without caches, generating SHA-256 checksums.
+`mise install` provisions the pinned Rust toolchain and every verification tool with checksums in `mise.lock` and a 3-day `minimum_release_age`:
+
+- **`mise run check`** (every push & PR): `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo shear`, `taplo fmt --check && taplo check`, `cargo nextest`, `cargo test --doc`, `cargo build --workspace --locked`, `openspec validate --all --strict --no-interactive`, `typos`, `markdownlint-cli2`, and offline `lychee`.
+- **`mise run audit`** (daily + dependency/workflow PRs): `cargo deny check`, `gitleaks`, `actionlint`, `shellcheck`, and `zizmor --offline .github`.
+- **Dependency updates:** Renovate opens one grouped weekly PR respecting the 3-day release cooldown, with immediate vulnerability PRs.
+- **Releases:** `mise run release <version>` verifies `main` is green, pushes a signed tag, and GitHub Actions builds macOS (ARM64, Intel) and Linux (x86_64, ARM64) archives without caches plus `checksums.txt`.
 
 ## Prove first
 
-External assumptions that **must** be verified before implementing features built on them. Each open row maps to a `prove-first` GitHub spike issue (see [`docs/roadmap.md`](roadmap.md)).
+Every assumption depending on an external CLI, terminal protocol, or API must be verified via its spike issue before dependent features begin:
 
-| Assumption | Status | Notes / Fallback |
-|---|---|---|
-| GitHub two-step GraphQL overview + incremental detail stays < 500 pts/hr | ❓ Open spike | Measure exact point cost via `rateLimit { cost remaining }` with `gh api graphql`. |
-| `gh event listen` delivers PR review/push events reliably | ❓ Open spike | Fallback: 90 s polling in `riposte watch`. |
-| Claude Code (`claude`): `--session-id`, `--bg`, `claude agents --json`, and tool-free `--print` isolation | ❓ Open spike | Verify exact flags on current `claude` CLI; fallback to heartbeat if JSON schema shifts. |
-| Antigravity (`agy`): interactive launch, skill directory discovery, conversation listing, and tool-free `--print` mode | ❓ Open spike | Verify `--prompt-interactive`, `~/.agents/skills`, and `--print --disable-slash-commands`; heartbeat covers status if no live JSON API exists. |
-| OpenAI Codex (`codex`): interactive launch, `codex resume`, skill discovery, and tool-free `codex exec` | ❓ Open spike | Verify skill path (`~/.codex/skills` vs `~/.agents/skills`) and read-only/tool-free report mode; heartbeat covers live status. |
-| Grok Build (`grok`): `--session-id`, `grok persist`, skill discovery, and tool-free `--single` mode | ❓ Open spike | Verify `--disallowed-tools` coverage and `grok persist list` output format; heartbeat covers live status. |
-| Rex status & resume protocols, `session.select`, and mobile phone tap/link delivery | ❓ Open spike | Graceful fallback to OS notifications, terminal BEL, and standard terminal focus hints. |
-| Non-blocking `OSC 11` background detection in Ratatui/Crossterm across Rex, Ghostty, iTerm2, and tmux | ❓ Open spike | Hard 100 ms timeout with dark-theme default and explicit config/env override. |
+| Assumption | Issue | Status | Fallback / verification target |
+|---|---|---|---|
+| Two-step GitHub GraphQL overview + incremental detail stays < 500 pts/hr | `#1` | ❓ Open | Measure exact `rateLimit { cost remaining }` via `gh api graphql`. |
+| `gh event listen` delivers PR review/comment/push events reliably | `#1` | ❓ Open | Fallback: 90 s polling in `riposte watch`. |
+| Claude Code (`claude`): `--session-id`, `--bg`, `claude agents --json`, tool-free `--print` isolation | `#8` | ❓ Open | Heartbeat fallback if JSON schema changes; verify `--bare --tools ""`. |
+| Antigravity (`agy`): `--prompt-interactive`, `~/.agents/skills`, status/conversation CLI, tool-free `--print` | `#8` | ❓ Open | Heartbeat + Rex tab status if no structured live status API exists. |
+| OpenAI Codex (`codex`): interactive launch, `codex resume`, `~/.codex/skills` vs `~/.agents/skills`, tool-free `codex exec` | `#8` | ❓ Open | Heartbeat + Rex tab status; verify read-only/tool-free report mode. |
+| Grok Build (`grok`): `--session-id`, `grok persist list\|attach\|stop`, skill path, tool-free `--single` | `#8` | ❓ Open | Heartbeat + Rex tab status; verify `--disallowed-tools` isolation. |
+| Non-blocking `OSC 11` probing across Rex, Ghostty, iTerm2, and tmux (< 100 ms) | `#12` | ❓ Open | Hard 100 ms timeout with dark-theme default and explicit override. |
+| Rex status & resume protocols, `session.select`, mobile phone tap delivery, and OSC 8 phone links | `#12` | ❓ Open | Graceful fallback to OS notifications, terminal BEL, and session hints. |
