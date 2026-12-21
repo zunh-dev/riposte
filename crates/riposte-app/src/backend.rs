@@ -823,6 +823,8 @@ pub struct LiveBackendConfig {
     pub shutdown_flush_timeout: Duration,
     /// Optional explicit reports directory override (defaults to `$XDG_DATA_HOME/riposte/reports`).
     pub reports_dir: Option<PathBuf>,
+    #[cfg(test)]
+    report_phase2_entered: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl fmt::Debug for LiveBackendConfig {
@@ -879,6 +881,8 @@ impl LiveBackendConfig {
             emit_terminal_escapes: true,
             shutdown_flush_timeout: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT,
             reports_dir: None,
+            #[cfg(test)]
+            report_phase2_entered: None,
         }
     }
 }
@@ -1207,6 +1211,8 @@ impl LiveBackend {
             cleared_reminder_weeks: BTreeSet::new(),
             pending_report_waiter: None,
             in_flight_report_task: in_flight_report_task.clone(),
+            #[cfg(test)]
+            report_phase2_entered: cfg.report_phase2_entered,
             last_data_version: initial_data_version,
             verified_hold_revisions: BTreeSet::new(),
             in_flight_hold_verifications: BTreeMap::new(),
@@ -1381,6 +1387,8 @@ struct LiveActor {
     cleared_reminder_weeks: BTreeSet<IsoWeek>,
     pending_report_waiter: Option<ReportWriteWaiter>,
     in_flight_report_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    #[cfg(test)]
+    report_phase2_entered: Option<Arc<tokio::sync::Notify>>,
     last_data_version: u64,
     verified_hold_revisions: BTreeSet<(String, u64)>,
     in_flight_hold_verifications: BTreeMap<String, (u64, CancellationToken)>,
@@ -2640,6 +2648,8 @@ impl LiveActor {
         let tz = self.time_zone.clone();
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
+        #[cfg(test)]
+        let phase2_entered = self.report_phase2_entered.clone();
 
         if self.network_cancel.is_cancelled() {
             self.writing_report_week = None;
@@ -2691,6 +2701,10 @@ impl LiveActor {
 
             // Phase 2 (shielded atomic local persistence): never abort mid-write on shutdown so
             // disk bytes and SQLite report metadata always settle atomically under both locks.
+            #[cfg(test)]
+            if let Some(notify) = phase2_entered {
+                notify.notify_one();
+            }
             let res = match prepared {
                 Ok(generated) => {
                     save_weekly_report_local(
@@ -5673,15 +5687,17 @@ key = "WEB"
             Arc::new(FakeClock::new(now)),
             TimeZone::UTC,
         );
+        let phase2_entered = Arc::new(tokio::sync::Notify::new());
         cfg.initial_viewer = Viewer::new("jonas");
         cfg.auto_start_network_refresh = false;
         cfg.reports_dir = Some(reports_dir.clone());
         cfg.shutdown_flush_timeout = Duration::from_millis(40);
+        cfg.report_phase2_entered = Some(phase2_entered.clone());
 
         let backend = LiveBackend::start(cfg).await.expect("start");
 
-        // Start WriteReport (Phase 1 finishes in < 1 ms since Antigravity falls back immediately
-        // to deterministic facts, then Phase 2 blocks waiting on `held_lock`).
+        // Start WriteReport and wait deterministically for actual Phase 2 entry (after Phase 1
+        // completes and `cancel.is_cancelled()` has passed), where Phase 2 blocks on `held_lock`.
         let backend_for_write = backend.clone();
         let write_task = tokio::spawn(async move {
             backend_for_write
@@ -5690,7 +5706,7 @@ key = "WEB"
                 })
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        phase2_entered.notified().await;
 
         // Trigger shutdown while Phase 2 is blocked on `held_lock`.
         let backend_for_shutdown = backend.clone();

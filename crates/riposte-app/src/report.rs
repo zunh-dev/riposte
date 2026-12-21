@@ -1252,7 +1252,8 @@ fn lookup_named_html_entity(name: &str) -> Option<char> {
             "rcub" | "rbrace" => Some('}'),
             "excl" => Some('!'),
             "plus" => Some('+'),
-            "minus" | "hyphen" | "dash" => Some('-'),
+            "minus" => Some('\u{2212}'),
+            "hyphen" | "dash" => Some('-'),
             "lowbar" => Some('_'),
             "tilde" => Some('~'),
             "semi" => Some(';'),
@@ -2218,6 +2219,58 @@ const fn is_pr_ref_trailing_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+/// Matches a strict `CommonMark` numeric character reference starting at `amp_idx` (`&#123;` with
+/// 1..=7 decimal digits, or `&#x1f;` / `&#X1F;` with 1..=6 hex digits, ALWAYS requiring a
+/// terminating `;`). Returns `Some((decoded_char, end_exclusive))`.
+fn match_commonmark_numeric_char_ref(line: &str, amp_idx: usize) -> Option<(char, usize)> {
+    let bytes = line.as_bytes();
+    if bytes.get(amp_idx) != Some(&b'&') || bytes.get(amp_idx + 1) != Some(&b'#') {
+        return None;
+    }
+    let third = *bytes.get(amp_idx + 2)?;
+    if matches!(third, b'x' | b'X') {
+        let mut idx = amp_idx + 3;
+        let mut val: u32 = 0;
+        let mut digits = 0usize;
+        while let Some(&b) = bytes.get(idx) {
+            let Some(d) = char::from(b).to_digit(16) else {
+                break;
+            };
+            if digits >= 6 {
+                return None;
+            }
+            val = val.saturating_mul(16).saturating_add(d);
+            digits += 1;
+            idx += 1;
+        }
+        if digits == 0 || bytes.get(idx) != Some(&b';') {
+            return None;
+        }
+        return Some((decode_html_numeric_codepoint(val), idx + 1));
+    }
+    if third.is_ascii_digit() {
+        let mut idx = amp_idx + 2;
+        let mut val: u32 = 0;
+        let mut digits = 0usize;
+        while let Some(&b) = bytes.get(idx) {
+            let Some(d) = char::from(b).to_digit(10) else {
+                break;
+            };
+            if digits >= 7 {
+                return None;
+            }
+            val = val.saturating_mul(10).saturating_add(d);
+            digits += 1;
+            idx += 1;
+        }
+        if digits == 0 || bytes.get(idx) != Some(&b';') {
+            return None;
+        }
+        return Some((decode_html_numeric_codepoint(val), idx + 1));
+    }
+    None
+}
+
 fn verify_pr_refs_in_line(
     line: &str,
     allow: &FactAllowlist,
@@ -2255,11 +2308,15 @@ fn verify_pr_refs_in_line(
         }
 
         // Case 2: Bare `#N` (including malformed suffixes like `#95abc` or `#95_1`), excluding
-        // HTML numeric character references such as `&#8722;` or `&#45;`.
+        // valid `CommonMark` numeric character references terminated by `;` (such as `&#8722;`).
+        let is_valid_numeric_entity = i > 0
+            && bytes[i - 1] == b'&'
+            && match_commonmark_numeric_char_ref(line, i - 1).is_some();
         if bytes[i] == b'#'
+            && !is_valid_numeric_entity
             && (i == 0
                 || !(bytes[i - 1].is_ascii_alphanumeric()
-                    || matches!(bytes[i - 1], b'/' | b'-' | b'_' | b'.' | b'&')))
+                    || matches!(bytes[i - 1], b'/' | b'-' | b'_' | b'.')))
             && i + 1 < bytes.len()
             && bytes[i + 1].is_ascii_digit()
         {
@@ -2383,30 +2440,21 @@ fn find_number_skip_spans(line: &str, allow: &FactAllowlist) -> Vec<(usize, usiz
                 continue;
             }
             if bytes[scan] == b'&'
-                && bytes.get(scan + 1) == Some(&b'#')
-                && let Some((decoded_ch, consumed)) = {
-                    let tail: Vec<(char, usize, usize)> = line[scan..]
-                        .char_indices()
-                        .take(16)
-                        .map(|(off, ch)| (ch, scan + off, scan + off + ch.len_utf8()))
-                        .collect();
-                    parse_html_entity_at(&tail, 0).map(|(ch, cnt)| {
-                        let end = tail
-                            .get(cnt.saturating_sub(1))
-                            .map_or(line.len(), |&(_, _, e)| e);
-                        (ch, end)
-                    })
-                }
+                && let Some((decoded_ch, end)) = match_commonmark_numeric_char_ref(line, scan)
                 && !decoded_ch.is_ascii_digit()
             {
-                skip_spans.push((scan, consumed));
-                scan = consumed;
+                skip_spans.push((scan, end));
+                scan = end;
                 continue;
             }
+            let is_valid_numeric_entity = scan > 0
+                && bytes[scan - 1] == b'&'
+                && match_commonmark_numeric_char_ref(line, scan - 1).is_some();
             if bytes[scan] == b'#'
+                && !is_valid_numeric_entity
                 && (scan == 0
                     || !(bytes[scan - 1].is_ascii_alphanumeric()
-                        || matches!(bytes[scan - 1], b'/' | b'-' | b'_' | b'.' | b'&')))
+                        || matches!(bytes[scan - 1], b'/' | b'-' | b'_' | b'.')))
                 && scan + 1 < bytes.len()
                 && bytes[scan + 1].is_ascii_digit()
             {
@@ -2497,23 +2545,38 @@ fn preceding_negative_word(line: &str, digit_pos: usize) -> Option<&'static str>
 
 fn has_preceding_formatted_negative_sign(line: &str, digit_start: usize) -> bool {
     const INLINE_MD_DELIMS: &[char] = &['*', '_', '`', '~'];
+    const INLINE_MD_DELIMS_AND_WS: &[char] = &['*', '_', '`', '~', ' ', '\t'];
     let decoded_prefix = decode_html_entities(&line[..digit_start]);
-    let trimmed = decoded_prefix.trim_end_matches(INLINE_MD_DELIMS);
+    let trimmed_delims = decoded_prefix.trim_end_matches(INLINE_MD_DELIMS);
 
-    // Check ASCII `-` or Unicode minus `−` directly before optional inline Markdown delimiters
-    // (e.g. `**&minus;3**`, `−**3**`, `-**3**`, `**&#8722;**3`), plus Unicode minus `−` even with
-    // an intervening space (`− **3**`, since U+2212 is never a Markdown list bullet).
-    let before_sign = trimmed
+    // 1. ASCII `-` or Unicode minus `−` (`&minus;` / `&#8722;`) separated from the digit only by
+    //    inline Markdown formatting delimiters (`**-3**`, `-**3**`, `−**3**`, `**&#8722;**3`),
+    //    never matching an ordinary ASCII Markdown list bullet `- **6**`.
+    if let Some(before) = trimmed_delims
         .strip_suffix('-')
-        .or_else(|| trimmed.strip_suffix('\u{2212}'))
-        .or_else(|| trimmed.trim_end_matches(' ').strip_suffix('\u{2212}'));
-    let Some(before) = before_sign else {
-        return false;
-    };
-    before
-        .as_bytes()
-        .last()
-        .is_none_or(|&b| is_negative_sign_preceder(b))
+        .or_else(|| trimmed_delims.strip_suffix('\u{2212}'))
+        && before
+            .as_bytes()
+            .last()
+            .is_none_or(|&b| is_negative_sign_preceder(b))
+    {
+        return true;
+    }
+
+    // 2. Unicode minus `−` (`&minus;` / `&#8722;`) separated from the digit by any alternating
+    //    combination of inline Markdown delimiters and spaces (`**−** **3**`, `**&minus;** **3**`,
+    //    `− **3**`), since U+2212 is never a Markdown list bullet.
+    let trimmed_delims_and_ws = decoded_prefix.trim_end_matches(INLINE_MD_DELIMS_AND_WS);
+    if let Some(before) = trimmed_delims_and_ws.strip_suffix('\u{2212}')
+        && before
+            .as_bytes()
+            .last()
+            .is_none_or(|&b| is_negative_sign_preceder(b))
+    {
+        return true;
+    }
+
+    false
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5874,14 +5937,16 @@ Bare escaped https\\:\\/\\/outside.example/bare and www\\.outside\\.example.\n";
         );
 
         // 2. Entity-encoded and Markdown-split negative claims (`**&minus;3**`, `−**3**`,
-        //    `-**3**`, `**&#8722;**3`) MUST be flagged as UnverifiedNumber, while ordinary
-        //    Markdown bullet `- **3** PRs` stays clean!
+        //    `-**3**`, `**&#8722;**3`, `**−** **3**`, `**&minus;** **3**`) MUST be flagged as
+        //    UnverifiedNumber, while ordinary Markdown bullet `- **6** PRs` stays clean!
         for bad_line in [
             "Shipped **&minus;3** PRs.",
             "Shipped \u{2212}**3** PRs.",
             "Shipped -**3** PRs.",
             "Shipped **&#8722;**3 PRs.",
             "Shipped \u{2212} **3** PRs.",
+            "Shipped **\u{2212}** **3** PRs.",
+            "Shipped **&minus;** **3** PRs.",
         ] {
             let v = verify_report_draft(bad_line, &facts);
             assert!(
@@ -5896,6 +5961,21 @@ Bare escaped https\\:\\/\\/outside.example/bare and www\\.outside\\.example.\n";
                 v.issues
             );
         }
+
+        // 3. Semicolon-less `&#999` is NOT a valid CommonMark numeric entity -> MUST be caught as
+        //    unknown PR `#999`!
+        let v_semi = verify_report_draft("Reviewed #95&#999 today.", &facts);
+        assert!(
+            v_semi.needs_review,
+            "unknown #999 after '&' without terminating ';' MUST trigger needs_review"
+        );
+        assert!(
+            v_semi.issues.iter().any(
+                |i| matches!(i, FactIssue::UnknownPrReference { reference } if reference == "#999")
+            ),
+            "expected UnknownPrReference(#999), got: {:?}",
+            v_semi.issues
+        );
 
         // Ordinary Markdown bullet list item `- **6** PRs merged` must NOT be mistaken for `-6`.
         let clean_bullet = "# Weekly Report — Week 51 (14–20 Dec 2026)\n\
