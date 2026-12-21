@@ -17,11 +17,11 @@ pub use app::{
 pub use interaction::{
     DOUBLE_TAP_GUARD, FEEDBACK_BANNER_DURATION, FeedbackState, FindFilter, FrozenHoldInfo,
     GoAheadModalState, HelpModalState, InFlightActionKey, InFlightTracker,
-    MOTION_HIGHLIGHT_DURATION, ModalCaller, ModalFrame, ModalKind, MotionHighlightTracker,
-    NOT_YET_PRESETS, NotYetModalState, NoticesModalState, POINTER_STABILITY_GUARD, PhoneMenuAction,
-    PickerModalState, PointerActivation, PointerCapture, PointerTracker, QUIT_FLUSH_TIMEOUT,
-    QuestionModalState, SearchModalState, StopModalState, SurfaceSignature, TextEditorState,
-    WHEEL_SCROLL_LINES, WeekModalState, is_grapheme_subsequence,
+    MOTION_HIGHLIGHT_DURATION, ModalCaller, ModalFrame, ModalKind, ModalWrapLayout,
+    MotionHighlightTracker, NOT_YET_PRESETS, NotYetModalState, NoticesModalState,
+    POINTER_STABILITY_GUARD, PhoneMenuAction, PickerModalState, PointerActivation, PointerCapture,
+    PointerTracker, QUIT_FLUSH_TIMEOUT, QuestionModalState, SearchModalState, StopModalState,
+    SurfaceSignature, TextEditorState, WHEEL_SCROLL_LINES, WeekModalState, is_grapheme_subsequence,
 };
 pub use terminal::{
     CrosstermOps, TerminalGuard, TerminalOps, TuiError, clear_without_cursor_query,

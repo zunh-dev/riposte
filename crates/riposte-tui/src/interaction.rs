@@ -328,6 +328,22 @@ impl QuestionModalState {
     }
 }
 
+/// Layout wrapping parameters governing scroll-gated modals (`Notices`, `GoAhead`).
+///
+/// Whenever wrapping changes while scroll-to-acknowledge / scroll-to-confirm progress is still
+/// incomplete, progress restarts from the top so reflow can never skip unseen scopes or plan lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModalWrapLayout {
+    /// Available wrapped content width in terminal cells.
+    pub content_width: u16,
+    /// `true` when rendered as a phone sheet (`38..=69`), `false` for desktop (`>= 70`).
+    pub is_phone: bool,
+    /// Active emoji mode affecting wrapped glyph widths.
+    pub emoji: bool,
+    /// Ambiguous-wide ASCII chrome and CJK width mode affecting wrapped glyph widths.
+    pub ambiguous_wide: bool,
+}
+
 /// State of the commit-pinned Go-ahead confirmation dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoAheadModalState {
@@ -345,6 +361,8 @@ pub struct GoAheadModalState {
     pub seen_end: bool,
     /// Cancel starts underlined on entry (`docs/design.md#focus-and-input`).
     pub cancel_underlined: bool,
+    /// Last rendered wrapping layout (`None` before first render) to prevent reflow scroll skips.
+    pub wrap_layout: Option<ModalWrapLayout>,
 }
 
 impl GoAheadModalState {
@@ -453,6 +471,8 @@ pub struct NoticesModalState {
     pub seen_auto_scopes_end: bool,
     /// Optional full feedback text when opened by tapping the phone feedback banner.
     pub full_feedback_text: Option<String>,
+    /// Last rendered wrapping layout (`None` before first render) to prevent reflow scroll skips.
+    pub wrap_layout: Option<ModalWrapLayout>,
 }
 
 /// Clean Week surface state ready for `#17` drop-in.

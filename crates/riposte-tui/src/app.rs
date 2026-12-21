@@ -40,10 +40,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::interaction::{
     FeedbackState, FindFilter, FrozenHoldInfo, GoAheadModalState, HelpModalState,
-    InFlightActionKey, InFlightTracker, ModalCaller, ModalFrame, ModalKind, MotionHighlightTracker,
-    NOT_YET_PRESETS, NotYetModalState, NoticesModalState, PhoneMenuAction, PickerModalState,
-    PointerActivation, PointerTracker, QuestionModalState, SearchModalState, StopModalState,
-    SurfaceSignature, TextEditorState, WHEEL_SCROLL_LINES, WeekModalState, rect_contains,
+    InFlightActionKey, InFlightTracker, ModalCaller, ModalFrame, ModalKind, ModalWrapLayout,
+    MotionHighlightTracker, NOT_YET_PRESETS, NotYetModalState, NoticesModalState, PhoneMenuAction,
+    PickerModalState, PointerActivation, PointerTracker, QuestionModalState, SearchModalState,
+    StopModalState, SurfaceSignature, TextEditorState, WHEEL_SCROLL_LINES, WeekModalState,
+    rect_contains,
 };
 use crate::terminal::{
     CrosstermOps, TerminalGuard, TerminalOps, TuiError, clear_without_cursor_query,
@@ -653,7 +654,11 @@ impl UiState {
                     if nt.seen_exposure_id != current_id {
                         nt.seen_exposure_id = current_id;
                         nt.seen_auto_scopes_end = false;
+                        nt.wrap_layout = None;
                         frame.scroll = 0;
+                        frame.max_scroll = 0;
+                        frame.next_page = None;
+                        frame.prev_page = None;
                         self.dirty = true;
                     }
                 }
@@ -736,6 +741,8 @@ impl UiState {
         snapshot: &DashboardSnapshot,
         now: Instant,
     ) -> InteractiveRenderResult {
+        let area = frame.area();
+        self.reset_incomplete_scroll_gates_on_reflow(area);
         let highlighted = self.motion.active_keys(now);
         let feedback_msg = self.feedback.current(now).map(str::to_owned);
         let picker_ov = self.picker_override.as_ref().map(|(k, p)| (k, *p));
@@ -761,7 +768,6 @@ impl UiState {
             in_flight: Some(&self.in_flight),
             osc8_hyperlinks: self.osc8_hyperlinks,
         };
-        let area = frame.area();
         let res = render_dashboard_with_state(frame, snapshot, &ctx, &overlay, &mut self.hit_map);
         let layout = res.board;
 
@@ -858,9 +864,11 @@ impl UiState {
         now: Instant,
     ) -> Option<PendingEffect> {
         match event {
-            Event::Resize(_, _) => {
-                // Retain modal stack and drafts verbatim; discard active pointer capture!
+            Event::Resize(w, h) => {
+                // Retain modal stack and drafts verbatim; discard active pointer capture and
+                // restart incomplete scroll-gated progress if wrapping changes across reflow!
                 self.pointer.cancel_capture();
+                self.reset_incomplete_scroll_gates_on_reflow(Rect::new(0, 0, *w, *h));
                 self.dirty = true;
                 None
             }
@@ -968,6 +976,10 @@ impl UiState {
             MouseEventKind::ScrollDown => {
                 self.pointer.cancel_capture();
                 self.handle_wheel_scroll(col, row, WHEEL_SCROLL_LINES.cast_signed());
+                None
+            }
+            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                self.pointer.cancel_capture();
                 None
             }
             _ => None,
@@ -2407,6 +2419,7 @@ impl UiState {
             frozen,
             seen_end: false,
             cancel_underlined: true,
+            wrap_layout: None,
         }));
     }
 
@@ -2576,6 +2589,7 @@ impl UiState {
             seen_exposure_id,
             seen_auto_scopes_end: false,
             full_feedback_text,
+            wrap_layout: None,
         }));
     }
 
@@ -3337,6 +3351,57 @@ impl UiState {
         self.details_next_page = None;
         self.details_prev_page = None;
         self.details_bounds_valid = false;
+    }
+
+    fn modal_wrap_layout_for_area(&self, area: Rect) -> Option<ModalWrapLayout> {
+        if area.width < 38 || area.height < 16 {
+            return None;
+        }
+        let is_phone = area.width < 70;
+        let content_width = if is_phone {
+            area.width.saturating_sub(4)
+        } else {
+            64u16.min(area.width.saturating_sub(2)).saturating_sub(4)
+        };
+        Some(ModalWrapLayout {
+            content_width,
+            is_phone,
+            emoji: self.theme.emoji_enabled(),
+            ambiguous_wide: self.theme.ambiguous_wide(),
+        })
+    }
+
+    fn reset_incomplete_scroll_gates_on_reflow(&mut self, area: Rect) {
+        let Some(layout) = self.modal_wrap_layout_for_area(area) else {
+            return;
+        };
+        for frame in &mut self.modal_stack {
+            match &mut frame.kind {
+                ModalKind::Notices(nt) => {
+                    let changed = nt.wrap_layout.is_some_and(|prev| prev != layout);
+                    nt.wrap_layout = Some(layout);
+                    if changed && !nt.seen_auto_scopes_end {
+                        frame.scroll = 0;
+                        frame.max_scroll = 0;
+                        frame.next_page = None;
+                        frame.prev_page = None;
+                        self.dirty = true;
+                    }
+                }
+                ModalKind::GoAhead(ga) => {
+                    let changed = ga.wrap_layout.is_some_and(|prev| prev != layout);
+                    ga.wrap_layout = Some(layout);
+                    if changed && !ga.seen_end {
+                        frame.scroll = 0;
+                        frame.max_scroll = 0;
+                        frame.next_page = None;
+                        frame.prev_page = None;
+                        self.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn scroll_top_modal(&mut self, delta: isize) {

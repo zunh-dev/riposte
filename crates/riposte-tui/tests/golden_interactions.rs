@@ -3534,3 +3534,267 @@ fn shift_iso_week_handles_53_week_years_accurately() {
         }))
     );
 }
+
+/// Re-review P1 #1: Horizontal scroll (`ScrollLeft` and `ScrollRight`) between press and release
+/// inside `Confirm go ahead` cancels pointer capture unconditionally on BOTH ordinary and tap-only
+/// hosts so the release never dispatches Go ahead.
+#[tokio::test(start_paused = true)]
+async fn horizontal_scroll_cancels_go_ahead_capture_on_ordinary_and_tap_only_hosts() {
+    let t0 = Instant::now();
+    let snap = demo_snapshot();
+    let k_web95 = pr_key("acme", "web-app", 95);
+
+    for tap_only_host in [false, true] {
+        let mut st = make_state(dark_caps(), true);
+        st.tap_only_host = tap_only_host;
+        st.sync_with_snapshot_at(&snap, t0);
+        st.selected_pr = Some(k_web95.clone());
+        st.open_go_ahead_for_selected(&snap, t0);
+
+        // Render on phone (42x24) and page to bottom so `Confirm go ahead` is visible and unlocked.
+        let _ = render_state_frame(&mut st, &snap, 42, 24, t0);
+        for _ in 0..8 {
+            let _ = st.handle_key_event_at(key_press(CtKeyCode::PageDown), &snap, t0);
+            let _ = render_state_frame(&mut st, &snap, 42, 24, t0);
+        }
+
+        let confirm_rect = find_hit_rect(&st.hit_map, |t| {
+            matches!(t, HitTarget::ModalConfirmGoAhead { .. })
+        })
+        .expect("Confirm go ahead button hit rect");
+        let (cx, cy) = rect_center(confirm_rect);
+        let t_settled = t0 + POINTER_STABILITY_GUARD + Duration::from_millis(50);
+
+        for dir in [MouseEventKind::ScrollLeft, MouseEventKind::ScrollRight] {
+            assert!(
+                st.handle_mouse_event_at(
+                    mouse_event(MouseEventKind::Down(MouseButton::Left), cx, cy),
+                    &snap,
+                    t_settled,
+                )
+                .is_none()
+            );
+            assert!(st.pointer.active_capture().is_some());
+
+            assert!(
+                st.handle_mouse_event_at(mouse_event(dir, cx, cy), &snap, t_settled)
+                    .is_none()
+            );
+            assert!(
+                st.pointer.active_capture().is_none(),
+                "horizontal scroll {dir:?} must cancel capture (tap_only={tap_only_host})"
+            );
+
+            let release_eff = st.handle_mouse_event_at(
+                mouse_event(MouseEventKind::Up(MouseButton::Left), cx, cy),
+                &snap,
+                t_settled,
+            );
+            assert!(
+                release_eff.is_none(),
+                "Up after {dir:?} MUST NOT confirm Go ahead (tap_only={tap_only_host})"
+            );
+        }
+
+        // Subsequent clean activation after suppression is consumed still works as expected.
+        if !tap_only_host {
+            let _ = st.handle_mouse_event_at(
+                mouse_event(MouseEventKind::Down(MouseButton::Left), cx, cy),
+                &snap,
+                t_settled,
+            );
+        }
+        let confirmed = st.handle_mouse_event_at(
+            mouse_event(MouseEventKind::Up(MouseButton::Left), cx, cy),
+            &snap,
+            t_settled,
+        );
+        assert!(
+            matches!(
+                confirmed,
+                Some(PendingEffect::Dispatch(UserAction::DecideHold { ref request }))
+                    if matches!(request.decision, HoldDecision::Go)
+            ),
+            "clean activation after cancelled horizontal scroll should confirm (tap_only={tap_only_host})"
+        );
+    }
+}
+
+/// Re-review P1 #2: Widening Notices (e.g. `38x16 -> 69x16` or `38x16 -> 70x16`) or Go ahead
+/// mid-scroll while incomplete restarts scroll-gated progress so reflow NEVER skips unseen
+/// affected repositories or plan lines and prematurely enables `y`.
+#[tokio::test(start_paused = true)]
+#[allow(clippy::too_many_lines)]
+async fn resizing_notices_and_go_ahead_restarts_incomplete_scroll_progress_without_skipping_scopes()
+{
+    let now = Instant::now();
+    let repos: Vec<String> = (0..22)
+        .map(|i| format!("acme/very-long-auto-exposed-repository-name-{i:02}"))
+        .collect();
+
+    let mut snap = demo_snapshot();
+    snap.config.auto_exposure = Some(AutoExposureSnapshot {
+        exposure_id: 99,
+        newly_exposed_teams: Vec::new(),
+        newly_exposed_repos: repos,
+    });
+
+    // Case A: Exact 22-repo reproduction — page at 38x16 until repos 00..=13 have been viewed
+    // (leaving 14..=21 unseen), then widen via Event::Resize(69, 16) -> MUST NOT skip 14..=17
+    // or unlock `y` until scrolling through every remaining repo at 69x16.
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        st.open_notices(&snap, None);
+
+        let mut seen_at_38 = String::new();
+        for step in 0..20 {
+            let (buf, _) = render_state_frame(&mut st, &snap, 38, 16, now);
+            seen_at_38.push_str(&buffer_text(&buf));
+            if seen_at_38.contains("name-13") {
+                break;
+            }
+            assert!(
+                step < 19,
+                "expected to reach repo 13 before exhausting 38x16 paging"
+            );
+            let _ = st.handle_key_event_at(key_press(CtKeyCode::PageDown), &snap, now);
+        }
+        assert!(seen_at_38.contains("name-00"));
+        assert!(seen_at_38.contains("name-13"));
+        assert!(
+            !seen_at_38.contains("name-14") && !seen_at_38.contains("name-21"),
+            "repos 14..=21 should still be unseen before resizing"
+        );
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now)
+                .is_none(),
+            "y must stay blocked before viewing all repos at 38x16"
+        );
+
+        // Widen to 69x16 via Resize: incomplete progress restarts cleanly from the top!
+        let _ = st.handle_event_at(&Event::Resize(69, 16), &snap, now);
+        let (widened_buf, _) = render_state_frame(&mut st, &snap, 69, 16, now);
+        let widened_txt = buffer_text(&widened_buf);
+        assert!(
+            widened_txt.contains("name-00"),
+            "widened Notices must restart at top rather than skipping unread repos:\n{widened_txt}"
+        );
+        assert!(
+            !widened_txt.contains("name-21"),
+            "widened 69x16 first page must not jump straight to repo 21:\n{widened_txt}"
+        );
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now)
+                .is_none(),
+            "y MUST remain disabled after widening when repos 14..=21 have not been viewed"
+        );
+
+        // Page through the widened layout; repos 14..=17 and 18..=21 must all be shown before `y`.
+        let mut seen_at_69 = widened_txt;
+        for _ in 0..8 {
+            if st
+                .handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now)
+                .is_some()
+            {
+                break;
+            }
+            let _ = st.handle_key_event_at(key_press(CtKeyCode::PageDown), &snap, now);
+            let (buf, _) = render_state_frame(&mut st, &snap, 69, 16, now);
+            seen_at_69.push_str(&buffer_text(&buf));
+        }
+        for idx in 14..=21 {
+            let marker = format!("name-{idx:02}");
+            assert!(
+                seen_at_69.contains(&marker),
+                "widened paging must display {marker} before enabling Acknowledge"
+            );
+        }
+        let ack = st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now);
+        assert_eq!(
+            ack,
+            Some(PendingEffect::Dispatch(
+                UserAction::AcknowledgeAutoExposure { exposure_id: 99 }
+            ))
+        );
+    }
+
+    // Case B: Direct reflow across breakpoint (38x16 phone -> 70x16 desktop) WITHOUT Event::Resize
+    // also restarts incomplete Notices progress so desktop never inherits phone block offset.
+    {
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&snap, now);
+        st.open_notices(&snap, None);
+        let _ = render_state_frame(&mut st, &snap, 38, 16, now);
+        for _ in 0..2 {
+            let _ = st.handle_key_event_at(key_press(CtKeyCode::PageDown), &snap, now);
+            let _ = render_state_frame(&mut st, &snap, 38, 16, now);
+        }
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now)
+                .is_none(),
+            "y must still be blocked mid-scroll at 38x16 before reflowing to 70x16"
+        );
+
+        let (desktop_buf, _) = render_state_frame(&mut st, &snap, 70, 16, now);
+        let desktop_txt = buffer_text(&desktop_buf);
+        assert!(
+            desktop_txt.contains("name-00"),
+            "phone -> desktop reflow without Event::Resize must restart at top:\n{desktop_txt}"
+        );
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &snap, now)
+                .is_none(),
+            "y must stay disabled after phone -> desktop reflow until scrolled to bottom"
+        );
+    }
+
+    // Case C: Widening a long commit-pinned Go ahead plan mid-scroll (38x16 -> 69x16) restarts
+    // incomplete scroll-to-confirm progress instead of skipping unread review lines.
+    {
+        let mut hold_snap = demo_snapshot();
+        let k_web95 = pr_key("acme", "web-app", 95);
+        if let Some(hold) = hold_snap
+            .pr_details
+            .get_mut(&k_web95)
+            .and_then(|d| d.open_hold.as_mut())
+        {
+            hold.action_kind = HoldActionKind::Approve;
+            hold.review_lines = (0..16)
+                .map(|i| {
+                    format!(
+                        "Verified edge case {i:02} across long wrapped approval review line details"
+                    )
+                })
+                .collect();
+        }
+        let mut st = make_state(dark_caps(), true);
+        st.sync_with_snapshot_at(&hold_snap, now);
+        st.selected_pr = Some(k_web95);
+        st.open_go_ahead_for_selected(&hold_snap, now);
+
+        let _ = render_state_frame(&mut st, &hold_snap, 38, 16, now);
+        for _ in 0..4 {
+            let _ = st.handle_key_event_at(key_press(CtKeyCode::PageDown), &hold_snap, now);
+            let _ = render_state_frame(&mut st, &hold_snap, 38, 16, now);
+        }
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &hold_snap, now)
+                .is_none(),
+            "Go ahead confirm must stay locked mid-scroll at 38x16"
+        );
+
+        let _ = st.handle_event_at(&Event::Resize(69, 16), &hold_snap, now);
+        let (widened_buf, _) = render_state_frame(&mut st, &hold_snap, 69, 16, now);
+        let widened_txt = buffer_text(&widened_buf);
+        assert!(
+            widened_txt.contains("edge case 00"),
+            "widened Go ahead must restart at top rather than skipping unread lines:\n{widened_txt}"
+        );
+        assert!(
+            st.handle_key_event_at(key_press(CtKeyCode::Char('y')), &hold_snap, now)
+                .is_none(),
+            "Go ahead confirm must stay locked after widening until scrolled to bottom"
+        );
+    }
+}
