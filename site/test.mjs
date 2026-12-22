@@ -502,8 +502,8 @@ try {
       "riposte-darwin-arm64.tar.gz",
       "riposte-linux-amd64.tar.gz",
       "riposte-linux-arm64.tar.gz",
-      "mise use -g github:zunhdev/riposte@",
-      "mise upgrade github:zunhdev/riposte --bump",
+      "mise use -g github:zunh-dev/riposte@",
+      "mise upgrade github:zunh-dev/riposte --bump",
       "Updating Riposte",
     ]) {
       assert.ok(html.includes(phrase), `${label} missing required install/OS text: ${phrase}`);

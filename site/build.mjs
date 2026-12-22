@@ -18,8 +18,8 @@ const OUT_DIR = process.env.SITE_OUT_DIR
   : DEFAULT_OUT_DIR;
 
 const ORIGIN = "https://riposte.zunh.dev";
-const REPO_URL = "https://github.com/zunhdev/riposte";
-const RAW_BASE = "https://raw.githubusercontent.com/zunhdev/riposte";
+const REPO_URL = "https://github.com/zunh-dev/riposte";
+const RAW_BASE = "https://raw.githubusercontent.com/zunh-dev/riposte";
 const VERSION_RE =
   /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$/;
 

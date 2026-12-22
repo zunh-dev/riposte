@@ -19,7 +19,7 @@ version=${version#v}
 printf '%s\n' "$version" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?' ||
   stop "Which version? For example: mise run release 0.4.0"
 tag="v$version"
-repo=zunhdev/riposte
+repo=zunh-dev/riposte
 
 [ "$(git branch --show-current)" = main ] || stop "Releases are made from main."
 [ -z "$(git status --porcelain)" ] || stop "There are uncommitted changes."

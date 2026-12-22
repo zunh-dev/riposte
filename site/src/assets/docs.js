@@ -11,7 +11,7 @@
   var ALIASES = {
     install: "macos arm64 apple silicon linux glibc mise cargo source windows #36 sha checksum shasum sha256sum",
     installer: "curl sh script sha checksum local bin upgrade update",
-    mise: "mise upgrade update bump github:zunhdev/riposte minimum_release_age latest",
+    mise: "mise upgrade update bump github:zunh-dev/riposte minimum_release_age latest",
     manual: "checksums.txt shasum sha256sum tar archive download",
     cargo: "rust source intel macos unix locked",
     demo: "offline try sample 10 seconds",
