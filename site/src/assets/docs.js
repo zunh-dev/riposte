@@ -4,13 +4,19 @@
   var article = document.getElementById("main");
   if (!article || document.body.getAttribute("data-page") !== "docs") return;
 
+  var HEADING_ALIASES = {
+    upgrade: ["upgrade", "update", "updating"]
+  };
+
   var ALIASES = {
-    install: "macos arm64 apple silicon linux glibc cargo source windows #36 sha checksum shasum sha256sum",
-    installer: "curl sh script sha checksum local bin",
+    install: "macos arm64 apple silicon linux glibc mise cargo source windows #36 sha checksum shasum sha256sum",
+    installer: "curl sh script sha checksum local bin upgrade update",
+    mise: "mise upgrade update bump github:zunhdev/riposte minimum_release_age latest",
     manual: "checksums.txt shasum sha256sum tar archive download",
     cargo: "rust source intel macos unix locked",
     demo: "offline try sample 10 seconds",
     "first-run": "setup doctor gh auth login onboarding start",
+    upgrade: "upgrade update bump mise install.sh skills status new version latest",
     board: "groups needs you with agent waiting done today overdue teams tabs",
     find: "search filter subsequence",
     agents: "claude antigravity agy codex grok providers picker skills sessions",
@@ -200,7 +206,7 @@
   var seenIds = Object.create(null);
   var candidates = Array.prototype.slice.call(
     article.querySelectorAll(
-      "section.docs-chapter[id], #install, #installer, #manual, #cargo, #demo, h3[id], h4[id], li[id]"
+      "section.docs-chapter[id], #install, #installer, #mise, #manual, #cargo, #demo, h3[id], h4[id], li[id]"
     )
   );
 
@@ -240,6 +246,7 @@
       continue;
     }
 
+    var headingAliases = (HEADING_ALIASES[id] || []).map(fold).filter(Boolean);
     var primaryTokens = scopeData.primary.map(fold).filter(Boolean);
     var codeTokens = scopeData.codes.map(fold).filter(Boolean);
 
@@ -251,6 +258,7 @@
       title: title,
       rawBody: scopeData.text,
       titleFold: fold(title),
+      headingAliases: headingAliases,
       primaryTokens: primaryTokens,
       primaryFold: primaryTokens.join(" "),
       codeTokens: codeTokens,
@@ -285,6 +293,8 @@
         " " +
         entry.titleFold +
         " " +
+        entry.headingAliases.join(" ") +
+        " " +
         entry.codeFold +
         " " +
         entry.aliasFold +
@@ -306,7 +316,15 @@
           tokens.every(function (tk) { return hasExactInList(entry.primaryTokens, tk); }))
       ) {
         score = 500;
-      } else if (entry.titleFold === trimmed || entry.titleFold.indexOf(trimmed) === 0) {
+      } else if (
+        entry.titleFold === trimmed ||
+        entry.titleFold.indexOf(trimmed) === 0 ||
+        hasExactInList(entry.headingAliases, trimmed) ||
+        (entry.headingAliases.length > 0 &&
+          tokens.every(function (tk) {
+            return hasExactInList(entry.headingAliases, tk) || entry.titleFold.indexOf(tk) !== -1;
+          }))
+      ) {
         score = 440;
       } else if (entry.primaryFold.indexOf(trimmed) !== -1) {
         score = 420;

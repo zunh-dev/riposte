@@ -24,7 +24,7 @@ Use root-relative internal links with trailing directory slashes. The fragment o
 |---|---|
 | `/` | Intro, `#install`, `#demo`, `#board`, `#workflows`, `#question`, `#go-ahead`, `#phone`, `#week`, `#how-it-works`, `#next` |
 | `/docs/` | Title, `#contents`, `#install`, `#demo`, `#first-run`, `#board`, `#agents`, `#workflows`, `#decisions`, `#phone`, `#alerts`, `#week`, `#configuration`, `#keymap`, `#cli`, `#security`, `#troubleshooting`. Section 4 assigns the subordinate anchors. |
-| Both install modules | `#installer`, `#manual`, `#cargo` select and reveal that method. Empty fragment or `#install` selects Installer; unrelated fragments retain the current selection. `#demo` is always outside the method panels. |
+| Both install modules | `#installer`, `#mise`, `#manual`, `#cargo` select and reveal that method. Empty fragment or `#install` selects Installer; unrelated fragments retain the current selection. `#demo` is always outside the method panels. |
 | Unknown path | Root `404.html` with real 404 status, Home, Install and Docs links. Never rewrite missing paths to the homepage. |
 | Public files | `/robots.txt`, `/sitemap.xml`, `/favicon.svg`, `/og.png`, `/assets/…`. No app API, account, per-version routes or remote search. |
 
@@ -164,11 +164,12 @@ Place `#install` in the right six columns at desktop and full width directly aft
 | Source | **Intel macOS / other Unix** · try Cargo with Rust 1.100.0+ and a C compiler for bundled SQLite. No prebuilt or tested-platform promise for these targets. |
 | Windows | **Not yet supported** · link [#36](https://github.com/zunhdev/riposte/issues/36). |
 
-After 16 px, place a tab row **Installer · Manual · Cargo** above one inset code surface. Left-align the labels. Mark the active label with the heavy underline. Give active panels their natural height. The default method needs one 14 px command, an adjacent **Copy** button and one sentence of no more than 24 words. Keep the demo visible below any selected method and the live prerequisites outside the panels.
+After 16 px, place a tab row **Installer · mise · Manual · Cargo** above one inset code surface. Left-align the labels. Mark the active label with the heavy underline. Give active panels their natural height. The default method needs one 14 px command, an adjacent **Copy** button and one sentence of no more than 24 words. Keep the demo visible below any selected method and the live prerequisites outside the panels.
 
 1. **Installer** (`#installer`). Use this literal one-line command. Allow visual wrapping anywhere in the URL. Link **Read installer** to [the pinned script](https://github.com/zunhdev/riposte/blob/v0.4.2/scripts/install.sh). State that the script verifies the **archive** against the release SHA-256 checksum, checks the binary version and atomically replaces `~/.local/bin/riposte`. The downloaded shell script itself runs on trust. Avoid implying signature verification.
-2. **Manual** (`#manual`). Give numbered steps and a platform/file table. Download [checksums.txt](https://github.com/zunhdev/riposte/releases/download/v0.4.2/checksums.txt) and **one archive** into a new empty directory. Resolve file links against the same release download directory. Show the OS-specific check first, then a separate instruction to continue only if the selected filename says `OK`, followed by the extraction and install block. A mismatch or missing result means stop. No combined copy across the verification boundary.
-3. **Cargo** (`#cargo`). Restate the toolchain prerequisite and pin the Git tag with `--locked`. The default executable path here is `~/.cargo/bin/riposte`. Mention the Cargo bin directory in PATH guidance.
+2. **mise** (`#mise`). Show `mise use -g github:zunhdev/riposte@0.4.2` and `mise upgrade github:zunhdev/riposte --bump`. Note that [mise](https://mise.jdx.dev) fetches the prebuilt GitHub release archive for macOS ARM64 or Linux and verifies `checksums.txt`, and that pinning installs immediately whereas `@latest` respects `minimum_release_age`.
+3. **Manual** (`#manual`). Give numbered steps and a platform/file table. Download [checksums.txt](https://github.com/zunhdev/riposte/releases/download/v0.4.2/checksums.txt) and **one archive** into a new empty directory. Resolve file links against the same release download directory. Show the OS-specific check first, then a separate instruction to continue only if the selected filename says `OK`, followed by the extraction and install block. A mismatch or missing result means stop. No combined copy across the verification boundary.
+4. **Cargo** (`#cargo`). Restate the toolchain prerequisite and pin the Git tag with `--locked`. The default executable path here is `~/.cargo/bin/riposte`. Mention the Cargo bin directory in PATH guidance.
 
 #### Installer command
 
@@ -198,7 +199,7 @@ install -m 755 riposte "$HOME/.local/bin/riposte"
 cargo install --git https://github.com/zunhdev/riposte --tag v0.4.2 --locked riposte
 ```
 
-**After any method** offer `riposte --version` (expect `riposte 0.4.2`) and a small **Command not found?** disclosure. For the installer or archive, show `export PATH="$HOME/.local/bin:$PATH"`. For Cargo use `export PATH="$HOME/.cargo/bin:$PATH"` with default Cargo home. Keep the demo out of this disclosure.
+**After any method** offer `riposte --version` (expect `riposte 0.4.2`), a small **Command not found?** disclosure (`~/.local/bin`, `~/.cargo/bin`, and `mise activate` / shims), and a concise **Updating Riposte** disclosure linking to `/docs/#upgrade` (covering `mise upgrade`, re-running the latest `install.sh`, manual/Cargo upgrades, and checking `riposte skills status` / `riposte skills install`). Keep the demo out of these disclosures.
 
 **Try it offline in 10 seconds** (`#demo`) gets a separate, short, copyable `riposte --demo` line. The timer refers to exploring after install. No sign-in, config, network or agent required. In a wide terminal press `g` to inspect the first plan, `Esc` to return, `?` for help and `q` on the board to quit. In a narrow terminal open the top card, choose **Go ahead** to inspect and **Back** to return. Reserve 25–40 words for live mode on both pages. Require `git` and GitHub CLI `gh` signed in to GitHub.com with `gh auth login`. Offer `claude`, `agy`, `codex` or `grok` and Rex as optional. Link **Set up my board** → `/docs/#first-run`.
 

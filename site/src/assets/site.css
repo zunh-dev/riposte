@@ -1003,6 +1003,17 @@ kbd {
   color: var(--quiet);
 }
 
+.post-install-disclosures {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-5);
+  row-gap: var(--space-1);
+}
+
+.post-install-disclosures > .path-help[open] {
+  flex: 1 1 100%;
+}
+
 .path-help summary {
   display: inline-flex;
   align-items: center;

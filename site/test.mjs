@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { gzipSync } from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -65,6 +66,232 @@ function readAvcCodecFromMp4(filePath) {
   const compat = buf[idx + 6].toString(16).padStart(2, "0");
   const level = buf[idx + 7].toString(16).padStart(2, "0");
   return `avc1.${profile}${compat}${level}`;
+}
+
+function decodeHtmlEntities(text) {
+  return text
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'");
+}
+
+function parseMiniDom(html) {
+  const VOID_TAGS = new Set([
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
+  ]);
+  const makeNode = (tag, attrs = {}) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      attrs: { ...attrs },
+      children: [],
+      childNodes: [],
+      parentElement: null,
+      get id() {
+        return this.attrs.id || "";
+      },
+      set id(val) {
+        this.attrs.id = String(val);
+      },
+      get className() {
+        return this.attrs.class || "";
+      },
+      set className(val) {
+        this.attrs.class = String(val);
+      },
+      classList: {
+        contains(cls) {
+          return (el.attrs.class || "").split(/\s+/).includes(cls);
+        },
+      },
+      getAttribute(name) {
+        return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+      },
+      setAttribute(name, val) {
+        this.attrs[name] = String(val);
+      },
+      removeAttribute(name) {
+        delete this.attrs[name];
+      },
+      get firstElementChild() {
+        return this.children[0] || null;
+      },
+      get nextElementSibling() {
+        if (!this.parentElement) return null;
+        const siblings = this.parentElement.children;
+        const idx = siblings.indexOf(this);
+        return idx !== -1 && idx + 1 < siblings.length ? siblings[idx + 1] : null;
+      },
+      get textContent() {
+        return this.childNodes.map((n) => (typeof n === "string" ? n : n.textContent)).join("");
+      },
+      set textContent(val) {
+        this.children = [];
+        this.childNodes = val ? [String(val)] : [];
+      },
+      appendChild(child) {
+        if (typeof child === "string") {
+          this.childNodes.push(child);
+        } else {
+          child.parentElement = this;
+          this.children.push(child);
+          this.childNodes.push(child);
+        }
+        return child;
+      },
+      addEventListener() {},
+      getBoundingClientRect() {
+        return { top: 0 };
+      },
+      matches(selectorList) {
+        return selectorList
+          .split(",")
+          .map((s) => s.trim())
+          .some((sel) => matchesChain(this, sel));
+      },
+      closest(selectorList) {
+        let cur = this;
+        while (cur) {
+          if (cur.matches(selectorList)) return cur;
+          cur = cur.parentElement;
+        }
+        return null;
+      },
+      querySelectorAll(selectorList) {
+        const out = [];
+        const walk = (node) => {
+          for (const child of node.children) {
+            if (child.matches(selectorList)) out.push(child);
+            walk(child);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(selectorList) {
+        return this.querySelectorAll(selectorList)[0] || null;
+      },
+    };
+    return el;
+  };
+
+  function matchesSimple(el, simple) {
+    let rest = simple.trim();
+    if (!rest) return false;
+    let lastChild = false;
+    if (rest.endsWith(":last-child")) {
+      lastChild = true;
+      rest = rest.slice(0, -":last-child".length);
+    }
+    if (lastChild) {
+      const sibs = el.parentElement ? el.parentElement.children : [];
+      if (!sibs.length || sibs[sibs.length - 1] !== el) return false;
+    }
+    const attrMatches = [...rest.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)];
+    rest = rest.replace(/\[[^\]]+\]/g, "");
+    for (const [, name, val] of attrMatches) {
+      const actual = el.getAttribute(name);
+      if (actual === null) return false;
+      if (val !== undefined && actual !== val) return false;
+    }
+    const idMatch = rest.match(/#([a-zA-Z0-9_-]+)/);
+    if (idMatch) {
+      if (el.id !== idMatch[1]) return false;
+      rest = rest.replace(idMatch[0], "");
+    }
+    const classMatches = [...rest.matchAll(/\.([a-zA-Z0-9_-]+)/g)];
+    rest = rest.replace(/\.[a-zA-Z0-9_-]+/g, "");
+    for (const [, cls] of classMatches) {
+      if (!el.classList.contains(cls)) return false;
+    }
+    if (rest && el.tagName.toLowerCase() !== rest.toLowerCase()) return false;
+    return true;
+  }
+
+  function matchesChain(el, selector) {
+    const parts = selector.trim().split(/\s+/);
+    if (!matchesSimple(el, parts[parts.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = parts.length - 2; i >= 0; i--) {
+      while (cur && !matchesSimple(cur, parts[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  const root = makeNode("document");
+  const stack = [root];
+  const tokenRe = /<!--[\s\S]*?-->|<\/([a-zA-Z0-9-]+)\s*>|<([a-zA-Z0-9-]+)((?:\s+[^<>]*?)?)\s*(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m[0].startsWith("<!--")) continue;
+    if (m[1]) {
+      const closing = m[1].toLowerCase();
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].tagName.toLowerCase() === closing) {
+          stack.length = i;
+          break;
+        }
+      }
+    } else if (m[2]) {
+      const tag = m[2].toLowerCase();
+      const attrSrc = m[3] || "";
+      const selfClosing = Boolean(m[4]) || VOID_TAGS.has(tag);
+      const attrs = {};
+      const attrRe = /([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+      let am;
+      while ((am = attrRe.exec(attrSrc)) !== null) {
+        attrs[am[1]] = decodeHtmlEntities(am[2] ?? am[3] ?? am[4] ?? "");
+      }
+      const el = makeNode(tag, attrs);
+      stack[stack.length - 1].appendChild(el);
+      if (!selfClosing) stack.push(el);
+    } else if (m[5]) {
+      stack[stack.length - 1].appendChild(decodeHtmlEntities(m[5]));
+    }
+  }
+
+  const body = root.querySelector("body");
+  return {
+    root,
+    body,
+    documentElement: { scrollHeight: 4000 },
+    getElementById(id) {
+      return root.querySelector(`#${id}`);
+    },
+    querySelector(sel) {
+      return root.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      return root.querySelectorAll(sel);
+    },
+    createElement(tag) {
+      return makeNode(tag);
+    },
+    addEventListener() {},
+  };
+}
+
+function runDocsSearchIndex(docsHtml, docsJs) {
+  const document = parseMiniDom(docsHtml);
+  const windowObj = {
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    scrollY: 0,
+    location: { hash: "" },
+    addEventListener() {},
+    requestAnimationFrame() {},
+    setTimeout() {
+      return 1;
+    },
+    clearTimeout() {},
+  };
+  vm.runInNewContext(docsJs, { window: windowObj, document });
+  assert.ok(windowObj.__riposteDocsSearch, "docs.js must expose __riposteDocsSearch");
+  return windowObj.__riposteDocsSearch;
 }
 
 const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "riposte-site-test-"));
@@ -212,10 +439,14 @@ try {
       "riposte-darwin-arm64.tar.gz",
       "riposte-linux-amd64.tar.gz",
       "riposte-linux-arm64.tar.gz",
+      "mise use -g github:zunhdev/riposte@",
+      "mise upgrade github:zunhdev/riposte --bump",
+      "Updating Riposte",
     ]) {
       assert.ok(html.includes(phrase), `${label} missing required install/OS text: ${phrase}`);
     }
   }
+  assert.ok(docsHtml.includes('id="upgrade"'), "Docs missing #upgrade section");
 
   assert.ok(
     !docsHtml.includes("<code data-copy-text>riposte alert needed</code>"),
@@ -294,6 +525,33 @@ try {
       narrowCritical / 1024
     ).toFixed(1)} KiB <= 120 KiB)`
   );
+
+  // 8. Docs search ranking regression checks against the generated docs/index.html & docs.js
+  const docsJs = fs.readFileSync(path.join(outA, "assets", "docs.js"), "utf8");
+  const docsSearch = runDocsSearchIndex(docsHtml, docsJs);
+  const topIds = (q, n = 3) => docsSearch.rank(q).slice(0, n).map((hit) => hit.entry.id);
+
+  assert.equal(topIds("update")[0], "upgrade", `Expected 'update' -> #upgrade first, got ${topIds("update")}`);
+  assert.equal(topIds("upgrade")[0], "upgrade", `Expected 'upgrade' -> #upgrade first, got ${topIds("upgrade")}`);
+  assert.equal(topIds("updating")[0], "upgrade", `Expected 'updating' -> #upgrade first, got ${topIds("updating")}`);
+  assert.equal(topIds("update_bots")[0], "cfg-scope", `Expected 'update_bots' -> #cfg-scope first, got ${topIds("update_bots")}`);
+  assert.equal(topIds("mise")[0], "mise", `Expected 'mise' -> #mise first, got ${topIds("mise")}`);
+  assert.equal(topIds("mise")[1], "upgrade", `Expected 'mise' -> #upgrade second, got ${topIds("mise")}`);
+  assert.ok(
+    ["mise", "upgrade"].includes(topIds("mise upgrade")[0]),
+    `Expected 'mise upgrade' -> #mise or #upgrade first, got ${topIds("mise upgrade")}`
+  );
+  assert.ok(
+    ["mise", "upgrade"].includes(topIds("minimum_release_age")[0]),
+    `Expected 'minimum_release_age' -> #mise or #upgrade first, got ${topIds("minimum_release_age")}`
+  );
+  assert.equal(topIds("confirm_stop")[0], "decision-keys", `Expected 'confirm_stop' -> #decision-keys first, got ${topIds("confirm_stop")}`);
+  assert.equal(topIds("riposte history")[0], "cli-history", `Expected 'riposte history' -> #cli-history first, got ${topIds("riposte history")}`);
+  assert.equal(topIds("riposte week")[0], "cli-week", `Expected 'riposte week' -> #cli-week first, got ${topIds("riposte week")}`);
+  assert.equal(topIds("respond_within")[0], "cfg-me", `Expected 'respond_within' -> #cfg-me first, got ${topIds("respond_within")}`);
+  assert.equal(topIds("fleche")[0], "board-keys", `Expected 'fleche' -> #board-keys first, got ${topIds("fleche")}`);
+  assert.equal(topIds("fleche")[1], "fleche", `Expected 'fleche' -> #fleche second, got ${topIds("fleche")}`);
+  console.log("PASS 8: Docs search ranking regressions verified (12 queries including update/upgrade/mise)");
 } finally {
   fs.rmSync(tmpBase, { recursive: true, force: true });
 }

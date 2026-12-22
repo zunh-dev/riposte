@@ -105,6 +105,23 @@
         <code>riposte doctor</code> verifies <code>gh</code> authentication, <code>git</code>, detected time zone (warning if falling back to UTC), Rex availability, configuration validity, mapped local folders, teams with <code>finish = "auto"</code>, installed agent CLIs, and embedded skill versions. Run <code>riposte skills status</code> anytime to check skill alignment, then open your board with <code>riposte</code>. Press <kbd>?</kbd> for effective keybindings, <kbd>Esc</kbd> to step back, and <kbd>q</kbd> to quit cleanly. See <a href="#troubleshooting">Troubleshooting</a> if any check fails.
       </p>
 
+      <h3 id="upgrade" class="docs-subhead">
+        Upgrade Riposte
+        <a class="anchor-link" href="#upgrade" aria-label="Link to Upgrade Riposte">#</a>
+      </h3>
+      <p>
+        Use the same method you installed with, then refresh bundled agent skills when their version bumps:
+      </p>
+      <ul class="docs-list">
+        <li><strong>mise:</strong> run <code>mise upgrade github:zunhdev/riposte --bump</code> (or without <code>--bump</code> if tracking <code>@latest</code>). If <code>mise</code> enforces a <code>minimum_release_age</code> cooldown, pin a brand-new release explicitly with <code>mise use -g github:zunhdev/riposte@&lt;new-version&gt;</code>.</li>
+        <li><strong>Installer:</strong> re-run the latest release’s <code>curl -fsSL …/scripts/install.sh | sh</code> command. It verifies the new archive’s SHA-256 checksum and replaces <code>~/.local/bin/riposte</code> atomically.</li>
+        <li><strong>Manual archive:</strong> download the new release’s <code>checksums.txt</code> and archive into an empty directory, verify <code>OK</code>, and overwrite <code>~/.local/bin/riposte</code>.</li>
+        <li><strong>Cargo:</strong> run <code>cargo install --git {{REPO_URL}} --tag &lt;new-tag&gt; --locked riposte</code>.</li>
+      </ul>
+      <p>
+        After updating the binary, run <code>riposte --version</code>, check embedded skills with <code>riposte skills status</code> (update with <code>riposte skills install</code> if outdated), and run <code>riposte doctor</code>.
+      </p>
+
       <div class="chapter-footer">
         <a href="#contents" data-return-contents>Contents</a>
         <div class="chapter-pager">
@@ -1532,7 +1549,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
         Installation and PATH
         <a class="anchor-link" href="#installation-help" aria-label="Link to Installation troubleshooting">#</a>
       </h3>
-      <p>Verify your CPU architecture and Linux glibc support against the <a href="#install">support matrix</a> (Windows is tracked in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a>). If <code>shasum</code> or <code>sha256sum</code> mismatches or reports missing files, stop, download <code>checksums.txt</code> and the matching archive into a fresh empty directory, and verify again. If <code>riposte</code> is not found, export <code>~/.local/bin</code> (installer/manual) or <code>~/.cargo/bin</code> (Cargo) on <code>PATH</code> and confirm <code>riposte --version</code> prints <code>riposte {{VERSION}}</code>.</p>
+      <p>Verify your CPU architecture and Linux glibc support against the <a href="#install">support matrix</a> (Windows is tracked in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a>). If <code>shasum</code> or <code>sha256sum</code> mismatches or reports missing files, stop, download <code>checksums.txt</code> and the matching archive into a fresh empty directory, and verify again. If <code>riposte</code> is not found, export <code>~/.local/bin</code> (installer/manual) or <code>~/.cargo/bin</code> (Cargo) on <code>PATH</code>—or ensure <code>mise activate</code> or its shims directory is active when using <code>mise</code>—and confirm <code>riposte --version</code> prints <code>riposte {{VERSION}}</code>.</p>
 
       <h3 id="missing-pr" class="docs-subhead">
         Missing PR or team tab

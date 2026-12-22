@@ -34,6 +34,7 @@ const APPROVED_EXTERNAL_HOSTS = new Set([
   "raw.githubusercontent.com",
   "www.superlogical.com",
   "riposte.zunh.dev",
+  "mise.jdx.dev",
 ]);
 
 const DOCS_TOC_GROUPS = [
@@ -48,6 +49,7 @@ const DOCS_TOC_GROUPS = [
         children: [
           { id: "setup", title: "Setup" },
           { id: "doctor", title: "Doctor" },
+          { id: "upgrade", title: "Upgrade" },
         ],
       },
     ],

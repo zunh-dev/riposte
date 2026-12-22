@@ -12,12 +12,12 @@ The static site MUST publish a promotional homepage at `/`, a complete TUI and C
 
 ### Requirement: Identical OS support and installation module on both pages
 
-Both `/` and `/docs/` MUST render an identical installation module with a permanently visible support matrix covering macOS Apple Silicon (ARM64), Linux x86_64 and ARM64 (glibc), Cargo source builds (`Rust >= rust-version` and C compiler), and Windows unsupported status linking issue `#36`. It MUST expose `#installer`, `#manual` (with SHA-256 verification before extraction), `#cargo`, `PATH` guidance, and a separate `#demo` section for `riposte --demo`.
+Both `/` and `/docs/` MUST render an identical installation module with a permanently visible support matrix covering macOS Apple Silicon (ARM64), Linux x86_64 and ARM64 (glibc), Cargo source builds (`Rust >= rust-version` and C compiler), and Windows unsupported status linking issue `#36`. It MUST expose `#installer`, `#mise`, `#manual` (SHA-256 check before extraction), `#cargo`, `PATH` and upgrade guidance, and a separate `#demo` section.
 
 #### Scenario: Deep links and history select the matching install method
 
-- **WHEN** a visitor opens `/` or `/docs/` with `#manual`, `#cargo`, `#installer`, `#install`, or no fragment, or navigates Back after activating `#cargo`
-- **THEN** `#manual` and `#cargo` reveal their respective methods, `#installer`, `#install`, or an empty fragment reveals Installer, and unrelated fragments preserve the active selection
+- **WHEN** a visitor opens `/` or `/docs/` with `#mise`, `#manual`, `#cargo`, `#installer`, `#install`, or no fragment, or navigates Back after activating `#cargo`
+- **THEN** `#mise`, `#manual`, and `#cargo` reveal their respective methods, `#installer`, `#install`, or an empty fragment reveals Installer, and unrelated fragments preserve the active selection
 - **AND** Back restores the prior panel without adding duplicate history entries, while the OS support matrix and `#demo` remain visible
 
 ### Requirement: Single-source release version synchronization and build validation
