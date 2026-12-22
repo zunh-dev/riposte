@@ -4,7 +4,7 @@
 # Environment overrides:
 #   RIPOSTE_VERSION           Release version to install (default: 0.6.1)
 #   RIPOSTE_INSTALL_DIR       Target directory (default: $HOME/.local/bin)
-#   RIPOSTE_REPO              GitHub repository slug (default: zunhdev/riposte)
+#   RIPOSTE_REPO              GitHub repository slug (default: zunh-dev/riposte)
 #   RIPOSTE_DOWNLOAD_BASE_URL Optional https:// or file:// base URL override
 set -eu
 
@@ -53,7 +53,7 @@ version="${RIPOSTE_VERSION#v}"
 printf '%s\n' "$version" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.((0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?' ||
   stop "invalid RIPOSTE_VERSION '$RIPOSTE_VERSION' (expected SemVer such as 0.4.0)"
 
-repo="${RIPOSTE_REPO:-zunhdev/riposte}"
+repo="${RIPOSTE_REPO:-zunh-dev/riposte}"
 reject_multiline "RIPOSTE_REPO" "$repo"
 printf '%s\n' "$repo" | grep -Eqx '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+' ||
   stop "invalid RIPOSTE_REPO '$repo' (expected owner/repo)"

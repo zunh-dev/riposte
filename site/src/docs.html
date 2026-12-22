@@ -113,7 +113,7 @@
         Use the same method you installed with, then refresh bundled agent skills when their version bumps:
       </p>
       <ul class="docs-list">
-        <li><strong>mise:</strong> run <code>mise upgrade github:zunhdev/riposte --bump</code> (or without <code>--bump</code> if tracking <code>@latest</code>). If <code>mise</code> enforces a <code>minimum_release_age</code> cooldown, pin a brand-new release explicitly with <code>mise use -g github:zunhdev/riposte@&lt;new-version&gt;</code>.</li>
+        <li><strong>mise:</strong> run <code>mise upgrade github:zunh-dev/riposte --bump</code> (or without <code>--bump</code> if tracking <code>@latest</code>). If <code>mise</code> enforces a <code>minimum_release_age</code> cooldown, pin a brand-new release explicitly with <code>mise use -g github:zunh-dev/riposte@&lt;new-version&gt;</code>.</li>
         <li><strong>Installer:</strong> re-run the latest release’s <code>curl -fsSL …/scripts/install.sh | sh</code> command. It verifies the new archive’s SHA-256 checksum and replaces <code>~/.local/bin/riposte</code> atomically.</li>
         <li><strong>Manual archive:</strong> download the new release’s <code>checksums.txt</code> and archive into an empty directory, verify <code>OK</code>, and overwrite <code>~/.local/bin/riposte</code>.</li>
         <li><strong>Cargo:</strong> run <code>cargo install --git {{REPO_URL}} --tag &lt;new-tag&gt; --locked riposte</code>.</li>
