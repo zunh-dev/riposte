@@ -1,0 +1,45 @@
+<div class="phone-stepper" data-phone-stepper>
+  <div class="phone-step-tabs" data-step-tablist hidden aria-label="Phone workflow steps">
+    <button type="button" class="step-tab" data-step-tab="list">List</button>
+    <button type="button" class="step-tab" data-step-tab="details">Details</button>
+    <button type="button" class="step-tab" data-step-tab="not-yet">Not yet</button>
+  </div>
+
+  <div class="phone-panels">
+    <figure class="phone-step-panel" data-step-panel="list" tabindex="0">
+      <picture class="shot-picture shot-phone" data-theme-picture data-wide-dark="/assets/phone-list-dark.png" data-wide-light="/assets/phone-list-light.png">
+        <source media="(prefers-color-scheme: dark)" srcset="/assets/phone-list-dark.png" width="816" height="924">
+        <img src="/assets/phone-list-light.png" width="816" height="924" loading="lazy" decoding="async" alt="A 42-column board with three cards under Needs you, web-app #95 first, team counts, Find, and Menu.">
+      </picture>
+      <figcaption class="shot-caption">
+        <span class="step-label-static">List · </span>
+        Tap the top card (<code>web-app #95</code>) to open its full readiness and action stack.
+        <a class="fullsize-link" href="/assets/phone-list-light.png" data-fullsize-link data-href-dark="/assets/phone-list-dark.png" data-href-light="/assets/phone-list-light.png">Open full size</a>
+      </figcaption>
+    </figure>
+
+    <figure class="phone-step-panel" data-step-panel="details" tabindex="0">
+      <picture class="shot-picture shot-phone" data-theme-picture data-wide-dark="/assets/phone-details-dark.png" data-wide-light="/assets/phone-details-light.png">
+        <source media="(prefers-color-scheme: dark)" srcset="/assets/phone-details-dark.png" width="816" height="924">
+        <img src="/assets/phone-details-light.png" width="816" height="924" loading="lazy" decoding="async" alt="Details for web-app #95 show three resolved points and separate full-width buttons for Go ahead, Not yet, Open agent, Open browser, and Stop session.">
+      </picture>
+      <figcaption class="shot-caption">
+        <span class="step-label-static">Details · </span>
+        Readiness appears above full-width buttons, keeping Stop four positions away from Go ahead. Tap <strong>Not yet</strong> to defer.
+        <a class="fullsize-link" href="/assets/phone-details-light.png" data-fullsize-link data-href-dark="/assets/phone-details-dark.png" data-href-light="/assets/phone-details-light.png">Open full size</a>
+      </figcaption>
+    </figure>
+
+    <figure class="phone-step-panel" data-step-panel="not-yet" tabindex="0">
+      <picture class="shot-picture shot-phone" data-theme-picture data-wide-dark="/assets/phone-not-yet-dark.png" data-wide-light="/assets/phone-not-yet-light.png">
+        <source media="(prefers-color-scheme: dark)" srcset="/assets/phone-not-yet-dark.png" width="816" height="924">
+        <img src="/assets/phone-not-yet-light.png" width="816" height="924" loading="lazy" decoding="async" alt="Not yet sheet for acme/web-app#95 stating Claude will wait and ask again, with full-width buttons for Wait for me, After the release, I want to look first, and Write note.">
+      </picture>
+      <figcaption class="shot-caption">
+        <span class="step-label-static">Not yet · </span>
+        Choose a preset such as <strong>After the release</strong> or <strong>Write note</strong>; nothing is sent until you tap an option.
+        <a class="fullsize-link" href="/assets/phone-not-yet-light.png" data-fullsize-link data-href-dark="/assets/phone-not-yet-dark.png" data-href-light="/assets/phone-not-yet-light.png">Open full size</a>
+      </figcaption>
+    </figure>
+  </div>
+</div>

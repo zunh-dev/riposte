@@ -1,0 +1,168 @@
+<section id="install" class="install-module" aria-labelledby="install-heading">
+  <div class="install-header">
+    <h2 id="install-heading" class="install-title">Install Riposte</h2>
+    <a class="install-release-link" href="{{RELEASE_URL}}">{{TAG}}</a>
+  </div>
+
+  <dl class="support-matrix">
+    <div class="support-row">
+      <dt>Prebuilt</dt>
+      <dd><strong>macOS</strong> Apple Silicon (ARM64) · <strong>Linux</strong> x86_64 and ARM64, glibc</dd>
+    </div>
+    <div class="support-row">
+      <dt>Source</dt>
+      <dd><strong>Intel macOS / other Unix</strong> · Cargo with Rust {{RUST_VERSION}}+ and a C compiler for bundled SQLite (no prebuilt binary or tested-platform guarantee)</dd>
+    </div>
+    <div class="support-row">
+      <dt>Windows</dt>
+      <dd><strong>Not yet supported</strong> · tracked in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a></dd>
+    </div>
+  </dl>
+
+  <div class="install-tabs-root" data-install-tabs>
+    <div class="method-nav" data-tab-list aria-label="Installation methods">
+      <a class="method-tab" href="#installer" data-tab-for="installer">Installer</a>
+      <a class="method-tab" href="#manual" data-tab-for="manual">Manual</a>
+      <a class="method-tab" href="#cargo" data-tab-for="cargo">Cargo</a>
+    </div>
+
+    <div id="installer" class="method-panel" data-tab-panel="installer">
+      <h3 class="sr-only">Installer</h3>
+      <div class="code-box" data-copy-scope>
+        <div class="code-box-head">
+          <span class="code-lang">sh · writes ~/.local/bin/riposte</span>
+        </div>
+        <div class="code-box-row">
+          <pre class="code-pre code-wrap"><code data-copy-text>curl -fsSL {{INSTALLER_RAW_URL}} | sh</code></pre>
+          <button type="button" class="copy-btn copy-btn-primary" data-copy-btn hidden>Copy</button>
+        </div>
+      </div>
+      <p class="install-note">
+        Checks the release archive against its SHA-256 checksum, verifies <code>riposte --version</code>, and atomically replaces <code>~/.local/bin/riposte</code>.
+        <a href="{{INSTALLER_BLOB_URL}}">Read installer</a>.
+      </p>
+    </div>
+
+    <div id="manual" class="method-panel" data-tab-panel="manual">
+      <h3 class="sr-only">Manual download and SHA-256 verification</h3>
+      <ol class="manual-steps">
+        <li>
+          Download <a href="{{CHECKSUMS_URL}}"><code>checksums.txt</code></a> and <strong>one archive</strong> from <a href="{{RELEASE_URL}}">Riposte {{TAG}}</a> into a new empty directory:
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Release archives">
+            <table class="data-table compact-table">
+              <caption>Prebuilt archives for {{TAG}}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">System</th>
+                  <th scope="col">Archive filename</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">macOS ARM64</th>
+                  <td><a href="{{ARCHIVE_DARWIN_ARM64_URL}}"><code>riposte-darwin-arm64.tar.gz</code></a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Linux x86_64 glibc</th>
+                  <td><a href="{{ARCHIVE_LINUX_AMD64_URL}}"><code>riposte-linux-amd64.tar.gz</code></a></td>
+                </tr>
+                <tr>
+                  <th scope="row">Linux ARM64 glibc</th>
+                  <td><a href="{{ARCHIVE_LINUX_ARM64_URL}}"><code>riposte-linux-arm64.tar.gz</code></a></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </li>
+        <li>
+          Verify the archive digest in that directory before extracting:
+          <div class="code-box" data-copy-scope>
+            <div class="code-box-head"><span class="code-lang">macOS</span></div>
+            <div class="code-box-row">
+              <pre class="code-pre code-wrap"><code data-copy-text>shasum -a 256 -c --ignore-missing checksums.txt</code></pre>
+              <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+            </div>
+          </div>
+          <div class="code-box" data-copy-scope>
+            <div class="code-box-head"><span class="code-lang">Linux</span></div>
+            <div class="code-box-row">
+              <pre class="code-pre code-wrap"><code data-copy-text>sha256sum -c --ignore-missing checksums.txt</code></pre>
+              <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+            </div>
+          </div>
+        </li>
+        <li>
+          <div class="callout callout-bad">
+            <p class="callout-title">Check before continuing</p>
+            <p>Continue only if your selected archive prints <code>OK</code>. If the checksum mismatches or the file is missing, stop and re-download into an empty directory.</p>
+          </div>
+          <div class="code-box" data-copy-scope>
+            <div class="code-box-head"><span class="code-lang">sh · writes ~/.local/bin/riposte</span></div>
+            <div class="code-box-row">
+              <pre class="code-pre"><code data-copy-text>tar -xzf riposte-*.tar.gz
+mkdir -p "$HOME/.local/bin"
+install -m 755 riposte "$HOME/.local/bin/riposte"</code></pre>
+              <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+            </div>
+          </div>
+        </li>
+      </ol>
+    </div>
+
+    <div id="cargo" class="method-panel" data-tab-panel="cargo">
+      <h3 class="sr-only">Build from source with Cargo</h3>
+      <p class="install-note">Requires Rust {{RUST_VERSION}} or newer and a C compiler for bundled SQLite. Installs to <code>~/.cargo/bin/riposte</code>.</p>
+      <div class="code-box" data-copy-scope>
+        <div class="code-box-head"><span class="code-lang">sh · writes ~/.cargo/bin/riposte</span></div>
+        <div class="code-box-row">
+          <pre class="code-pre code-wrap"><code data-copy-text>cargo install --git {{REPO_URL}} --tag {{TAG}} --locked riposte</code></pre>
+          <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="post-install">
+    <p class="post-install-check">
+      Verify with <code>riposte --version</code> (expect <code>riposte {{VERSION}}</code>).
+    </p>
+    <details class="path-help">
+      <summary>Command not found?</summary>
+      <div class="path-help-body">
+        <p>Add the binary directory to your shell profile:</p>
+        <div class="code-box" data-copy-scope>
+          <div class="code-box-head"><span class="code-lang">Installer or manual archive</span></div>
+          <div class="code-box-row">
+            <pre class="code-pre code-wrap"><code data-copy-text>export PATH="$HOME/.local/bin:$PATH"</code></pre>
+            <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+          </div>
+        </div>
+        <div class="code-box" data-copy-scope>
+          <div class="code-box-head"><span class="code-lang">Cargo default home</span></div>
+          <div class="code-box-row">
+            <pre class="code-pre code-wrap"><code data-copy-text>export PATH="$HOME/.cargo/bin:$PATH"</code></pre>
+            <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+          </div>
+        </div>
+      </div>
+    </details>
+  </div>
+
+  <div id="demo" class="demo-block" data-chapter-title="Offline demo">
+    <div class="demo-row">
+      <div class="demo-lead">
+        <h3 class="demo-title">Try it offline in 10 seconds</h3>
+        <p class="demo-sub">No sign-in, config, network, or coding agent needed after install.</p>
+      </div>
+      <div class="code-box demo-code-box" data-copy-scope>
+        <div class="code-box-row">
+          <pre class="code-pre"><code data-copy-text>riposte --demo</code></pre>
+          <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+        </div>
+      </div>
+    </div>
+    <p class="demo-keys">
+      Wide terminal: press <kbd>g</kbd> to inspect the first plan, <kbd>Esc</kbd> to go back, <kbd>?</kbd> for help, and <kbd>q</kbd> on the board to quit. Narrow terminal: open the top card, choose <strong>Go ahead</strong> to inspect, then <strong>Back</strong>.
+    </p>
+  </div>
+</section>

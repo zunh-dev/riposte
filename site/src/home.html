@@ -1,0 +1,335 @@
+<main id="main" class="home-main">
+  <section class="opening-spread" aria-labelledby="hero-heading">
+    <div class="opening-copy">
+      <h1 id="hero-heading" class="hero-title">Which pull requests need you?</h1>
+      <p class="hero-lead">
+        Riposte is a personal GitHub terminal dashboard and CLI. Track reviews across teams, hand the next round to a coding agent, and inspect the exact commit before giving the go-ahead.
+      </p>
+      <div class="hero-links">
+        <a href="#board">See the board</a>
+        <a href="/docs/#first-run">First run</a>
+      </div>
+      <p class="trust-line">
+        Riposte only reads GitHub. Coding agents run with your workstation and <code>gh</code> permissions; holds are cooperative, so keep branch protection enabled.
+      </p>
+    </div>
+
+    {{PARTIAL_INSTALL}}
+    {{PARTIAL_LIVE_PREREQ}}
+  </section>
+
+  <!-- 01 · Board -->
+  <section id="board" class="home-stop home-stop-first" aria-labelledby="board-heading">
+    <div class="stop-header">
+      <span class="stop-num">01</span>
+      <h2 id="board-heading" class="stop-heading"><span class="tone-need">Needs you · 3</span></h2>
+      <span class="stop-rule" aria-hidden="true"></span>
+      <span class="stop-meta-tag">Offline demo</span>
+    </div>
+
+    <figure class="shot-figure" data-board-film data-transcript-id="board-transcript">
+      <div class="shot-stage" data-film-stage>
+        <picture class="shot-picture shot-board" data-theme-picture data-wide-dark="/assets/board-dark.png" data-wide-light="/assets/board-light.png" data-narrow-dark="/assets/phone-list-dark.png" data-narrow-light="/assets/phone-list-light.png">
+          <source data-source-role="wide-dark" media="(min-width: 768px) and (prefers-color-scheme: dark)" srcset="/assets/board-dark.png" width="2256" height="1436">
+          <source data-source-role="wide-light" media="(min-width: 768px)" srcset="/assets/board-light.png" width="2256" height="1436">
+          <source data-source-role="narrow-dark" media="(prefers-color-scheme: dark)" srcset="/assets/phone-list-dark.png" width="816" height="924">
+          <img src="/assets/phone-list-light.png" width="816" height="924" fetchpriority="high" decoding="async" alt="Riposte terminal board in offline demo mode showing three pull requests under Needs you: Claude holding web-app #95 after 9 overdue working hours, Antigravity asking about archives on api #121, and a ready package update on design-kit #64.">
+        </picture>
+      </div>
+
+      <p class="tone-quiet" data-film-status hidden role="status"></p>
+
+      <div class="shot-controls">
+        <button type="button" class="action-btn desktop-video-trigger" data-film-trigger hidden>Watch a reply · 12 s</button>
+        <button type="button" class="action-btn" data-film-close hidden>Show board</button>
+        <a class="fullsize-link" href="/assets/board-light.png" data-fullsize-link data-href-dark="/assets/board-dark.png" data-href-light="/assets/board-light.png" data-narrow-href-dark="/assets/phone-list-dark.png" data-narrow-href-light="/assets/phone-list-light.png">Open full size</a>
+        <span class="mobile-wide-links">
+          <a class="fullsize-link" href="/assets/board-light.png" data-fullsize-link data-href-dark="/assets/board-dark.png" data-href-light="/assets/board-light.png">Open wide board</a>
+          <a class="fullsize-link motion-only-link" href="/assets/answer-light.mp4" data-video-link data-href-dark="/assets/answer-dark.mp4" data-href-light="/assets/answer-light.mp4">Watch wide view · 12 s</a>
+        </span>
+      </div>
+
+      <details id="board-transcript" class="transcript-box">
+        <summary>Read walkthrough</summary>
+        <div class="transcript-body">
+          <p>Four states captured from <code>riposte --demo</code> at 120×36:</p>
+          <ol class="transcript-list">
+            <li><strong>0–2 s · Board:</strong> <code>All (3)</code> with <code>WEB-311 Mark months held</code> selected first in <strong>Needs you</strong>, followed by <code>API-408 Export history</code> and <code>Update tokens to 4.2.1</code>.</li>
+            <li><strong>2–4 s · Press <kbd>2</kbd>:</strong> Switches to the <code>API</code> team tab, selecting <code>API-408 Export history</code> while keeping all team counts visible in the header.</li>
+            <li><strong>4–9 s · Press <kbd>Enter</kbd>:</strong> Opens <span class="tone-agent">Antigravity</span>’s question inside the board (“Include archives?”) with three options while Antigravity continues testing the export.</li>
+            <li><strong>9–12 s · Press <kbd>1</kbd>:</strong> Sends the recommended choice (leave archives out to keep both integrations working). The footer reports <code>Reply sent.</code>, counts drop to <code>All (2)</code> and <code>API (0)</code>, and <code>#121</code> moves into <strong>With agent</strong> reading “Antigravity is reviewing” after its one-second move highlight clears.</li>
+          </ol>
+          <p><a href="#question">See the larger question still</a>.</p>
+        </div>
+      </details>
+
+      <figcaption class="shot-caption">
+        <code>web-app #95</code> leads because it has waited 9 working hours, followed by <span class="tone-agent">Antigravity</span>’s export question and a ready package update. Longest wait always comes first. Team counts stay live across <kbd>Tab</kbd>, <kbd>↓</kbd>, <kbd>Space</kbd>, and <kbd>/</kbd>, with <strong>With agent</strong>, <strong>Waiting</strong>, and <strong>Done today</strong> ordered cleanly below.
+      </figcaption>
+    </figure>
+
+    <div class="section-links">
+      <a href="/docs/#board">Board rules and groups</a>
+      <a href="/docs/#keymap">Keymap</a>
+    </div>
+  </section>
+
+  <!-- 02 · Workflows -->
+  <section id="workflows" class="home-stop" aria-labelledby="workflows-heading">
+    <div class="stop-header">
+      <span class="stop-num">02</span>
+      <h2 id="workflows-heading" class="stop-heading">Hand the next round to an agent</h2>
+      <span class="stop-rule" aria-hidden="true"></span>
+    </div>
+
+    <div class="split-4-8">
+      <div class="col-left col-stack">
+        <p>
+          Press <kbd>p</kbd> to pick a signed-in agent for the next launch: <span class="tone-agent">Claude Code</span>, <span class="tone-agent">Antigravity</span>, <span class="tone-agent">OpenAI Codex</span>, or <span class="tone-agent">Grok Build</span>. Each shares the same watch, question, and commit-pinned hold loop without changing your config.
+        </p>
+        <p class="tone-quiet">
+          Lowercase <kbd>a</kbd>, <kbd>d</kbd>, and <kbd>f</kbd> always hold before approval or merge. Uppercase <kbd>A</kbd>, <kbd>D</kbd>, <kbd>F</kbd>, or <code>--auto</code> finishes once checks and rules pass. <kbd>Enter</kbd> and <code>start</code> without <code>--auto</code> follow the team default (<code>hold</code>). Agents may write to GitHub during rounds before a hold.
+        </p>
+        <p class="tone-quiet">
+          Use <code>/riposte</code> inside an agent to edit <code>config.toml</code> safely and validate with <code>riposte config check</code>.
+        </p>
+        <div class="section-links">
+          <a href="/docs/#workflows">Workflows</a>
+          <a href="/docs/#agents">Providers and picker</a>
+          <a href="/docs/#riposte-skill">/riposte skill</a>
+        </div>
+      </div>
+
+      <div class="col-right">
+        <div class="workflow-list">
+          <div class="workflow-row">
+            <div class="workflow-row-head">
+              <kbd>a</kbd>
+              <span class="workflow-name">Attack · /attack</span>
+              <span class="workflow-target">Teammate’s PR</span>
+            </div>
+            <p>Reviews in an isolated git worktree, posts proved findings, verifies fixes across rounds, and stays until merge without touching the author’s branch.</p>
+            <code class="workflow-cmd">riposte start attack acme/api#118 --agent codex</code>
+          </div>
+
+          <div class="workflow-row">
+            <div class="workflow-row-head">
+              <kbd>d</kbd>
+              <span class="workflow-name">Defend · /defend</span>
+              <span class="workflow-target">Your own PR</span>
+            </div>
+            <p>Checks draft and stacked-base guardrails, fixes review points, resolves threads, handles conflicts or flaky CI, and prepares the merge plan.</p>
+            <code class="workflow-cmd">riposte start defend acme/web-app#95 --agent claude</code>
+          </div>
+
+          <div class="workflow-row">
+            <div class="workflow-row-head">
+              <kbd>f</kbd>
+              <span class="workflow-name">Flèche · /fleche</span>
+              <span class="workflow-target">Bot package update</span>
+            </div>
+            <p>Inspects release notes and lockfile diffs, asks the bot to rebase on conflict, and combines approval and merge — calling you in if code changes are needed.</p>
+            <code class="workflow-cmd">riposte start fleche acme/design-kit#64 --agent grok</code>
+          </div>
+        </div>
+        <p class="install-note">
+          Illustrative launches on unlinked PRs. Pictured <code>#118</code> and <code>#95</code> already have active sessions; running <code>start</code> on a linked PR focuses or attaches to the existing session instead of duplicating it.
+        </p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 03 · Question -->
+  <section id="question" class="home-stop" aria-labelledby="question-heading">
+    <div class="stop-header">
+      <span class="stop-num">03</span>
+      <h2 id="question-heading" class="stop-heading">Answer without pausing the agent</h2>
+      <span class="stop-rule" aria-hidden="true"></span>
+    </div>
+
+    <div class="split-5-7">
+      <div class="col-left col-stack">
+        <p>
+          Select <strong>API-408 Export history</strong> and press <kbd>Enter</kbd> to read “Include archives?”. <span class="tone-agent">Antigravity</span> keeps testing the export while you weigh <span class="tone-others">Mina</span>’s request against two integrations relying on the current format. Press <kbd>1</kbd> for the recommendation, <kbd>r</kbd> to write a custom reply, or <kbd>l</kbd> to delegate. <code>riposte ask</code> returns immediately; <code>riposte watch</code> delivers your answer.
+        </p>
+        <div class="section-links">
+          <a href="/docs/#ask">Calling you in</a>
+        </div>
+      </div>
+
+      <div class="col-right">
+        <figure class="shot-figure">
+          <picture class="shot-picture shot-dialog" data-theme-picture data-wide-dark="/assets/question-dark.png" data-wide-light="/assets/question-light.png">
+            <source media="(prefers-color-scheme: dark)" srcset="/assets/question-dark.png" width="1216" height="748">
+            <img src="/assets/question-light.png" width="1216" height="748" loading="lazy" decoding="async" alt="Antigravity asks whether to include archives on acme/api#121, recommending option 1 to keep two integrations working alongside options to include them or add an opt-in flag.">
+          </picture>
+          <figcaption class="shot-caption">
+            Option 1 leads with Antigravity’s recommendation while independent export tests keep running in the background.
+            <a class="fullsize-link" href="/assets/question-light.png" data-fullsize-link data-href-dark="/assets/question-dark.png" data-href-light="/assets/question-light.png">Open full size</a>
+          </figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <!-- 04 · Go ahead -->
+  <section id="go-ahead" class="home-stop" aria-labelledby="go-ahead-heading">
+    <div class="stop-header">
+      <span class="stop-num">04</span>
+      <h2 id="go-ahead-heading" class="stop-heading">Check the exact commit before acting</h2>
+      <span class="stop-rule" aria-hidden="true"></span>
+    </div>
+
+    <div class="split-5-7">
+      <div class="col-left col-stack">
+        <p>
+          Press <kbd>g</kbd> on a held PR to inspect the full commit SHA, required checks, approvals, deployment impact, proposed review text, and merge target. Read to the end: <kbd>y</kbd> confirms only a verified plan, <kbd>Esc</kbd> cancels, and <kbd>Enter</kbd> never confirms. From the board, <kbd>n</kbd> sends the plan back with a note. Any new commit, check change, or review change blocks the old plan.
+        </p>
+        <p class="trust-line">
+          Riposte only reads GitHub; the holding agent runs with your permissions, so keep GitHub branch protection in place.
+        </p>
+        <div class="section-links">
+          <a href="/docs/#hold">Go-ahead verification</a>
+          <a href="/docs/#security">Trust boundaries</a>
+        </div>
+      </div>
+
+      <div class="col-right">
+        <figure class="shot-figure">
+          <picture class="shot-picture shot-dialog" data-theme-picture data-wide-dark="/assets/go-ahead-dark.png" data-wide-light="/assets/go-ahead-light.png">
+            <source media="(prefers-color-scheme: dark)" srcset="/assets/go-ahead-dark.png" width="1216" height="748">
+            <img src="/assets/go-ahead-light.png" width="1216" height="748" loading="lazy" decoding="async" alt="Confirm approval and merge dialog for acme/web-app#95 showing Claude, full 40-character commit SHA, passing checks, Mina's approval, deployment impact, review text, squash plan, and separate y Confirm go ahead and Esc Cancel controls.">
+          </picture>
+          <figcaption class="shot-caption">
+            <strong>Offline demo · combined plan.</strong> Sample commit <code class="shot-sha">3f9c2ab49786adc0a21b56c0a556ea2193eb5d10</code>. Live <code>/defend</code> holds for merge only; <code>/fleche</code> combines approval and merge on bot updates and never self-approves agent-written fixes.
+            <a class="fullsize-link" href="/assets/go-ahead-light.png" data-fullsize-link data-href-dark="/assets/go-ahead-dark.png" data-href-light="/assets/go-ahead-light.png">Open full size</a>
+          </figcaption>
+        </figure>
+      </div>
+    </div>
+  </section>
+
+  <!-- 05 · Phone -->
+  <section id="phone" class="home-stop" aria-labelledby="phone-heading">
+    <div class="stop-header">
+      <span class="stop-num">05</span>
+      <h2 id="phone-heading" class="stop-heading">Triage from a phone in Rex</h2>
+      <span class="stop-rule" aria-hidden="true"></span>
+    </div>
+
+    <div class="split-6-6">
+      <div class="col-left col-stack">
+        <p>
+          View the running terminal on a phone through <a href="https://www.superlogical.com/rex">Rex</a>. At 42 columns each PR becomes a thumb-sized card. Open the top card for details, inspect readiness, then open <strong>Not yet</strong> to send “After the release” without typing. <strong>Go ahead</strong> opens a separate confirmation, and keyboard controls stay available whenever taps are unavailable.
+        </p>
+        <div class="section-links">
+          <a href="/docs/#phone">Narrow terminals and Rex</a>
+          <a href="/docs/#alerts">Alerts and quiet hours</a>
+        </div>
+      </div>
+
+      <div class="col-right">
+        {{PARTIAL_PHONE_STEPS}}
+      </div>
+    </div>
+  </section>
+
+  <!-- 06 · Week -->
+  <section id="week" class="home-stop" aria-labelledby="week-heading">
+    <div class="stop-header">
+      <span class="stop-num">06</span>
+      <h2 id="week-heading" class="stop-heading">Measure working hours, not weekends</h2>
+      <span class="stop-rule" aria-hidden="true"></span>
+    </div>
+
+    <div class="week-top">
+      <div class="week-top-left">
+        <p>
+          Press <kbd>w</kbd> for eight rolling weeks of merge speed, review waits, and agent share. In Week 51, six PRs merged and nine reviews went out, with a median <strong class="tabular">4.2 working hours</strong> from ready to merged across <code>WEB</code>, <code>API</code>, and <code>KIT</code>.
+        </p>
+      </div>
+      <div class="week-top-right">
+        <div class="clock-box">
+          <span class="clock-formula">Fri 16:00 → Mon 10:00 = 2 working hours</span>
+          <span class="clock-note">Counted inside Mon–Fri 09:00–17:00, excluding configured <code>days_off</code>.</span>
+        </div>
+      </div>
+    </div>
+
+    <figure class="shot-figure">
+      <picture class="shot-picture shot-week" data-theme-picture data-wide-dark="/assets/week-dark.png" data-wide-light="/assets/week-light.png" data-narrow-dark="/assets/phone-week-dark.png" data-narrow-light="/assets/phone-week-light.png">
+        <source data-source-role="wide-dark" media="(min-width: 768px) and (prefers-color-scheme: dark)" srcset="/assets/week-dark.png" width="2256" height="1148">
+        <source data-source-role="wide-light" media="(min-width: 768px)" srcset="/assets/week-light.png" width="2256" height="1148">
+        <source data-source-role="narrow-dark" media="(prefers-color-scheme: dark)" srcset="/assets/phone-week-dark.png" width="816" height="924">
+        <img src="/assets/phone-week-light.png" width="816" height="924" loading="lazy" decoding="async" alt="Week 51 summary showing six merged PRs, nine reviews, a median 4.2 working hours to merge, eight-week sparklines, agent share across Claude, Antigravity, Codex, and Grok, two stuck PRs, and a Write report action.">
+      </picture>
+      <figcaption class="shot-caption">
+        Six PRs merged in Week 51, two stuck (<span class="tone-quiet">API-390 waiting for Jonas</span>, <span class="tone-quiet">WEB-303 waiting on checks</span>), and a local Write report bar below.
+        <a class="fullsize-link" href="/assets/week-light.png" data-fullsize-link data-href-dark="/assets/week-dark.png" data-href-light="/assets/week-light.png" data-narrow-href-dark="/assets/phone-week-dark.png" data-narrow-href-light="/assets/phone-week-light.png">Open full size</a>
+        <span class="mobile-wide-links">
+          <a class="fullsize-link" href="/assets/week-light.png" data-fullsize-link data-href-dark="/assets/week-dark.png" data-href-light="/assets/week-light.png">Open wide Week</a>
+        </span>
+      </figcaption>
+    </figure>
+
+    <div class="week-after">
+      <p>
+        Press <kbd>r</kbd> in Week or run <code>riposte week --report</code> to save a local Markdown draft with <strong>Shipped</strong>, <strong>Reviewed</strong>, <strong>Stuck</strong>, and <strong>Next</strong>. Riposte checks every PR reference, link, and number against computed facts and keeps a separate copy if you edit the file. Only <span class="tone-agent">Claude Code</span> drafts prose in a tool-free sandbox (<code>--tools ""</code>); <span class="tone-agent">Antigravity</span>, <span class="tone-agent">Codex</span>, <span class="tone-agent">Grok Build</span>, or an unavailable Claude write facts-only Markdown locally.
+      </p>
+      <div class="section-links">
+        <a href="/docs/#week">Working-hours rules</a>
+        <a href="/docs/#reports">Fact-checked local reports</a>
+      </div>
+    </div>
+  </section>
+
+  <!-- 07 · How it works -->
+  <section id="how-it-works" class="home-stop" aria-labelledby="how-heading">
+    <div class="stop-header">
+      <span class="stop-num">07</span>
+      <h2 id="how-heading" class="stop-heading">Quiet until it is your turn</h2>
+      <span class="stop-rule" aria-hidden="true"></span>
+    </div>
+
+    <div class="split-4-8">
+      <div class="col-left col-stack">
+        <p>
+          Riposte interrupts for three events only: someone else’s PR appears on your board, an agent needs you, or a PR you authored or reviewed merges. Routine CI runs, comments, and pushes update quietly.
+        </p>
+        <div class="section-links">
+          <a href="/docs/#configuration">Configuration</a>
+          <a href="/docs/#alerts">Alerts</a>
+          <a href="/docs/#security">Security</a>
+        </div>
+      </div>
+
+      <div class="col-right">
+        <dl class="mechanism-list">
+          <div class="mechanism-row">
+            <dt>Read</dt>
+            <dd>Riposte uses your signed-in <code>gh</code> CLI strictly for GitHub reads and contains zero mutation code.</dd>
+          </div>
+          <div class="mechanism-row">
+            <dt>Remember</dt>
+            <dd>One Rust binary shares local SQLite in WAL mode (<code>0600</code>) between dashboard and CLI, without a daemon or telemetry.</dd>
+          </div>
+          <div class="mechanism-row">
+            <dt>Ask or hold</dt>
+            <dd>A question permits independent work while you decide; a hold pauses on one explicit plan and full commit SHA.</dd>
+          </div>
+          <div class="mechanism-row">
+            <dt>Act</dt>
+            <dd>After a final read-only check, Riposte signals the agent, which can write with your permissions. Holds are cooperative; keep branch protection.</dd>
+          </div>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <!-- Next steps -->
+  <nav id="next" class="next-strip" aria-label="Next steps">
+    <a href="#install">Install Riposte</a>
+    <a href="/docs/">Read the manual</a>
+    <a href="/docs/#cli">CLI reference</a>
+  </nav>
+</main>

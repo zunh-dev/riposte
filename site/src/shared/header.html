@@ -1,0 +1,55 @@
+<div id="top" class="skip-links">
+  <a class="skip-link" href="#main">Skip to content</a>
+  {{EXTRA_SKIP_LINK}}
+</div>
+<header class="site-header">
+  <div class="site-header-inner">
+    <div class="brand-group">
+      <a class="brand-link" href="/" {{BRAND_CURRENT}}>
+        <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
+          <line x1="3" y1="19" x2="20" y2="2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <line x1="4" y1="12" x2="11" y2="19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          <circle cx="3" cy="19" r="2" fill="currentColor"/>
+        </svg>
+        <span class="brand-name">Riposte</span>
+      </a>
+      <a class="version-link" href="{{RELEASE_URL}}">{{TAG}}</a>
+    </div>
+
+    <nav class="site-nav-desktop" aria-label="Primary">
+      <a class="nav-link" href="{{INSTALL_HREF}}">Install</a>
+      <a class="nav-link" href="/#board">Walkthrough</a>
+      <a class="nav-link" href="/docs/" {{DOCS_CURRENT}}>Docs</a>
+      <a class="nav-link" href="{{REPO_URL}}">GitHub</a>
+      <label class="theme-control" hidden>
+        <span class="theme-label">Theme</span>
+        <select class="theme-select" data-theme-select aria-label="Theme">
+          <option value="system">System</option>
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+        </select>
+      </label>
+    </nav>
+
+    <div class="site-nav-mobile-bar">
+      <a class="nav-link" href="{{INSTALL_HREF}}">Install</a>
+      <a class="nav-link" href="/docs/" {{DOCS_CURRENT}}>Docs</a>
+      <details class="mobile-menu" data-mobile-menu>
+        <summary class="menu-trigger">Menu</summary>
+        <div class="mobile-menu-panel">
+          <a class="mobile-menu-link" href="/#board">Walkthrough</a>
+          <a class="mobile-menu-link" href="{{REPO_URL}}">GitHub</a>
+          <a class="mobile-menu-link" href="{{RELEASE_URL}}">Release {{TAG}}</a>
+          <label class="theme-control mobile-theme-control" hidden>
+            <span class="theme-label">Theme</span>
+            <select class="theme-select" data-theme-select aria-label="Theme">
+              <option value="system">System</option>
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+          </label>
+        </div>
+      </details>
+    </div>
+  </div>
+</header>
