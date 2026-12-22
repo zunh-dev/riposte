@@ -4662,8 +4662,16 @@ fn format_blocker(blocker: &Blocker) -> String {
         Blocker::BlockedByRules => "Blocked by repo rules".to_owned(),
         Blocker::ChecksUnstable => "Check failures reported".to_owned(),
         Blocker::ChangesRequested { reviewers } => {
-            let names: Vec<String> = reviewers.iter().map(|r| clean_single_line(r)).collect();
-            format!("Changes requested by {}", names.join(", "))
+            let names: Vec<String> = reviewers
+                .iter()
+                .map(|r| clean_single_line(r))
+                .filter(|r| !r.is_empty())
+                .collect();
+            if names.is_empty() {
+                "Changes requested".to_owned()
+            } else {
+                format!("Changes requested by {}", names.join(", "))
+            }
         }
         Blocker::UnresolvedPoints { count: 1 } => "1 unresolved review point".to_owned(),
         Blocker::UnresolvedPoints { count } => format!("{count} unresolved review points"),
