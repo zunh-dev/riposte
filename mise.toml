@@ -32,7 +32,7 @@ run = "lefthook install"
 
 [tasks.check]
 description = "Everything CI checks"
-depends = ["lint", "test", "build", "spec", "docs"]
+depends = ["lint", "test", "build", "spec", "docs", "site-test"]
 
 [tasks.dev]
 description = "Run Riposte locally"
@@ -78,6 +78,14 @@ run = [
   "markdownlint-cli2",
   "lychee --offline --no-progress --include-fragments '**/*.md'",
 ]
+
+[tasks.site]
+description = "Build the static website into site/dist"
+run = "node site/build.mjs"
+
+[tasks.site-test]
+description = "Build and verify the static website"
+run = ["node site/build.mjs", "node site/test.mjs"]
 
 [tasks.audit]
 description = "Check Rust advisories, licenses, bans, secrets, shell scripts, and GitHub Actions security"

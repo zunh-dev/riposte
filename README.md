@@ -21,7 +21,26 @@
 curl -fsSL https://raw.githubusercontent.com/zunhdev/riposte/v0.4.2/scripts/install.sh | sh
 ```
 
-The [installer](scripts/install.sh) selects your platform, checks the archive against the release’s SHA-256 checksum, and installs `riposte` in `~/.local/bin`. If your shell can’t find it, run `export PATH="$HOME/.local/bin:$PATH"`.
+The [installer](scripts/install.sh) selects your platform, checks the archive against the release’s SHA-256 checksum, and installs `riposte` in `~/.local/bin`. If your shell can’t find it, run `export PATH="$HOME/.local/bin:$PATH"`. To upgrade later, use the same method you installed with (re-run the latest release’s installer for `~/.local/bin`, or use `mise` below if you installed with `mise`), then run `riposte skills status` (and `riposte skills install` if bundled skills changed).
+
+<details>
+<summary>Install and upgrade with mise</summary>
+
+[mise](https://mise.jdx.dev) fetches the prebuilt release archive for macOS (Apple Silicon) or Linux and verifies `checksums.txt`.
+
+```sh
+mise use -g github:zunhdev/riposte@0.4.2
+```
+
+To upgrade later:
+
+```sh
+mise upgrade github:zunhdev/riposte --bump
+```
+
+*(Pinning `@0.4.2` installs immediately even when `mise` has a `minimum_release_age` cooldown; `@latest` follows your cooldown setting.)*
+
+</details>
 
 <details>
 <summary>Download and verify a binary by hand</summary>
