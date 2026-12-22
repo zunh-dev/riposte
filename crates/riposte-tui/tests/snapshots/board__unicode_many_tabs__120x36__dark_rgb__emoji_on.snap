@@ -26,7 +26,7 @@ rows:
 18 |│                                                                │ [ Enter Answer question ]                           │|
 19 |│                                                                │                                                     │|
 20 |│                                                                │ History ─────────────────────────────────────────── │|
-21 |│                                                                │ 13:30   👀 You reviewed                             │|
+21 |│                                                                │ 13:30   💬 You left 2 comments                      │|
 22 |│                                                                │ 13:00   🔧 Mina pushed 7a1d88f                      │|
 23 |│                                                                │                                                     │|
 24 |│                                                                │ t Open agent     o Open browser                     │|
@@ -63,7 +63,7 @@ style_runs:
 18: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..92:fg=#EBEDF2 bg=- mod=B] [119..120:fg=#A3ACBA bg=- mod=-]
 19: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 20: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#EBEDF2 bg=- mod=-] [75..118:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-21: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..90:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+21: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..97:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 22: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..97:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 23: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 24: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..98:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]

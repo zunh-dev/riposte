@@ -24,7 +24,7 @@ use riposte_core::board::{
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     PendingReviewsSummary, PrEvent, PrEventKind, PrKey, ReadinessKind, ReadinessState,
-    ReviewTarget, ReviewVerdict,
+    ReviewTarget, ReviewVerdict, condense_history_events,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -5025,7 +5025,8 @@ fn render_wide_details(
             lines.push(DetailLine::blank());
             lines.push(build_section_rule("History", inner_w, theme));
             let viewer_login = snapshot.refresh.viewer_login.as_deref();
-            for event in d.history.iter().take(6) {
+            let condensed = condense_history_events(&d.history, ctx.time_zone);
+            for event in condensed.iter().take(6) {
                 lines.extend(format_history_detail_lines(
                     event,
                     viewer_login,
@@ -5272,36 +5273,42 @@ fn render_medium_details(
 
         if !d.history.is_empty() {
             let viewer_login = snapshot.refresh.viewer_login.as_deref();
-            let half_w = inner_w / 2;
-            let first =
-                format_history_compact_text(&d.history[0], viewer_login, ctx.time_zone, theme);
-            if let Some(second_ev) = d.history.get(1) {
-                let second =
-                    format_history_compact_text(second_ev, viewer_login, ctx.time_zone, theme);
-                let first_w = theme.display_width(&first);
-                let second_w = theme.display_width(&second);
-                // Pack 2-up ONLY when both compact entries fit completely without truncating a target.
-                if first_w <= half_w.saturating_sub(2) && second_w <= inner_w.saturating_sub(half_w)
-                {
-                    let pad = half_w.saturating_sub(first_w);
-                    lines.push(DetailLine::single(
-                        format!("{first}{}{second}", " ".repeat(pad.max(2))),
-                        theme.style(ThemeRole::Quiet),
-                    ));
+            let condensed = condense_history_events(&d.history, ctx.time_zone);
+            if let Some(first_ev) = condensed.first() {
+                let half_w = inner_w / 2;
+                let first =
+                    format_history_compact_text(first_ev, viewer_login, ctx.time_zone, theme);
+                if let Some(second_ev) = condensed.get(1) {
+                    let second =
+                        format_history_compact_text(second_ev, viewer_login, ctx.time_zone, theme);
+                    let first_w = theme.display_width(&first);
+                    let second_w = theme.display_width(&second);
+                    // Pack 2-up ONLY when both compact entries fit completely without truncating a target.
+                    if first_w <= half_w.saturating_sub(2)
+                        && second_w <= inner_w.saturating_sub(half_w)
+                    {
+                        let pad = half_w.saturating_sub(first_w);
+                        lines.push(DetailLine::single(
+                            format!("{first}{}{second}", " ".repeat(pad.max(2))),
+                            theme.style(ThemeRole::Quiet),
+                        ));
+                    } else {
+                        for seg in
+                            wrap_text_to_width(&first, inner_w, inner_w.saturating_sub(2), theme)
+                        {
+                            lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
+                        }
+                        for seg in
+                            wrap_text_to_width(&second, inner_w, inner_w.saturating_sub(2), theme)
+                        {
+                            lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
+                        }
+                    }
                 } else {
                     for seg in wrap_text_to_width(&first, inner_w, inner_w.saturating_sub(2), theme)
                     {
                         lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
                     }
-                    for seg in
-                        wrap_text_to_width(&second, inner_w, inner_w.saturating_sub(2), theme)
-                    {
-                        lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
-                    }
-                }
-            } else {
-                for seg in wrap_text_to_width(&first, inner_w, inner_w.saturating_sub(2), theme) {
-                    lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
                 }
             }
         }
@@ -7861,7 +7868,8 @@ fn render_phone_history_surface(
             vec!["No timeline events yet.".to_owned()]
         } else {
             let mut wrapped = Vec::new();
-            for ev in &d.history {
+            let condensed = condense_history_events(&d.history, ctx.time_zone);
+            for ev in &condensed {
                 let compact = format_history_compact_text(ev, viewer_login, ctx.time_zone, theme);
                 for (idx, seg) in
                     wrap_text_to_width(&compact, prose_w, prose_w.saturating_sub(2), theme)
@@ -8327,6 +8335,19 @@ fn format_history_event_parts_sized(
                     } else {
                         (EMOJI_CHANGES_REQUESTED, format!("{who} requested changes"))
                     }
+                }
+                ReviewVerdict::Commented if *points_raised > 0 => {
+                    let unit = if *points_raised == 1 {
+                        "comment"
+                    } else {
+                        "comments"
+                    };
+                    let text = if who.is_empty() {
+                        format!("Left {points_raised} {unit}")
+                    } else {
+                        format!("{who} left {points_raised} {unit}")
+                    };
+                    (EMOJI_COMMENTED, text)
                 }
                 ReviewVerdict::Commented | ReviewVerdict::Dismissed => {
                     (EMOJI_REVIEWED, format!("{who} reviewed"))
@@ -9185,6 +9206,51 @@ mod tests {
         assert_eq!(
             format_history_event_parts_sized(&dismissed, Some("mina"), false).1,
             "Your review dismissed by Jonas"
+        );
+
+        // Comment-only reviews with inline comments render with comment emoji and count,
+        // while zero-comment summaries and dismissed reviews stay "reviewed".
+        let one_comment = PrEvent {
+            id: "h5".to_owned(),
+            at: Timestamp::UNIX_EPOCH,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "mina".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised: 1,
+            },
+        };
+        assert_eq!(
+            format_history_event_parts(&one_comment, Some("jonas")),
+            (EMOJI_COMMENTED, "Mina left 1 comment".to_owned())
+        );
+        let four_comments = PrEvent {
+            id: "h6".to_owned(),
+            at: Timestamp::UNIX_EPOCH,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "jonas".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised: 4,
+            },
+        };
+        assert_eq!(
+            format_history_event_parts(&four_comments, Some("jonas")),
+            (EMOJI_COMMENTED, "You left 4 comments".to_owned())
+        );
+        let zero_comment_review = PrEvent {
+            id: "h7".to_owned(),
+            at: Timestamp::UNIX_EPOCH,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "mina".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised: 0,
+            },
+        };
+        assert_eq!(
+            format_history_event_parts(&zero_comment_review, Some("jonas")),
+            (EMOJI_REVIEWED, "Mina reviewed".to_owned())
         );
 
         // Grapheme truncation preserves combining marks and CJK double-width glyphs.
@@ -10170,5 +10236,182 @@ mod tests {
                 "expected at least one PR hit rect at {w}x{h}"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn details_condenses_comment_only_review_bursts_across_wide_medium_and_phone() {
+        let demo = DemoBackend::new();
+        let mut snap = (*demo.current_snapshot()).clone();
+        let kit72 = PrKey::parse("acme/design-kit#72").expect("key");
+        let theme = test_theme(false, true);
+
+        let make_single_comment = |id: &str, at: &str| PrEvent {
+            id: id.to_owned(),
+            at: at.parse().expect("ts"),
+            kind: PrEventKind::ReviewSubmitted {
+                author: "mina".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised: 1,
+            },
+        };
+
+        // Newest-first timeline mirroring four single inline comments at 16:55 followed by a push,
+        // a review request, and an older commit that would be evicted if the burst were not
+        // condensed before slicing.
+        let detail = snap.pr_details.get_mut(&kit72).expect("kit72 detail");
+        detail.history = vec![
+            PrEvent {
+                id: "ev-req".to_owned(),
+                at: "2026-12-22T17:04:00Z".parse().expect("ts"),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "mina".to_owned(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "ev-push-new".to_owned(),
+                at: "2026-12-22T17:03:00Z".parse().expect("ts"),
+                kind: PrEventKind::CommitPushed {
+                    sha: "a1b2c3d000000000000000000000000000000000".to_owned(),
+                    author: "jonas".to_owned(),
+                },
+            },
+            make_single_comment("ev-c4", "2026-12-22T16:55:25Z"),
+            make_single_comment("ev-c3", "2026-12-22T16:55:18Z"),
+            make_single_comment("ev-c2", "2026-12-22T16:55:10Z"),
+            make_single_comment("ev-c1", "2026-12-22T16:55:02Z"),
+            PrEvent {
+                id: "ev-push-old".to_owned(),
+                at: "2026-12-22T16:20:00Z".parse().expect("ts"),
+                kind: PrEventKind::CommitPushed {
+                    sha: "1122334000000000000000000000000000000000".to_owned(),
+                    author: "jonas".to_owned(),
+                },
+            },
+        ];
+
+        // 1. Wide (120x36): condenses 4x single comments into 1 line BEFORE take(6), keeping the
+        //    older 16:20 push visible and never showing "Mina reviewed".
+        let mut wide_buf = Buffer::empty(Rect::new(0, 0, 120, 36));
+        let mut wide_layout =
+            compute_board_layout(Rect::new(0, 0, 120, 36), 0, false, PhoneSurface::List);
+        let mut wide_hits = HitMap::default();
+        let mut term_wide =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).expect("term");
+        term_wide
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&kit72),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                wide_layout = render_dashboard(frame, &snap, &ctx, &mut wide_hits);
+                wide_buf = frame.buffer_mut().clone();
+            })
+            .expect("draw wide");
+        let wide_details = buffer_rect_text(&wide_buf, wide_layout.details);
+        assert!(
+            wide_details.contains("16:55   💬 Mina left 4 comments"),
+            "wide Details must condense burst:\n{wide_details}"
+        );
+        assert!(
+            !wide_details.contains("Mina reviewed"),
+            "wide Details must not label inline comments as reviewed:\n{wide_details}"
+        );
+        assert!(
+            wide_details.contains("16:20   🔧 You pushed 1122334"),
+            "wide Details must condense before take(6) so earlier events remain visible:\n{wide_details}"
+        );
+
+        // 2. Medium (80x28): when the burst is the newest activity, it occupies slot 1 and leaves
+        //    slot 2 for the preceding commit instead of filling both slots with duplicate comments.
+        let mut med_snap = snap.clone();
+        med_snap.pr_details.get_mut(&kit72).expect("detail").history = vec![
+            make_single_comment("ev-c4", "2026-12-22T16:55:25Z"),
+            make_single_comment("ev-c3", "2026-12-22T16:55:18Z"),
+            make_single_comment("ev-c2", "2026-12-22T16:55:10Z"),
+            make_single_comment("ev-c1", "2026-12-22T16:55:02Z"),
+            PrEvent {
+                id: "ev-push-old".to_owned(),
+                at: "2026-12-22T16:20:00Z".parse().expect("ts"),
+                kind: PrEventKind::CommitPushed {
+                    sha: "1122334000000000000000000000000000000000".to_owned(),
+                    author: "jonas".to_owned(),
+                },
+            },
+        ];
+        let mut med_buf = Buffer::empty(Rect::new(0, 0, 80, 28));
+        let mut med_layout =
+            compute_board_layout(Rect::new(0, 0, 80, 28), 0, false, PhoneSurface::List);
+        let mut med_hits = HitMap::default();
+        let mut term_med =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 28)).expect("term");
+        term_med
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&kit72),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                med_layout = render_dashboard(frame, &med_snap, &ctx, &mut med_hits);
+                med_buf = frame.buffer_mut().clone();
+            })
+            .expect("draw med");
+        let med_details = buffer_rect_text(&med_buf, med_layout.details);
+        assert!(
+            med_details.contains("16:55  💬 Mina left 4 comments")
+                && med_details.contains("16:20  🔧 You pushed 1122334"),
+            "medium Details must condense before taking top 2 entries:\n{med_details}"
+        );
+
+        // 3. Phone History (42x24): shows one condensed entry instead of four duplicate lines.
+        let mut phone_buf = Buffer::empty(Rect::new(0, 0, 42, 24));
+        let mut phone_layout =
+            compute_board_layout(Rect::new(0, 0, 42, 24), 0, false, PhoneSurface::History);
+        let mut phone_hits = HitMap::default();
+        let mut term_phone =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(42, 24)).expect("term");
+        term_phone
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&kit72),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::History,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                phone_layout = render_dashboard(frame, &snap, &ctx, &mut phone_hits);
+                phone_buf = frame.buffer_mut().clone();
+            })
+            .expect("draw phone history");
+        let phone_history = buffer_rect_text(&phone_buf, phone_layout.details);
+        assert_eq!(
+            phone_history.matches("Mina left 4 comments").count(),
+            1,
+            "phone History must render exactly one condensed comment entry:\n{phone_history}"
+        );
+        assert!(
+            !phone_history.contains("Mina reviewed"),
+            "phone History must not render inline comments as reviewed:\n{phone_history}"
+        );
     }
 }

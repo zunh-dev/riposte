@@ -6,6 +6,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
@@ -1984,6 +1985,80 @@ pub fn is_merge_ready(pr: &PullRequest) -> bool {
         && approval_count >= pr.required_approvals
 }
 
+/// Maximum gap in seconds between consecutive same-author comment-only reviews with inline
+/// comments (`ReviewVerdict::Commented` and `points_raised > 0`) to condense into a single
+/// history entry (`5 minutes`).
+pub const COMMENT_REVIEW_BURST_GAP_SECS: u64 = 5 * 60;
+
+/// Condenses consecutive same-author comment-only review bursts for display without altering
+/// persisted timeline events.
+///
+/// On GitHub, posting individual inline review comments ("Add single comment" or per-comment
+/// REST calls) emits one `PullRequestReview` timeline node per comment with
+/// `ReviewVerdict::Commented` and `points_raised = 1`. Adjacent same-author `Commented`
+/// reviews with `points_raised > 0` (matching `is_bot`) within
+/// [`COMMENT_REVIEW_BURST_GAP_SECS`] on the same local calendar day in `tz` merge into one
+/// event summing `points_raised` (saturating) at the latest `(at, id)` timestamp.
+///
+/// Works identically on both oldest-first (`riposte history`) and newest-first (dashboard
+/// Details) event slices, preserving exact reversal symmetry.
+pub fn condense_history_events(events: &[PrEvent], tz: &TimeZone) -> Vec<PrEvent> {
+    let mut out: Vec<PrEvent> = Vec::with_capacity(events.len());
+    // Track the most recently merged raw event so oldest-first and newest-first scans partition
+    // consecutive bursts identically.
+    let mut active_burst: Option<(Timestamp, String, bool)> = None;
+
+    for ev in events {
+        if let PrEventKind::ReviewSubmitted {
+            author,
+            verdict: ReviewVerdict::Commented,
+            is_bot,
+            points_raised,
+        } = &ev.kind
+            && *points_raised > 0
+        {
+            let clean_author = clean_single_line(author);
+            let can_merge = active_burst.as_ref().is_some_and(
+                |(prev_raw_at, prev_clean_author, prev_is_bot)| {
+                    !clean_author.is_empty()
+                        && prev_clean_author.eq_ignore_ascii_case(&clean_author)
+                        && *prev_is_bot == *is_bot
+                        && prev_raw_at.as_second().abs_diff(ev.at.as_second())
+                            <= COMMENT_REVIEW_BURST_GAP_SECS
+                        && tz.to_datetime(*prev_raw_at).date() == tz.to_datetime(ev.at).date()
+                },
+            );
+
+            if can_merge
+                && let Some(last) = out.last_mut()
+                && let PrEventKind::ReviewSubmitted {
+                    author: last_author,
+                    points_raised: last_points,
+                    ..
+                } = &mut last.kind
+            {
+                *last_points = last_points.saturating_add(*points_raised);
+                if (ev.at, ev.id.as_str()) > (last.at, last.id.as_str()) {
+                    last.at = ev.at;
+                    last.id.clone_from(&ev.id);
+                    last_author.clone_from(author);
+                }
+                active_burst = Some((ev.at, clean_author, *is_bot));
+                continue;
+            }
+
+            active_burst = (!clean_author.is_empty()).then_some((ev.at, clean_author, *is_bot));
+            out.push(ev.clone());
+            continue;
+        }
+
+        active_burst = None;
+        out.push(ev.clone());
+    }
+
+    out
+}
+
 /// Counts completed review rounds on `pr`.
 ///
 /// A round completes whenever a non-author (human or bot) raises review points — via a
@@ -3488,5 +3563,105 @@ mod tests {
             .details_label(),
             "12 of 15 points resolved \u{00B7} 3 open"
         );
+    }
+
+    #[test]
+    fn condense_history_events_merges_comment_review_bursts_symmetrically() {
+        let utc = TimeZone::UTC;
+        let helsinki = TimeZone::get("Europe/Helsinki").expect("tz");
+        let make_comment_review = |id: &str, at: &str, author: &str, points_raised: u32| PrEvent {
+            id: id.to_owned(),
+            at: at.parse().expect("ts"),
+            kind: PrEventKind::ReviewSubmitted {
+                author: author.to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised,
+            },
+        };
+
+        // Four single inline comments posted within one minute condense into one 4-comment entry,
+        // while interrupting commits, separate authors, >5m gaps, zero-point reviews, and
+        // non-commented verdicts stay distinct.
+        let oldest_first = vec![
+            make_comment_review("r1", "2026-12-22T14:55:02Z", "mina", 1),
+            make_comment_review("r2", "2026-12-22T14:55:10Z", "Mina", 1),
+            make_comment_review("r3", "2026-12-22T14:55:18Z", "mina", 1),
+            make_comment_review("r4", "2026-12-22T14:55:25Z", "Mina", 1),
+            // Exactly 5 minutes (300 s) later still merges into the same burst.
+            make_comment_review("r5", "2026-12-22T15:00:25Z", "Mina", 2),
+            // 5 minutes + 1 second (301 s) later starts a separate entry.
+            make_comment_review("r6", "2026-12-22T15:05:26Z", "Mina", 1),
+            // Different author stays separate even within the same second.
+            make_comment_review("r7", "2026-12-22T15:05:26Z", "Aiko", 1),
+            // Zero-point comment review summary does NOT merge with inline-comment entries.
+            make_comment_review("r8", "2026-12-22T15:05:30Z", "Aiko", 0),
+            // Commit interrupts bursts from the same author.
+            PrEvent {
+                id: "c1".to_owned(),
+                at: "2026-12-22T15:06:00Z".parse().expect("ts"),
+                kind: PrEventKind::CommitPushed {
+                    sha: "a1b2c3d000000000000000000000000000000000".to_owned(),
+                    author: "jonas".to_owned(),
+                },
+            },
+            make_comment_review("r9", "2026-12-22T15:06:10Z", "Aiko", 1),
+            // Approved review never merges with prior comment review.
+            PrEvent {
+                id: "r10".to_owned(),
+                at: "2026-12-22T15:06:20Z".parse().expect("ts"),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "Aiko".to_owned(),
+                    verdict: ReviewVerdict::Approved,
+                    is_bot: false,
+                    points_raised: 1,
+                },
+            },
+        ];
+
+        let condensed_asc = condense_history_events(&oldest_first, &utc);
+        assert_eq!(condensed_asc.len(), 7);
+        assert_eq!(condensed_asc[0].id, "r5");
+        assert_eq!(
+            condensed_asc[0].at,
+            "2026-12-22T15:00:25Z".parse::<Timestamp>().expect("ts")
+        );
+        assert_eq!(
+            condensed_asc[0].kind,
+            PrEventKind::ReviewSubmitted {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised: 6,
+            }
+        );
+        assert_eq!(condensed_asc[1].id, "r6");
+        assert_eq!(condensed_asc[2].id, "r7");
+        assert_eq!(condensed_asc[3].id, "r8");
+        assert_eq!(condensed_asc[4].id, "c1");
+        assert_eq!(condensed_asc[5].id, "r9");
+        assert_eq!(condensed_asc[6].id, "r10");
+
+        // Exact reversal symmetry between oldest-first and newest-first inputs.
+        let mut newest_first = oldest_first;
+        newest_first.reverse();
+        let mut condensed_desc = condense_history_events(&newest_first, &utc);
+        condensed_desc.reverse();
+        assert_eq!(condensed_desc, condensed_asc);
+
+        // Local calendar midnight splits bursts even when timestamps are 60 seconds apart.
+        let cross_midnight = vec![
+            make_comment_review("m1", "2026-12-22T21:59:30Z", "Mina", 1),
+            make_comment_review("m2", "2026-12-22T22:00:30Z", "Mina", 1),
+        ];
+        assert_eq!(condense_history_events(&cross_midnight, &utc).len(), 1);
+        assert_eq!(condense_history_events(&cross_midnight, &helsinki).len(), 2);
+
+        // Sanitized-empty authors never coalesce together.
+        let empty_authors = vec![
+            make_comment_review("e1", "2026-12-22T14:55:00Z", "\u{001b}[31m", 1),
+            make_comment_review("e2", "2026-12-22T14:55:05Z", "", 1),
+        ];
+        assert_eq!(condense_history_events(&empty_authors, &utc).len(), 2);
     }
 }

@@ -86,6 +86,21 @@ Details MUST render split-styled canonical identity (`owner/repo#number · short
 - **WHEN** a pull request has a long title, pending review requests (`Aiko`, `team WEB`), and timeline `ReviewRequested` and `ReviewDismissed` events
 - **THEN** wide, medium, and phone Details show split-styled identity with byline, complete unwrapped titles, all eligible actions, `Pending reviews (2)  Aiko, team WEB` in canonical readiness order, and History renders `Asked Aiko to review`, `Asked team WEB to review`, and `Mina's review dismissed by Jonas`
 
+### Requirement: Comment-only review History wording and burst condensation
+
+History across wide Details, medium Details, and phone History MUST render comment-only reviews with inline comments using `💬` and `{Actor} left 1 comment` or `{Actor} left N comments` (`You` for the viewer), keeping `👀 {Actor} reviewed` only for zero-comment or dismissed reviews. Consecutive same-author comment-only reviews with inline comments within 5 minutes on the same local day MUST condense before slicing, summing counts at the latest timestamp.
+
+#### Scenario: Four single inline comments in a burst condense into one count-bearing entry
+
+- **WHEN** Mina posts four single inline review comments within 5 minutes on the same local day before a push and review request, followed by older timeline events
+- **THEN** wide Details condenses the four events into one `💬 Mina left 4 comments` line at the latest comment's local time before capping at 6 entries, leaving room for earlier events
+- **AND** medium Details shows the condensed entry as one of its 2 history slots and phone History shows one condensed entry
+
+#### Scenario: Isolated single comment, zero-comment review, and separated bursts stay distinct
+
+- **WHEN** Mina posts one inline review comment, submits a zero-inline-comment review summary, or posts another inline comment more than 5 minutes later (or after an intervening push or different author)
+- **THEN** the isolated single comment renders `💬 Mina left 1 comment`, the zero-inline-comment review renders `👀 Mina reviewed`, and separated bursts render as separate entries
+
 ### Requirement: Unified half-open cell hit map
 
 Every render pass MUST build a unified hit map recording half-open cell rectangles `[x, x+w) × [y, y+h)` tagged with layer, target action, and stable pull request or session identities for tabs, pull request rows, details actions, phone buttons, notices, and footer hints, excluding inert gaps and decorative rules.

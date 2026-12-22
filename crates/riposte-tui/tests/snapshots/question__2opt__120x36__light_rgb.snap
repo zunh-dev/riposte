@@ -25,7 +25,7 @@ rows:
 17 |│   by you            Waitin│    Matches current mobile client expectations.               │                           │|
 18 |│                           │ 2 Drop header and bump version                               │                           │|
 19 |│ ⏳ Waiting  2 ────────────│    Cleaner API, needs follow-up in acme/web-app.             │────────────────────────── │|
-20 |│   web-app    #99    WEB-32├──────────────────────────────────────────────────────────────┤                           │|
+20 |│   web-app    #99    WEB-32├──────────────────────────────────────────────────────────────┤ments                      │|
 21 |│   by you            Checks│ r Write reply                       l Let Antigravity decide │1d88f                      │|
 22 |│                           │ Esc Back                                                     │                           │|
 23 |│   design-kit #72    KIT-90├──────────────────────────────────────────────────────────────┤rowser                     │|
@@ -62,7 +62,7 @@ style_runs:
 17: [0..1:fg=#59606C bg=- mod=-] [1..4:fg=#1C2028 bg=- mod=-] [4..7:fg=#515A67 bg=- mod=-] [7..10:fg=#005E67 bg=- mod=-] [10..28:fg=#515A67 bg=- mod=-] [28..29:fg=#59606C bg=- mod=-] [30..76:fg=#515A67 bg=- mod=-] [91..92:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 18: [0..1:fg=#59606C bg=- mod=-] [28..29:fg=#59606C bg=- mod=-] [30..60:fg=#1C2028 bg=- mod=-] [91..92:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 19: [0..1:fg=#59606C bg=- mod=-] [1..16:fg=#515A67 bg=- mod=-] [16..29:fg=#59606C bg=- mod=-] [30..78:fg=#515A67 bg=- mod=-] [91..118:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
-20: [0..1:fg=#59606C bg=- mod=-] [1..4:fg=#1C2028 bg=- mod=-] [4..11:fg=#1C2028 bg=- mod=B] [11..15:fg=#515A67 bg=- mod=-] [15..18:fg=#005E67 bg=- mod=B] [18..22:fg=#515A67 bg=- mod=-] [22..28:fg=#1C2028 bg=- mod=-] [28..92:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
+20: [0..1:fg=#59606C bg=- mod=-] [1..4:fg=#1C2028 bg=- mod=-] [4..11:fg=#1C2028 bg=- mod=B] [11..15:fg=#515A67 bg=- mod=-] [15..18:fg=#005E67 bg=- mod=B] [18..22:fg=#515A67 bg=- mod=-] [22..28:fg=#1C2028 bg=- mod=-] [28..92:fg=#59606C bg=- mod=-] [92..97:fg=#1C2028 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 21: [0..1:fg=#59606C bg=- mod=-] [1..4:fg=#1C2028 bg=- mod=-] [4..7:fg=#515A67 bg=- mod=-] [7..10:fg=#005E67 bg=- mod=-] [10..28:fg=#515A67 bg=- mod=-] [28..29:fg=#59606C bg=- mod=-] [30..90:fg=#1C2028 bg=- mod=-] [91..92:fg=#59606C bg=- mod=-] [92..97:fg=#1C2028 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 22: [0..1:fg=#59606C bg=- mod=-] [28..29:fg=#59606C bg=- mod=-] [30..38:fg=#515A67 bg=- mod=-] [91..92:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 23: [0..1:fg=#59606C bg=- mod=-] [1..4:fg=#1C2028 bg=- mod=-] [4..14:fg=#1C2028 bg=- mod=B] [14..15:fg=#515A67 bg=- mod=-] [15..18:fg=#005E67 bg=- mod=B] [18..22:fg=#515A67 bg=- mod=-] [22..28:fg=#1C2028 bg=- mod=-] [28..92:fg=#59606C bg=- mod=-] [92..98:fg=#1C2028 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]

@@ -26,8 +26,9 @@ use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{
     Blocker, CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey,
     PrLifecycleState, PrNews, PullRequest, ReadinessItem, ReadinessState, ReviewDecision,
-    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, Viewer, blockers, count_rounds,
-    detect_news, is_stacked_base, readiness_items, review_progress, summarize_pending_reviews,
+    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, Viewer, blockers,
+    condense_history_events, count_rounds, detect_news, is_stacked_base, readiness_items,
+    review_progress, summarize_pending_reviews,
 };
 use riposte_core::week::{WorkingCalendar, format_duration_words};
 use thiserror::Error;
@@ -2001,19 +2002,20 @@ fn count_approvals_and_resets(timeline: &[PrEvent]) -> (u32, u32) {
 }
 
 fn condense_history_entries(timeline: &[PrEvent], calendar: &WorkingCalendar) -> Vec<HistoryEntry> {
+    let condensed = condense_history_events(timeline, calendar.time_zone());
     let mut entries = Vec::new();
     let mut idx = 0usize;
 
-    while idx < timeline.len() {
-        let ev = &timeline[idx];
+    while idx < condensed.len() {
+        let ev = &condensed[idx];
         let dt = calendar.time_zone().to_datetime(ev.at);
         let local_date = format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day());
         let local_hhmm = format!("{:02}:{:02}", dt.hour(), dt.minute());
 
         if matches!(ev.kind, PrEventKind::ThreadResolved { .. }) {
             let mut count = 1u32;
-            while idx + 1 < timeline.len()
-                && matches!(timeline[idx + 1].kind, PrEventKind::ThreadResolved { .. })
+            while idx + 1 < condensed.len()
+                && matches!(condensed[idx + 1].kind, PrEventKind::ThreadResolved { .. })
             {
                 idx += 1;
                 count = count.saturating_add(1);
@@ -2062,6 +2064,18 @@ fn format_timeline_event_kind(kind: &PrEventKind) -> String {
             ..
         } => {
             let clean_author = clean_single_line(author);
+            if *verdict == ReviewVerdict::Commented && *points_raised > 0 {
+                let unit = if *points_raised == 1 {
+                    "comment"
+                } else {
+                    "comments"
+                };
+                return if clean_author.is_empty() {
+                    format!("Left {points_raised} {unit}")
+                } else {
+                    format!("{clean_author} left {points_raised} {unit}")
+                };
+            }
             let base = match verdict {
                 ReviewVerdict::Approved => format!("Approved by {clean_author}"),
                 ReviewVerdict::ChangesRequested => {
