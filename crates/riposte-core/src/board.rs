@@ -14,15 +14,20 @@ use crate::agent::{
 use crate::clean::clean_single_line;
 use crate::pull::{
     Blocker, CheckRollup, Mergeability, PendingReviewsCompleteness, PendingReviewsSummary,
-    PrEventKind, PrKey, PrLifecycleState, PullRequest, ReadinessItem, Review, ReviewProgress,
-    ReviewRequest, ReviewVerdict, ThreadSummary, Viewer, blockers, count_rounds,
-    eligible_workflows, is_blocked_explained, is_merge_ready, is_stacked_base, is_update_bot,
-    primary_role, readiness_items_for_viewer, review_progress, rollup_required_checks,
-    summarize_pending_reviews, summarize_reviews, summarize_threads,
+    PrEventKind, PrKey, PrLifecycleState, PullRequest, ReadinessItem, Review, ReviewDecision,
+    ReviewProgress, ReviewRequest, ReviewSummary, ReviewVerdict, ThreadSummary, Viewer, blockers,
+    count_rounds, eligible_workflows, is_blocked_explained, is_merge_ready, is_stacked_base,
+    is_update_bot, primary_role, readiness_items_for_viewer, review_progress,
+    rollup_required_checks, summarize_pending_reviews, summarize_reviews, summarize_threads,
 };
 pub use crate::week::{
     Weekday, WorkHours, WorkingCalendar, WorkingSchedule, format_compact_age, format_duration_words,
 };
+
+fn has_changes_requested(pr: &PullRequest, reviews: &ReviewSummary) -> bool {
+    !reviews.changes_requested_by.is_empty()
+        || pr.review_decision == Some(ReviewDecision::ChangesRequested)
+}
 
 /// Default working-time response target (`8h`) before a `NeedsYou` PR is marked overdue.
 pub const DEFAULT_RESPOND_WITHIN_SECS: u64 = 8 * 3_600;
@@ -1024,9 +1029,9 @@ fn build_overview_facts(
         }
     }
 
-    // 3. Effective change request
+    // 3. Effective change request (individual review or aggregate GitHub reviewDecision)
     let reviews = summarize_reviews(pr);
-    if pr.detail_loaded && !consumes_changes_requested && !reviews.changes_requested_by.is_empty() {
+    if pr.detail_loaded && !consumes_changes_requested && has_changes_requested(pr, &reviews) {
         facts.push(OverviewFact {
             kind: OverviewFactKind::ChangesRequested,
             tone: OverviewFactTone::Bad,
@@ -1422,7 +1427,7 @@ fn classify_author_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
     // 4. Failed checks or unstable state
     if let Some(cf) = failed_checks {
         let secondary = open_clause.or_else(|| {
-            (!reviews.changes_requested_by.is_empty()).then(|| {
+            has_changes_requested(pr, &reviews).then(|| {
                 RowClause::new(
                     RowClauseKind::ChangesRequested,
                     RowClauseTone::Bad,
@@ -1464,7 +1469,7 @@ fn classify_author_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
     }
 
     // 6. Effective change request without unresolved threads
-    if !reviews.changes_requested_by.is_empty() {
+    if has_changes_requested(pr, &reviews) {
         return Classification {
             group: AttentionGroup::NeedsYou,
             reason: AttentionReason::ReviewPointsToAnswer,
@@ -1680,12 +1685,22 @@ fn classify_lander_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
 
     // 4. Failed or unstable checks
     if let Some(cf) = failed_checks {
+        let secondary = open_clause.or_else(|| {
+            has_changes_requested(pr, &reviews).then(|| {
+                RowClause::new(
+                    RowClauseKind::ChangesRequested,
+                    RowClauseTone::Bad,
+                    "Changes requested",
+                )
+                .urgent()
+            })
+        });
         return Classification {
             group: AttentionGroup::NeedsYou,
             reason: AttentionReason::ChecksFailed,
             row_status: RowStatus {
                 primary: cf,
-                secondary: open_clause,
+                secondary,
                 activity: None,
             },
             waiting_actor: None,
@@ -1712,8 +1727,8 @@ fn classify_lander_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
         };
     }
 
-    // 6. Change requests
-    if !reviews.changes_requested_by.is_empty() {
+    // 6. Change requests (individual review or aggregate GitHub reviewDecision)
+    if has_changes_requested(pr, &reviews) {
         return Classification {
             group: AttentionGroup::NeedsYou,
             reason: AttentionReason::ReviewPointsToAnswer,
@@ -2210,7 +2225,7 @@ fn classify_reviewer_pr(
             session_provider: None,
         };
     }
-    if !reviews.changes_requested_by.is_empty() {
+    if has_changes_requested(pr, &reviews) {
         return Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::AuthorFixingPoints,
@@ -2279,7 +2294,7 @@ fn reviewer_remaining_condition(
             Some(clean_author.to_owned()),
         );
     }
-    if !reviews.changes_requested_by.is_empty() {
+    if has_changes_requested(pr, reviews) {
         return (
             RowClause::new(
                 RowClauseKind::ChangesRequested,
@@ -4433,5 +4448,50 @@ mod tests {
                 .as_deref(),
             Some("Antigravity working")
         );
+
+        // 10. Aggregate GitHub `reviewDecision = CHANGES_REQUESTED` without an individual loaded
+        //     ChangesRequested review still surfaces `Changes requested` under Needs You for both
+        //     Author and Lander rows (as well as Details readiness & blockers), rather than
+        //     falling through to waiting-for-approval or incomplete-evidence copy.
+        let mut pr_author_agg_cr = make_pr(
+            "acme/web-app#216",
+            "WEB-16 Aggregate CR author",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_author_agg_cr.mergeability = Mergeability::Mergeable;
+        pr_author_agg_cr.review_decision = Some(ReviewDecision::ChangesRequested);
+        pr_author_agg_cr.required_approvals = 1;
+
+        let mut pr_lander_agg_cr = make_pr(
+            "acme/web-app#217",
+            "Bump dep with aggregate CR",
+            "renovate[bot]",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_lander_agg_cr.author_is_bot = true;
+        pr_lander_agg_cr.mergeability = Mergeability::Mergeable;
+        pr_lander_agg_cr.review_decision = Some(ReviewDecision::ChangesRequested);
+        pr_lander_agg_cr.required_approvals = 1;
+
+        let agg_board = classify_board(&[pr_author_agg_cr, pr_lander_agg_cr], &[], &ctx);
+        for slug in ["acme/web-app#216", "acme/web-app#217"] {
+            let item = agg_board
+                .items
+                .iter()
+                .find(|i| i.key.slug() == slug)
+                .expect("item");
+            assert_eq!(item.group, AttentionGroup::NeedsYou, "{slug}");
+            assert_eq!(item.reason, AttentionReason::ReviewPointsToAnswer, "{slug}");
+            assert_eq!(item.row_status.primary.text, "Changes requested", "{slug}");
+            assert!(!item.merge_ready, "{slug}");
+            assert!(
+                item.readiness
+                    .iter()
+                    .any(|r| r.label == "Changes requested"),
+                "{slug} readiness: {:?}",
+                item.readiness
+            );
+        }
     }
 }

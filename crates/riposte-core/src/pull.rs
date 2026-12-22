@@ -1517,7 +1517,9 @@ pub fn blockers(pr: &PullRequest) -> Vec<Blocker> {
     }
 
     let reviews = summarize_reviews(pr);
-    if !reviews.changes_requested_by.is_empty() {
+    if !reviews.changes_requested_by.is_empty()
+        || pr.review_decision == Some(ReviewDecision::ChangesRequested)
+    {
         out.push(Blocker::ChangesRequested {
             reviewers: reviews.changes_requested_by,
         });
@@ -1842,6 +1844,20 @@ fn push_thread_and_completeness_readiness_items(
     }
 }
 
+fn format_reviewer_names(names: &[String], viewer: Option<&Viewer>, viewer_label: &str) -> String {
+    names
+        .iter()
+        .map(|name| {
+            if viewer.is_some_and(|v| v.is_login(name)) {
+                viewer_label.to_owned()
+            } else {
+                name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn push_review_readiness_items(
     pr: &PullRequest,
     viewer: Option<&Viewer>,
@@ -1866,37 +1882,10 @@ fn push_review_readiness_items(
             .and_then(Option::as_deref)
             .is_some_and(|sha| !clean_head.is_empty() && sha != clean_head)
     });
-
-    let format_approver_names = |names: &[String]| -> String {
-        names
-            .iter()
-            .map(|name| {
-                if viewer.is_some_and(|v| v.is_login(name)) {
-                    if viewer_approved_earlier {
-                        "You (earlier)".to_owned()
-                    } else {
-                        "You".to_owned()
-                    }
-                } else {
-                    name.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let format_names = |names: &[String]| -> String {
-        names
-            .iter()
-            .map(|name| {
-                if viewer.is_some_and(|v| v.is_login(name)) {
-                    "You".to_owned()
-                } else {
-                    name.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+    let viewer_approver_label = if viewer_approved_earlier {
+        "You (earlier)"
+    } else {
+        "You"
     };
 
     let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
@@ -1911,7 +1900,10 @@ fn push_review_readiness_items(
         {
             "You approved earlier".to_owned()
         } else {
-            format!("Approved by {}", format_approver_names(&reviews.approvers))
+            format!(
+                "Approved by {}",
+                format_reviewer_names(&reviews.approvers, viewer, viewer_approver_label)
+            )
         };
         ReadinessItem::new(ReadinessKind::Approvals, ReadinessState::Pass, label)
     } else if pr.required_approvals == 0 {
@@ -1933,11 +1925,13 @@ fn push_review_readiness_items(
             format!(
                 "{approval_count} of {} approvals \u{00B7} {}",
                 pr.required_approvals,
-                format_approver_names(&reviews.approvers)
+                format_reviewer_names(&reviews.approvers, viewer, viewer_approver_label)
             ),
         )
     };
-    if reviews.changes_requested_by.is_empty() || approval_count > 0 {
+    let has_changes_requested = !reviews.changes_requested_by.is_empty()
+        || pr.review_decision == Some(ReviewDecision::ChangesRequested);
+    if !has_changes_requested || approval_count > 0 {
         items.push(approval_item);
     }
 
@@ -1947,8 +1941,14 @@ fn push_review_readiness_items(
             ReadinessState::Fail,
             format!(
                 "Changes requested by {}",
-                format_names(&reviews.changes_requested_by)
+                format_reviewer_names(&reviews.changes_requested_by, viewer, "You")
             ),
+        ));
+    } else if pr.review_decision == Some(ReviewDecision::ChangesRequested) {
+        items.push(ReadinessItem::new(
+            ReadinessKind::ChangesRequested,
+            ReadinessState::Fail,
+            "Changes requested",
         ));
     }
 }
