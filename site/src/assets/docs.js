@@ -594,6 +594,7 @@
   /* Active location tracking & dynamic right "In this chapter" rail */
   (function initLocationSpy() {
     var chapters = Array.prototype.slice.call(article.querySelectorAll("#install, #demo, section.docs-chapter[id]"));
+    var tocTrees = document.querySelectorAll("[data-toc-tree]");
     var rightRail = document.querySelector("[data-docs-right-rail]");
     var rightRailList = document.querySelector("[data-chapter-sublinks]");
     var mobileCurrent = document.querySelector("[data-mobile-current]");
@@ -658,15 +659,19 @@
       lastChapterId = activeChapter.chapterId;
       lastSubId = subId;
 
-      /* Update aria-current in TOCs */
-      var tocLinks = document.querySelectorAll("[data-toc-tree] a.toc-link");
-      for (var k = 0; k < tocLinks.length; k++) {
-        var href = tocLinks[k].getAttribute("href");
-        if (href === "#" + activeChapter.chapterId || (subId && href === "#" + subId)) {
-          tocLinks[k].setAttribute("aria-current", "location");
-        } else {
-          tocLinks[k].removeAttribute("aria-current");
-        }
+      /* A heading may be absent from an index. Fall back to its chapter in that tree. */
+      for (var k = 0; k < tocTrees.length; k++) {
+        var tree = tocTrees[k];
+        var previous = tree.querySelector("[aria-current]");
+        var ancestor = tree.querySelector("[data-toc-ancestor]");
+        if (previous) previous.removeAttribute("aria-current");
+        if (ancestor) ancestor.removeAttribute("data-toc-ancestor");
+
+        var chapterLink = tree.querySelector('a[href="#' + activeChapter.chapterId + '"]');
+        var subLink = subId && tree.querySelector('a[href="#' + subId + '"]');
+        var current = subLink || chapterLink;
+        if (current) current.setAttribute("aria-current", "location");
+        if (subLink && chapterLink) chapterLink.setAttribute("data-toc-ancestor", "true");
       }
 
       if (mobileCurrent) {

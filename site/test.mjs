@@ -282,24 +282,42 @@ function parseMiniDom(html) {
   };
 }
 
-function runDocsSearchIndex(docsHtml, docsJs) {
+function runDocs(docsHtml, docsJs) {
   const document = parseMiniDom(docsHtml);
+  let onScroll;
   const windowObj = {
     document,
     innerWidth: 1280,
     innerHeight: 800,
     scrollY: 0,
     location: { hash: "" },
-    addEventListener() {},
-    requestAnimationFrame() {},
+    addEventListener(type, handler) {
+      if (type === "scroll") onScroll = handler;
+    },
+    requestAnimationFrame(handler) {
+      handler();
+    },
     setTimeout() {
       return 1;
     },
     clearTimeout() {},
   };
+  const headings = document.querySelectorAll("#install, #demo, section.docs-chapter[id], h3[id], h4[id]");
+  headings.forEach((heading, index) => {
+    heading.getBoundingClientRect = () => ({ top: index * 200 - windowObj.scrollY });
+  });
+  document.documentElement.scrollHeight = headings.length * 200;
   vm.runInNewContext(docsJs, { window: windowObj, document });
   assert.ok(windowObj.__riposteDocsSearch, "docs.js must expose __riposteDocsSearch");
-  return windowObj.__riposteDocsSearch;
+  return {
+    document,
+    search: windowObj.__riposteDocsSearch,
+    scrollTo(id) {
+      const target = document.getElementById(id);
+      windowObj.scrollY += target.getBoundingClientRect().top;
+      onScroll();
+    },
+  };
 }
 
 const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "riposte-site-test-"));
@@ -459,6 +477,18 @@ try {
     assert.ok(docsHtml.includes(`href="#${tocCmd}"`), `Missing static TOC link for #${tocCmd}`);
   }
 
+  const installModule = (html) => html.match(/<section id="install"[^>]*>[\s\S]*?<\/section>/)?.[0];
+  const install = installModule(homeHtml);
+  assert.ok(install, "Home must include the install module");
+  assert.equal(installModule(docsHtml), install, "Home and Docs must share identical installation markup");
+  const steps = parseMiniDom(install).querySelectorAll("ol.manual-steps li");
+  assert.equal(steps.length, 3);
+  assert.equal(steps[0].firstElementChild.tagName, "P");
+  assert.equal(steps[0].firstElementChild.querySelector("a code")?.textContent, "checksums.txt");
+  assert.equal(steps[1].firstElementChild.tagName, "P");
+  assert.match(steps[1].textContent, /shasum [\s\S]*sha256sum /);
+  assert.match(steps[2].textContent, /OK[\s\S]*tar -xzf /);
+
   for (const [label, html] of [["Home", homeHtml], ["Docs", docsHtml]]) {
     for (const phrase of [
       "Apple Silicon (ARM64)",
@@ -563,7 +593,7 @@ try {
 
   // 8. Docs search ranking regression checks against the generated docs/index.html & docs.js
   const docsJs = fs.readFileSync(path.join(outA, "assets", "docs.js"), "utf8");
-  const docsSearch = runDocsSearchIndex(docsHtml, docsJs);
+  const { search: docsSearch, document, scrollTo } = runDocs(docsHtml, docsJs);
   const topIds = (q, n = 3) => docsSearch.rank(q).slice(0, n).map((hit) => hit.entry.id);
 
   assert.equal(topIds("update")[0], "upgrade", `Expected 'update' -> #upgrade first, got ${topIds("update")}`);
@@ -587,6 +617,32 @@ try {
   assert.equal(topIds("fleche")[0], "board-keys", `Expected 'fleche' -> #board-keys first, got ${topIds("fleche")}`);
   assert.equal(topIds("fleche")[1], "fleche", `Expected 'fleche' -> #fleche second, got ${topIds("fleche")}`);
   console.log("PASS 8: Docs search ranking regressions verified (12 queries including update/upgrade/mise)");
+
+  // 9. Desktop and mobile contents each identify exactly one reading location.
+  const trees = document.querySelectorAll("[data-toc-tree]");
+  assert.equal(trees.length, 2);
+  function checkLocation(tree, current, ancestor) {
+    const links = (selector) => tree.querySelectorAll(selector).map((a) => a.getAttribute("href"));
+    assert.deepEqual(links('[aria-current="location"]'), [current]);
+    assert.deepEqual(links('[data-toc-ancestor="true"]'), ancestor ? [ancestor] : []);
+  }
+  for (const tree of trees) checkLocation(tree, "#install");
+  scrollTo("setup");
+  for (const tree of trees) checkLocation(tree, "#setup", "#first-run");
+  assert.equal(document.querySelector("[data-mobile-current]").textContent, "First run");
+  assert.equal(document.querySelector('[data-chapter-sublinks] [aria-current="location"]').href, "#setup");
+
+  trees[1].querySelector('a[href="#doctor"]').removeAttribute("href");
+  scrollTo("doctor");
+  checkLocation(trees[0], "#doctor", "#first-run");
+  checkLocation(trees[1], "#first-run");
+  scrollTo("first-run");
+  for (const tree of trees) checkLocation(tree, "#first-run");
+  scrollTo("demo");
+  for (const tree of trees) checkLocation(tree, "#demo");
+  assert.equal(document.querySelector("[data-mobile-current]").textContent, "Offline demo");
+  assert.equal(document.querySelector("[data-chapter-sublinks]").children.length, 0);
+  console.log("PASS 9: Current heading, chapter fallback, mobile label and chapter rail verified");
 } finally {
   fs.rmSync(tmpBase, { recursive: true, force: true });
 }
