@@ -2,13 +2,13 @@
 # Downloads, verifies with SHA-256, and installs the Riposte release binary.
 #
 # Environment overrides:
-#   RIPOSTE_VERSION           Release version to install (default: 0.5.0)
+#   RIPOSTE_VERSION           Release version to install (default: 0.6.0)
 #   RIPOSTE_INSTALL_DIR       Target directory (default: $HOME/.local/bin)
 #   RIPOSTE_REPO              GitHub repository slug (default: zunhdev/riposte)
 #   RIPOSTE_DOWNLOAD_BASE_URL Optional https:// or file:// base URL override
 set -eu
 
-RIPOSTE_VERSION="${RIPOSTE_VERSION:-0.5.0}"
+RIPOSTE_VERSION="${RIPOSTE_VERSION:-0.6.0}"
 
 stop() {
   printf 'error: %s\n' "$*" >&2

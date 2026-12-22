@@ -4031,6 +4031,7 @@ mod tests {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "mina".to_owned(),
@@ -4044,6 +4045,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![
                 PrEvent {
                     id: "ev-1".to_owned(),
@@ -5569,6 +5573,7 @@ finish = "hold"
             head_pushed_at: Some(ts("2026-12-18T11:00:00Z")),
             checks: None,
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
@@ -5576,6 +5581,9 @@ finish = "hold"
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         };
         let _ = store
@@ -6272,6 +6280,7 @@ finish = "hold"
                 approvers: vec!["mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
+                mergeability: Some(Mergeability::Mergeable),
             }),
             state: HoldState::Open,
             verification: HoldVerification::Verified,

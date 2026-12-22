@@ -13,8 +13,8 @@ use jiff::tz::TimeZone;
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-    PullRequest, Review, ReviewRequest, ReviewTarget, ReviewVerdict, Viewer, is_update_bot,
-    is_valid_github_login, is_valid_github_owner,
+    PullRequest, Review, ReviewDecision, ReviewRequest, ReviewTarget, ReviewThreadSummary,
+    ReviewVerdict, Viewer, is_update_bot, is_valid_github_login, is_valid_github_owner,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -557,6 +557,7 @@ impl OverviewItem {
             head_pushed_at: None,
             checks: None,
             mergeability: Mergeability::Unknown,
+            review_decision: parse_review_decision(self.review_decision.as_deref()),
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
@@ -564,6 +565,9 @@ impl OverviewItem {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: self.thread_count,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         })
     }
@@ -912,6 +916,25 @@ pub fn sanitize_pull_request(mut pr: PullRequest) -> PullRequest {
         match req {
             ReviewRequest::Direct { login, .. } => *login = clean_single_line(login),
             ReviewRequest::Team { team_slug, .. } => *team_slug = clean_single_line(team_slug),
+        }
+    }
+
+    for thread in &mut pr.review_threads {
+        if let Some(id) = &mut thread.id {
+            let cleaned = clean_single_line(id);
+            if cleaned.is_empty() {
+                thread.id = None;
+            } else {
+                *id = cleaned;
+            }
+        }
+        if let Some(author) = &mut thread.author {
+            let cleaned = clean_single_line(author);
+            if cleaned.is_empty() {
+                thread.author = None;
+            } else {
+                *author = cleaned;
+            }
         }
     }
 
@@ -2856,7 +2879,16 @@ fragment DetailPrFields on PullRequest {
       hasNextPage
     }
     nodes {
+      id
       isResolved
+      comments(first: 1) {
+        nodes {
+          author {
+            __typename
+            login
+          }
+        }
+      }
     }
   }
   timelineItems(last: 50) {
@@ -3438,12 +3470,20 @@ fn parse_detail_checks(
     Some(parsed)
 }
 
+fn parse_review_decision(raw: Option<&str>) -> Option<ReviewDecision> {
+    match raw {
+        Some("APPROVED") => Some(ReviewDecision::Approved),
+        Some("CHANGES_REQUESTED") => Some(ReviewDecision::ChangesRequested),
+        Some("REVIEW_REQUIRED") => Some(ReviewDecision::ReviewRequired),
+        _ => None,
+    }
+}
+
 fn resolve_detail_approval_policy(
     node: &Value,
     author: &str,
     reviews: &[Review],
-    mergeability: &mut Mergeability,
-) -> (u32, Option<bool>) {
+) -> (u32, Option<bool>, Option<ReviewDecision>) {
     let protection_rule = node
         .get("baseRef")
         .and_then(|b| b.get("branchProtectionRule"))
@@ -3459,13 +3499,7 @@ fn resolve_detail_approval_policy(
         .and_then(|r| r.get("requiresStatusChecks"))
         .and_then(Value::as_bool);
 
-    let reviews_truncated = node
-        .get("reviews")
-        .and_then(|r| r.get("pageInfo"))
-        .and_then(|p| p.get("hasPreviousPage"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let review_decision = node.get("reviewDecision").and_then(Value::as_str);
+    let review_decision = parse_review_decision(node.get("reviewDecision").and_then(Value::as_str));
     let active_approvals = count_active_approvals(author, reviews);
 
     let mut required_approvals = match (requires_approving_reviews, required_approving_review_count)
@@ -3477,20 +3511,12 @@ fn resolve_detail_approval_policy(
     };
     if matches!(
         review_decision,
-        Some("REVIEW_REQUIRED" | "CHANGES_REQUESTED")
+        Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
     ) {
         required_approvals = required_approvals.max(active_approvals.saturating_add(1));
-        if review_decision == Some("CHANGES_REQUESTED") && *mergeability == Mergeability::Mergeable
-        {
-            *mergeability = Mergeability::Unknown;
-        }
-    }
-    if reviews_truncated && *mergeability == Mergeability::Mergeable {
-        // Truncated review history could hide an older change request or dismissal; fail closed.
-        *mergeability = Mergeability::Unknown;
     }
 
-    (required_approvals, requires_status_checks)
+    (required_approvals, requires_status_checks, review_decision)
 }
 
 fn parse_detail_pr_node(
@@ -3526,16 +3552,19 @@ fn parse_detail_pr_node(
 
     let raw_mergeable = node.get("mergeable").and_then(Value::as_str);
     let merge_state_status = node.get("mergeStateStatus").and_then(Value::as_str);
-    let mut mergeability = match (raw_mergeable, merge_state_status) {
+    let mergeability = match (raw_mergeable, merge_state_status) {
         (Some("CONFLICTING"), _) | (_, Some("DIRTY")) => Mergeability::Conflicting,
         (Some("MERGEABLE"), Some("CLEAN" | "HAS_HOOKS")) => Mergeability::Mergeable,
-        // Fail closed on BLOCKED, BEHIND, UNSTABLE, UNKNOWN, DRAFT, or missing mergeStateStatus.
+        (_, Some("BEHIND")) => Mergeability::Behind,
+        (_, Some("BLOCKED")) => Mergeability::Blocked,
+        (_, Some("UNSTABLE")) => Mergeability::Unstable,
+        // Unknown, unavailable, missing, inconsistent clean evidence, or draft calculation.
         _ => Mergeability::Unknown,
     };
 
-    let reviews = parse_review_nodes(node);
-    let (required_approvals, requires_status_checks) =
-        resolve_detail_approval_policy(node, &author, &reviews, &mut mergeability);
+    let (reviews, reviews_truncated) = parse_detail_reviews(node);
+    let (required_approvals, requires_status_checks, review_decision) =
+        resolve_detail_approval_policy(node, &author, &reviews);
 
     let head_commit = node
         .get("commits")
@@ -3549,7 +3578,8 @@ fn parse_detail_pr_node(
     let review_requests = parse_review_request_nodes(node);
     let (review_requests_total, review_requests_truncated) =
         parse_review_request_completeness(node);
-    let (resolved_threads, total_threads) = parse_thread_counts(node);
+    let (resolved_threads, total_threads, review_threads, threads_truncated) =
+        parse_thread_details(node);
     let timeline = parse_timeline_nodes(node);
 
     let ready_at = timeline
@@ -3577,6 +3607,7 @@ fn parse_detail_pr_node(
         head_pushed_at,
         checks,
         mergeability,
+        review_decision,
         required_approvals,
         reviews,
         review_requests,
@@ -3584,6 +3615,9 @@ fn parse_detail_pr_node(
         review_requests_truncated,
         resolved_threads,
         total_threads,
+        review_threads,
+        threads_truncated,
+        reviews_truncated,
         timeline,
     })
 }
@@ -3650,26 +3684,50 @@ fn parse_review_verdict(raw: &str) -> ReviewVerdict {
     }
 }
 
-fn parse_review_nodes(node: &Value) -> Vec<Review> {
-    let Some(nodes) = node
-        .get("reviews")
-        .and_then(|r| r.get("nodes"))
-        .and_then(Value::as_array)
-    else {
-        return Vec::new();
+fn parse_detail_reviews(node: &Value) -> (Vec<Review>, bool) {
+    let Some(reviews_conn) = node.get("reviews").filter(|v| v.is_object()) else {
+        // Missing or null `reviews` connection in a live detail payload is incomplete evidence.
+        return (Vec::new(), true);
+    };
+    let has_previous_page_opt = reviews_conn
+        .get("pageInfo")
+        .and_then(|p| p.get("hasPreviousPage"))
+        .and_then(Value::as_bool);
+    let Some(nodes) = reviews_conn.get("nodes").and_then(Value::as_array) else {
+        return (Vec::new(), true);
     };
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(nodes.len());
+    let mut incomplete = has_previous_page_opt != Some(false);
     for rev in nodes {
+        if !rev.is_object() {
+            incomplete = true;
+            continue;
+        }
+        let Some(raw_state) = rev.get("state").and_then(Value::as_str) else {
+            incomplete = true;
+            continue;
+        };
+        if raw_state == "PENDING" {
+            // Unsubmitted draft reviews legitimately omit `submittedAt` and do not represent
+            // submitted review evidence.
+            continue;
+        }
+        let verdict = match raw_state {
+            "APPROVED" => ReviewVerdict::Approved,
+            "CHANGES_REQUESTED" => ReviewVerdict::ChangesRequested,
+            "COMMENTED" => ReviewVerdict::Commented,
+            "DISMISSED" => ReviewVerdict::Dismissed,
+            _ => {
+                incomplete = true;
+                continue;
+            }
+        };
         let Some(submitted_at) = parse_opt_timestamp_field(rev, "submittedAt") else {
+            incomplete = true;
             continue;
         };
         let (author, is_bot) = parse_author_fields(rev);
-        let verdict = parse_review_verdict(
-            rev.get("state")
-                .and_then(Value::as_str)
-                .unwrap_or("COMMENTED"),
-        );
         let commit_sha = rev
             .get("commit")
             .and_then(|c| c.get("oid"))
@@ -3683,7 +3741,11 @@ fn parse_review_nodes(node: &Value) -> Vec<Review> {
             commit_sha,
         });
     }
-    out
+    (out, incomplete)
+}
+
+fn parse_review_nodes(node: &Value) -> Vec<Review> {
+    parse_detail_reviews(node).0
 }
 
 fn parse_review_request_nodes(node: &Value) -> Vec<ReviewRequest> {
@@ -3739,40 +3801,79 @@ fn parse_review_request_completeness(node: &Value) -> (Option<u32>, bool) {
     (total, has_next_page)
 }
 
-fn parse_thread_counts(node: &Value) -> (u32, u32) {
-    let Some(threads) = node.get("reviewThreads") else {
-        return (0, 0);
+fn parse_thread_details(node: &Value) -> (u32, u32, Vec<ReviewThreadSummary>, bool) {
+    let Some(threads) = node.get("reviewThreads").filter(|v| v.is_object()) else {
+        // Missing or null `reviewThreads` in a live GraphQL detail response is incomplete evidence.
+        return (0, 0, Vec::new(), true);
     };
-    let total = threads
+    let total_opt = threads
         .get("totalCount")
         .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .unwrap_or(0);
-    let has_next_page = threads
+        .and_then(|n| u32::try_from(n).ok());
+    let has_next_page_opt = threads
         .get("pageInfo")
         .and_then(|p| p.get("hasNextPage"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let resolved = threads
-        .get("nodes")
-        .and_then(Value::as_array)
-        .map_or(0, |arr| {
-            let count = arr
-                .iter()
-                .filter(|n| {
-                    n.get("isResolved")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                })
-                .count();
-            u32::try_from(count).unwrap_or(u32::MAX)
+        .and_then(Value::as_bool);
+    let Some(arr) = threads.get("nodes").and_then(Value::as_array) else {
+        let total = total_opt.unwrap_or(0);
+        return (0, total, Vec::new(), true);
+    };
+
+    let mut parsed_threads = Vec::with_capacity(arr.len());
+    let mut seen_ids = BTreeSet::new();
+    let mut resolved = 0u32;
+    let mut malformed = total_opt.is_none() || has_next_page_opt.is_none();
+    for entry in arr {
+        let Some(is_resolved) = entry.get("isResolved").and_then(Value::as_bool) else {
+            malformed = true;
+            continue;
+        };
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(clean_single_line)
+            .filter(|s| !s.is_empty());
+        match &id {
+            Some(clean_id) => {
+                if !seen_ids.insert(clean_id.clone()) {
+                    // Duplicate thread IDs cannot represent complete distinct thread evidence.
+                    malformed = true;
+                }
+            }
+            None => {
+                malformed = true;
+            }
+        }
+        if is_resolved {
+            resolved = resolved.saturating_add(1);
+        }
+        let author = entry
+            .get("comments")
+            .and_then(|c| c.get("nodes"))
+            .and_then(Value::as_array)
+            .and_then(|comments| comments.first())
+            .and_then(|first| first.get("author"))
+            .and_then(|a| a.get("login"))
+            .and_then(Value::as_str)
+            .map(clean_single_line)
+            .filter(|s| !s.is_empty());
+        parsed_threads.push(ReviewThreadSummary {
+            id,
+            is_resolved,
+            author,
         });
-    if has_next_page {
-        // Truncated review threads cannot claim all threads are resolved; fail closed.
-        let safe_total = total.max(resolved.saturating_add(1));
-        return (resolved.min(safe_total.saturating_sub(1)), safe_total);
     }
-    (resolved.min(total), total)
+    let loaded = u32::try_from(parsed_threads.len()).unwrap_or(u32::MAX);
+    let total = total_opt.unwrap_or(loaded);
+    let has_next_page = has_next_page_opt.unwrap_or(true);
+    let truncated = has_next_page || malformed || total != loaded;
+    let total_effective = total.max(loaded);
+    (
+        resolved.min(total_effective),
+        total_effective,
+        parsed_threads,
+        truncated,
+    )
 }
 
 fn parse_review_dismissed_node(id: String, item: &Value) -> Option<PrEvent> {
@@ -5245,6 +5346,7 @@ mod tests {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "Mina".to_owned(),
@@ -5258,6 +5360,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         }
     }
@@ -5489,12 +5594,13 @@ mod tests {
                             }]
                         },
                         "reviews": {
+                            "pageInfo": { "hasPreviousPage": false },
                             "nodes": [{ "state": "APPROVED", "submittedAt": "2026-12-21T09:45:00Z", "author": { "__typename": "User", "login": "Mina" }, "commit": { "oid": sha('3') } }]
                         },
                         "reviewRequests": {
                             "nodes": [{ "requestedReviewer": { "__typename": "User", "login": "Aiko" } }]
                         },
-                        "reviewThreads": { "totalCount": 2, "nodes": [{ "isResolved": true }, { "isResolved": false }] },
+                        "reviewThreads": { "totalCount": 2, "pageInfo": { "hasNextPage": false }, "nodes": [{ "id": "PRRT_1", "isResolved": true }, { "id": "PRRT_2", "isResolved": false }] },
                         "timelineItems": {
                             "nodes": [
                                 { "__typename": "PullRequestCommit", "id": "ev-c1", "commit": { "oid": sha('3'), "committedDate": "2026-12-21T09:30:00Z", "author": { "user": { "login": "jonas" } } } },
@@ -5981,7 +6087,7 @@ mod tests {
                         "reviewThreads": {
                             "totalCount": 1,
                             "pageInfo": { "hasNextPage": opts.threads_has_next_page },
-                            "nodes": [{ "isResolved": true }]
+                            "nodes": [{ "id": "PRRT_1", "isResolved": true }]
                         },
                         "timelineItems": { "nodes": [] }
                     }
@@ -6061,14 +6167,37 @@ mod tests {
             threads_has_next_page: true,
             ..DetailFixtureOpts::default()
         });
-        assert!(pr_trunc_threads.resolved_threads < pr_trunc_threads.total_threads);
+        assert!(pr_trunc_threads.threads_truncated);
         assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_threads));
 
         let pr_trunc_reviews = decode_single_detail(&DetailFixtureOpts {
             reviews_has_previous_page: true,
             ..DetailFixtureOpts::default()
         });
+        assert!(pr_trunc_reviews.reviews_truncated);
         assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_reviews));
+
+        // Faithful mergeStateStatus mapping preserves distinct states while failing closed.
+        let pr_blocked = decode_single_detail(&DetailFixtureOpts {
+            merge_state_status: Some("BLOCKED"),
+            ..DetailFixtureOpts::default()
+        });
+        assert_eq!(pr_blocked.mergeability, Mergeability::Blocked);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_blocked));
+
+        let pr_behind = decode_single_detail(&DetailFixtureOpts {
+            merge_state_status: Some("BEHIND"),
+            ..DetailFixtureOpts::default()
+        });
+        assert_eq!(pr_behind.mergeability, Mergeability::Behind);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_behind));
+
+        let pr_unstable = decode_single_detail(&DetailFixtureOpts {
+            merge_state_status: Some("UNSTABLE"),
+            ..DetailFixtureOpts::default()
+        });
+        assert_eq!(pr_unstable.mergeability, Mergeability::Unstable);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_unstable));
 
         // Non-CLEAN/non-HAS_HOOKS mergeStateStatus values MUST fail closed.
         for status in [
@@ -6614,9 +6743,9 @@ mod tests {
                         "mergeStateStatus": "CLEAN",
                         "author": { "__typename": "User", "login": "jonas" },
                         "commits": { "nodes": [{ "commit": { "committedDate": "2026-12-21T09:30:00Z", "statusCheckRollup": { "contexts": { "nodes": [] } } } }] },
-                        "reviews": { "nodes": [] },
+                        "reviews": { "pageInfo": { "hasPreviousPage": false }, "nodes": [] },
                         "reviewRequests": { "nodes": [] },
-                        "reviewThreads": { "totalCount": 0, "nodes": [] },
+                        "reviewThreads": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
                         "timelineItems": {
                             "nodes": [
                                 {
@@ -7029,6 +7158,7 @@ mod tests {
             head_pushed_at: Some(now),
             checks: None,
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
@@ -7036,6 +7166,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         }
     }
@@ -8725,7 +8858,7 @@ mod tests {
             "mergeable": "MERGEABLE",
             "author": { "__typename": "User", "login": "jonas" },
             "commits": { "nodes": [] },
-            "reviews": { "nodes": [] },
+            "reviews": { "pageInfo": { "hasPreviousPage": false }, "nodes": [] },
             "reviewRequests": {
                 "totalCount": 24,
                 "pageInfo": { "hasNextPage": true },
@@ -8743,5 +8876,272 @@ mod tests {
         assert_eq!(pr.review_requests_total, Some(24));
         assert!(pr.review_requests_truncated);
         assert_eq!(pr.review_requests.len(), 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn detail_parser_maps_merge_state_status_and_thread_authors_without_comment_bodies() {
+        // Detail query fragment MUST select opening-comment authors only, NEVER comment bodies.
+        let compact_fragment = DETAIL_PR_FIELDS_FRAGMENT
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(compact_fragment.contains(
+            "nodes { id isResolved comments(first: 1) { nodes { author { __typename login } } } }"
+        ));
+        assert!(
+            !compact_fragment.contains("bodyText")
+                && !compact_fragment.contains("bodyHTML")
+                && !compact_fragment.contains(" body ")
+        );
+
+        let base_node = |mergeable: &str, merge_state: &str, decision: Option<&str>| {
+            serde_json::json!({
+                "number": 98,
+                "title": "WEB-315 Export history",
+                "state": "OPEN",
+                "isDraft": false,
+                "createdAt": "2026-12-21T10:00:00Z",
+                "updatedAt": "2026-12-21T14:56:00Z",
+                "mergedAt": null,
+                "baseRefName": "main",
+                "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+                "mergeable": mergeable,
+                "mergeStateStatus": merge_state,
+                "reviewDecision": decision,
+                "author": { "__typename": "User", "login": "Mina" },
+                "commits": { "nodes": [] },
+                "reviews": { "pageInfo": { "hasPreviousPage": false }, "nodes": [] },
+                "reviewRequests": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                "reviewThreads": {
+                    "totalCount": 3,
+                    "pageInfo": { "hasNextPage": true },
+                    "nodes": [
+                        {
+                            "id": "PRRT_1",
+                            "isResolved": true,
+                            "comments": { "nodes": [{ "author": { "__typename": "User", "login": "jonas" } }] }
+                        },
+                        {
+                            "id": "PRRT_2",
+                            "isResolved": false,
+                            "comments": { "nodes": [{ "author": null }] }
+                        }
+                    ]
+                },
+                "timelineItems": { "nodes": [] }
+            })
+        };
+
+        let key = PrKey::parse("acme/api#98").expect("key");
+        let cases = [
+            ("CONFLICTING", "BLOCKED", None, Mergeability::Conflicting),
+            ("MERGEABLE", "DIRTY", None, Mergeability::Conflicting),
+            ("MERGEABLE", "CLEAN", None, Mergeability::Mergeable),
+            ("MERGEABLE", "HAS_HOOKS", None, Mergeability::Mergeable),
+            ("MERGEABLE", "BEHIND", None, Mergeability::Behind),
+            ("MERGEABLE", "BLOCKED", None, Mergeability::Blocked),
+            ("MERGEABLE", "UNSTABLE", None, Mergeability::Unstable),
+            ("UNKNOWN", "UNKNOWN", None, Mergeability::Unknown),
+            (
+                "MERGEABLE",
+                "CLEAN",
+                Some("CHANGES_REQUESTED"),
+                Mergeability::Mergeable,
+            ),
+        ];
+        for (m, s, dec, expected) in cases {
+            let pr =
+                parse_detail_pr_node(key.clone(), "main", &base_node(m, s, dec)).expect("parsed");
+            assert_eq!(
+                pr.mergeability, expected,
+                "mergeable={m} mergeStateStatus={s} decision={dec:?}"
+            );
+        }
+
+        // Verify truncated threads preserve exact observed nodes without fabricating fake open counts.
+        let pr = parse_detail_pr_node(
+            key.clone(),
+            "main",
+            &base_node("MERGEABLE", "BLOCKED", None),
+        )
+        .expect("parsed");
+        assert!(pr.threads_truncated);
+        assert_eq!(pr.resolved_threads, 1);
+        assert_eq!(pr.total_threads, 3);
+        assert_eq!(pr.review_threads.len(), 2);
+        assert_eq!(pr.review_threads[0].id.as_deref(), Some("PRRT_1"));
+        assert_eq!(pr.review_threads[0].author.as_deref(), Some("jonas"));
+        assert!(pr.review_threads[0].is_resolved);
+        assert_eq!(pr.review_threads[1].id.as_deref(), Some("PRRT_2"));
+        assert_eq!(pr.review_threads[1].author, None);
+        assert!(!pr.review_threads[1].is_resolved);
+
+        // Aggregate CHANGES_REQUESTED is preserved independently WITHOUT overwriting faithful
+        // `Mergeability::Mergeable` (so real CLEAN -> BLOCKED transitions remain observable while
+        // review guards still fail closed on `is_merge_ready`).
+        let mut clean_cr_node = base_node("MERGEABLE", "CLEAN", Some("CHANGES_REQUESTED"));
+        clean_cr_node["reviewThreads"] = serde_json::json!({
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": []
+        });
+        let pr_cr = parse_detail_pr_node(key.clone(), "main", &clean_cr_node).expect("parsed");
+        assert_eq!(
+            pr_cr.review_decision,
+            Some(ReviewDecision::ChangesRequested)
+        );
+        assert_eq!(pr_cr.mergeability, Mergeability::Mergeable);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_cr));
+
+        // Incomplete live reviewThreads payloads MUST fail closed as `threads_truncated = true`:
+        // 1. totalCount > 0 with empty nodes and hasNextPage = false
+        let mut empty_nodes_mismatch = base_node("MERGEABLE", "CLEAN", Some("APPROVED"));
+        empty_nodes_mismatch["reviewThreads"] = serde_json::json!({
+            "totalCount": 3,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": []
+        });
+        let pr_mismatch =
+            parse_detail_pr_node(key.clone(), "main", &empty_nodes_mismatch).expect("parsed");
+        assert!(pr_mismatch.threads_truncated);
+        assert!(!riposte_core::pull::summarize_threads(&pr_mismatch, None).complete);
+
+        // 2. Excess nodes (loaded > totalCount)
+        let mut excess_nodes = base_node("MERGEABLE", "CLEAN", Some("APPROVED"));
+        excess_nodes["reviewThreads"] = serde_json::json!({
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [
+                { "id": "PRRT_1", "isResolved": true },
+                { "id": "PRRT_2", "isResolved": true }
+            ]
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &excess_nodes)
+                .expect("parsed")
+                .threads_truncated
+        );
+
+        // 3. Duplicate thread IDs with matching count
+        let mut dup_ids = base_node("MERGEABLE", "CLEAN", Some("APPROVED"));
+        dup_ids["reviewThreads"] = serde_json::json!({
+            "totalCount": 2,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [
+                { "id": "PRRT_DUP", "isResolved": true },
+                { "id": "PRRT_DUP", "isResolved": false }
+            ]
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &dup_ids)
+                .expect("parsed")
+                .threads_truncated
+        );
+
+        // 4. Missing reviewThreads connection, missing pageInfo, missing nodes, null entry, missing id
+        let mut missing_conn = base_node("MERGEABLE", "CLEAN", Some("APPROVED"));
+        missing_conn
+            .as_object_mut()
+            .expect("obj")
+            .remove("reviewThreads");
+        let pr_missing_conn =
+            parse_detail_pr_node(key.clone(), "main", &missing_conn).expect("parsed");
+        assert!(pr_missing_conn.threads_truncated);
+        assert!(!riposte_core::pull::summarize_threads(&pr_missing_conn, None).complete);
+
+        let mut missing_page_info = base_node("MERGEABLE", "CLEAN", Some("APPROVED"));
+        missing_page_info["reviewThreads"] = serde_json::json!({
+            "totalCount": 0,
+            "nodes": []
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_page_info)
+                .expect("parsed")
+                .threads_truncated
+        );
+
+        let mut missing_nodes = base_node("MERGEABLE", "CLEAN", Some("APPROVED"));
+        missing_nodes["reviewThreads"] = serde_json::json!({ "totalCount": 0 });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_nodes)
+                .expect("parsed")
+                .threads_truncated
+        );
+
+        let mut null_entry = base_node("MERGEABLE", "CLEAN", Some("APPROVED"));
+        null_entry["reviewThreads"] = serde_json::json!({
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [null]
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &null_entry)
+                .expect("parsed")
+                .threads_truncated
+        );
+
+        let mut missing_id = base_node("MERGEABLE", "CLEAN", Some("APPROVED"));
+        missing_id["reviewThreads"] = serde_json::json!({
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [{ "isResolved": true }]
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_id)
+                .expect("parsed")
+                .threads_truncated
+        );
+
+        // Incomplete live `reviews` payloads MUST fail closed as `reviews_truncated = true`:
+        let mut missing_reviews = clean_cr_node.clone();
+        missing_reviews
+            .as_object_mut()
+            .expect("obj")
+            .remove("reviews");
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_reviews)
+                .expect("parsed")
+                .reviews_truncated
+        );
+
+        let mut missing_rev_page = clean_cr_node.clone();
+        missing_rev_page["reviews"] = serde_json::json!({ "nodes": [] });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_rev_page)
+                .expect("parsed")
+                .reviews_truncated
+        );
+
+        let mut missing_rev_nodes = clean_cr_node.clone();
+        missing_rev_nodes["reviews"] =
+            serde_json::json!({ "pageInfo": { "hasPreviousPage": false } });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_rev_nodes)
+                .expect("parsed")
+                .reviews_truncated
+        );
+
+        let mut null_rev_entry = clean_cr_node.clone();
+        null_rev_entry["reviews"] = serde_json::json!({
+            "pageInfo": { "hasPreviousPage": false },
+            "nodes": [null]
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &null_rev_entry)
+                .expect("parsed")
+                .reviews_truncated
+        );
+
+        // Unsubmitted GitHub PENDING draft reviews legitimately omit `submittedAt` without
+        // falsely marking complete review history as truncated.
+        let mut pending_draft_rev = clean_cr_node;
+        pending_draft_rev["reviews"] = serde_json::json!({
+            "pageInfo": { "hasPreviousPage": false },
+            "nodes": [{ "state": "PENDING", "submittedAt": null, "author": { "__typename": "User", "login": "jonas" } }]
+        });
+        let pr_pending_rev = parse_detail_pr_node(key, "main", &pending_draft_rev).expect("parsed");
+        assert!(!pr_pending_rev.reviews_truncated);
+        assert_eq!(pr_pending_rev.reviews.len(), 0);
     }
 }

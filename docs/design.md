@@ -13,71 +13,71 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 ### Dashboard · wide · 120×36
 
 ```text
-╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────────────────────────────────────────────── Up to date ╮
-├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤
-│ 🔔 Needs you  3 ────────────────────────────────────────────── │ KIT-90 Form labels                                  │
-│   WEB-311 Mark months held            web-app#95  Overdue · 9h │ acme/design-kit#72 · 3f9c2ab                        │
-│   Claude holds for merge · Checks pass · 1 approval            │ Next · Grok · default · author · hold               │
-│   3 points resolved                                            │                                                     │
-│   API-408 Export history      1 open point  Mina  api#121  45m │ Readiness ───────────────────────────────────────── │
-│   Antigravity asks — Include archives? · Checks pass           │ ✓ Required checks passing                           │
-│   No approvals · 1 review pending                              │ ○ No approvals yet                                  │
-│   Update tokens to 4.2.1                    design-kit#64  18m │ ○ Pending reviews (2)  Aiko, team WEB               │
-│   Package update ready · Checks pass · No approvals            │ ✓ No merge conflicts                                │
-│ 🤖 With agent  2 ───────────────────────────────────────────── │                                                     │
-│   API-402 Retry webhook       1 open point  Aiko  api#118  15m │ History ─────────────────────────────────────────── │
-│   Codex is checking fixes · Checks pass · Changes requested    │ 14:39   👀 Asked Aiko to review                     │
-│   No approvals                                                 │ 14:37   👀 Asked team WEB to review                 │
-│   WEB-319 Date picker       2 points resolved  web-app#98  10m │ 14:22   👀 Mina's review dismissed by Jonas         │
-│   Grok is watching · Checks pass · No approvals                │                                                     │
-│ ⏳ Waiting  2 ──────────────────────────────────────────────── │ d Defend     D Defend · auto                        │
-│   WEB-324 Sidebar width                         web-app#99  5m │ p Pick agent     o Open browser                     │
-│   Checks running · No approvals                                │                                                     │
-│ ▸ KIT-90 Form labels                         design-kit#72  4m │                                                     │
-│   Waiting for 2 reviews · Checks pass · No approvals           │                                                     │
-│ 🎉 Done today  3 ───────────────────────────────────────────── │                                                     │
-│   KIT-88 Focus rings         Aiko  design-kit#61  Merged 13:50 │                                                     │
-│   API-399 Parse dates                    api#115  Merged 13:10 │                                                     │
-│   WEB-307 Save filters                web-app#94  Merged 12:20 │                                                     │
+╭─ 🤺 Riposte    All (4)    WEB (4)    API (0)    KIT (0) ───────────────────────────────────────────────── Up to date ╮
+├───────────────────────────━━━━━━━──────────────────────────────┬─────────────────────────────────────────────────────┤
+│ 🔔 Needs you  4 ────────────────────────────────────────────── │ Keep filters after reload                           │
+│   web-app    #253   WEB-311 Mark months held      Overdue · 9h │ acme/web-app#99 · 3f9c2ab · by you                  │
+│   by you            Claude holds for merge                     │ Next · Grok · default · author · hold               │
 │                                                                │                                                     │
+│   api        #98    WEB-315 Export history                  2h │ Readiness ───────────────────────────────────────── │
+│   by @Mina          Needs your review                          │ ✓ Required checks passing                           │
+│                                                                │ ○ No approvals yet                                  │
+│   web-app    #174   Restore focus after save               51m │ ○ Pending reviews (2)  Aiko, team WEB               │
+│   by @Jonas         Review changes · Your 2 threads resolved   │ ✓ 3 threads resolved                                │
 │                                                                │                                                     │
+│   api        #370   Update packages to 4.2.1               30m │ History ─────────────────────────────────────────── │
+│   by bot            Package update ready                       │ 14:39   👀 Asked Aiko to review                     │
+│                                                                │ 14:37   👀 Asked team WEB to review                 │
+│ 🤖 With agent  2 ───────────────────────────────────────────── │ 14:22   🔧 You pushed 3f9c2ab                       │
+│   web-app    #95    Keep the date picker open              21m │ 14:10   👀 Jonas reviewed                           │
+│   by you            2 open threads                Codex fixing │                                                     │
+│                                                                │ d Defend     D Defend · auto                        │
+│   api        #121   Retry webhook                          16m │ p Pick agent     o Open browser                     │
+│   by you            Waiting for Aiko                      Grok │                                                     │
 │                                                                │                                                     │
+│ ⏳ Waiting  3 ──────────────────────────────────────────────── │                                                     │
+│   api        #118   Preserve time zones                     2h │                                                     │
+│   by @Mina          You have 2 open threads                    │                                                     │
 │                                                                │                                                     │
+│ ▸ web-app    #99    Keep filters after reload              45m │                                                     │
+│   by you            Waiting for 2 reviews · 3 threads resolved │                                                     │
 │                                                                │                                                     │
+│   api        #119   Parse empty dates                      15m │                                                     │
+│   by @Aiko          You approved · Waiting for Aiko to merge   │                                                     │
 │                                                                │                                                     │
-│                                                                │                                                     │
-│                                                                │                                                     │
+│ 🎉 Done today  1 ───────────────────────────────────────────── │                                                     │
+│   api        #115   Export dates       by @Mina   Merged 13:10 │                                                     │
 ├────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────┤
-╰ ↑↓ Move    ←→ Team    Space Details    g Go ahead    n Not yet    / Find    w Week    r Refresh    ? Help    q Quit  ╯
+╰ ↑↓ Move    ←→ Team    Space Details    / Find    w Week    r Refresh    ? Help    q Quit                             ╯
 ```
 
 ### Dashboard · medium · 80×28
 
 ```text
-╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────── Up to date ╮
-├────────────────━━━━━━━───────────────────────────────────────────────────────┤
+╭─ 🤺 Riposte    All (3)    WEB (3)    API (0)    KIT (0) ───────── Up to date ╮
+├───────────────────────────━━━━━━━────────────────────────────────────────────┤
 │ 🔔 Needs you  3 ──────────────────────────────────────────────────────────── │
-│   WEB-311 Mark months held       3 points resolved  web-app#95  Overdue · 9h │
-│   Claude holds for merge · Checks pass · 1 approval                          │
-│   API-408 Export history                    1 open point  Mina  api#121  45m │
-│   Antigravity asks — Include archives? · Checks pass · No approvals          │
+│   web-app      #253   WEB-311 Mark months held                  Overdue · 9h │
+│   by you              Merge conflicts · Checks failed                        │
+│ ▸ api          #98    WEB-315 Export history                             58m │
+│   by @Mina            Review changes · Your 2 threads resolved               │
+│   api          #118   Preserve time zones                                27m │
+│   by @Aiko            Claude asks — Include archived exports?                │
 │ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │
-│   API-402 Retry webhook                     1 open point  Aiko  api#118  15m │
-│   Codex is checking fixes · Checks pass · Changes requested · No approvals   │
-│   WEB-319 Date picker                     2 points resolved  web-app#98  10m │
-│   Grok is watching · Checks pass · No approvals                              │
-│ ⏳ Waiting  1 ────────────────────────────────────────────────────────────── │
-│ ▸ KIT-90 Form labels                                       design-kit#72  4m │
+│   web-app      #95    Keep the date picker open                          21m │
+│   by you              Checks failed · 2 open threads            Codex fixing │
+│   api          #121   Retry webhook                                      16m │
+│   by you              Waiting for Aiko                                  Grok │
 ├─ Details ──────────────────────────────────────────────────────────── List ↓ ┤
-│ KIT-90 Form labels                              acme/design-kit#72 · 3f9c2ab │
-│ Next · Grok · default · author · hold                                        │
+│ WEB-315 Export history                      acme/api#98 · 27fb3a1 · by @Mina │
+│ Next · Codex · repo · reviewer · hold                                        │
 │                                                                              │
-│ ✓ Checks passing   ○ No approvals yet   ✓ Clean                              │
-│ ○ Pending reviews (2)  Aiko, team WEB                                        │
+│ ✓ Checks passing   ○ No approvals yet   ✓ 2 threads resolved (2 yours)       │
+│ ○ Pending reviews (1)  You                                                   │
 │                                                                              │
-│ 14:39  👀 Asked Aiko to review        14:37  👀 Asked team WEB to review     │
+│ 14:39  👀 Asked you to review         14:22  🔧 Mina pushed 27fb3a1          │
 │                                                                              │
-│ d Defend  D Defend · auto  p Pick agent  o Open browser                      │
+│ a Attack  A Attack · auto  p Pick agent  o Open browser                      │
 │                                                                              │
 │                                                                              │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -86,48 +86,48 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 
 ### Phone · list · 42×24
 
-Scrolled one card into a three-item group. Its label stays visible. Status and readiness overview wrap across full card content width.
+Scrolled one card into a four-item group. Its label stays visible. Identity and age live inside the card's top border so title and blocker-first status keep full card width (overflowing agent activity drops into the bottom border).
 
 ```text
 ╭─ 🤺 Riposte ─────────────── Up to date ╮
-│  All (3)   WEB (1)   API (1)   KIT (1) │
-├──━━━━━━━───────────────────────────────┤
-│ 🔔 Needs you  3 ────────────────────── │
-╭────────────────────────────────────────╮
-│ ▸ WEB-311 Mark mon…  #95  Overdue · 9h │
-│   Claude holds for merge · Checks pass │
-│   1 approval · 3 points resolved       │
+│ All (4)  WEB (4)  API (0)  KIT (0)     │
+├──────────━━━━━━━───────────────────────┤
+│ 🔔 Needs you  4 ────────────────────── │
+╭─ api#370 by bot ────────────────── 30m ╮
+│   Update packages to 4.2.1             │
+│   Package update ready                 │
 ╰────────────────────────────────────────╯
 │                                        │
-╭────────────────────────────────────────╮
-│   API-408 Export history     #121  45m │
-│   Antigravity asks — Include archives? │
-│   Checks pass · No approvals           │
-│   1 open point · 1 review pending      │
+│ 🤖 With agent  2 ───────────────────── │
+╭─ web-app#95 by you ─────────────── 21m ╮
+│ ▸ Keep the date picker open            │
+│   2 open threads          Codex fixing │
 ╰────────────────────────────────────────╯
 │                                        │
-│                                        │
-│                                        │
+╭─ api#121 by you ────────────────── 16m ╮
+│   Retry webhook                        │
+│   Waiting for Aiko                Grok │
+╰────────────────────────────────────────╯
 │                                        │
 │                                        │
 ├────────────────────────────────────────┤
-│  ▲ more     Find     Menu     ▼ more   │
+│  ▲ more     Find      Menu     ▼ more  │
 ╰────────────────────────────────────────╯
 ```
 
 ### Phone · PR details · 42×24
 
-History opens the scrollable timeline. Pending reviews always occupy a full-width line wrapping cleanly at commas with a two-cell hanging indent. The browser and session actions keep Stop four button positions away from Go ahead.
+History opens the scrollable timeline. Pending reviews always occupy a full-width line wrapping cleanly at commas with a two-cell hanging indent. Overflowing canonical slugs middle-ellipsize the repository in the header (preserving `#number` and SHA) and wrap the full split-styled identity into the scrollable body. The browser and session actions keep Stop four button positions away from Go ahead.
 
 ```text
 ╭─ acme/web-app#95 ───────────── 3f9c2ab ╮
 │ ← Back                         History │
 ├────────────────────────────────────────┤
 │ ▸ WEB-311 Mark months held             │
-│ Claude · author · hold                 │
+│ Claude · author · hold · by you        │
 │ ✓ Checks passing   ✓ Approved by Mina  │
-│ ✓ Clean            ✓ 3 points resolved │
-│ Squash into main · Deploys web-app     │
+│ ✓ Clean           ✓ 3 threads resolved │
+│ Squash into main · Deploys web-app af… │
 │                                        │
 ╭────────────────────────────────────────╮
 │                Go ahead                │
@@ -377,11 +377,11 @@ At 42 columns the full 40-digit hash fits exactly between the rails. At 38 it co
 ╭─ Find · All ─────────────────────────────────────────────────╮
 │ / api  fix▏                                        1 match   │
 ├──────────────────────────────────────────────────────────────┤
-│ 🤖 With agent  1                                             │
-│ ▸ API-402 Retry webhook                       ███░ 3/4   15m │
-│   Codex is checking fixes                    Jonas  api #118 │
+│ 🤖 With agent  1 ─────────────────────────────────────────── │
+│ ▸ api        #118   API-402 Retry webhook                15m │
+│   by @Aiko          Review changes          Codex rechecking │
 ├──────────────────────────────────────────────────────────────┤
-│ ↑↓ Move               Enter Apply              Esc Back      │
+│ ↑↓ Move         Enter Apply         Clear           Esc Back │
 ╰──────────────────────────────────────────────────────────────╯
 ```
 
@@ -605,20 +605,20 @@ First reserve `L(B)` at the very top for notices. On desktop use one line per no
 
 ### Row budget and shedding
 
-Let `C` be desktop list width between rails or narrow card width minus two border cells. The first three inner cells are space, cursor or space, space. Reserve the last cell as padding. Both lines use the same `P = C - 4` content width. Separate right-aligned metadata fields by exactly two spaces, leaving **at least two spaces** between the title and metadata. Measure cleaned grapheme clusters before fitting. Always use display widths, never byte counts.
+Let `C` be desktop list width between rails (or Find interior `C = 62`) and `P = C - 4` be usable content width after the three-cell cursor prefix and one-cell trailing pad. Desktop rows use a **repository-first** fixed-column layout so titles and statuses anchor at inner column `R + 11` across every open PR, `Done today`, and Find preview:
 
-| Inner width `C` | Maximum line-one metadata, in display order | Line two |
-|---|---|---|
-| 54+ | Labeled points, author, `repo#number`, age | Full `P` (lead + readiness overview clauses) |
-| 48–53 | Author, `repo#number`, age | Full `P`, include displaced points |
-| 41–47 | `repo#number`, age | Full `P`, include displaced points |
-| 40 or fewer | `#number`, age | Full `P`, include displaced points |
+| Inner width `C` | Repo column `R` | Line 1 | Line 2 |
+|---|---:|---|---|
+| 59–69 (Min Wide, Wide 120, Desktop Find) | 10 | `[cursor 3][repo R] [#num 5]  [title … age] [1]` | `[blank 3][byline R+6]  [status … activity] [1]` |
+| 70–85 (Medium 80) | 12 | Same fixed anchors (`D = P - R - 8`) | Same fixed anchors |
+| 86–99 (Wide 160) | 16 | Same fixed anchors | Same fixed anchors |
+| 100+ (Wide 200+) | 20 | Same fixed anchors | Same fixed anchors |
 
-No progress bars or bare `resolved/total` fractions appear on the board or in Find (keep Week sparklines unchanged). Use labeled review-point counts (`1 open point`, `3 open points` in Bad; `1 point resolved`, `2 points resolved` in Quiet on the list and Good in Details; `2 of 3 points resolved · 1 open` in Details). Omit points when total threads equal 0. Skip author for your own or bot PRs. Use `Overdue · 9h` as one age unit.
+Repository names render in **bold `Text`**; long repository names middle-ellipsize (`ceil((B - 1) × 0.6)` leading cells + `…` + trailing cells) to preserve distinguishing suffixes, and cross-owner repo-name collisions switch to `owner/repo`. Every PR `#number` receives equal **bold** emphasis: **`Yours` + bold** (`BOLD + UNDERLINED` in `NO_COLOR`) for authored PRs and **`Others` + bold** (`BOLD` in `NO_COLOR`) for teammate and bot PRs. Ownership is always explicit in the byline (`by you`, `by @Mina`, `by bot`) so roles remain unmistakable with colors and emoji off. Details split-styles `owner/` (`Quiet`), `repo` (`Text + BOLD`), `#number` (role + `BOLD`), `· sha ·` (`Quiet`), and byline, preserving individual styles inside verified `OSC 8` hyperlinks.
 
-Start at the width-derived tier and let `T = max(12, min(22, measured_title_width))`. If `P - metadata_width - 2 < T`, remove author, then move labeled points to line two. If still below 12 cells, shorten `repo#number` to `#number`. If even that breaks 12 cells, move metadata to a following line wrapped by field without splitting `#number` or age. Ellipsize only the title at a grapheme boundary.
+Line 2 shows **one blocker-first explanation** (one primary clause, at most one secondary clause, plus concise right-aligned `With agent` activity: provider name only while watching, `Claude`, or provider + verb while working, `Codex fixing`). Agent interruptions (`stopped`, permission, sign-in, question, hold) own the entire line with no readiness filler. Unconfirmed activity appends mandatory `· {Agent} activity unknown`. Shedding order when line 2 exceeds `D`: drop optional resolved-thread context → compact wording → phone bottom-border agent activity → borrow unused space right of desktop byline (keeping 2-cell gap) → drop non-urgent secondary → wrap mandatory remainder onto a continuation line aligned at `R + 11`. Never ellipsize status meaning or split graphemes/PR numbers.
 
-Line two owns the entire content width `P`, leading with the authoritative action or wait sentence followed by ` · ` (` . ` in ASCII chrome) and deduplicated typed readiness facts in order: checks, merge obstacle (omitting clean mergeability in list rows), change requests, draft/stacked, approvals (`No approvals`, `1 approval`, `1 of 2 approvals`, `No approvals required`, or `Reviews unknown` on overview-only snapshots), displaced review points, pending reviews, and unconfirmed agent activity (`{Agent} activity unknown`). Pack whole clauses greedily across lines with zero edge separators; split an oversized clause only at word then grapheme boundaries and never ellipsize status facts. Show full title and full pending reviewer names (`Pending reviews (2)  Aiko, team WEB`) in Details. Merged rows use the same identity rules, replacing age with `Merged HH:MM` in local time and omitting points. On phone wrap every open row in top and bottom rules (at least four rows total), merged rows in three rows minimum, followed by one inert row in both cases.
+`Done today` rows share the same desktop repository, `#number`, and title anchors, allocating `clamp(D - 38, 9, 14)` cells for the byline followed by local `Merged HH:MM`. On narrow/phone (`38 <= W <= 69`), `{repo}#{number} by {author} … {age}` (or `Merged HH:MM`) moves into the card's top border (`╭─ web-app#95 by you ── 21m ╮`), giving title and status full card width (`4` rows open, `3` rows merged) and placing overflowing agent activity at the right of the bottom border (`╰──────────────── Codex fixing ──╯`). Plain `riposte list` aligns full canonical slugs and bylines to a shared width and prints the same blocker-first `RowStatus` (`--json` keeps all existing fields and adds `row_status`, `mergeability`, and `thread_summary`).
 
 ## Theme and contrast
 
@@ -628,12 +628,12 @@ Keep the native terminal background. Map semantic roles in `riposte-tui::theme` 
 |---|---|---|---|---|---|
 | Needs you | `#FFD270` | `#785000` | 221 / 94 | 11 / 0 | BOLD · Needs you |
 | Agent | `#98BEFF` | `#234F9F` | 111 / 25 | 15 / 4 | BOLD · provider name |
-| Yours | `#68DBDE` | `#005E67` | 80 / 23 | 14 / 0 | UNDERLINED · your PR number |
-| Others | `#FCA5DD` | `#90205F` | 218 / 125 | 7 / 0 | plain · author name |
+| Yours | `#68DBDE` | `#005E67` | 80 / 23 | 14 / 0 | BOLD+UNDERLINED `#num` · UNDERLINED `you` |
+| Others | `#FCA5DD` | `#90205F` | 218 / 125 | 7 / 0 | BOLD `#num` · plain `@author` / `bot` |
 | Good | `#76D89B` | `#136339` | 114 / 22 | 10 / 0 | BOLD · ✓ and outcome |
 | Bad | `#FF928D` | `#AD221D` | 210 / 124 | 15 / 0 | BOLD · ✗ and reason |
 | Quiet | `#B5BDCA` | `#515A67` | 250 / 240 | 7 / 0 | plain · age and metadata |
-| Text | `#EBEDF2` | `#1C2028` | 255 / 235 | 15 / 0 | plain · title and body |
+| Text | `#EBEDF2` | `#1C2028` | 255 / 235 | 15 / 0 | BOLD repo · plain title and body |
 | Lines | `#A3ACBA` | `#59606C` | 247 / 241 | 7 / 0 | DIM · rules only |
 
 - **Attention.** Use Needs you on its count, heading and the auto acknowledgement that needs the user's attention. No other yellow, including offline, permission status text, provider names or report reminders. Use Bad for failures and overdue labels, Quiet for waiting, Good for passing checks, progress and positive trends. A check mark never replaces the outcome.
@@ -755,19 +755,18 @@ Lead with the action or the wait. Use names only when they explain who acts next
 
 | Instead of | Write |
 |---|---|
-| REVIEW_REQUIRED / team request | Review requested / Your team was asked to review |
-| NEW_COMMITS after review | Fixes ready to review |
-| CHANGES_REQUESTED | 3 points to answer |
-| FAILED / CONFLICTING | Checks failed / Resolve merge conflicts |
-| MERGEABLE | Ready to merge |
-| BOT_PR | Package update ready |
+| REVIEW_REQUIRED / team request | Needs your review (compact/agent: Review requested) / Team review requested |
+| NEW_COMMITS after review | Review changes (`· Your 2 threads resolved` / `· You have 1 open thread`) |
+| CHANGES_REQUESTED / open threads | `2 open threads` / `Changes requested` / `You have 2 open threads` / `Review again` |
+| FAILED / CONFLICTING / BEHIND / BLOCKED | `Checks failed` (`Checks failing`) / `Merge conflicts` / `Branch behind` / `Blocked by repo rules` (only when unexplained) |
+| MERGEABLE / approved reviewer | `Ready to merge` / `You approved · Waiting for Mina to merge` |
+| BOT_PR | `Review package update` / `Package update ready` (only when merge-ready) |
 | SLA breach | Overdue · 9h |
-| PENDING / DRAFT | Checks running / Draft |
-| Awaiting reviewer / author | Waiting for Aiko to review / Waiting for team WEB to review / Waiting for 2 reviews / Mina is fixing review points |
+| PENDING / DRAFT / overview-only | Checks running / Draft / Details pending |
+| Awaiting reviewer / author | Waiting for Aiko / Waiting for team WEB / Waiting for 2 reviews / Waiting for Mina to make changes |
 | Assigned reviewers (Details) | Pending reviews (2)  Aiko, team WEB / Pending reviews (24) · 20 shown / Review requests unknown |
 | Review requested / dismissed (History) | Asked Aiko to review / Asked team WEB to review / Asked you to review / Mina's review dismissed by Jonas |
-| Agent busy / rechecking | Claude is reviewing / Codex is checking fixes |
-| Agent working / idle watch | Antigravity is fixing 2 points / Grok is watching |
+| Agent busy / watching (`With agent`) | Right-aligned `Claude` (watching), `Claude reviewing`, `Codex fixing`, `Codex rechecking`, `Antigravity working` beside underlying PR status |
 | Agent activity unconfirmed | {ordinary PR reason} · {Agent} activity unknown (Details: `{Agent} activity unknown. Last update 18m ago.`) |
 | BLOCKED | {Agent} asks — {full question} |
 | Permission / login | {Agent} asks for permission / {Agent} needs sign-in |

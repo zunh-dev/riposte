@@ -3138,26 +3138,68 @@ async fn osc8_header_link_clipped_before_sha_and_border_with_cursor_restored() {
         link.label, drawn_slice,
         "Osc8Link label must match the exact unobstructed cells rendered in the buffer"
     );
-    assert_eq!(link.label.len(), usize::from(link.width));
+    assert!(
+        link.label.ends_with("#99999"),
+        "overflowing phone Details header must keep complete #number intact; got {:?}",
+        link.label
+    );
+    assert_eq!(
+        st.theme.display_width(&link.label),
+        usize::from(link.width),
+        "Osc8Link display width must match recorded width"
+    );
+    let body_text: String = (3..16u16)
+        .map(|y| {
+            (2..36u16)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
+    assert!(
+        body_text.contains("acme/very-long-service-repository-name#99999"),
+        "overflowing phone Details must present complete canonical identity in the scrollable body; got {body_text:?}"
+    );
 
-    // Verify raw emitted OSC 8 byte stream clips strictly to `link.width` and restores cursor!
+    // Verify raw emitted OSC 8 byte stream clips strictly to `link.width`, preserves split styles
+    // via SGR sequences inside the OSC 8 link, and restores cursor cleanly!
     let mut bytes_hidden = Vec::new();
     {
         let mut ops = CrosstermOps::with_writer(&mut bytes_hidden);
         emit_osc8_links(&mut ops, &st.last_osc8_links, None).expect("emit with hidden cursor");
     }
     let out_hidden = String::from_utf8(bytes_hidden).expect("utf8 escape stream");
-    let expected_osc8 = format!(
-        "\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\",
-        long_key.github_url(),
-        link.label
+    let osc8_start = format!("\x1b]8;;{}\x1b\\", long_key.github_url());
+    let osc8_end = "\x1b]8;;\x1b\\";
+    let start_pos = out_hidden
+        .find(&osc8_start)
+        .expect("emitted stream must open OSC 8 hyperlink with exact GitHub URL");
+    let after_start = &out_hidden[start_pos + osc8_start.len()..];
+    let end_pos = after_start
+        .find(osc8_end)
+        .expect("emitted stream must close OSC 8 hyperlink");
+    let inner_osc8 = &after_start[..end_pos];
+    let mut visible_inside_osc8 = String::new();
+    let mut chars = inner_osc8.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            visible_inside_osc8.push(ch);
+        }
+    }
+    assert_eq!(
+        visible_inside_osc8, link.label,
+        "visible text inside emitted OSC 8 link must match header cells verbatim"
     );
     assert!(
-        out_hidden.contains(&expected_osc8),
-        "emitted stream must contain exact clipped OSC 8 sequence; got {out_hidden:?}"
-    );
-    assert!(
-        !out_hidden.contains(&long_key.slug()),
+        !visible_inside_osc8.contains(&long_key.slug()),
         "emitted OSC 8 text must NEVER contain unclipped overflow beyond SHA/border"
     );
     assert!(

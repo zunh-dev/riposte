@@ -77,12 +77,12 @@ Demo mode MUST handle interactive user actions in memory (deciding holds, answer
 
 ### Requirement: Pull request board listing CLI
 
-`riposte list [--json] [--team <KEY>] [--known] [--demo]` MUST display pull requests in exact dashboard board order (`Needs you`, `With agent`, `Waiting`, `Done today`) with sanitized plain-English lead statuses and shared typed readiness overview clauses, or structured sanitized JSON with `--json`. `--demo` MUST use the offline demo backend; `--known` MUST read local cache with zero GitHub calls; `--team <KEY>` MUST filter case-insensitively and exit with code 2 when unknown.
+`riposte list [--json] [--team <KEY>] [--known] [--demo]` MUST display pull requests in board order using aligned canonical slugs, ownership bylines, and blocker-first `RowStatus`, or sanitized JSON preserving existing fields while adding `row_status`, `mergeability`, and `thread_summary`. `--demo` uses the demo backend; `--known` reads cache only; `--team <KEY>` filters case-insensitively and exits 2 when unknown.
 
 #### Scenario: List honors demo, cache-only, team filter, and JSON modes cleanly
 
 - **WHEN** a user runs `riposte list --demo`, `riposte list --demo --json`, `riposte list --known`, or `riposte list --demo --team WEB`
-- **THEN** plain mode outputs sanitized board-ordered groups with lead status and typed readiness overview clauses, `--json` outputs valid sanitized JSON preserving existing fields alongside structured overview facts, `--known` makes zero GitHub calls, and `--team UNKNOWN` exits with code 2
+- **THEN** plain mode outputs sanitized board-ordered groups with aligned canonical slugs, ownership bylines, and blocker-first status clauses, `--json` outputs valid sanitized JSON preserving existing fields alongside `row_status`, `mergeability`, and `thread_summary`, `--known` makes zero GitHub calls, and `--team UNKNOWN` exits with code 2
 
 ### Requirement: Periodic live session liveness polling
 

@@ -3731,6 +3731,7 @@ folder = "~/code/web-app"
             head_pushed_at: Some(now),
             checks: None,
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
@@ -3738,6 +3739,9 @@ folder = "~/code/web-app"
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         }
     }

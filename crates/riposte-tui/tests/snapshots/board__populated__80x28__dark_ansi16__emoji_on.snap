@@ -8,22 +8,22 @@ rows:
 00 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────── Up to date ╮|
 01 |├────────────────━━━━━━━───────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  3 ──────────────────────────────────────────────────────────── │|
-03 |│ ▸ WEB-311 Mark months held       3 points resolved  web-app#95  Overdue · 9h │|
-04 |│   Claude holds for approval and merge · Checks pass · 1 approval             │|
-05 |│   API-408 Export history                    1 open point  Mina  api#121  45m │|
-06 |│   Antigravity asks — Include archives? · Checks pass · No approvals          │|
-07 |│   1 review pending                                                           │|
-08 |│   Update tokens to 4.2.1                                  design-kit#64  18m │|
-09 |│   Package update ready · Checks pass · No approvals                          │|
-10 |│ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │|
-11 |│   API-402 Retry webhook                     1 open point  Aiko  api#118  15m │|
-12 |│   Codex is checking fixes · Checks pass · Changes requested · No approvals   │|
-13 |│   WEB-319 Date picker                     2 points resolved  web-app#98  10m │|
+03 |│ ▸ web-app      #95    WEB-311 Mark months held                  Overdue · 9h │|
+04 |│   by you              Claude holds for approval and merge                    │|
+05 |│   api          #121   API-408 Export history                             45m │|
+06 |│   by @Mina            Antigravity asks — Include archives?                   │|
+07 |│   design-kit   #64    Update tokens to 4.2.1                             18m │|
+08 |│   by bot              Package update ready                                   │|
+09 |│ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │|
+10 |│   api          #118   API-402 Retry webhook                              15m │|
+11 |│   by @Aiko            Review changes · 1 of yours open      Codex rechecking │|
+12 |│   web-app      #98    WEB-319 Date picker                                10m │|
+13 |│   by you              Waiting for Mina · 2 threads resolved             Grok │|
 14 |├─ Details ──────────────────────────────────────────────────────────── List ↓ ┤|
-15 |│ WEB-311 Mark months held                           acme/web-app#95 · 3f9c2ab │|
+15 |│ WEB-311 Mark months held                  acme/web-app#95 · 3f9c2ab · by you │|
 16 |│ Claude · author · hold                                                       │|
 17 |│                                                                              │|
-18 |│ ✓ Checks passing   ✓ Approved by mina   ✓ Clean   ✓ 3 points resolved        │|
+18 |│ ✓ Checks passing   ✓ Approved by Mina   ✓ Clean   ✓ 3 threads resolved       │|
 19 |│                                                                              │|
 20 |│ Claude holds for approval and merge · Squash into main · Deploys web-app af… │|
 21 |│ 14:10  ✅ Approved by Mina            13:35  🔧 You pushed 3f9c2ab           │|
@@ -37,22 +37,22 @@ style_runs:
 00: [0..2:fg=i7 bg=- mod=-] [2..3:fg=i15 bg=- mod=-] [3..13:fg=i15 bg=- mod=B] [13..17:fg=i15 bg=- mod=-] [17..21:fg=i15 bg=- mod=B] [21..24:fg=i11 bg=- mod=B] [24..28:fg=i15 bg=- mod=-] [28..32:fg=i7 bg=- mod=-] [32..35:fg=i11 bg=- mod=-] [35..39:fg=i15 bg=- mod=-] [39..43:fg=i7 bg=- mod=-] [43..46:fg=i11 bg=- mod=-] [46..50:fg=i15 bg=- mod=-] [50..54:fg=i7 bg=- mod=-] [54..57:fg=i11 bg=- mod=-] [57..58:fg=i15 bg=- mod=-] [58..80:fg=i7 bg=- mod=-]
 01: [0..17:fg=i7 bg=- mod=-] [17..24:fg=i15 bg=- mod=B] [24..80:fg=i7 bg=- mod=-]
 02: [0..1:fg=i7 bg=- mod=-] [1..18:fg=i11 bg=- mod=B] [18..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-03: [0..1:fg=i7 bg=- mod=-] [1..2:fg=i15 bg=- mod=-] [2..3:fg=i15 bg=- mod=R] [3..4:fg=i15 bg=- mod=-] [4..28:fg=i15 bg=- mod=B] [35..61:fg=i7 bg=- mod=-] [61..64:fg=i14 bg=- mod=-] [64..66:fg=i7 bg=- mod=-] [66..78:fg=i15 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-04: [0..1:fg=i7 bg=- mod=-] [1..39:fg=i15 bg=- mod=-] [39..42:fg=i7 bg=- mod=-] [42..53:fg=i10 bg=- mod=-] [53..56:fg=i7 bg=- mod=-] [56..66:fg=i10 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-05: [0..1:fg=i7 bg=- mod=-] [1..26:fg=i15 bg=- mod=-] [46..58:fg=i15 bg=- mod=-] [58..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-06: [0..1:fg=i7 bg=- mod=-] [1..40:fg=i15 bg=- mod=-] [40..43:fg=i7 bg=- mod=-] [43..54:fg=i10 bg=- mod=-] [54..69:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-07: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..20:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-08: [0..1:fg=i7 bg=- mod=-] [1..26:fg=i15 bg=- mod=-] [60..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-09: [0..1:fg=i7 bg=- mod=-] [1..24:fg=i15 bg=- mod=-] [24..27:fg=i7 bg=- mod=-] [27..38:fg=i10 bg=- mod=-] [38..53:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-10: [0..1:fg=i7 bg=- mod=-] [1..19:fg=i15 bg=- mod=-] [19..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-11: [0..1:fg=i7 bg=- mod=-] [1..25:fg=i15 bg=- mod=-] [46..58:fg=i15 bg=- mod=-] [58..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-12: [0..1:fg=i7 bg=- mod=-] [1..9:fg=i15 bg=- mod=-] [9..30:fg=i7 bg=- mod=-] [30..41:fg=i10 bg=- mod=-] [41..44:fg=i7 bg=- mod=-] [44..61:fg=i15 bg=- mod=-] [61..76:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-13: [0..1:fg=i7 bg=- mod=-] [1..23:fg=i15 bg=- mod=-] [44..70:fg=i7 bg=- mod=-] [70..73:fg=i14 bg=- mod=-] [73..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+03: [0..1:fg=i7 bg=- mod=-] [1..2:fg=i15 bg=- mod=-] [2..3:fg=i15 bg=- mod=R] [3..4:fg=i15 bg=- mod=-] [4..11:fg=i15 bg=- mod=B] [11..17:fg=i7 bg=- mod=-] [17..20:fg=i14 bg=- mod=B] [20..24:fg=i7 bg=- mod=-] [24..48:fg=i15 bg=- mod=B] [66..78:fg=i15 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+04: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..7:fg=i7 bg=- mod=-] [7..10:fg=i14 bg=- mod=-] [10..24:fg=i7 bg=- mod=-] [24..59:fg=i15 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+05: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..7:fg=i15 bg=- mod=B] [7..17:fg=i7 bg=- mod=-] [17..21:fg=i7 bg=- mod=U] [21..24:fg=i7 bg=- mod=-] [24..46:fg=i15 bg=- mod=-] [75..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+06: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..24:fg=i7 bg=- mod=-] [24..60:fg=i15 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+07: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..14:fg=i15 bg=- mod=B] [14..17:fg=i7 bg=- mod=-] [17..20:fg=i7 bg=- mod=U] [20..24:fg=i7 bg=- mod=-] [24..46:fg=i15 bg=- mod=-] [75..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+08: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..24:fg=i7 bg=- mod=-] [24..44:fg=i10 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+09: [0..1:fg=i7 bg=- mod=-] [1..19:fg=i15 bg=- mod=-] [19..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+10: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..7:fg=i15 bg=- mod=B] [7..17:fg=i7 bg=- mod=-] [17..21:fg=i7 bg=- mod=U] [21..24:fg=i7 bg=- mod=-] [24..45:fg=i15 bg=- mod=-] [75..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+11: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..24:fg=i7 bg=- mod=-] [24..38:fg=i15 bg=- mod=-] [38..41:fg=i7 bg=- mod=-] [41..56:fg=i15 bg=- mod=-] [62..67:fg=i15 bg=- mod=-] [67..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+12: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..11:fg=i15 bg=- mod=B] [11..17:fg=i7 bg=- mod=-] [17..20:fg=i14 bg=- mod=B] [20..24:fg=i7 bg=- mod=-] [24..43:fg=i15 bg=- mod=-] [75..78:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+13: [0..1:fg=i7 bg=- mod=-] [1..4:fg=i15 bg=- mod=-] [4..7:fg=i7 bg=- mod=-] [7..10:fg=i14 bg=- mod=-] [10..61:fg=i7 bg=- mod=-] [74..78:fg=i15 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
 14: [0..2:fg=i7 bg=- mod=-] [2..11:fg=i15 bg=- mod=-] [11..80:fg=i7 bg=- mod=-]
-15: [0..1:fg=i7 bg=- mod=-] [2..26:fg=i15 bg=- mod=B] [26..53:fg=i15 bg=- mod=-] [53..78:fg=i14 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+15: [0..1:fg=i7 bg=- mod=-] [2..26:fg=i15 bg=- mod=B] [26..44:fg=i15 bg=- mod=-] [44..49:fg=i7 bg=- mod=-] [49..56:fg=i15 bg=- mod=B] [56..59:fg=i14 bg=- mod=B] [59..75:fg=i7 bg=- mod=-] [75..78:fg=i14 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
 16: [0..1:fg=i7 bg=- mod=-] [2..8:fg=i15 bg=- mod=-] [8..24:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
 17: [0..1:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
-18: [0..1:fg=i7 bg=- mod=-] [2..4:fg=i10 bg=- mod=-] [4..21:fg=i15 bg=- mod=-] [21..23:fg=i10 bg=- mod=-] [23..42:fg=i15 bg=- mod=-] [42..44:fg=i10 bg=- mod=-] [44..52:fg=i15 bg=- mod=-] [52..54:fg=i10 bg=- mod=-] [54..71:fg=i15 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
+18: [0..1:fg=i7 bg=- mod=-] [2..4:fg=i10 bg=- mod=-] [4..21:fg=i15 bg=- mod=-] [21..23:fg=i10 bg=- mod=-] [23..42:fg=i15 bg=- mod=-] [42..44:fg=i10 bg=- mod=-] [44..52:fg=i15 bg=- mod=-] [52..54:fg=i10 bg=- mod=-] [54..72:fg=i15 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
 19: [0..1:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
 20: [0..1:fg=i7 bg=- mod=-] [2..78:fg=i15 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
 21: [0..1:fg=i7 bg=- mod=-] [2..68:fg=i7 bg=- mod=-] [79..80:fg=i7 bg=- mod=-]
@@ -68,10 +68,10 @@ hit_rects:
 [38, 47) x [0, 1) Board -> TeamTab { index: 2 }
 [49, 58) x [0, 1) Board -> TeamTab { index: 3 }
 [1, 79) x [3, 5) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[1, 79) x [5, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
-[1, 79) x [8, 10) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
-[1, 79) x [11, 13) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
-[1, 79) x [13, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[1, 79) x [5, 7) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 79) x [7, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
+[1, 79) x [10, 12) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 79) x [12, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
 [2, 11) x [14, 15) Board -> FocusDetails
 [2, 16) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: GoAhead { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
 [19, 32) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: NotYet { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }

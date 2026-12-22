@@ -101,6 +101,7 @@ mod tests {
             head_pushed_at: Some(ts(now.as_second() - 600)),
             checks: Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "Mina".to_owned(),
@@ -114,6 +115,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         }
     }
@@ -3347,6 +3351,7 @@ mod tests {
                 approvers: vec!["Mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
+                mergeability: Some(Mergeability::Mergeable),
             }),
             state: HoldState::Open,
             verification: HoldVerification::Verified,
@@ -3614,5 +3619,449 @@ mod tests {
         assert!(matches!(err, FlowError::InvalidInput(_)));
         // Ensure no session row was created before validation failed.
         assert_eq!(store.load_sessions().await.expect("load sessions").len(), 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn approval_hold_verifies_on_protected_branch_and_open_threads_while_catching_later_changes()
+     {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let head = sha('e');
+        let pr_key = PrKey::parse("acme/api#98").expect("key");
+
+        // Reproduce the exact reviewer `/attack` round-2 state:
+        // - Teammate PR on a protected branch (`Mergeability::Blocked`, 0 approvals, checks passing)
+        // - Reviewer's own 2 review threads are STILL open (about to be resolved upon approval)
+        // - Reviewer's earlier `ChangesRequested` review is still effective on GitHub
+        let mut pr = make_pr("acme/api#98", "Mina", &head, t0);
+        pr.mergeability = Mergeability::Blocked;
+        pr.required_approvals = 1;
+        pr.reviews = vec![Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::ChangesRequested,
+            submitted_at: ts(t0.as_second() - 1_200),
+            is_bot: false,
+            commit_sha: Some(sha('1')),
+        }];
+        pr.resolved_threads = 1;
+        pr.total_threads = 2;
+        pr.review_threads = vec![
+            riposte_core::pull::ReviewThreadSummary {
+                id: Some("PRRT_1".to_owned()),
+                is_resolved: false,
+                author: Some("jonas".to_owned()),
+            },
+            riposte_core::pull::ReviewThreadSummary {
+                id: Some("PRRT_2".to_owned()),
+                is_resolved: true,
+                author: Some("jonas".to_owned()),
+            },
+        ];
+
+        let make_approve_hold = |id: &str, sess: &str| HoldRecord {
+            id: id.to_owned(),
+            revision: 1,
+            session_id: sess.to_owned(),
+            pr_key: pr_key.clone(),
+            head_sha: head.clone(),
+            action_kind: HoldActionKind::Approve,
+            review_lines: vec!["Both points are fixed and CI is green.".to_owned()],
+            merge_plan: None,
+            impact: Some("Posts your approval without merging.".to_owned()),
+            readiness_evidence: None,
+            state: HoldState::Open,
+            verification: HoldVerification::CacheLag,
+            created_at: t0,
+            heartbeat_at: Some(t0),
+        };
+
+        // 1. Approve hold MUST verify cleanly (neither `MissingEvidence` nor spurious `ReviewsChanged`),
+        //    retaining truthful mergeability evidence (`mergeable_clean = false, mergeability = Blocked`).
+        let approve_hold = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-open", "sess-app-1"), t0)
+            .await
+            .expect("insert approve hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 1),
+                detail_res(pr.clone()),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+        let stored_verified = store
+            .load_hold("h-app-open".to_owned())
+            .await
+            .expect("load")
+            .expect("present");
+        assert!(stored_verified.can_accept_go("h-app-open", 1, "sess-app-1", &head));
+        let ev = stored_verified
+            .readiness_evidence
+            .as_ref()
+            .expect("evidence");
+        assert_eq!(ev.unresolved_points, 1);
+        assert!(!ev.mergeable_clean);
+        assert_eq!(ev.mergeability, Some(Mergeability::Blocked));
+
+        // 2. Repeating verification against the SAME unchanged PR stays `Verified`.
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 2),
+                detail_res(pr.clone()),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+
+        // 3a. Same-count thread swap (resolve PRRT_1 and reopen PRRT_2: totals stay 2/1/1) MUST
+        //     supersede as `ReviewsChanged` even after recovering through `Offline` and `MissingEvidence`!
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 3),
+                HoldReadResult::Offline,
+            )
+            .await,
+            HoldVerification::Offline
+        );
+        let mut pr_trunc = pr.clone();
+        pr_trunc.threads_truncated = true;
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 4),
+                detail_res(pr_trunc),
+            )
+            .await,
+            HoldVerification::MissingEvidence
+        );
+        let mut pr_swapped_threads = pr.clone();
+        pr_swapped_threads.review_threads[0].is_resolved = true;
+        pr_swapped_threads.review_threads[1].is_resolved = false;
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 5),
+                detail_res(pr_swapped_threads),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+
+        // 3b. Author-submitted review added after verification MUST supersede as `ReviewsChanged`.
+        let h_author_rev = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-authrev", "sess-app-ar"), t0)
+            .await
+            .expect("insert author-review hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_author_rev,
+                ts(t0.as_second() + 1),
+                detail_res(pr.clone()),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+        let mut pr_author_commented = pr.clone();
+        pr_author_commented.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::Commented,
+            submitted_at: ts(t0.as_second() + 10),
+            is_bot: false,
+            commit_sha: Some(head.clone()),
+        });
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_author_rev,
+                ts(t0.as_second() + 2),
+                detail_res(pr_author_commented),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+
+        // 4. Approve hold also verifies on `Behind` branches, `Blocked` branches with prior
+        //    approval (CODEOWNERS/extra approval), and aggregate `CHANGES_REQUESTED`, while
+        //    failing closed as `MissingEvidence` when thread evidence is truncated.
+        let mut pr_behind = pr.clone();
+        pr_behind.mergeability = Mergeability::Behind;
+        let h_behind = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-behind", "sess-app-2"), t0)
+            .await
+            .expect("insert behind hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_behind,
+                ts(t0.as_second() + 1),
+                detail_res(pr_behind),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+
+        let mut pr_codeowners_blocked = pr.clone();
+        pr_codeowners_blocked.reviews.push(Review {
+            author: "Aiko".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(t0.as_second() - 300),
+            is_bot: false,
+            commit_sha: Some(head.clone()),
+        });
+        let h_codeowners = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-co", "sess-app-3"), t0)
+            .await
+            .expect("insert codeowners hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_codeowners,
+                ts(t0.as_second() + 1),
+                detail_res(pr_codeowners_blocked),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+
+        let mut pr_incomplete_threads = pr.clone();
+        pr_incomplete_threads.threads_truncated = true;
+        let h_incomplete = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-inc", "sess-app-inc"), t0)
+            .await
+            .expect("insert incomplete hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_incomplete,
+                ts(t0.as_second() + 1),
+                detail_res(pr_incomplete_threads),
+            )
+            .await,
+            HoldVerification::MissingEvidence
+        );
+
+        // 5. Merge and ApproveAndMerge holds remain strictly fail-closed on open threads, Behind,
+        //    aggregate CHANGES_REQUESTED, 2+ missing approvals, and Blocked branches (unrelated
+        //    or unproven repository rules).
+        let h_merge_blocked = store
+            .upsert_hold_replacing_open(
+                make_merge_hold("h-merge-open", "sess-merge-1", pr_key.clone(), &head, t0),
+                t0,
+            )
+            .await
+            .expect("insert merge hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_merge_blocked,
+                ts(t0.as_second() + 1),
+                detail_res(pr.clone()),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+
+        let make_fleche_hold = |id: &str, sess: &str| {
+            let mut h = make_approve_hold(id, sess);
+            h.action_kind = HoldActionKind::ApproveAndMerge;
+            h.merge_plan = Some(MergePlan {
+                method: MergeMethod::Squash,
+                base_branch: "main".to_owned(),
+                summary: Some("Squash package update".to_owned()),
+            });
+            h
+        };
+
+        // 5a. Two missing approvals on BLOCKED branch -> rejected as ReviewsChanged.
+        let mut pr_two_missing = make_pr("acme/api#98", "renovate[bot]", &head, t0);
+        pr_two_missing.author_is_bot = true;
+        pr_two_missing.mergeability = Mergeability::Blocked;
+        pr_two_missing.review_decision = Some(riposte_core::pull::ReviewDecision::ReviewRequired);
+        pr_two_missing.required_approvals = 2;
+        pr_two_missing.reviews.clear();
+        let h_fleche_2 = store
+            .upsert_hold_replacing_open(make_fleche_hold("h-fleche-2", "sess-fl-2"), t0)
+            .await
+            .expect("insert fleche 2");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_fleche_2,
+                ts(t0.as_second() + 1),
+                detail_res(pr_two_missing),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+
+        // 5b. BLOCKED branch with 1 missing approval or unrelated repo rules (no explicit proof
+        //     that a single approval satisfies all rulesets) -> rejected fail-closed as PlanChanged.
+        let mut pr_unrelated_block = make_pr("acme/api#98", "renovate[bot]", &head, t0);
+        pr_unrelated_block.author_is_bot = true;
+        pr_unrelated_block.mergeability = Mergeability::Blocked;
+        pr_unrelated_block.review_decision = None;
+        pr_unrelated_block.required_approvals = 1;
+        pr_unrelated_block.reviews.clear();
+        let h_fleche_blk = store
+            .upsert_hold_replacing_open(make_fleche_hold("h-fleche-blk", "sess-fl-blk"), t0)
+            .await
+            .expect("insert fleche blk");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_fleche_blk,
+                ts(t0.as_second() + 1),
+                detail_res(pr_unrelated_block),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::PlanChanged,
+            }
+        );
+
+        // 5c. Aggregate GitHub `reviewDecision = CHANGES_REQUESTED` with faithful `CLEAN`
+        //     (`Mergeability::Mergeable`) and no individual ChangesRequested review: ApproveAndMerge
+        //     and Merge BOTH reject as ReviewsChanged, while Approve verifies and detects a
+        //     subsequent real `Mergeable -> Blocked` transition as `PlanChanged`!
+        let mut pr_agg_cr = make_pr("acme/api#98", "renovate[bot]", &head, t0);
+        pr_agg_cr.author_is_bot = true;
+        pr_agg_cr.mergeability = Mergeability::Mergeable;
+        pr_agg_cr.review_decision = Some(riposte_core::pull::ReviewDecision::ChangesRequested);
+        pr_agg_cr.required_approvals = 1;
+        pr_agg_cr.reviews.clear();
+        let h_fleche_cr = store
+            .upsert_hold_replacing_open(make_fleche_hold("h-fleche-cr", "sess-fl-cr"), t0)
+            .await
+            .expect("insert fleche cr");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_fleche_cr,
+                ts(t0.as_second() + 1),
+                detail_res(pr_agg_cr.clone()),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+        let h_merge_cr = store
+            .upsert_hold_replacing_open(
+                make_merge_hold("h-merge-cr", "sess-m-cr", pr_key.clone(), &head, t0),
+                t0,
+            )
+            .await
+            .expect("insert merge cr");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_merge_cr,
+                ts(t0.as_second() + 1),
+                detail_res(pr_agg_cr.clone()),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+        let h_app_cr = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-cr", "sess-app-cr"), t0)
+            .await
+            .expect("insert approve cr");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_app_cr,
+                ts(t0.as_second() + 1),
+                detail_res(pr_agg_cr.clone()),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+        let mut pr_agg_cr_now_blocked = pr_agg_cr;
+        pr_agg_cr_now_blocked.mergeability = Mergeability::Blocked;
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_app_cr,
+                ts(t0.as_second() + 2),
+                detail_res(pr_agg_cr_now_blocked),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::PlanChanged,
+            }
+        );
+
+        // 5d. Truncated or missing live review history (`reviews_truncated = true`) MUST fail
+        //     closed as `MissingEvidence` on `ApproveAndMerge`, `Merge`, and `Approve`.
+        let mut pr_missing_revs = make_pr("acme/api#98", "renovate[bot]", &head, t0);
+        pr_missing_revs.author_is_bot = true;
+        pr_missing_revs.mergeability = Mergeability::Mergeable;
+        pr_missing_revs.required_approvals = 1;
+        pr_missing_revs.reviews.clear();
+        pr_missing_revs.reviews_truncated = true;
+        let h_fl_trunc_rev = store
+            .upsert_hold_replacing_open(make_fleche_hold("h-fl-trev", "sess-fl-trev"), t0)
+            .await
+            .expect("insert fleche trunc rev");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_fl_trunc_rev,
+                ts(t0.as_second() + 1),
+                detail_res(pr_missing_revs),
+            )
+            .await,
+            HoldVerification::MissingEvidence
+        );
+
+        // 5e. Clean Mergeable PR with 0 open threads and no change requests -> ApproveAndMerge
+        //     verifies cleanly with truthful `mergeable_clean = true, mergeability = Mergeable`.
+        let mut pr_clean = make_pr("acme/api#98", "renovate[bot]", &head, t0);
+        pr_clean.author_is_bot = true;
+        pr_clean.mergeability = Mergeability::Mergeable;
+        pr_clean.required_approvals = 0;
+        pr_clean.reviews.clear();
+        let h_fleche_ok = store
+            .upsert_hold_replacing_open(make_fleche_hold("h-fleche-ok", "sess-fl-ok"), t0)
+            .await
+            .expect("insert fleche ok");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_fleche_ok,
+                ts(t0.as_second() + 1),
+                detail_res(pr_clean),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+        let stored_fl = store
+            .load_hold("h-fleche-ok".to_owned())
+            .await
+            .expect("load")
+            .expect("present");
+        let fl_ev = stored_fl.readiness_evidence.as_ref().expect("ev");
+        assert!(fl_ev.mergeable_clean);
+        assert_eq!(fl_ev.mergeability, Some(Mergeability::Mergeable));
     }
 }

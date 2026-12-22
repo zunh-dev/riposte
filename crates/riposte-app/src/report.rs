@@ -5228,6 +5228,7 @@ mod tests {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
@@ -5235,6 +5236,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         };
         let cfg = Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml"))

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::clean::clean_single_line;
-use crate::pull::PrKey;
+use crate::pull::{Mergeability, PrKey};
 
 /// Heartbeat age (in seconds) at or above which a `watch` or `hold` heartbeat is considered stale.
 pub const HEARTBEAT_STALE_AFTER_SECS: i64 = 90;
@@ -474,8 +474,11 @@ pub struct HoldReadinessEvidence {
     pub approvers: Vec<String>,
     /// Number of unresolved review threads.
     pub unresolved_points: u32,
-    /// Whether the PR is free of merge conflicts.
+    /// Whether the PR is clean and mergeable (`Mergeability::Mergeable`).
     pub mergeable_clean: bool,
+    /// Observed GitHub mergeability state retained through confirmation validation.
+    #[serde(default)]
+    pub mergeability: Option<Mergeability>,
 }
 
 /// Versioned, commit-pinned go-ahead hold record (`riposte hold`).
@@ -618,9 +621,30 @@ impl HoldRecord {
             HoldActionKind::Merge => has_approver,
             HoldActionKind::Approve | HoldActionKind::ApproveAndMerge => true,
         };
+        // Approving a PR does not merge it; the reviewer's own review threads may intentionally
+        // remain open until resolved alongside the approval, and protected/behind branches remain
+        // approvable. Merge and ApproveAndMerge holds still require 0 open threads and clean
+        // mergeability (`Mergeability::Mergeable`).
+        let unresolved_ok = match self.action_kind {
+            HoldActionKind::Approve => true,
+            HoldActionKind::Merge | HoldActionKind::ApproveAndMerge => ev.unresolved_points == 0,
+        };
+        let mergeability_ok = match self.action_kind {
+            HoldActionKind::Approve => match ev.mergeability {
+                Some(Mergeability::Blocked | Mergeability::Behind) => true,
+                Some(
+                    Mergeability::Conflicting | Mergeability::Unstable | Mergeability::Unknown,
+                ) => false,
+                Some(Mergeability::Mergeable) | None => ev.mergeable_clean,
+            },
+            HoldActionKind::Merge | HoldActionKind::ApproveAndMerge => {
+                ev.mergeable_clean
+                    && matches!(ev.mergeability, None | Some(Mergeability::Mergeable))
+            }
+        };
         if !ev.checks_passing
-            || !ev.mergeable_clean
-            || ev.unresolved_points > 0
+            || !mergeability_ok
+            || !unresolved_ok
             || clean_single_line(&ev.checks_summary).is_empty()
             || !approvals_ok
         {
@@ -1120,6 +1144,7 @@ mod tests {
                 approvers: vec!["Mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
+                mergeability: Some(Mergeability::Mergeable),
             }),
             state: HoldState::Open,
             verification: HoldVerification::Verified,
@@ -1567,6 +1592,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn hold_validation_enforces_action_specific_plan_completeness() {
         let now = ts(1_766_300_000);
         let full_sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
@@ -1579,11 +1605,77 @@ mod tests {
         }
         assert!(approve_no_prior.can_accept_go("hold-1", 2, "sess-1", full_sha));
 
+        // Approve allows pre-existing unresolved threads (the reviewer often resolves their own
+        // threads alongside posting approval), whereas Merge and ApproveAndMerge reject them.
+        let mut approve_with_open_threads = sample_hold(now, HoldActionKind::Approve);
+        approve_with_open_threads.merge_plan = None;
+        if let Some(ev) = &mut approve_with_open_threads.readiness_evidence {
+            ev.approvers.clear();
+            ev.unresolved_points = 2;
+        }
+        assert!(approve_with_open_threads.can_accept_go("hold-1", 2, "sess-1", full_sha));
+
+        let mut fleche_with_open_threads = sample_hold(now, HoldActionKind::ApproveAndMerge);
+        if let Some(ev) = &mut fleche_with_open_threads.readiness_evidence {
+            ev.approvers.clear();
+            ev.unresolved_points = 2;
+        }
+        assert_eq!(
+            fleche_with_open_threads.validate_for_go("hold-1", 2, "sess-1", full_sha),
+            Err(HoldValidationError::ReadinessNotSatisfied)
+        );
+
         let mut fleche_no_prior = sample_hold(now, HoldActionKind::ApproveAndMerge);
         if let Some(ev) = &mut fleche_no_prior.readiness_evidence {
             ev.approvers.clear();
         }
         assert!(fleche_no_prior.can_accept_go("hold-1", 2, "sess-1", full_sha));
+
+        // Truthful non-clean mergeability evidence: Approve accepts Blocked/Behind (even with
+        // mergeable_clean = false) and rejects Conflicting/Unstable/Unknown; Merge and
+        // ApproveAndMerge reject every non-Mergeable state.
+        for state in [Mergeability::Blocked, Mergeability::Behind] {
+            let mut app_hold = sample_hold(now, HoldActionKind::Approve);
+            app_hold.merge_plan = None;
+            if let Some(ev) = &mut app_hold.readiness_evidence {
+                ev.mergeable_clean = false;
+                ev.mergeability = Some(state);
+            }
+            assert!(app_hold.can_accept_go("hold-1", 2, "sess-1", full_sha));
+
+            for merge_kind in [HoldActionKind::Merge, HoldActionKind::ApproveAndMerge] {
+                let mut m_hold = sample_hold(now, merge_kind);
+                if let Some(ev) = &mut m_hold.readiness_evidence {
+                    ev.mergeable_clean = true;
+                    ev.mergeability = Some(state);
+                }
+                assert_eq!(
+                    m_hold.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                    Err(HoldValidationError::ReadinessNotSatisfied)
+                );
+            }
+        }
+        for bad_state in [
+            Mergeability::Conflicting,
+            Mergeability::Unstable,
+            Mergeability::Unknown,
+        ] {
+            for kind in [
+                HoldActionKind::Approve,
+                HoldActionKind::Merge,
+                HoldActionKind::ApproveAndMerge,
+            ] {
+                let mut h = sample_hold(now, kind);
+                if let Some(ev) = &mut h.readiness_evidence {
+                    ev.mergeable_clean = false;
+                    ev.mergeability = Some(bad_state);
+                }
+                assert_eq!(
+                    h.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                    Err(HoldValidationError::ReadinessNotSatisfied)
+                );
+            }
+        }
 
         // Empty or escape-only review lines rejected on Approve and ApproveAndMerge.
         for kind in [HoldActionKind::Approve, HoldActionKind::ApproveAndMerge] {

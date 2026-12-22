@@ -18,8 +18,8 @@ use riposte_core::agent::{
 };
 use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{
-    CheckConclusion, Mergeability, PrEvent, PrKey, PrLifecycleState, PullRequest, ReviewProgress,
-    ReviewVerdict, SeenMarker, Viewer, is_stacked_base, review_progress,
+    CheckConclusion, Mergeability, PrEvent, PrKey, PrLifecycleState, PullRequest, ReviewDecision,
+    ReviewProgress, ReviewVerdict, SeenMarker, Viewer, is_stacked_base, review_progress,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -370,6 +370,19 @@ pub struct ReadinessReviewEntry {
     pub is_bot: bool,
 }
 
+/// Canonical review thread entry included in [`HoldReadinessFingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ReadinessThreadEntry {
+    /// Stable GitHub thread node ID (empty if absent in a legacy snapshot).
+    #[serde(default)]
+    pub id: String,
+    /// Whether this review thread is resolved.
+    pub is_resolved: bool,
+    /// Lowercase opening-comment author login, if known.
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
 /// Canonical readiness evidence fingerprint latched on a hold row once it reaches `Verified`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldReadinessFingerprint {
@@ -383,6 +396,12 @@ pub struct HoldReadinessFingerprint {
     pub effective_reviews: Vec<ReadinessReviewEntry>,
     /// Sorted full list of non-author reviews (including comments and repeated approvals).
     pub all_non_author_reviews: Vec<ReadinessReviewEntry>,
+    /// Sorted full list of all submitted reviews (including author-submitted reviews).
+    #[serde(default)]
+    pub all_reviews: Vec<ReadinessReviewEntry>,
+    /// Aggregate GitHub `reviewDecision`, when reported.
+    #[serde(default)]
+    pub review_decision: Option<ReviewDecision>,
     /// Active non-author approval count.
     pub approval_count: u32,
     /// Required approval count policy.
@@ -393,6 +412,15 @@ pub struct HoldReadinessFingerprint {
     pub total_threads: u32,
     /// Unresolved review points count.
     pub unresolved_points: u32,
+    /// Sorted per-thread `(id, is_resolved, author)` states so same-count swaps are detected.
+    #[serde(default)]
+    pub review_threads: Vec<ReadinessThreadEntry>,
+    /// Whether review history was truncated on GitHub.
+    #[serde(default)]
+    pub reviews_truncated: bool,
+    /// Whether review threads were truncated on GitHub.
+    #[serde(default)]
+    pub threads_truncated: bool,
     /// Mergeability state observed on GitHub.
     pub mergeability: Mergeability,
     /// Target base branch name.
@@ -422,6 +450,28 @@ const fn review_verdict_rank(v: ReviewVerdict) -> u8 {
     }
 }
 
+fn fingerprint_threads(pr: &PullRequest) -> Vec<ReadinessThreadEntry> {
+    let mut review_threads: Vec<ReadinessThreadEntry> = pr
+        .review_threads
+        .iter()
+        .map(|thread| ReadinessThreadEntry {
+            id: thread
+                .id
+                .as_deref()
+                .map_or_else(String::new, clean_single_line),
+            is_resolved: thread.is_resolved,
+            author: thread
+                .author
+                .as_deref()
+                .map(clean_single_line)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase()),
+        })
+        .collect();
+    review_threads.sort();
+    review_threads
+}
+
 impl HoldReadinessFingerprint {
     /// Builds a canonical readiness fingerprint from a sanitized [`PullRequest`] whose checks
     /// have been loaded (`pr.checks.is_some()`).
@@ -448,10 +498,8 @@ impl HoldReadinessFingerprint {
 
         let mut latest_by_reviewer: BTreeMap<String, ReadinessReviewEntry> = BTreeMap::new();
         let mut all_non_author_reviews = Vec::new();
+        let mut all_reviews = Vec::new();
         for review in &pr.reviews {
-            if review.author.eq_ignore_ascii_case(&pr.author) {
-                continue;
-            }
             let author_key = clean_single_line(&review.author).to_ascii_lowercase();
             let entry = ReadinessReviewEntry {
                 author: author_key.clone(),
@@ -460,6 +508,10 @@ impl HoldReadinessFingerprint {
                 submitted_at: review.submitted_at,
                 is_bot: review.is_bot,
             };
+            all_reviews.push(entry.clone());
+            if review.author.eq_ignore_ascii_case(&pr.author) {
+                continue;
+            }
             all_non_author_reviews.push(entry.clone());
             if review.verdict != ReviewVerdict::Commented {
                 let replace = latest_by_reviewer
@@ -471,16 +523,25 @@ impl HoldReadinessFingerprint {
             }
         }
 
+        let sort_reviews = |list: &mut Vec<ReadinessReviewEntry>| {
+            list.sort_by(|a, b| {
+                a.submitted_at
+                    .cmp(&b.submitted_at)
+                    .then_with(|| a.author.cmp(&b.author))
+                    .then_with(|| {
+                        review_verdict_rank(a.verdict).cmp(&review_verdict_rank(b.verdict))
+                    })
+                    .then_with(|| a.commit_sha.cmp(&b.commit_sha))
+                    .then_with(|| a.is_bot.cmp(&b.is_bot))
+            });
+        };
+
         let effective_reviews: Vec<ReadinessReviewEntry> =
             latest_by_reviewer.into_values().collect();
-        all_non_author_reviews.sort_by(|a, b| {
-            a.submitted_at
-                .cmp(&b.submitted_at)
-                .then_with(|| a.author.cmp(&b.author))
-                .then_with(|| review_verdict_rank(a.verdict).cmp(&review_verdict_rank(b.verdict)))
-                .then_with(|| a.commit_sha.cmp(&b.commit_sha))
-                .then_with(|| a.is_bot.cmp(&b.is_bot))
-        });
+        sort_reviews(&mut all_non_author_reviews);
+        sort_reviews(&mut all_reviews);
+
+        let review_threads = fingerprint_threads(pr);
 
         let approval_count = u32::try_from(
             effective_reviews
@@ -497,11 +558,16 @@ impl HoldReadinessFingerprint {
             non_required_checks,
             effective_reviews,
             all_non_author_reviews,
+            all_reviews,
+            review_decision: pr.review_decision,
             approval_count,
             required_approvals: pr.required_approvals,
             resolved_threads: pr.resolved_threads,
             total_threads: pr.total_threads,
             unresolved_points,
+            review_threads,
+            reviews_truncated: pr.reviews_truncated,
+            threads_truncated: pr.threads_truncated,
             mergeability: pr.mergeability,
             base_branch: clean_single_line(&pr.base_branch),
             default_branch: clean_single_line(&pr.default_branch),
@@ -535,11 +601,16 @@ impl HoldReadinessFingerprint {
         }
         if self.effective_reviews != fresh.effective_reviews
             || self.all_non_author_reviews != fresh.all_non_author_reviews
+            || self.all_reviews != fresh.all_reviews
+            || self.review_decision != fresh.review_decision
             || self.approval_count != fresh.approval_count
             || self.required_approvals != fresh.required_approvals
             || self.resolved_threads != fresh.resolved_threads
             || self.total_threads != fresh.total_threads
             || self.unresolved_points != fresh.unresolved_points
+            || self.review_threads != fresh.review_threads
+            || self.reviews_truncated != fresh.reviews_truncated
+            || self.threads_truncated != fresh.threads_truncated
         {
             return Some(StaleReason::ReviewsChanged);
         }
@@ -5854,6 +5925,7 @@ mod tests {
             head_pushed_at: Some(ts(1_766_300_000)),
             checks: Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![],
             review_requests: vec![],
@@ -5861,6 +5933,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 3,
             total_threads: 3,
+            review_threads: vec![],
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![],
         }
     }
@@ -5887,6 +5962,7 @@ mod tests {
                 approvers: vec!["Mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
+                mergeability: Some(Mergeability::Mergeable),
             }),
             state: HoldState::Open,
             verification: HoldVerification::Verified,

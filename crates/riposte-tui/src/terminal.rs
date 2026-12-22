@@ -153,6 +153,28 @@ pub trait TerminalOps: fmt::Debug + Send {
         Ok(())
     }
 
+    /// Emits a positioned multi-run styled `OSC 8` pull request hyperlink strictly on verified hosts,
+    /// preserving each span's exact foreground/background/modifiers inside a single clickable link.
+    ///
+    /// Defaults to emitting a single-style link via [`Self::emit_osc8_link`] so minimal test
+    /// doubles remain compatible.
+    ///
+    /// # Errors
+    /// Returns an I/O error if writing to the terminal sink fails.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_osc8_styled_link(
+        &mut self,
+        col: u16,
+        row: u16,
+        width: u16,
+        pr_key: &PrKey,
+        label: &str,
+        fallback_style: Style,
+        _styled_runs: &[(String, Style)],
+    ) -> io::Result<()> {
+        self.emit_osc8_link(col, row, width, pr_key, label, fallback_style)
+    }
+
     /// Restores terminal cursor visibility and position after out-of-band `OSC 8` writes.
     ///
     /// When `cursor` is `Some((col, row))`, positions and shows the cursor there; otherwise hides
@@ -218,14 +240,26 @@ pub fn emit_osc8_links<O: TerminalOps>(
         if link.width == 0 || link.label.is_empty() {
             continue;
         }
-        ops.emit_osc8_link(
-            link.col,
-            link.row,
-            link.width,
-            &link.pr_key,
-            &link.label,
-            link.style,
-        )?;
+        if link.styled_runs.is_empty() {
+            ops.emit_osc8_link(
+                link.col,
+                link.row,
+                link.width,
+                &link.pr_key,
+                &link.label,
+                link.style,
+            )?;
+        } else {
+            ops.emit_osc8_styled_link(
+                link.col,
+                link.row,
+                link.width,
+                &link.pr_key,
+                &link.label,
+                link.style,
+                &link.styled_runs,
+            )?;
+        }
         emitted_any = true;
     }
     if emitted_any {
@@ -377,6 +411,62 @@ impl<W: Write + Send> TerminalOps for CrosstermOps<W> {
         }
         let seq = format_osc8_pr_link(pr_key, &clipped);
         self.writer.write_all(seq.as_bytes())?;
+        execute!(self.writer, SetAttribute(Attribute::Reset), ResetColor)?;
+        self.writer.flush()
+    }
+
+    fn emit_osc8_styled_link(
+        &mut self,
+        col: u16,
+        row: u16,
+        width: u16,
+        pr_key: &PrKey,
+        label: &str,
+        fallback_style: Style,
+        styled_runs: &[(String, Style)],
+    ) -> io::Result<()> {
+        if styled_runs.is_empty() || width == 0 {
+            return self.emit_osc8_link(col, row, width, pr_key, label, fallback_style);
+        }
+        let url = pr_key.github_url();
+        execute!(self.writer, MoveTo(col, row))?;
+        write!(self.writer, "\x1b]8;;{url}\x1b\\")?;
+        let mut remaining = width;
+        for (text, style) in styled_runs {
+            if remaining == 0 {
+                break;
+            }
+            let clipped = clip_osc8_label(text, remaining);
+            if clipped.is_empty() {
+                continue;
+            }
+            let used = u16::try_from(UnicodeWidthStr::width(clipped.as_str())).unwrap_or(remaining);
+            remaining = remaining.saturating_sub(used);
+            execute!(self.writer, SetAttribute(Attribute::Reset), ResetColor)?;
+            if let Some(fg) = style.fg.map(ratatui_to_ct_color) {
+                execute!(self.writer, SetForegroundColor(fg))?;
+            }
+            if let Some(bg) = style.bg.map(ratatui_to_ct_color) {
+                execute!(self.writer, SetBackgroundColor(bg))?;
+            }
+            if style.add_modifier.contains(Modifier::BOLD) {
+                execute!(self.writer, SetAttribute(Attribute::Bold))?;
+            }
+            if style.add_modifier.contains(Modifier::DIM) {
+                execute!(self.writer, SetAttribute(Attribute::Dim))?;
+            }
+            if style.add_modifier.contains(Modifier::UNDERLINED) {
+                execute!(self.writer, SetAttribute(Attribute::Underlined))?;
+            }
+            if style.add_modifier.contains(Modifier::REVERSED) {
+                execute!(self.writer, SetAttribute(Attribute::Reverse))?;
+            }
+            if style.add_modifier.contains(Modifier::ITALIC) {
+                execute!(self.writer, SetAttribute(Attribute::Italic))?;
+            }
+            self.writer.write_all(clipped.as_bytes())?;
+        }
+        self.writer.write_all(b"\x1b]8;;\x1b\\")?;
         execute!(self.writer, SetAttribute(Attribute::Reset), ResetColor)?;
         self.writer.flush()
     }

@@ -9,28 +9,28 @@ rows:
 01 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1)    OPS (0)    DATA (0)    AUTH (0) ─── Up to date ╮|
 02 |├──────────────────────────────────────━━━━━━━──────────────────────────────────────────────────────────────┤|
 03 |│ 🔔 Needs you  1 ───────────────────────────────────────────────────────────────────────────────────────── │|
-04 |│ ▸ API-408 Café 日本語タイトル multi-segment archive export review        1 open point  Mina  api#121  45m │|
-05 |│   Antigravity asks — Include archived 日本語 records across billing exports? · Checks pass · No approvals │|
-06 |│   1 review pending                                                                                        │|
-07 |│                                                                                                           │|
-08 |│ 🤖 With agent  1 ──────────────────────────────────────────────────────────────────────────────────────── │|
-09 |│   API-402 Retry webhook                                                  1 open point  Aiko  api#118  15m │|
-10 |│   Codex is checking fixes · Checks pass · Changes requested · No approvals                                │|
-11 |│                                                                                                           │|
-12 |│ 🎉 Done today  2 ──────────────────────────────────────────────────────────────────────────────────────── │|
-13 |│   API-399 Parse dates                                                               api#115  Merged 13:10 │|
-14 |│   API-396 Stream CSV rows                                                     Mina  api#114  Merged 11:45 │|
+04 |│ ▸ api                  #121   API-408 Café 日本語タイトル multi-segment archive export review         45m │|
+05 |│   by @Mina                    Antigravity asks — Include archives?                                        │|
+06 |│                                                                                                           │|
+07 |│ 🤖 With agent  1 ──────────────────────────────────────────────────────────────────────────────────────── │|
+08 |│   api                  #118   API-402 Retry webhook                                                   15m │|
+09 |│   by @Aiko                    Review changes · You have 1 open thread                    Codex rechecking │|
+10 |│                                                                                                           │|
+11 |│ 🎉 Done today  2 ──────────────────────────────────────────────────────────────────────────────────────── │|
+12 |│   api                  #115   API-399 Parse dates                            by you          Merged 13:10 │|
+13 |│   api                  #114   API-396 Stream CSV rows                        by @Mina        Merged 11:45 │|
+14 |│                                                                                                           │|
 15 |├─ Details ─────────────────────────────────────────────────────────────────────────────────────────────────┤|
-16 |│ API-408 Café 日本語タイトル multi-segment archive export review                    acme/api#121 · 7a1d88f │|
+16 |│ API-408 Café 日本語タイトル multi-segment archive export review         acme/api#121 · 7a1d88f · by @Mina │|
 17 |│ Antigravity · reviewer · hold                                                                             │|
 18 |│                                                                                                           │|
-19 |│ ✓ Checks passing   ○ No approvals yet   ✓ Clean   ✗ 1 of 2 points resolved · 1 open                       │|
-20 |│ ○ Pending reviews (1)  You                                                                                │|
-21 |│                                                                                                           │|
-22 |│ 🙋 Antigravity asks — Include archives?                                                                   │|
-23 |│ 13:30  👀 You reviewed                              13:00  🔧 Mina pushed 7a1d88f                         │|
-24 |│                                                                                                           │|
-25 |│ [ Enter Answer ]  t Open agent  o Open browser  x Stop session                                            │|
+19 |│ ✓ Checks passing   ○ No approvals yet   ✗ 1 of 2 threads resolved · 1 open                                │|
+20 |│ ✗ Your threads · 1 resolved · 1 open                                                                      │|
+21 |│ ○ Pending reviews (1)  You                                                                                │|
+22 |│                                                                                                           │|
+23 |│ 🙋 Antigravity asks — Include archives?                                                                   │|
+24 |│ 13:30  👀 You reviewed                              13:00  🔧 Mina pushed 7a1d88f                         │|
+25 |│                                                                                                           │|
 26 |├───────────────────────────────────────────────────────────────────────────────────────────────────────────┤|
 27 |╰ ↑↓ Move  ←→ Team  Space Details  / Find  w Week  r Refresh  ? Help  q Quit                                ╯|
 style_runs:
@@ -38,28 +38,28 @@ style_runs:
 01: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..13:fg=#EBEDF2 bg=- mod=B] [13..17:fg=#EBEDF2 bg=- mod=-] [17..21:fg=#B5BDCA bg=- mod=-] [21..24:fg=#FFD270 bg=- mod=-] [24..28:fg=#EBEDF2 bg=- mod=-] [28..32:fg=#B5BDCA bg=- mod=-] [32..35:fg=#FFD270 bg=- mod=-] [35..39:fg=#EBEDF2 bg=- mod=-] [39..43:fg=#EBEDF2 bg=- mod=B] [43..46:fg=#FFD270 bg=- mod=B] [46..50:fg=#EBEDF2 bg=- mod=-] [50..54:fg=#B5BDCA bg=- mod=-] [54..57:fg=#FFD270 bg=- mod=-] [57..61:fg=#EBEDF2 bg=- mod=-] [61..68:fg=#B5BDCA bg=- mod=-] [68..72:fg=#EBEDF2 bg=- mod=-] [72..80:fg=#B5BDCA bg=- mod=-] [80..84:fg=#EBEDF2 bg=- mod=-] [84..92:fg=#B5BDCA bg=- mod=-] [92..93:fg=#EBEDF2 bg=- mod=-] [93..96:fg=#A3ACBA bg=- mod=-] [96..108:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
 02: [0..39:fg=#A3ACBA bg=- mod=-] [39..46:fg=#EBEDF2 bg=- mod=B] [46..109:fg=#A3ACBA bg=- mod=-]
 03: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#FFD270 bg=- mod=B] [18..107:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-04: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..67:fg=#EBEDF2 bg=#2E2F3E mod=B] [67..75:fg=- bg=#2E2F3E mod=-] [75..87:fg=#FF928D bg=#2E2F3E mod=-] [87..89:fg=#B5BDCA bg=#2E2F3E mod=-] [89..93:fg=#FCA5DD bg=#2E2F3E mod=-] [93..107:fg=#B5BDCA bg=#2E2F3E mod=-] [107..108:fg=- bg=#2E2F3E mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-05: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..15:fg=#98BEFF bg=#2E2F3E mod=-] [15..78:fg=#EBEDF2 bg=#2E2F3E mod=-] [78..81:fg=#B5BDCA bg=#2E2F3E mod=-] [81..92:fg=#76D89B bg=#2E2F3E mod=-] [92..107:fg=#B5BDCA bg=#2E2F3E mod=-] [107..108:fg=- bg=#2E2F3E mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-06: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..20:fg=#B5BDCA bg=#2E2F3E mod=-] [20..108:fg=- bg=#2E2F3E mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-07: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-08: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#98BEFF bg=- mod=-] [19..107:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-09: [0..1:fg=#A3ACBA bg=- mod=-] [1..25:fg=#EBEDF2 bg=- mod=-] [75..87:fg=#FF928D bg=- mod=-] [87..89:fg=#B5BDCA bg=- mod=-] [89..93:fg=#FCA5DD bg=- mod=-] [93..107:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-10: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..9:fg=#98BEFF bg=- mod=-] [9..30:fg=#B5BDCA bg=- mod=-] [30..41:fg=#76D89B bg=- mod=-] [41..44:fg=#B5BDCA bg=- mod=-] [44..61:fg=#FF928D bg=- mod=-] [61..76:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-11: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-12: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#76D89B bg=- mod=-] [19..107:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-13: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..23:fg=#B5BDCA bg=- mod=-] [86..89:fg=#B5BDCA bg=- mod=-] [89..93:fg=#68DBDE bg=- mod=-] [93..95:fg=#B5BDCA bg=- mod=-] [95..107:fg=#76D89B bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-14: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..27:fg=#B5BDCA bg=- mod=-] [80..84:fg=#FCA5DD bg=- mod=-] [84..95:fg=#B5BDCA bg=- mod=-] [95..107:fg=#76D89B bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..7:fg=#EBEDF2 bg=#2E2F3E mod=B] [7..25:fg=#B5BDCA bg=#2E2F3E mod=-] [25..29:fg=#FCA5DD bg=#2E2F3E mod=B] [29..32:fg=#B5BDCA bg=#2E2F3E mod=-] [32..95:fg=#EBEDF2 bg=#2E2F3E mod=B] [95..104:fg=- bg=#2E2F3E mod=-] [104..107:fg=#B5BDCA bg=#2E2F3E mod=-] [107..108:fg=- bg=#2E2F3E mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..7:fg=#B5BDCA bg=#2E2F3E mod=-] [7..12:fg=#FCA5DD bg=#2E2F3E mod=-] [12..32:fg=#B5BDCA bg=#2E2F3E mod=-] [32..43:fg=#98BEFF bg=#2E2F3E mod=-] [43..68:fg=#EBEDF2 bg=#2E2F3E mod=-] [68..108:fg=- bg=#2E2F3E mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#98BEFF bg=- mod=-] [19..107:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#EBEDF2 bg=- mod=B] [7..25:fg=#B5BDCA bg=- mod=-] [25..29:fg=#FCA5DD bg=- mod=B] [29..32:fg=#B5BDCA bg=- mod=-] [32..53:fg=#EBEDF2 bg=- mod=-] [104..107:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#B5BDCA bg=- mod=-] [7..12:fg=#FCA5DD bg=- mod=-] [12..32:fg=#B5BDCA bg=- mod=-] [32..46:fg=#EBEDF2 bg=- mod=-] [46..49:fg=#B5BDCA bg=- mod=-] [49..71:fg=#FF928D bg=- mod=-] [91..96:fg=#98BEFF bg=- mod=-] [96..107:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+10: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#76D89B bg=- mod=-] [19..107:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#EBEDF2 bg=- mod=B] [7..25:fg=#B5BDCA bg=- mod=-] [25..29:fg=#68DBDE bg=- mod=B] [29..82:fg=#B5BDCA bg=- mod=-] [82..85:fg=#68DBDE bg=- mod=-] [85..93:fg=#B5BDCA bg=- mod=-] [95..107:fg=#76D89B bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+13: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#EBEDF2 bg=- mod=B] [7..25:fg=#B5BDCA bg=- mod=-] [25..29:fg=#FCA5DD bg=- mod=B] [29..82:fg=#B5BDCA bg=- mod=-] [82..87:fg=#FCA5DD bg=- mod=-] [87..93:fg=#B5BDCA bg=- mod=-] [95..107:fg=#76D89B bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+14: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
 15: [0..2:fg=#A3ACBA bg=- mod=-] [2..11:fg=#EBEDF2 bg=- mod=-] [11..109:fg=#A3ACBA bg=- mod=-]
-16: [0..1:fg=#A3ACBA bg=- mod=-] [2..65:fg=#EBEDF2 bg=- mod=B] [65..85:fg=#EBEDF2 bg=- mod=-] [85..107:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+16: [0..1:fg=#A3ACBA bg=- mod=-] [2..65:fg=#EBEDF2 bg=- mod=B] [65..74:fg=#EBEDF2 bg=- mod=-] [74..79:fg=#B5BDCA bg=- mod=-] [79..82:fg=#EBEDF2 bg=- mod=B] [82..86:fg=#FCA5DD bg=- mod=B] [86..102:fg=#B5BDCA bg=- mod=-] [102..107:fg=#FCA5DD bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
 17: [0..1:fg=#A3ACBA bg=- mod=-] [2..13:fg=#98BEFF bg=- mod=-] [13..31:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
 18: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-19: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..21:fg=#EBEDF2 bg=- mod=-] [21..39:fg=#B5BDCA bg=- mod=-] [39..42:fg=#EBEDF2 bg=- mod=-] [42..44:fg=#76D89B bg=- mod=-] [44..52:fg=#EBEDF2 bg=- mod=-] [52..85:fg=#FF928D bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-20: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..28:fg=#EBEDF2 bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-21: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-22: [0..1:fg=#A3ACBA bg=- mod=-] [2..41:fg=#EBEDF2 bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-23: [0..1:fg=#A3ACBA bg=- mod=-] [2..83:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-24: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
-25: [0..1:fg=#A3ACBA bg=- mod=-] [2..18:fg=#EBEDF2 bg=- mod=B] [18..64:fg=#EBEDF2 bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+19: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..21:fg=#EBEDF2 bg=- mod=-] [21..39:fg=#B5BDCA bg=- mod=-] [39..42:fg=#EBEDF2 bg=- mod=-] [42..76:fg=#FF928D bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+20: [0..1:fg=#A3ACBA bg=- mod=-] [2..38:fg=#FF928D bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+21: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..28:fg=#EBEDF2 bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+22: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+23: [0..1:fg=#A3ACBA bg=- mod=-] [2..41:fg=#EBEDF2 bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+24: [0..1:fg=#A3ACBA bg=- mod=-] [2..83:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
+25: [0..1:fg=#A3ACBA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
 26: [0..109:fg=#A3ACBA bg=- mod=-]
 27: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#EBEDF2 bg=- mod=-] [4..11:fg=#B5BDCA bg=- mod=-] [11..13:fg=#EBEDF2 bg=- mod=-] [13..20:fg=#B5BDCA bg=- mod=-] [20..25:fg=#EBEDF2 bg=- mod=-] [25..35:fg=#B5BDCA bg=- mod=-] [35..36:fg=#EBEDF2 bg=- mod=-] [36..43:fg=#B5BDCA bg=- mod=-] [43..44:fg=#EBEDF2 bg=- mod=-] [44..51:fg=#B5BDCA bg=- mod=-] [51..52:fg=#EBEDF2 bg=- mod=-] [52..62:fg=#B5BDCA bg=- mod=-] [62..63:fg=#EBEDF2 bg=- mod=-] [63..70:fg=#B5BDCA bg=- mod=-] [70..71:fg=#EBEDF2 bg=- mod=-] [71..76:fg=#B5BDCA bg=- mod=-] [108..109:fg=#A3ACBA bg=- mod=-]
 hit_rects:
@@ -71,15 +71,11 @@ hit_rects:
 [60, 69) x [1, 2) Board -> TeamTab { index: 4 }
 [71, 81) x [1, 2) Board -> TeamTab { index: 5 }
 [83, 93) x [1, 2) Board -> TeamTab { index: 6 }
-[1, 108) x [4, 7) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
-[1, 108) x [9, 11) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
-[1, 108) x [13, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
-[1, 108) x [14, 15) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
+[1, 108) x [4, 6) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 108) x [8, 10) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 108) x [12, 13) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
+[1, 108) x [13, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
 [2, 11) x [15, 16) Board -> FocusDetails
-[2, 18) x [25, 26) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "api", number: 121 }, action: AnswerQuestion { question_id: "demo-q-121", revision: 1, session_id: "demo-sess-agy" } }
-[20, 32) x [25, 26) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "api", number: 121 }, action: OpenAgent { session_id: "demo-sess-agy" } }
-[34, 48) x [25, 26) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "api", number: 121 }, action: OpenBrowser }
-[50, 64) x [25, 26) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "api", number: 121 }, action: StopSession { session_id: "demo-sess-agy" } }
 [2, 9) x [27, 28) Board -> FooterAction { action: Down }
 [11, 18) x [27, 28) Board -> FooterAction { action: NextTeam }
 [20, 33) x [27, 28) Board -> FooterAction { action: Details }

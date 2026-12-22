@@ -25,9 +25,9 @@ use riposte_core::agent::{
 use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{
     Blocker, CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey,
-    PrLifecycleState, PrNews, PullRequest, ReadinessItem, ReadinessState, ReviewProgress,
-    ReviewTarget, ReviewVerdict, SeenMarker, Viewer, blockers, count_rounds, detect_news,
-    is_stacked_base, readiness_items, review_progress, summarize_pending_reviews,
+    PrLifecycleState, PrNews, PullRequest, ReadinessItem, ReadinessState, ReviewDecision,
+    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, Viewer, blockers, count_rounds,
+    detect_news, is_stacked_base, readiness_items, review_progress, summarize_pending_reviews,
 };
 use riposte_core::week::{WorkingCalendar, format_duration_words};
 use thiserror::Error;
@@ -1003,7 +1003,7 @@ pub enum WatchOutcome {
     /// Settled GitHub news (or immediate merge/close/check completion) arrived.
     News {
         /// Latest sanitized PR snapshot.
-        pr: PullRequest,
+        pr: Box<PullRequest>,
         /// Coalesced role-specific news items.
         news: Vec<PrNews>,
         /// Check completion outcome if `--checks` triggered wakeup.
@@ -1266,7 +1266,7 @@ async fn run_watch_inner(
                             continue;
                         };
                         match eval {
-                            WatchPollEval::Immediate(outcome) => return Ok(outcome),
+                            WatchPollEval::Immediate(outcome) => return Ok(*outcome),
                             WatchPollEval::Burst { pr, news, fingerprint } => {
                                 if fingerprint == state.fingerprint {
                                     let viewer =
@@ -1324,7 +1324,7 @@ async fn run_watch_inner(
                     }
                     WatchFetchKind::Initial | WatchFetchKind::Periodic => {
                         match eval {
-                            WatchPollEval::Immediate(outcome) => return Ok(outcome),
+                            WatchPollEval::Immediate(outcome) => return Ok(*outcome),
                             WatchPollEval::Burst { pr, news, fingerprint } => {
                                 if let Some(mut pending) = settle_verify_pending.take() {
                                     if fingerprint == pending.fingerprint {
@@ -1441,14 +1441,14 @@ fn launch_watch_fetch<'a>(
 struct WatchSettlingState {
     deadline: TokioInstant,
     fingerprint: String,
-    latest_pr: PullRequest,
+    latest_pr: Box<PullRequest>,
     accumulated_news: Vec<PrNews>,
 }
 
 enum WatchPollEval {
-    Immediate(WatchOutcome),
+    Immediate(Box<WatchOutcome>),
     Burst {
-        pr: PullRequest,
+        pr: Box<PullRequest>,
         news: Vec<PrNews>,
         fingerprint: String,
     },
@@ -1546,11 +1546,11 @@ async fn poll_watch_github(
             )
             .await?;
         return Ok(WatchPollOutput {
-            eval: WatchPollEval::Immediate(WatchOutcome::News {
-                pr,
+            eval: WatchPollEval::Immediate(Box::new(WatchOutcome::News {
+                pr: Box::new(pr),
                 news,
                 checks: None,
-            }),
+            })),
             resolved_viewer: Some(effective_viewer),
         });
     }
@@ -1566,11 +1566,11 @@ async fn poll_watch_github(
             )
             .await?;
         return Ok(WatchPollOutput {
-            eval: WatchPollEval::Immediate(WatchOutcome::News {
-                pr,
+            eval: WatchPollEval::Immediate(Box::new(WatchOutcome::News {
+                pr: Box::new(pr),
                 news,
                 checks: Some(check_outcome),
-            }),
+            })),
             resolved_viewer: Some(effective_viewer),
         });
     }
@@ -1585,7 +1585,7 @@ async fn poll_watch_github(
     let fingerprint = pr_activity_fingerprint(&pr);
     Ok(WatchPollOutput {
         eval: WatchPollEval::Burst {
-            pr,
+            pr: Box::new(pr),
             news,
             fingerprint,
         },
@@ -3094,6 +3094,7 @@ fn evaluate_fresh_hold_read(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn evaluate_pr_against_hold(
     stored: &StoredHold,
     pr: &PullRequest,
@@ -3120,19 +3121,79 @@ fn evaluate_pr_against_hold(
         Err(ver) => return Ok((ver, hold.readiness_evidence.clone(), None)),
     };
 
+    // Unloaded details or truncated review/thread evidence MUST fail closed as MissingEvidence
+    // before evaluating reviews so incomplete thread pages never falsely trigger `ReviewsChanged`.
+    if !pr.detail_loaded || pr.reviews_truncated || pr.threads_truncated {
+        return Ok((
+            HoldVerification::MissingEvidence,
+            hold.readiness_evidence.clone(),
+            None,
+        ));
+    }
+
     let (approvers, unresolved_points) =
         match evaluate_hold_reviews(hold, pr, was_ever_verified, &checks_summary) {
             Ok(pair) => pair,
             Err(ver) => return Ok((ver, hold.readiness_evidence.clone(), None)),
         };
 
-    // Unknown mergeability (including truncated review history failing closed) -> MissingEvidence.
+    // Unknown mergeability MUST fail closed as MissingEvidence.
     if pr.mergeability == Mergeability::Unknown {
         return Ok((
             HoldVerification::MissingEvidence,
             hold.readiness_evidence.clone(),
             None,
         ));
+    }
+
+    match pr.mergeability {
+        Mergeability::Conflicting => {
+            return Ok((
+                HoldVerification::Superseded {
+                    reason: StaleReason::PlanChanged,
+                },
+                hold.readiness_evidence.clone(),
+                None,
+            ));
+        }
+        Mergeability::Behind => {
+            // Approving a PR does not merge it; a branch behind base is still reviewable and
+            // approvable, whereas Merge and ApproveAndMerge holds must fail closed.
+            if hold.action_kind != HoldActionKind::Approve {
+                return Ok((
+                    HoldVerification::Superseded {
+                        reason: StaleReason::PlanChanged,
+                    },
+                    hold.readiness_evidence.clone(),
+                    None,
+                ));
+            }
+        }
+        Mergeability::Unstable => {
+            return Ok((
+                HoldVerification::Superseded {
+                    reason: StaleReason::ChecksChanged,
+                },
+                hold.readiness_evidence.clone(),
+                None,
+            ));
+        }
+        Mergeability::Blocked => {
+            // Approve holds never merge (protected branches routinely report BLOCKED while
+            // awaiting approvals, CODEOWNERS, or other merge-only rules). Merge and
+            // ApproveAndMerge holds fail closed on BLOCKED because GitHub does not prove that a
+            // single approval will clear all repository rulesets or branch-protection gates.
+            if hold.action_kind != HoldActionKind::Approve {
+                return Ok((
+                    HoldVerification::Superseded {
+                        reason: StaleReason::PlanChanged,
+                    },
+                    hold.readiness_evidence.clone(),
+                    None,
+                ));
+            }
+        }
+        Mergeability::Mergeable | Mergeability::Unknown => {}
     }
 
     let fresh_fp_json = HoldReadinessFingerprint::from_pr(pr)
@@ -3156,7 +3217,8 @@ fn evaluate_pr_against_hold(
         checks_passing: true,
         approvers,
         unresolved_points,
-        mergeable_clean: true,
+        mergeable_clean: pr.mergeability == Mergeability::Mergeable,
+        mergeability: Some(pr.mergeability),
     };
 
     let mut candidate = hold.clone();
@@ -3264,7 +3326,16 @@ fn evaluate_hold_reviews(
 ) -> Result<(Vec<String>, u32), HoldVerification> {
     let (approvers, changes_requested_by) = latest_non_author_review_verdicts(pr);
     let unresolved_points = review_progress(pr).map_or(0, ReviewProgress::unresolved);
-    if !changes_requested_by.is_empty() || unresolved_points > 0 {
+    // Merge and ApproveAndMerge require clean review state before merging (including no aggregate
+    // GitHub `CHANGES_REQUESTED` decision and zero unresolved threads). Approval-only holds
+    // (`/attack`) allow pre-existing open threads and change requests (for example, the reviewer's
+    // own threads being resolved upon approval); once verified, `HoldReadinessFingerprint` catches
+    // any subsequent review or thread change as `ReviewsChanged`.
+    if hold.action_kind != HoldActionKind::Approve
+        && (!changes_requested_by.is_empty()
+            || pr.review_decision == Some(ReviewDecision::ChangesRequested)
+            || unresolved_points > 0)
+    {
         return Err(HoldVerification::Superseded {
             reason: StaleReason::ReviewsChanged,
         });
@@ -3277,8 +3348,15 @@ fn evaluate_hold_reviews(
             reason: StaleReason::ReviewsChanged,
         });
     }
+    if hold.action_kind == HoldActionKind::ApproveAndMerge
+        && pr.required_approvals.saturating_sub(approval_count) > 1
+    {
+        return Err(HoldVerification::Superseded {
+            reason: StaleReason::ReviewsChanged,
+        });
+    }
     if was_verified && let Some(prev_ev) = &hold.readiness_evidence {
-        if prev_ev.approvers != approvers {
+        if prev_ev.approvers != approvers || prev_ev.unresolved_points != unresolved_points {
             return Err(HoldVerification::Superseded {
                 reason: StaleReason::ReviewsChanged,
             });
@@ -4578,9 +4656,22 @@ fn format_blocker(blocker: &Blocker) -> String {
             format!("Checks running: {}", names.join(", "))
         }
         Blocker::MergeConflicts => "Resolve merge conflicts".to_owned(),
+        Blocker::BranchBehind { base_branch } => {
+            format!("Branch behind {}", clean_single_line(base_branch))
+        }
+        Blocker::BlockedByRules => "Blocked by repo rules".to_owned(),
+        Blocker::ChecksUnstable => "Check failures reported".to_owned(),
         Blocker::ChangesRequested { reviewers } => {
-            let names: Vec<String> = reviewers.iter().map(|r| clean_single_line(r)).collect();
-            format!("Changes requested by {}", names.join(", "))
+            let names: Vec<String> = reviewers
+                .iter()
+                .map(|r| clean_single_line(r))
+                .filter(|r| !r.is_empty())
+                .collect();
+            if names.is_empty() {
+                "Changes requested".to_owned()
+            } else {
+                format!("Changes requested by {}", names.join(", "))
+            }
         }
         Blocker::UnresolvedPoints { count: 1 } => "1 unresolved review point".to_owned(),
         Blocker::UnresolvedPoints { count } => format!("{count} unresolved review points"),
