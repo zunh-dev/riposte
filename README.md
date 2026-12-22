@@ -139,11 +139,11 @@ In a narrow terminal, each PR gets a card. In [Rex](https://www.superlogical.com
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/phone-list-dark.png">
-    <img src="docs/assets/phone-list-light.png" width="368" alt="A 42-column board under Needs you (3) showing cards for web-app#95 and api#121 with readiness summaries, team counts, Find, Menu, and more controls.">
+    <img src="docs/assets/phone-list-light.png" width="368" alt="A 42-column board under Needs you (3) showing cards for web-app#95, api#121, and design-kit#64 with team counts, Find, Menu, and more controls.">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/phone-details-dark.png">
-    <img src="docs/assets/phone-details-light.png" width="368" alt="Details for web-app #95 show three resolved points and separate buttons for Go ahead, Not yet, Open agent, Open browser, and Stop session.">
+    <img src="docs/assets/phone-details-light.png" width="368" alt="Details for web-app #95 show three resolved threads and separate buttons for Go ahead, Not yet, Open agent, Open browser, and Stop session.">
   </picture>
 </p>
 
