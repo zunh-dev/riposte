@@ -25,6 +25,9 @@ const VERSION_RE =
 
 const IS_PREVIEW =
   process.env.SITE_PREVIEW === "1" ||
+  (process.env.WORKERS_CI === "1" &&
+    Boolean(process.env.WORKERS_CI_BRANCH) &&
+    process.env.WORKERS_CI_BRANCH !== "main") ||
   (process.env.CF_PAGES === "1" &&
     Boolean(process.env.CF_PAGES_BRANCH) &&
     process.env.CF_PAGES_BRANCH !== "main");

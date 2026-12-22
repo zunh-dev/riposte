@@ -49,14 +49,14 @@ site/
     assets/       site.css, theme.js, site.js, docs.js
     media/        new paired captures and film, favicon.svg, og.png
     _headers
-  dist/           generated, ignored, sole Pages publish directory
+  dist/           generated, ignored, sole static publish directory
     index.html
     docs/index.html
     404.html  _headers  robots.txt  sitemap.xml  favicon.svg  og.png
     assets/       styles, scripts and all published media
 ```
 
-Copy the named originals from [the screenshot directory](assets/) during build. Keep each binary source in one place. Expand shared templates, links, release variables, contents and metadata at build time. Assemble the index from the same heading and ID records as the chapters. No package install, browser template fetch, external fonts, client routing, hydration, Pages Functions or runtime GitHub requests.
+Copy the named originals from [the screenshot directory](assets/) during build. Keep each binary source in one place. Expand shared templates, links, release variables, contents and metadata at build time. Assemble the index from the same heading and ID records as the chapters. No package install, browser template fetch, external fonts, client routing, hydration, server-side Worker scripts or runtime GitHub requests.
 
 ## 2. Visual system and design tokens
 
@@ -474,19 +474,19 @@ Scope the `/` search shortcut to a focused Docs contents link or its summary. Op
 3. Enter in search follows the first match if present. Tab reaches ordinary result links. Escape clears a nonempty search first. With an empty query Escape restores the initiating control and closes mobile contents. On activation clear the filter, close mobile contents, use a real fragment, reveal the destination and focus its heading with temporary `tabindex="-1"`. Return links restore an open index on mobile. No unexpected focus moves while typing or scrolling.
 4. Use IntersectionObserver or a single frame-throttled scroll handler. Select the last heading above the sticky offset plus 24 px, using the first at the top and the last at document end. Mark one current chapter and one appropriate child with `aria-current="location"`, a leading `▸` and weight. Suppress changes while filtering. Scrolling never changes history, focus or the address bar. With no observer or script, deep links still work.
 
-## 7. Cloudflare Pages, security, SEO and performance
+## 7. Cloudflare Workers Static Assets, security, SEO and performance
 
 ### Publish contract and version source
 
-Use [Cloudflare Pages build configuration](https://developers.cloudflare.com/pages/configuration/build-configuration/) with production branch `main`, repository root working directory, no framework preset, command `node site/build.mjs`, output `site/dist`. Disable automatic production branch deployments on `main` (per [branch build controls](https://developers.cloudflare.com/pages/configuration/branch-build-controls/)) while keeping branch previews enabled so a version bump merged before tagging never publishes broken download links. Set `NODE_VERSION` to the repository's pinned Node 24 version in the [build environment](https://developers.cloudflare.com/pages/configuration/build-image/). No platform-specific media generation during deploy. Produce media locally and check in the new source assets. Use build inputs from `site/`, `docs/assets/`, the workspace manifest, installer and any other referenced source. Never upload the repository root or the source templates. Associate the custom domain `riposte.zunh.dev` in Pages, serve HTTPS and use its canonical origin everywhere.
+Use [Cloudflare Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/) and [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) configured via root `wrangler.jsonc` (`name: "riposte"`, `assets.directory: "./site/dist"`, `html_handling: "auto-trailing-slash"`, `not_found_handling: "404-page"`, `workers_dev: false`, `preview_urls: true`, `previews: {}`, and `routes` binding `riposte.zunh.dev` as a custom domain). Set production branch `main`, repository root working directory, build command `node site/build.mjs`, preview command `npx -y wrangler@4 preview`, and `NODE_VERSION` to the repository's pinned Node 24 version. Use `npx -y wrangler@4 versions upload` as the ongoing deploy command after initial publish (keeping preview builds enabled) so a version bump merged to `main` before tagging stages a production version without publishing broken download links to `riposte.zunh.dev` until promoted. No platform-specific media generation during deploy. Produce media locally and check in the new source assets. Use build inputs from `site/`, `docs/assets/`, the workspace manifest, installer and any other referenced source. Never upload the repository root or the source templates. Serve HTTPS on `riposte.zunh.dev` and use its canonical origin everywhere.
 
 - Read exactly one `version` from `[workspace.package]` in [Cargo.toml](../Cargo.toml). For this build that gives `0.4.2`, with `tag = v0.4.2` derived once. Read `rust-version` for the Cargo prerequisite. Validate the release or release-candidate format accepted by [bump-version.sh](../scripts/bump-version.sh). Fail the build on missing, duplicate or invalid input or a mismatch with the default `RIPOSTE_VERSION` in [install.sh](../scripts/install.sh).
 - The existing bump script already updates both sources. Use this as the sync hook. Generate version labels, binary output, release and source URLs, download and checksum paths, raw installer, Cargo tag and metadata from those two derived values. No copied version constant in templates, JS, images or environment. Future release review still checks targets, features and dependencies. Keep the previous published site live until the release workflow finishes delivering the tag, three archives, `checksums.txt`, and pinned installer; only then trigger production deployment of the reviewed commit and verify the live URLs.
-- Clean only the generated directory, emit deterministic UTF-8 output and verify the site with the network disabled. Reject unresolved variables, duplicate IDs, missing local targets, unmatched media pairs or unapproved hosts. Do not fetch a “latest” version or render external text at runtime. Use [Pages directory routing](https://developers.cloudflare.com/pages/configuration/serving-pages/) and top-level `404.html`. Check `/docs/index.html` resolves to `/docs/`. Use root-relative assets even on nested error URLs. Keep Pages default revalidation for unversioned assets and HTML. No long-lived immutable cache on changing filenames.
+- Clean only the generated directory, emit deterministic UTF-8 output and verify the site with the network disabled. Reject unresolved variables, duplicate IDs, missing local targets, unmatched media pairs or unapproved hosts. Do not fetch a “latest” version or render external text at runtime. Use [Workers Static Assets routing](https://developers.cloudflare.com/workers/static-assets/routing/) (`auto-trailing-slash` and `404-page`) with top-level `404.html`. Check `/docs/index.html` resolves to `/docs/`. Use root-relative assets even on nested error URLs. Keep default revalidation for unversioned assets and HTML. No long-lived immutable cache on changing filenames.
 
 ### Response headers
 
-Emit this literal [Pages headers file](https://developers.cloudflare.com/pages/configuration/headers/) in the publish root. Keep the [content security policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy) on one line. The header applies to the site, including direct entry to the manual. The CSP permits only local scripts, styles, images and film. All behavior uses local external files and class or attribute changes. No inline script, inline style, eval, analytics beacon, form submission, third-party embed or background API call.
+Emit this literal [Workers Static Assets headers file](https://developers.cloudflare.com/workers/static-assets/headers/) in the publish root. Keep the [content security policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy) on one line. The header applies to the site, including direct entry to the manual. The CSP permits only local scripts, styles, images and film. All behavior uses local external files and class or attribute changes. No inline script, inline style, eval, analytics beacon, form submission, third-party embed or background API call.
 
 ```text
 /*
@@ -534,7 +534,7 @@ Discover the opening board directly in HTML, eager with high fetch priority. Do 
 
 ## 8. Acceptance and review checklist
 
-Use two reviews. First verify the design against the tag and actual frames. Then test the built output from a clean checkout and a Pages preview. Record the route, viewport, theme, input mode, expected result and observed result for each discrepancy. Keep design decisions, build evidence and untested host behavior distinct.
+Use two reviews. First verify the design against the tag and actual frames. Then test the built output from a clean checkout and a preview deployment. Record the route, viewport, theme, input mode, expected result and observed result for each discrepancy. Keep design decisions, build evidence and untested host behavior distinct.
 
 ### Design and copy
 
@@ -557,6 +557,6 @@ Use two reviews. First verify the design against the tag and actual frames. Then
 ### Build and delivery
 
 - [ ] Build twice from clean inputs with Node 24 and no network or installed packages. Compare output names and bytes. Check generated links and files, poster variants, unique IDs, root-relative paths, titles, canonical tags, OG/Twitter fields, sitemap, robots and preview indexing.
-- [ ] Exercise a release bump in a disposable copy. Verify every generated release string follows the manifest, a mismatched installer fails the build, automatic production branch deploys remain disabled on `main`, and production publication happens only after verifying the tag, three archives, `checksums.txt`, and pinned installer.
-- [ ] Check the actual Pages response on both routes and a nested unknown path for status, headers, MIME types and clean URLs. Confirm no CSP errors, host-injected script, outside resource, third-party cookie, telemetry, speculative video or broken link. Measure initial and complete weights, LCP, CLS and input latency.
+- [ ] Exercise a release bump in a disposable copy. Verify every generated release string follows the manifest, a mismatched installer fails the build, ongoing `main` builds stage versions without auto-promoting (`npx -y wrangler@4 versions upload`), and production promotion happens only after verifying the tag, three archives, `checksums.txt`, and pinned installer.
+- [ ] Check the actual hosted response on both routes and a nested unknown path for status, headers, MIME types and clean URLs. Confirm no CSP errors, host-injected script, outside resource, third-party cookie, telemetry, speculative video or broken link. Measure initial and complete weights, LCP, CLS and input latency.
 - [ ] Run `mise run check` including `typos`, `markdownlint-cli2` and offline `lychee` with fragments. Run `mise run audit` if dependencies, `mise.toml` or GitHub workflows change. Record separate site build and browser results alongside repository checks.
