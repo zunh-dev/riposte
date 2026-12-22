@@ -91,6 +91,9 @@ async fn binary_list_known_formats_merged_time_in_non_utc_tz() {
         review_requests_truncated: false,
         resolved_threads: 0,
         total_threads: 0,
+        review_threads: Vec::new(),
+        threads_truncated: false,
+        reviews_truncated: false,
         timeline: Vec::new(),
     };
     store
@@ -121,12 +124,12 @@ async fn binary_list_known_formats_merged_time_in_non_utc_tz() {
         "riposte list --known failed (stdout: {stdout}, stderr: {stderr})"
     );
     assert!(
-        stdout.contains(&format!("Merged at {expected_hhmm}")),
-        "expected local time `Merged at {expected_hhmm}` under TZ={tz_name}, got:\n{stdout}"
+        stdout.contains(&format!("Merged {expected_hhmm}")),
+        "expected local time `Merged {expected_hhmm}` under TZ={tz_name}, got:\n{stdout}"
     );
     assert!(
-        !stdout.contains(&format!("Merged at {utc_hhmm}")),
-        "must not fall back to UTC time `Merged at {utc_hhmm}` under TZ={tz_name}, got:\n{stdout}"
+        !stdout.contains(&format!("Merged {utc_hhmm}")),
+        "must not fall back to UTC time `Merged {utc_hhmm}` under TZ={tz_name}, got:\n{stdout}"
     );
 }
 

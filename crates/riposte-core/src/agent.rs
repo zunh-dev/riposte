@@ -618,9 +618,15 @@ impl HoldRecord {
             HoldActionKind::Merge => has_approver,
             HoldActionKind::Approve | HoldActionKind::ApproveAndMerge => true,
         };
+        // Approving a PR does not merge it; the reviewer's own review threads may intentionally
+        // remain open until resolved alongside the approval. Merge holds still require 0 open.
+        let unresolved_ok = match self.action_kind {
+            HoldActionKind::Approve => true,
+            HoldActionKind::Merge | HoldActionKind::ApproveAndMerge => ev.unresolved_points == 0,
+        };
         if !ev.checks_passing
             || !ev.mergeable_clean
-            || ev.unresolved_points > 0
+            || !unresolved_ok
             || clean_single_line(&ev.checks_summary).is_empty()
             || !approvals_ok
         {
@@ -1578,6 +1584,26 @@ mod tests {
             ev.approvers.clear();
         }
         assert!(approve_no_prior.can_accept_go("hold-1", 2, "sess-1", full_sha));
+
+        // Approve allows pre-existing unresolved threads (the reviewer often resolves their own
+        // threads alongside posting approval), whereas Merge and ApproveAndMerge reject them.
+        let mut approve_with_open_threads = sample_hold(now, HoldActionKind::Approve);
+        approve_with_open_threads.merge_plan = None;
+        if let Some(ev) = &mut approve_with_open_threads.readiness_evidence {
+            ev.approvers.clear();
+            ev.unresolved_points = 2;
+        }
+        assert!(approve_with_open_threads.can_accept_go("hold-1", 2, "sess-1", full_sha));
+
+        let mut fleche_with_open_threads = sample_hold(now, HoldActionKind::ApproveAndMerge);
+        if let Some(ev) = &mut fleche_with_open_threads.readiness_evidence {
+            ev.approvers.clear();
+            ev.unresolved_points = 2;
+        }
+        assert_eq!(
+            fleche_with_open_threads.validate_for_go("hold-1", 2, "sess-1", full_sha),
+            Err(HoldValidationError::ReadinessNotSatisfied)
+        );
 
         let mut fleche_no_prior = sample_hold(now, HoldActionKind::ApproveAndMerge);
         if let Some(ev) = &mut fleche_no_prior.readiness_evidence {

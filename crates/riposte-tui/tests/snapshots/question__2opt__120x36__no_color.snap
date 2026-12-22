@@ -8,36 +8,36 @@ rows:
 00 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────────────────────────────────────────────── Up to date ╮|
 01 |├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  3 ────────────────────────────────────────────── │ API-408 Export history                              │|
-03 |│   WEB-311 Mark months held            web-app#95  Overdue · 9h │ acme/api#121 · 7a1d88f                              │|
-04 |│   Claude holds for approval and merge · Checks pass            │ Antigravity · reviewer · hold                       │|
-05 |│   1 approval · 3 points resolved                               │                                                     │|
-06 |│ ▸ API-408 Export history      1 open point  Mina  api#121  45m │ Readiness ───────────────────────────────────────── │|
-07 |│   Antigravity asks — Include archives? · Checks pass           │ ✓ Required checks passing                           │|
-08 |│   No approvals · 1 review pending                              │ ○ No approvals yet                                  │|
-09 |│   Update tokens to 4.2.1                    design-kit#64  18m │ ○ Pending reviews (1)  You                          │|
-10 |│   Package update ready · C╭─ 🙋 Antigravity asks · acme/api#121 ─────────────────────────╮                           │|
-11 |│ 🤖 With agent  2 ─────────│ Keep the legacy Retry-After header for mobile clients?       │· 1 open                   │|
-12 |│   API-402 Retry webhook   │                                                              │                           │|
-13 |│   Codex is checking fixes │ Mina asked whether older acme/web-app clients still parse    │────────────────────────── │|
-14 |│   No approvals            │ Retry-After on 429 responses.                                │er header for mobile       │|
-15 |│   WEB-319 Date picker     │                                                              │                           │|
-16 |│   Grok is watching · Check│ 1 Keep the existing retry header (recommended)               │                           │|
-17 |│   1 review pending        │    Matches current mobile client expectations.               │                           │|
-18 |│ ⏳ Waiting  2 ────────────│ 2 Drop header and bump version                               │                           │|
-19 |│   WEB-324 Sidebar width   │    Cleaner API, needs follow-up in acme/web-app.             │────────────────────────── │|
-20 |│   Checks running · No appr├──────────────────────────────────────────────────────────────┤                           │|
-21 |│   KIT-90 Form labels      │ r Write reply                       l Let Antigravity decide │1d88f                      │|
-22 |│   Waiting for 2 reviews · │ Esc Back                                                     │                           │|
-23 |│ 🎉 Done today  6 ─────────├──────────────────────────────────────────────────────────────┤rowser                     │|
-24 |│   KIT-88 Focus rings      │ Codex is testing backoff jitter while waiting.               │                           │|
-25 |│   API-399 Parse dates     ╰──────────────────────────────────────────────────────────────╯                           │|
-26 |│   WEB-307 Save filters                web-app#94  Merged 12:20 │                                                     │|
-27 |│   API-396 Stream CSV rows          Mina  api#114  Merged 11:45 │                                                     │|
-28 |│   WEB-304 Keyboard focus trap         web-app#92  Merged 10:30 │                                                     │|
-29 |│   m Show 1 more merged                                         │                                                     │|
-30 |│                                                                │                                                     │|
-31 |│                                                                │                                                     │|
-32 |│                                                                │                                                     │|
+03 |│   web-app    #95    WEB-311 Mark months held      Overdue · 9h │ acme/api#121 · 7a1d88f · by @Mina                   │|
+04 |│   by you            Claude holds for approval and merge        │ Antigravity · reviewer · hold                       │|
+05 |│                                                                │                                                     │|
+06 |│ ▸ api        #121   API-408 Export history                 45m │ Readiness ───────────────────────────────────────── │|
+07 |│   by @Mina          Antigravity asks — Include archives?       │ ✓ Required checks passing                           │|
+08 |│                                                                │ ○ No approvals yet                                  │|
+09 |│   design-kit #64    Update tokens to 4.2.1                 18m │ ○ Pending reviews (1)  You                          │|
+10 |│   by bot            Packag╭─ 🙋 Antigravity asks · acme/api#121 ─────────────────────────╮ · 1 open                  │|
+11 |│                           │ Keep the legacy Retry-After header for mobile clients?       │ed · 1 open                │|
+12 |│ 🤖 With agent  2 ─────────│                                                              │                           │|
+13 |│   api        #118   API-40│ Mina asked whether older acme/web-app clients still parse    │────────────────────────── │|
+14 |│   by @Aiko  Review changes│ Retry-After on 429 responses.                                │er header for mobile       │|
+15 |│                           │                                                              │                           │|
+16 |│   web-app    #98    WEB-31│ 1 Keep the existing retry header (recommended)               │                           │|
+17 |│   by you            Waitin│    Matches current mobile client expectations.               │                           │|
+18 |│                           │ 2 Drop header and bump version                               │                           │|
+19 |│ ⏳ Waiting  2 ────────────│    Cleaner API, needs follow-up in acme/web-app.             │────────────────────────── │|
+20 |│   web-app    #99    WEB-32├──────────────────────────────────────────────────────────────┤                           │|
+21 |│   by you            Checks│ r Write reply                       l Let Antigravity decide │1d88f                      │|
+22 |│                           │ Esc Back                                                     │                           │|
+23 |│   design-kit #72    KIT-90├──────────────────────────────────────────────────────────────┤rowser                     │|
+24 |│   by you            Waitin│ Codex is testing backoff jitter while waiting.               │                           │|
+25 |│                           ╰──────────────────────────────────────────────────────────────╯                           │|
+26 |│ 🎉 Done today  6 ───────────────────────────────────────────── │                                                     │|
+27 |│   design-kit #61    KIT-88 Focus rin…  by @Aiko   Merged 13:50 │                                                     │|
+28 |│   api        #115   API-399 Parse da…  by you     Merged 13:10 │                                                     │|
+29 |│   web-app    #94    WEB-307 Save fil…  by you     Merged 12:20 │                                                     │|
+30 |│   api        #114   API-396 Stream C…  by @Mina   Merged 11:45 │                                                     │|
+31 |│   web-app    #92    WEB-304 Keyboard…  by you     Merged 10:30 │                                                     │|
+32 |│   m Show 1 more merged                                         │                                                     │|
 33 |│                                                                │                                                     │|
 34 |├────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────┤|
 35 |╰ ↑↓ Move    ←→ Team    Space Details    / Find    w Week    r Refresh    ? Help    q Quit                             ╯|
@@ -45,35 +45,35 @@ style_runs:
 00: [0..2:fg=- bg=- mod=D] [3..13:fg=- bg=- mod=B] [17..24:fg=- bg=- mod=B] [32..35:fg=- bg=- mod=B] [43..46:fg=- bg=- mod=B] [54..57:fg=- bg=- mod=B] [58..107:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 01: [0..17:fg=- bg=- mod=D] [17..24:fg=- bg=- mod=B] [24..120:fg=- bg=- mod=D]
 02: [0..1:fg=- bg=- mod=D] [1..18:fg=- bg=- mod=B] [18..64:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [67..89:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
-03: [0..1:fg=- bg=- mod=D] [47..50:fg=- bg=- mod=U] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-04: [0..1:fg=- bg=- mod=D] [4..10:fg=- bg=- mod=B] [42..53:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [67..78:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
-05: [0..1:fg=- bg=- mod=D] [4..14:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-06: [0..1:fg=- bg=- mod=D] [2..3:fg=- bg=- mod=R] [4..26:fg=- bg=- mod=B] [32..44:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [77..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-07: [0..1:fg=- bg=- mod=D] [4..15:fg=- bg=- mod=B] [43..54:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [67..69:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
+03: [0..1:fg=- bg=- mod=D] [4..11:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B+U] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [72..79:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
+04: [0..1:fg=- bg=- mod=D] [7..10:fg=- bg=- mod=U] [22..28:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [67..78:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
+05: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+06: [0..1:fg=- bg=- mod=D] [2..3:fg=- bg=- mod=R] [4..7:fg=- bg=- mod=B] [15..19:fg=- bg=- mod=B] [22..44:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [77..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+07: [0..1:fg=- bg=- mod=D] [22..33:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [67..69:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
 08: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-09: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-10: [0..1:fg=- bg=- mod=D] [27..28:fg=- bg=- mod=B] [28..30:fg=- bg=- mod=D] [31..65:fg=- bg=- mod=B+U] [66..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-11: [0..1:fg=- bg=- mod=D] [1..19:fg=- bg=- mod=B] [19..29:fg=- bg=- mod=D] [30..84:fg=- bg=- mod=B] [91..92:fg=- bg=- mod=D] [92..100:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
-12: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-13: [0..1:fg=- bg=- mod=D] [4..9:fg=- bg=- mod=B] [28..29:fg=- bg=- mod=D] [91..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+09: [0..1:fg=- bg=- mod=D] [4..14:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+10: [0..1:fg=- bg=- mod=D] [22..28:fg=- bg=- mod=B] [28..30:fg=- bg=- mod=D] [31..65:fg=- bg=- mod=B+U] [66..92:fg=- bg=- mod=D] [92..101:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
+11: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [30..84:fg=- bg=- mod=B] [91..92:fg=- bg=- mod=D] [92..103:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
+12: [0..1:fg=- bg=- mod=D] [1..19:fg=- bg=- mod=B] [19..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+13: [0..1:fg=- bg=- mod=D] [4..7:fg=- bg=- mod=B] [15..19:fg=- bg=- mod=B] [28..29:fg=- bg=- mod=D] [91..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 14: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 15: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-16: [0..1:fg=- bg=- mod=D] [4..8:fg=- bg=- mod=B] [23..28:fg=- bg=- mod=B] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-17: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-18: [0..1:fg=- bg=- mod=D] [16..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-19: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-20: [0..1:fg=- bg=- mod=D] [28..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-21: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+16: [0..1:fg=- bg=- mod=D] [4..11:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B+U] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+17: [0..1:fg=- bg=- mod=D] [7..10:fg=- bg=- mod=U] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+18: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+19: [0..1:fg=- bg=- mod=D] [16..29:fg=- bg=- mod=D] [91..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+20: [0..1:fg=- bg=- mod=D] [4..11:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B+U] [28..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+21: [0..1:fg=- bg=- mod=D] [7..10:fg=- bg=- mod=U] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 22: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-23: [0..1:fg=- bg=- mod=D] [1..19:fg=- bg=- mod=B] [19..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-24: [0..1:fg=- bg=- mod=D] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+23: [0..1:fg=- bg=- mod=D] [4..14:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B+U] [28..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+24: [0..1:fg=- bg=- mod=D] [7..10:fg=- bg=- mod=U] [28..29:fg=- bg=- mod=D] [91..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 25: [0..1:fg=- bg=- mod=D] [28..92:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-26: [0..1:fg=- bg=- mod=D] [47..50:fg=- bg=- mod=U] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-27: [0..1:fg=- bg=- mod=D] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-28: [0..1:fg=- bg=- mod=D] [47..50:fg=- bg=- mod=U] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-29: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-30: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-31: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+26: [0..1:fg=- bg=- mod=D] [1..19:fg=- bg=- mod=B] [19..64:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+27: [0..1:fg=- bg=- mod=D] [4..14:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+28: [0..1:fg=- bg=- mod=D] [4..7:fg=- bg=- mod=B] [15..19:fg=- bg=- mod=B+U] [44..47:fg=- bg=- mod=U] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+29: [0..1:fg=- bg=- mod=D] [4..11:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B+U] [44..47:fg=- bg=- mod=U] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+30: [0..1:fg=- bg=- mod=D] [4..7:fg=- bg=- mod=B] [15..19:fg=- bg=- mod=B] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+31: [0..1:fg=- bg=- mod=D] [4..11:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B+U] [44..47:fg=- bg=- mod=U] [52..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 32: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 33: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 34: [0..120:fg=- bg=- mod=D]
@@ -83,19 +83,19 @@ hit_rects:
 [27, 36) x [0, 1) Board -> TeamTab { index: 1 }
 [38, 47) x [0, 1) Board -> TeamTab { index: 2 }
 [49, 58) x [0, 1) Board -> TeamTab { index: 3 }
-[1, 65) x [3, 6) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[1, 65) x [6, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 65) x [3, 5) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 65) x [6, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
 [1, 65) x [9, 11) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
-[1, 65) x [12, 15) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
-[1, 65) x [15, 18) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
-[1, 65) x [19, 21) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 99 } }
-[1, 65) x [21, 23) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 72 } }
-[1, 65) x [24, 25) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 61 } }
-[1, 65) x [25, 26) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
-[1, 65) x [26, 27) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 94 } }
-[1, 65) x [27, 28) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
-[1, 65) x [28, 29) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 92 } }
-[4, 64) x [29, 30) Board -> ToggleDoneToday
+[1, 65) x [13, 15) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 65) x [16, 18) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[1, 65) x [20, 22) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 99 } }
+[1, 65) x [23, 25) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 72 } }
+[1, 65) x [27, 28) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 61 } }
+[1, 65) x [28, 29) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
+[1, 65) x [29, 30) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 94 } }
+[1, 65) x [30, 31) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
+[1, 65) x [31, 32) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 92 } }
+[4, 64) x [32, 33) Board -> ToggleDoneToday
 [67, 92) x [17, 18) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "api", number: 121 }, action: AnswerQuestion { question_id: "q-api121-1", revision: 1, session_id: "demo-sess-agy" } }
 [67, 79) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "api", number: 121 }, action: OpenAgent { session_id: "demo-sess-agy" } }
 [84, 98) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "api", number: 121 }, action: OpenBrowser }

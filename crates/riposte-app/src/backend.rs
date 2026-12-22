@@ -4044,6 +4044,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![
                 PrEvent {
                     id: "ev-1".to_owned(),
@@ -5576,6 +5579,9 @@ finish = "hold"
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         };
         let _ = store

@@ -16,18 +16,18 @@ rows:
 08 |╭────────────────────────────────────────╮|
 09 |│                 Clear                  │|
 10 |╰────────────────────────────────────────╯|
-11 |╭────────────────────────────────────────╮|
-12 |│ ▸ WEB-311 Mark mon…  #95  Overdue · 9h │|
-13 |│   Claude holds for approval and merge  │|
-14 |│   Checks pass · 1 approval             │|
-15 |│   3 points resolved                    │|
-16 |╰────────────────────────────────────────╯|
-17 |╭────────────────────────────────────────╮|
-18 |│   API-402 Retry webhook      #118  15m │|
-19 |│   Codex is checking fixes              │|
-20 |│   Checks pass · Changes requested      │|
-21 |│   No approvals · 1 open point          │|
-22 |╰────────────────────────────────────────╯|
+11 |│ 🔔 Needs you  1 ────────────────────── │|
+12 |╭─ web-app#95 by you ────── Overdue · 9h ╮|
+13 |│ ▸ WEB-311 Mark months held             │|
+14 |│   Claude holds for approval and merge  │|
+15 |╰────────────────────────────────────────╯|
+16 |│ 🤖 With agent  2 ───────────────────── │|
+17 |╭─ api#118 by @Aiko ──────────────── 15m ╮|
+18 |│   API-402 Retry webhook                │|
+19 |│   Review changes · 1 of yours open     │|
+20 |╰──────────────────── Codex rechecking ──╯|
+21 |│                                        │|
+22 |│                                        │|
 23 |│                                        │|
 style_runs:
 00: [0..2:fg=#A3ACBA bg=- mod=-] [2..14:fg=#EBEDF2 bg=- mod=B] [14..42:fg=#A3ACBA bg=- mod=-]
@@ -41,18 +41,18 @@ style_runs:
 08: [0..42:fg=#A3ACBA bg=- mod=-]
 09: [0..1:fg=#A3ACBA bg=- mod=-] [18..23:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 10: [0..42:fg=#A3ACBA bg=- mod=-]
-11: [0..42:fg=#EBEDF2 bg=- mod=-]
-12: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..7:fg=#EBEDF2 bg=#2E2F3E mod=B+U] [7..21:fg=#EBEDF2 bg=#2E2F3E mod=B] [21..23:fg=- bg=#2E2F3E mod=-] [23..26:fg=#68DBDE bg=#2E2F3E mod=-] [26..28:fg=#B5BDCA bg=#2E2F3E mod=-] [28..40:fg=#FF928D bg=#2E2F3E mod=-] [40..41:fg=- bg=#2E2F3E mod=-] [41..42:fg=#EBEDF2 bg=- mod=-]
-13: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..10:fg=#98BEFF bg=#2E2F3E mod=-] [10..39:fg=#EBEDF2 bg=#2E2F3E mod=-] [39..41:fg=- bg=#2E2F3E mod=-] [41..42:fg=#EBEDF2 bg=- mod=-]
-14: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..15:fg=#76D89B bg=#2E2F3E mod=-] [15..18:fg=#B5BDCA bg=#2E2F3E mod=-] [18..28:fg=#76D89B bg=#2E2F3E mod=-] [28..41:fg=- bg=#2E2F3E mod=-] [41..42:fg=#EBEDF2 bg=- mod=-]
-15: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..21:fg=#B5BDCA bg=#2E2F3E mod=-] [21..41:fg=- bg=#2E2F3E mod=-] [41..42:fg=#EBEDF2 bg=- mod=-]
-16: [0..42:fg=#EBEDF2 bg=- mod=-]
-17: [0..42:fg=#A3ACBA bg=- mod=-]
-18: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#EBEDF2 bg=- mod=-] [18..21:fg=#EBEDF2 bg=- mod=U] [21..25:fg=#EBEDF2 bg=- mod=-] [31..40:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-19: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..9:fg=#98BEFF bg=- mod=-] [9..27:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-20: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..15:fg=#76D89B bg=- mod=-] [15..18:fg=#B5BDCA bg=- mod=-] [18..35:fg=#FF928D bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-21: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..19:fg=#B5BDCA bg=- mod=-] [19..31:fg=#FF928D bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-22: [0..42:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#FFD270 bg=- mod=B] [18..40:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+12: [0..3:fg=#EBEDF2 bg=- mod=-] [3..6:fg=#EBEDF2 bg=- mod=B+U] [6..10:fg=#EBEDF2 bg=- mod=B] [10..13:fg=#68DBDE bg=- mod=B] [13..17:fg=#B5BDCA bg=- mod=-] [17..20:fg=#68DBDE bg=- mod=-] [20..28:fg=#EBEDF2 bg=- mod=-] [28..40:fg=#FF928D bg=- mod=-] [40..42:fg=#EBEDF2 bg=- mod=-]
+13: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..7:fg=#EBEDF2 bg=#2E2F3E mod=B+U] [7..28:fg=#EBEDF2 bg=#2E2F3E mod=B] [28..41:fg=- bg=#2E2F3E mod=-] [41..42:fg=#EBEDF2 bg=- mod=-]
+14: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..10:fg=#98BEFF bg=#2E2F3E mod=-] [10..39:fg=#EBEDF2 bg=#2E2F3E mod=-] [39..41:fg=- bg=#2E2F3E mod=-] [41..42:fg=#EBEDF2 bg=- mod=-]
+15: [0..42:fg=#EBEDF2 bg=- mod=-]
+16: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#98BEFF bg=- mod=-] [19..40:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+17: [0..3:fg=#A3ACBA bg=- mod=-] [3..6:fg=#EBEDF2 bg=- mod=B] [6..10:fg=#FCA5DD bg=- mod=B] [10..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#FCA5DD bg=- mod=-] [19..37:fg=#A3ACBA bg=- mod=-] [37..40:fg=#B5BDCA bg=- mod=-] [40..42:fg=#A3ACBA bg=- mod=-]
+18: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#EBEDF2 bg=- mod=-] [18..21:fg=#EBEDF2 bg=- mod=U] [21..25:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+19: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#EBEDF2 bg=- mod=-] [18..21:fg=#B5BDCA bg=- mod=-] [21..36:fg=#FF928D bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+20: [0..22:fg=#A3ACBA bg=- mod=-] [22..27:fg=#98BEFF bg=- mod=-] [27..38:fg=#B5BDCA bg=- mod=-] [38..42:fg=#A3ACBA bg=- mod=-]
+21: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+22: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 23: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 hit_rects:
 [1, 14) x [0, 3) Overlay -> ModalBack
@@ -60,5 +60,5 @@ hit_rects:
 [2, 40) x [3, 4) Overlay -> ModalEditorField
 [0, 42) x [5, 8) Overlay -> SearchApply
 [0, 42) x [8, 11) Overlay -> SearchClear
-[0, 42) x [11, 17) Overlay -> SearchPreviewRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[0, 42) x [17, 23) Overlay -> SearchPreviewRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[0, 42) x [12, 16) Overlay -> SearchPreviewRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[0, 42) x [17, 21) Overlay -> SearchPreviewRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }

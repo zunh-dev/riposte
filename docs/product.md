@@ -70,7 +70,7 @@ Every shown PR belongs to **exactly one** group at any moment:
 - **Group priority:** `Needs you` → `With agent` → `Waiting` → `Done today`.
 - **Within `Needs you`:** Longest wait appears at the top so stale obligations never hide beneath fresh notifications.
 - **Overdue threshold:** Any PR waiting on you longer than `[me].respond_within` (default `8h`, counted strictly in your working hours) is marked **overdue**.
-- **Review progress:** Once review feedback exists, each PR shows labeled review-point counts (`1 open point`, `2 points resolved` on the board; `2 of 3 points resolved · 1 open` in Details) alongside a concise status overview of checks, blockers, approvals, and pending reviews. Unreviewed PRs omit empty progress chrome.
+- **Blocker-first status and review threads:** Each board row leads with a fixed repository and PR number column and explains the immediate blocker or next step (plus concise right-aligned provider/activity under `With agent`), surfacing viewer-owned and aggregate thread counts only when they explain the wait (`2 open threads`, `You have 2 open threads`, `Review changes · Your 2 threads resolved`, `Waiting for Aiko · 3 threads resolved`). Complete readiness, mergeability, approvals, pending reviewers, and thread breakdowns (`2 of 5 threads resolved · 3 open`, `Your threads · 1 resolved · 2 open`) stay in Details.
 - **Done today:** Shows the five most recently merged PRs by default (`m` expands the rest) so a productive day never pushes active PRs off screen.
 
 ## Teams

@@ -114,6 +114,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         }
     }
@@ -3614,5 +3617,208 @@ mod tests {
         assert!(matches!(err, FlowError::InvalidInput(_)));
         // Ensure no session row was created before validation failed.
         assert_eq!(store.load_sessions().await.expect("load sessions").len(), 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn approval_hold_verifies_on_protected_branch_and_open_threads_while_catching_later_changes()
+     {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let head = sha('e');
+        let pr_key = PrKey::parse("acme/api#98").expect("key");
+
+        // Reproduce the exact reviewer `/attack` round-2 state:
+        // - Teammate PR on a protected branch (`Mergeability::Blocked`, 0 approvals, checks passing)
+        // - Reviewer's own 2 review threads are STILL open (about to be resolved upon approval)
+        // - Reviewer's earlier `ChangesRequested` review is still effective on GitHub
+        let mut pr = make_pr("acme/api#98", "Mina", &head, t0);
+        pr.mergeability = Mergeability::Blocked;
+        pr.required_approvals = 1;
+        pr.reviews = vec![Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::ChangesRequested,
+            submitted_at: ts(t0.as_second() - 1_200),
+            is_bot: false,
+            commit_sha: Some(sha('1')),
+        }];
+        pr.resolved_threads = 0;
+        pr.total_threads = 2;
+        pr.review_threads = vec![
+            riposte_core::pull::ReviewThreadSummary {
+                is_resolved: false,
+                author: Some("jonas".to_owned()),
+            },
+            riposte_core::pull::ReviewThreadSummary {
+                is_resolved: false,
+                author: Some("jonas".to_owned()),
+            },
+        ];
+
+        let make_approve_hold = |id: &str, sess: &str| HoldRecord {
+            id: id.to_owned(),
+            revision: 1,
+            session_id: sess.to_owned(),
+            pr_key: pr_key.clone(),
+            head_sha: head.clone(),
+            action_kind: HoldActionKind::Approve,
+            review_lines: vec!["Both points are fixed and CI is green.".to_owned()],
+            merge_plan: None,
+            impact: Some("Posts your approval without merging.".to_owned()),
+            readiness_evidence: None,
+            state: HoldState::Open,
+            verification: HoldVerification::CacheLag,
+            created_at: t0,
+            heartbeat_at: Some(t0),
+        };
+
+        // 1. Approve hold MUST verify cleanly (neither `MissingEvidence` nor spurious `ReviewsChanged`).
+        let approve_hold = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-open", "sess-app-1"), t0)
+            .await
+            .expect("insert approve hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 1),
+                detail_res(pr.clone()),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+        let stored_verified = store
+            .load_hold("h-app-open".to_owned())
+            .await
+            .expect("load")
+            .expect("present");
+        assert!(stored_verified.can_accept_go("h-app-open", 1, "sess-app-1", &head));
+        assert_eq!(
+            stored_verified
+                .readiness_evidence
+                .as_ref()
+                .map(|ev| ev.unresolved_points),
+            Some(2)
+        );
+
+        // 2. Repeating verification against the SAME unchanged PR stays `Verified`.
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 2),
+                detail_res(pr.clone()),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+
+        // 3. Any LATER change to reviews or thread counts MUST supersede as `ReviewsChanged`!
+        let mut pr_new_thread = pr.clone();
+        pr_new_thread.total_threads = 3;
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 3),
+                detail_res(pr_new_thread),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+
+        // 4. Approve hold also verifies on `Behind` branches and on `Blocked` branches even when
+        //    1 prior approval already exists (e.g., CODEOWNERS or 2nd approval needed).
+        let mut pr_behind = pr.clone();
+        pr_behind.mergeability = Mergeability::Behind;
+        let h_behind = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-behind", "sess-app-2"), t0)
+            .await
+            .expect("insert behind hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_behind,
+                ts(t0.as_second() + 1),
+                detail_res(pr_behind),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+
+        let mut pr_codeowners_blocked = pr.clone();
+        pr_codeowners_blocked.reviews.push(Review {
+            author: "Aiko".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(t0.as_second() - 300),
+            is_bot: false,
+            commit_sha: Some(head.clone()),
+        });
+        let h_codeowners = store
+            .upsert_hold_replacing_open(make_approve_hold("h-app-co", "sess-app-3"), t0)
+            .await
+            .expect("insert codeowners hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_codeowners,
+                ts(t0.as_second() + 1),
+                detail_res(pr_codeowners_blocked),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+
+        // 5. Merge and ApproveAndMerge holds remain strictly fail-closed on open threads, Behind,
+        //    and unexplained Blocked states.
+        let h_merge_blocked = store
+            .upsert_hold_replacing_open(
+                make_merge_hold("h-merge-open", "sess-merge-1", pr_key.clone(), &head, t0),
+                t0,
+            )
+            .await
+            .expect("insert merge hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_merge_blocked,
+                ts(t0.as_second() + 1),
+                detail_res(pr.clone()),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+
+        // Clean PR on Blocked branch needing 1 approval: ApproveAndMerge verifies, Merge supersedes.
+        let mut pr_clean_blocked = make_pr("acme/api#98", "renovate[bot]", &head, t0);
+        pr_clean_blocked.author_is_bot = true;
+        pr_clean_blocked.mergeability = Mergeability::Blocked;
+        pr_clean_blocked.required_approvals = 1;
+        pr_clean_blocked.reviews.clear();
+        let mut fleche_hold = make_approve_hold("h-fleche-blk", "sess-fl-1");
+        fleche_hold.action_kind = HoldActionKind::ApproveAndMerge;
+        fleche_hold.merge_plan = Some(MergePlan {
+            method: MergeMethod::Squash,
+            base_branch: "main".to_owned(),
+            summary: Some("Squash package update".to_owned()),
+        });
+        let h_fleche = store
+            .upsert_hold_replacing_open(fleche_hold, t0)
+            .await
+            .expect("insert fleche hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_fleche,
+                ts(t0.as_second() + 1),
+                detail_res(pr_clean_blocked),
+            )
+            .await,
+            HoldVerification::Verified
+        );
     }
 }

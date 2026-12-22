@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use ratatui::layout::Rect;
 use riposte_core::agent::{
-    AgentProvider, HoldReadinessEvidence, HoldRecord, HoldVerification, QuestionRecord,
+    AgentProvider, HoldReadinessEvidence, HoldRecord, HoldVerification, QuestionRecord, Role,
     TerminalPrompt,
 };
 use riposte_core::board::{AttentionGroup, BoardItem};
@@ -166,30 +166,92 @@ impl FindFilter {
     }
 
     /// Returns `true` when EVERY token matches as an ordered grapheme subsequence in at least one
-    /// lowercase field of `item` (title, team, repo slug, `#number`, author, provider, or status).
+    /// complete cleaned lowercase source field of `item` (title, team, repository name/slug, PR
+    /// slug, `#number`, author login, displayed byline, linked/unconfirmed provider, standalone
+    /// status, compact primary/secondary clauses, activity labels including `watching`, or
+    /// underlying overview facts).
     pub fn matches_item(&self, item: &BoardItem) -> bool {
         if self.tokens.is_empty() {
             return true;
         }
         let title = clean_single_line(&item.title);
         let team = item.team.as_deref().unwrap_or("");
+        let repo_name = item.key.repo();
         let repo_slug = item.key.repo_slug();
+        let pr_slug = item.key.slug();
         let pr_num = format!("#{}", item.key.number());
         let author = clean_single_line(&item.author);
+        let byline = match item.role {
+            Role::Author => "by you".to_owned(),
+            Role::Lander => "by bot".to_owned(),
+            Role::Reviewer if item.is_bot => "by bot".to_owned(),
+            Role::Reviewer => format!("by @{author}"),
+        };
         let provider = item
             .session_provider
             .map_or("", AgentProvider::display_name);
+        let unconfirmed_provider = item
+            .unconfirmed_agent
+            .map_or("", AgentProvider::display_name);
         let status = clean_single_line(&item.status_sentence);
+        let primary_text = clean_single_line(&item.row_status.primary.text);
+        let primary_compact = item
+            .row_status
+            .primary
+            .compact_text
+            .as_deref()
+            .map_or_default(clean_single_line);
+        let secondary_text = item
+            .row_status
+            .secondary
+            .as_ref()
+            .map_or_default(|c| clean_single_line(&c.text));
+        let secondary_compact = item
+            .row_status
+            .secondary
+            .as_ref()
+            .and_then(|c| c.compact_text.as_deref())
+            .map_or_default(clean_single_line);
+        let activity_display = item
+            .row_status
+            .activity
+            .as_ref()
+            .map_or_default(riposte_core::board::RowActivity::display_text);
+        let watching_label = item
+            .row_status
+            .activity
+            .as_ref()
+            .filter(|a| a.verb.is_none())
+            .map_or_default(|a| format!("{} watching", a.provider.display_name()));
+        let overview_texts: Vec<String> = item
+            .overview_facts
+            .iter()
+            .map(|f| clean_single_line(&f.text))
+            .collect();
 
-        let fields = [
+        let mut fields: Vec<&str> = Vec::with_capacity(18 + overview_texts.len());
+        fields.extend([
             title.as_str(),
             team,
+            repo_name,
             repo_slug.as_str(),
+            pr_slug.as_str(),
             pr_num.as_str(),
             author.as_str(),
+            byline.as_str(),
             provider,
+            unconfirmed_provider,
             status.as_str(),
-        ];
+            primary_text.as_str(),
+            primary_compact.as_str(),
+            secondary_text.as_str(),
+            secondary_compact.as_str(),
+            activity_display.as_str(),
+            watching_label.as_str(),
+        ]);
+        for fact in &overview_texts {
+            fields.push(fact.as_str());
+        }
 
         self.tokens.iter().all(|token| {
             fields

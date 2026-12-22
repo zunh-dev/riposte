@@ -393,6 +393,12 @@ pub struct HoldReadinessFingerprint {
     pub total_threads: u32,
     /// Unresolved review points count.
     pub unresolved_points: u32,
+    /// Whether review history was truncated on GitHub.
+    #[serde(default)]
+    pub reviews_truncated: bool,
+    /// Whether review threads were truncated on GitHub.
+    #[serde(default)]
+    pub threads_truncated: bool,
     /// Mergeability state observed on GitHub.
     pub mergeability: Mergeability,
     /// Target base branch name.
@@ -502,6 +508,8 @@ impl HoldReadinessFingerprint {
             resolved_threads: pr.resolved_threads,
             total_threads: pr.total_threads,
             unresolved_points,
+            reviews_truncated: pr.reviews_truncated,
+            threads_truncated: pr.threads_truncated,
             mergeability: pr.mergeability,
             base_branch: clean_single_line(&pr.base_branch),
             default_branch: clean_single_line(&pr.default_branch),
@@ -540,6 +548,8 @@ impl HoldReadinessFingerprint {
             || self.resolved_threads != fresh.resolved_threads
             || self.total_threads != fresh.total_threads
             || self.unresolved_points != fresh.unresolved_points
+            || self.reviews_truncated != fresh.reviews_truncated
+            || self.threads_truncated != fresh.threads_truncated
         {
             return Some(StaleReason::ReviewsChanged);
         }
@@ -5861,6 +5871,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 3,
             total_threads: 3,
+            review_threads: vec![],
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![],
         }
     }

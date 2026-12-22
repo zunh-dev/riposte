@@ -8,16 +8,17 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::{
-    AgentProvider, AgentSessionState, FinishMode, HoldActionKind, Role, SessionSignal,
-    WorkflowKind, resolve_session_signal,
+    AgentActivity, AgentProvider, AgentSessionState, FinishMode, HoldActionKind, Role,
+    SessionSignal, WorkflowKind, resolve_session_signal,
 };
 use crate::clean::clean_single_line;
 use crate::pull::{
-    Blocker, CheckRollup, Mergeability, PendingReviewsSummary, PrEventKind, PrKey,
-    PrLifecycleState, PullRequest, ReadinessItem, Review, ReviewProgress, ReviewRequest,
-    ReviewVerdict, Viewer, blockers, count_rounds, eligible_workflows, is_merge_ready,
-    is_stacked_base, is_update_bot, primary_role, readiness_items_for_viewer, review_progress,
-    rollup_required_checks, summarize_pending_reviews, summarize_reviews,
+    Blocker, CheckRollup, Mergeability, PendingReviewsCompleteness, PendingReviewsSummary,
+    PrEventKind, PrKey, PrLifecycleState, PullRequest, ReadinessItem, Review, ReviewProgress,
+    ReviewRequest, ReviewVerdict, ThreadSummary, Viewer, blockers, count_rounds,
+    eligible_workflows, is_blocked_explained, is_merge_ready, is_stacked_base, is_update_bot,
+    primary_role, readiness_items_for_viewer, review_progress, rollup_required_checks,
+    summarize_pending_reviews, summarize_reviews, summarize_threads,
 };
 pub use crate::week::{
     Weekday, WorkHours, WorkingCalendar, WorkingSchedule, format_compact_age, format_duration_words,
@@ -85,8 +86,20 @@ pub enum AttentionReason {
     ChecksFailed,
     /// Merge conflicts exist.
     MergeConflicts,
+    /// Head branch is behind its base branch.
+    BranchBehind,
+    /// Blocked by repository rules without another visible blocker.
+    BlockedByRules,
+    /// Overview-only snapshot awaiting detail refresh.
+    DetailsPending,
+    /// Required review, thread, or check evidence is incomplete or unknown.
+    IncompleteEvidence,
+    /// Mergeability calculation is still pending.
+    MergeStatusUnknown,
     /// Your PR is approved, green, and ready to merge.
     ReadyToMerge,
+    /// Bot-authored package update requires approval/review.
+    ReviewPackageUpdate,
     /// Bot-authored package update is ready to review and land.
     PackageUpdateReady,
     /// Required checks are currently running.
@@ -97,6 +110,12 @@ pub enum AttentionReason {
     Draft,
     /// Waiting for another reviewer to review.
     WaitingForReview,
+    /// Viewer requested changes and all viewer-initiated threads are now resolved.
+    ReviewAgain,
+    /// Viewer has an effective approval on a teammate's PR.
+    YouApproved,
+    /// Teammate PR has viewer-initiated threads resolved without an active recheck trigger.
+    ViewerThreadsResolved,
     /// Teammate author is addressing your review points.
     AuthorFixingPoints,
     /// Teammate author can now merge their approved PR.
@@ -180,6 +199,187 @@ pub enum OverviewFactTone {
     Quiet,
 }
 
+/// Semantic category of one clause inside [`RowStatus`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowClauseKind {
+    /// Confirmed agent interruption (`stopped`, `permission`, `sign-in`, `question`, `hold`).
+    AgentInterruption,
+    /// Draft lifecycle state.
+    Draft,
+    /// Overview-only snapshot awaiting detail refresh.
+    DetailsPending,
+    /// Merge conflicts.
+    MergeConflicts,
+    /// Failing or unstable checks.
+    ChecksFailed,
+    /// Running checks.
+    ChecksRunning,
+    /// Head branch behind base branch.
+    BranchBehind,
+    /// Aggregate open review threads.
+    OpenThreads,
+    /// Effective change request.
+    ChangesRequested,
+    /// Incomplete or unknown required evidence.
+    IncompleteEvidence,
+    /// Waiting on reviewers or approvals.
+    #[default]
+    WaitingForReview,
+    /// Optional resolved-thread progress while waiting for approval.
+    ResolvedThreads,
+    /// Non-default stacked base branch.
+    StackedBase,
+    /// Unexplained repository branch-protection block.
+    BlockedByRules,
+    /// Mergeability still calculating or unknown.
+    MergeStatusUnknown,
+    /// Own PR ready to merge.
+    ReadyToMerge,
+    /// Teammate pushed commits requiring re-review.
+    ReviewChanges,
+    /// Direct or team review requested.
+    NeedsReview,
+    /// Viewer has an effective approval.
+    ViewerApproved,
+    /// Viewer-initiated unresolved review threads.
+    ViewerOpenThreads,
+    /// Viewer-initiated resolved review threads.
+    ViewerResolvedThreads,
+    /// Viewer requested changes and all viewer threads are resolved.
+    ReviewAgain,
+    /// Waiting for teammate author to act.
+    WaitingForAuthor,
+    /// Bot update awaiting approval/review.
+    ReviewPackageUpdate,
+    /// Bot update completely merge-ready.
+    PackageUpdateReady,
+    /// Mandatory unconfirmed-agent activity warning.
+    UnconfirmedAgent,
+    /// Merged today summary.
+    Merged,
+}
+
+/// Visual tone for a [`RowClause`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowClauseTone {
+    /// Primary actionable emphasis (`Text`).
+    Action,
+    /// Positive ready outcome or effective viewer approval (`Good`).
+    Good,
+    /// Failing check, conflict, open-thread count, change request, or unexpected stop (`Bad`).
+    Bad,
+    /// Waiting, draft, resolved progress, or informational context (`Quiet`).
+    #[default]
+    Quiet,
+}
+
+/// Single semantic status clause with optional compact form for tight viewports.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowClause {
+    /// Semantic identity of this clause.
+    pub kind: RowClauseKind,
+    /// Semantic display tone.
+    pub tone: RowClauseTone,
+    /// Full plain-English clause text.
+    pub text: String,
+    /// Shorter plain-English form preserving meaning when horizontal space is tight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_text: Option<String>,
+    /// Named waiting actor inside `text` to highlight in `ThemeRole::Others`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_actor: Option<String>,
+    /// `true` when this clause is an urgent failure or mandatory warning that must not be dropped.
+    #[serde(default)]
+    pub urgent: bool,
+    /// `true` when this clause is optional resolved-thread context shed first under width pressure.
+    #[serde(default)]
+    pub optional_resolved: bool,
+}
+
+impl RowClause {
+    fn new(kind: RowClauseKind, tone: RowClauseTone, text: impl Into<String>) -> Self {
+        Self {
+            kind,
+            tone,
+            text: text.into(),
+            compact_text: None,
+            highlight_actor: None,
+            urgent: false,
+            optional_resolved: false,
+        }
+    }
+
+    fn with_compact(mut self, compact: impl Into<String>) -> Self {
+        self.compact_text = Some(compact.into());
+        self
+    }
+
+    fn with_actor(mut self, actor: impl Into<String>) -> Self {
+        let cleaned = clean_single_line(&actor.into());
+        if !cleaned.is_empty() {
+            self.highlight_actor = Some(cleaned);
+        }
+        self
+    }
+
+    const fn urgent(mut self) -> Self {
+        self.urgent = true;
+        self
+    }
+
+    const fn optional_resolved(mut self) -> Self {
+        self.optional_resolved = true;
+        self
+    }
+}
+
+/// Concise right-aligned coding agent activity for `WithAgent` rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowActivity {
+    /// Linked coding agent provider.
+    pub provider: AgentProvider,
+    /// Concise active-work verb (`fixing`, `reviewing`, `rechecking`, `working`), or `None` when watching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<String>,
+}
+
+impl RowActivity {
+    /// Formats the compact display label (`Claude` when watching, `Codex fixing` when working).
+    pub fn display_text(&self) -> String {
+        match &self.verb {
+            Some(verb) if !verb.is_empty() => format!("{} {verb}", self.provider.display_name()),
+            _ => self.provider.display_name().to_owned(),
+        }
+    }
+}
+
+/// Structured, blocker-first board row explanation computed purely in `riposte-core`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowStatus {
+    /// Required primary explanation of what needs to happen next.
+    pub primary: RowClause,
+    /// Optional single secondary clause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary: Option<RowClause>,
+    /// Concise provider and activity indicator for `WithAgent` rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<RowActivity>,
+}
+
+impl RowStatus {
+    /// Formats the complete standalone primary+secondary status text (without right-aligned activity).
+    pub fn standalone_text(&self) -> String {
+        match &self.secondary {
+            Some(sec) if !sec.text.is_empty() => {
+                format!("{} \u{00B7} {}", self.primary.text, sec.text)
+            }
+            _ => self.primary.text.clone(),
+        }
+    }
+}
+
 /// One typed, deduplicated status overview clause shared by the TUI board and plain `riposte list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverviewFact {
@@ -226,8 +426,17 @@ pub struct BoardItem {
     pub display_age: String,
     /// `true` when `group == NeedsYou` and `working_wait_secs >= respond_within_secs`.
     pub overdue: bool,
-    /// Review point progress (`None` when `total_threads == 0`).
+    /// Review point progress (`None` when `total_threads == 0` or incomplete).
     pub review_progress: Option<ReviewProgress>,
+    /// Faithful GitHub mergeability state.
+    #[serde(default = "default_mergeability")]
+    pub mergeability: Mergeability,
+    /// Complete review-thread counts including viewer-initiated attribution and completeness flags.
+    #[serde(default)]
+    pub thread_summary: ThreadSummary,
+    /// Structured blocker-first row explanation shared across TUI, Find, and plain `riposte list`.
+    #[serde(default)]
+    pub row_status: RowStatus,
     /// Active merge blockers.
     pub blockers: Vec<Blocker>,
     /// Readiness checklist items.
@@ -442,10 +651,14 @@ fn compare_board_items(a: &BoardItem, b: &BoardItem) -> Ordering {
     })
 }
 
+const fn default_mergeability() -> Mergeability {
+    Mergeability::Unknown
+}
+
 struct Classification {
     group: AttentionGroup,
     reason: AttentionReason,
-    status_sentence: String,
+    row_status: RowStatus,
     waiting_actor: Option<String>,
     wait_started_at: Timestamp,
     session_provider: Option<AgentProvider>,
@@ -471,6 +684,7 @@ fn viewer_involved_on_bot_pr(pr: &PullRequest, viewer: &Viewer) -> bool {
         || latest_review_by_viewer(pr, viewer).is_some()
 }
 
+#[allow(clippy::too_many_lines)]
 fn classify_single_pr(
     pr: &PullRequest,
     sessions: &[AgentSessionState],
@@ -487,6 +701,7 @@ fn classify_single_pr(
     let role = primary_role(pr, ctx.viewer, ctx.update_bots);
     let workflows = eligible_workflows(pr, ctx.viewer, ctx.update_bots);
     let progress = review_progress(pr);
+    let thread_summary = summarize_threads(pr, Some(ctx.viewer));
     let pr_blockers = blockers(pr);
     let readiness = readiness_items_for_viewer(pr, Some(ctx.viewer));
     let merge_ready = is_merge_ready(pr);
@@ -503,7 +718,15 @@ fn classify_single_pr(
         Classification {
             group: AttentionGroup::DoneToday,
             reason: AttentionReason::MergedToday,
-            status_sentence,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::Merged,
+                    RowClauseTone::Good,
+                    status_sentence,
+                ),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: merged_at,
             session_provider: None,
@@ -512,9 +735,46 @@ fn classify_single_pr(
         match signal {
             SessionSignal::Unconfirmed { provider, .. } => {
                 unconfirmed_agent = Some(provider);
-                classify_without_session(pr, role, ctx.viewer)
+                let mut base = classify_without_session(pr, role, ctx.viewer, false);
+                base.row_status.secondary = Some(
+                    RowClause::new(
+                        RowClauseKind::UnconfirmedAgent,
+                        RowClauseTone::Quiet,
+                        format!("{} activity unknown", provider.display_name()),
+                    )
+                    .urgent(),
+                );
+                base
             }
-            other => classify_from_session(&other),
+            SessionSignal::Watching { provider, since } => {
+                let mut base = classify_without_session(pr, role, ctx.viewer, true);
+                base.group = AttentionGroup::WithAgent;
+                base.reason = AttentionReason::AgentWatching;
+                base.wait_started_at = since;
+                base.session_provider = Some(provider);
+                base.row_status.activity = Some(RowActivity {
+                    provider,
+                    verb: None,
+                });
+                base
+            }
+            SessionSignal::Active {
+                provider,
+                activity,
+                since,
+            } => {
+                let mut base = classify_without_session(pr, role, ctx.viewer, true);
+                base.group = AttentionGroup::WithAgent;
+                base.reason = AttentionReason::AgentActive;
+                base.wait_started_at = since;
+                base.session_provider = Some(provider);
+                base.row_status.activity = Some(RowActivity {
+                    provider,
+                    verb: Some(compact_activity_verb(&activity).to_owned()),
+                });
+                base
+            }
+            interruption => classify_from_session(&interruption),
         }
     } else {
         if is_bot
@@ -523,16 +783,18 @@ fn classify_single_pr(
         {
             return None;
         }
-        classify_without_session(pr, role, ctx.viewer)
+        classify_without_session(pr, role, ctx.viewer, false)
     };
 
     let overview_facts = build_overview_facts(
         pr,
         &pending_reviews,
+        &thread_summary,
         classification.reason,
         unconfirmed_agent,
     );
 
+    let status_sentence = classification.row_status.standalone_text();
     let wait_duration_secs = u64::try_from(
         ctx.now
             .as_second()
@@ -557,7 +819,7 @@ fn classify_single_pr(
         eligible_workflows: workflows,
         group: classification.group,
         reason: classification.reason,
-        status_sentence: classification.status_sentence,
+        status_sentence,
         waiting_actor: classification.waiting_actor,
         wait_started_at: classification.wait_started_at,
         wait_duration_secs,
@@ -565,6 +827,9 @@ fn classify_single_pr(
         display_age,
         overdue,
         review_progress: progress,
+        mergeability: pr.mergeability,
+        thread_summary,
+        row_status: classification.row_status,
         blockers: pr_blockers,
         readiness,
         merge_ready,
@@ -579,6 +844,15 @@ fn classify_single_pr(
         session_provider: classification.session_provider,
         unconfirmed_agent,
     })
+}
+
+const fn compact_activity_verb(activity: &AgentActivity) -> &'static str {
+    match activity {
+        AgentActivity::Reviewing => "reviewing",
+        AgentActivity::CheckingFixes => "rechecking",
+        AgentActivity::FixingPoints { .. } => "fixing",
+        AgentActivity::Working | AgentActivity::Custom { .. } => "working",
+    }
 }
 
 fn best_session_signal(
@@ -603,22 +877,38 @@ fn classify_from_session(signal: &SessionSignal) -> Classification {
     } else {
         AttentionGroup::WithAgent
     };
-    let reason = match signal {
-        SessionSignal::PermissionRequired { .. } => AttentionReason::AgentPermission,
-        SessionSignal::SignInRequired { .. } => AttentionReason::AgentSignIn,
-        SessionSignal::Question { .. } => AttentionReason::AgentQuestion,
-        SessionSignal::Hold { action_kind, .. } => AttentionReason::AgentHold(*action_kind),
-        SessionSignal::Active { .. } | SessionSignal::Unconfirmed { .. } => {
-            AttentionReason::AgentActive
+    let (reason, tone) = match signal {
+        SessionSignal::PermissionRequired { .. } => {
+            (AttentionReason::AgentPermission, RowClauseTone::Action)
         }
-        SessionSignal::Watching { .. } => AttentionReason::AgentWatching,
-        SessionSignal::Stopped { .. } => AttentionReason::AgentStopped,
+        SessionSignal::SignInRequired { .. } => {
+            (AttentionReason::AgentSignIn, RowClauseTone::Action)
+        }
+        SessionSignal::Question { .. } => (AttentionReason::AgentQuestion, RowClauseTone::Action),
+        SessionSignal::Hold { action_kind, .. } => (
+            AttentionReason::AgentHold(*action_kind),
+            RowClauseTone::Action,
+        ),
+        SessionSignal::Active { .. } | SessionSignal::Unconfirmed { .. } => {
+            (AttentionReason::AgentActive, RowClauseTone::Quiet)
+        }
+        SessionSignal::Watching { .. } => (AttentionReason::AgentWatching, RowClauseTone::Quiet),
+        SessionSignal::Stopped { .. } => (AttentionReason::AgentStopped, RowClauseTone::Bad),
     };
 
     Classification {
         group,
         reason,
-        status_sentence: signal.status_sentence(),
+        row_status: RowStatus {
+            primary: RowClause::new(
+                RowClauseKind::AgentInterruption,
+                tone,
+                signal.status_sentence(),
+            )
+            .urgent(),
+            secondary: None,
+            activity: None,
+        },
         waiting_actor: None,
         wait_started_at: signal.since(),
         session_provider: Some(signal.provider()),
@@ -629,6 +919,7 @@ fn classify_from_session(signal: &SessionSignal) -> Classification {
 fn build_overview_facts(
     pr: &PullRequest,
     pending_reviews: &PendingReviewsSummary,
+    threads: &ThreadSummary,
     reason: AttentionReason,
     unconfirmed_agent: Option<AgentProvider>,
 ) -> Vec<OverviewFact> {
@@ -646,17 +937,23 @@ fn build_overview_facts(
         });
     }
 
-    let unresolved = review_progress(pr).map_or(0, ReviewProgress::unresolved);
+    let check_rollup = rollup_required_checks(pr);
     let consumes_checks = matches!(
         reason,
         AttentionReason::ChecksFailed | AttentionReason::ChecksRunning
     );
-    let consumes_merge_obstacle = reason == AttentionReason::MergeConflicts;
+    let consumes_merge_obstacle = matches!(
+        reason,
+        AttentionReason::MergeConflicts
+            | AttentionReason::BranchBehind
+            | AttentionReason::BlockedByRules
+    );
     let consumes_changes_requested =
-        reason == AttentionReason::ReviewPointsToAnswer && unresolved == 0;
+        reason == AttentionReason::ReviewPointsToAnswer && threads.open == 0;
     let consumes_draft = reason == AttentionReason::Draft;
     let consumes_stacked = reason == AttentionReason::StackedBase;
-    let consumes_review_points = reason == AttentionReason::ReviewPointsToAnswer && unresolved > 0;
+    let consumes_review_points =
+        reason == AttentionReason::ReviewPointsToAnswer && threads.open > 0;
     let consumes_pending_reviews = reason == AttentionReason::WaitingForReview
         || (matches!(
             reason,
@@ -665,7 +962,7 @@ fn build_overview_facts(
 
     // 1. Required checks
     if !consumes_checks {
-        let (tone, text) = match rollup_required_checks(pr) {
+        let (tone, text) = match &check_rollup {
             CheckRollup::Failed(_) => (OverviewFactTone::Bad, "Checks failed"),
             CheckRollup::Running(_) => (OverviewFactTone::Quiet, "Checks running"),
             CheckRollup::Passing => (OverviewFactTone::Good, "Checks pass"),
@@ -679,7 +976,7 @@ fn build_overview_facts(
         });
     }
 
-    // 2. Merge obstacle (clean mergeability is omitted from list rows; Details retains it)
+    // 2. Merge obstacle (clean mergeability and explained branch-protection blocks are omitted)
     if !consumes_merge_obstacle {
         match pr.mergeability {
             Mergeability::Conflicting => facts.push(OverviewFact {
@@ -687,10 +984,41 @@ fn build_overview_facts(
                 tone: OverviewFactTone::Bad,
                 text: "Merge conflicts".to_owned(),
             }),
+            Mergeability::Behind => facts.push(OverviewFact {
+                kind: OverviewFactKind::MergeObstacle,
+                tone: OverviewFactTone::Bad,
+                text: "Branch behind".to_owned(),
+            }),
+            Mergeability::Blocked => {
+                if pr.detail_loaded
+                    && !is_blocked_explained(pr)
+                    && !pr.reviews_truncated
+                    && !pr.threads_truncated
+                {
+                    facts.push(OverviewFact {
+                        kind: OverviewFactKind::MergeObstacle,
+                        tone: OverviewFactTone::Bad,
+                        text: "Blocked by repo rules".to_owned(),
+                    });
+                }
+            }
+            Mergeability::Unstable => {
+                if !matches!(check_rollup, CheckRollup::Failed(_)) {
+                    facts.push(OverviewFact {
+                        kind: OverviewFactKind::MergeObstacle,
+                        tone: OverviewFactTone::Bad,
+                        text: "Checks failing".to_owned(),
+                    });
+                }
+            }
             Mergeability::Unknown => facts.push(OverviewFact {
                 kind: OverviewFactKind::MergeObstacle,
                 tone: OverviewFactTone::Quiet,
-                text: "Merge status pending".to_owned(),
+                text: if pr.detail_loaded {
+                    "Checking merge status".to_owned()
+                } else {
+                    "Merge status unknown".to_owned()
+                },
             }),
             Mergeability::Mergeable => {}
         }
@@ -723,7 +1051,19 @@ fn build_overview_facts(
     }
 
     // 5. Approvals
-    if pr.detail_loaded {
+    if !pr.detail_loaded {
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::Approvals,
+            tone: OverviewFactTone::Quiet,
+            text: "Reviews unknown".to_owned(),
+        });
+    } else if pr.reviews_truncated {
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::Approvals,
+            tone: OverviewFactTone::Quiet,
+            text: "Reviews incomplete".to_owned(),
+        });
+    } else {
         let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
         let (tone, text) = if approval_count >= pr.required_approvals && approval_count > 0 {
             let label = if approval_count == 1 {
@@ -747,29 +1087,33 @@ fn build_overview_facts(
             tone,
             text,
         });
-    } else {
-        facts.push(OverviewFact {
-            kind: OverviewFactKind::Approvals,
-            tone: OverviewFactTone::Quiet,
-            text: "Reviews unknown".to_owned(),
-        });
     }
 
-    // 6. Review points (TUI suppresses this clause when line 1 already displays review points)
-    if pr.detail_loaded
-        && !consumes_review_points
-        && let Some(progress) = review_progress(pr)
-    {
-        let tone = if progress.all_resolved() {
-            OverviewFactTone::Quiet
-        } else {
-            OverviewFactTone::Bad
-        };
-        facts.push(OverviewFact {
-            kind: OverviewFactKind::ReviewPoints,
-            tone,
-            text: progress.list_label(),
-        });
+    // 6. Review threads
+    if pr.detail_loaded && !consumes_review_points {
+        if pr.threads_truncated {
+            let (tone, text) = match threads.open {
+                0 => (OverviewFactTone::Quiet, "Threads incomplete".to_owned()),
+                1 => (OverviewFactTone::Bad, "At least 1 open thread".to_owned()),
+                n => (OverviewFactTone::Bad, format!("At least {n} open threads")),
+            };
+            facts.push(OverviewFact {
+                kind: OverviewFactKind::ReviewPoints,
+                tone,
+                text,
+            });
+        } else if let Some(progress) = review_progress(pr) {
+            let tone = if progress.all_resolved() {
+                OverviewFactTone::Quiet
+            } else {
+                OverviewFactTone::Bad
+            };
+            facts.push(OverviewFact {
+                kind: OverviewFactKind::ReviewPoints,
+                tone,
+                text: progress.list_label(),
+            });
+        }
     }
 
     // 7. Outstanding assignments
@@ -793,39 +1137,324 @@ fn build_overview_facts(
     facts
 }
 
-fn classify_without_session(pr: &PullRequest, role: Role, viewer: &Viewer) -> Classification {
+fn classify_without_session(
+    pr: &PullRequest,
+    role: Role,
+    viewer: &Viewer,
+    handled_by_agent: bool,
+) -> Classification {
+    // 1. Draft always leads across all roles.
     if pr.state == PrLifecycleState::Draft {
         return Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::Draft,
-            status_sentence: "Draft".to_owned(),
+            row_status: RowStatus {
+                primary: RowClause::new(RowClauseKind::Draft, RowClauseTone::Quiet, "Draft"),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: pr.updated_at,
             session_provider: None,
         };
     }
 
+    // 2. Overview-only snapshots preserve verified failures or direct review requests, never
+    //    claiming positive readiness or invented counts.
+    if !pr.detail_loaded {
+        return classify_overview_only(pr, role, viewer, handled_by_agent);
+    }
+
     match role {
-        Role::Author => classify_author_pr(pr),
-        Role::Lander => classify_lander_pr(pr),
-        Role::Reviewer => classify_reviewer_pr(pr, viewer),
+        Role::Author => classify_author_pr(pr, viewer),
+        Role::Lander => classify_lander_pr(pr, viewer),
+        Role::Reviewer => classify_reviewer_pr(pr, viewer, handled_by_agent),
     }
 }
 
-fn classify_author_pr(pr: &PullRequest) -> Classification {
-    let unresolved = review_progress(pr).map_or(0, ReviewProgress::unresolved);
-    let reviews = summarize_reviews(pr);
+fn classify_overview_only(
+    pr: &PullRequest,
+    role: Role,
+    viewer: &Viewer,
+    handled_by_agent: bool,
+) -> Classification {
+    let check_rollup = rollup_required_checks(pr);
+    let clean_author = clean_single_line(&pr.author);
 
-    if unresolved > 0 || !reviews.changes_requested_by.is_empty() {
-        let status_sentence = match unresolved {
-            0 => "Changes requested".to_owned(),
-            1 => "1 point to answer".to_owned(),
-            count => format!("{count} points to answer"),
+    if pr.mergeability == Mergeability::Conflicting {
+        let group = if role == Role::Reviewer {
+            AttentionGroup::Waiting
+        } else {
+            AttentionGroup::NeedsYou
         };
+        let secondary = checks_failed_clause(pr, &check_rollup);
+        return Classification {
+            group,
+            reason: AttentionReason::MergeConflicts,
+            row_status: RowStatus {
+                primary: merge_conflicts_clause(),
+                secondary,
+                activity: None,
+            },
+            waiting_actor: (role == Role::Reviewer).then_some(clean_author),
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    if let Some(cf) = checks_failed_clause(pr, &check_rollup) {
+        let group = if role == Role::Reviewer {
+            AttentionGroup::Waiting
+        } else {
+            AttentionGroup::NeedsYou
+        };
+        return Classification {
+            group,
+            reason: AttentionReason::ChecksFailed,
+            row_status: RowStatus {
+                primary: cf,
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: (role == Role::Reviewer).then_some(clean_author),
+            wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    if role == Role::Reviewer
+        && let Some(req) = direct_request_for_viewer(pr, viewer)
+    {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::ReviewRequested,
+            row_status: RowStatus {
+                primary: needs_your_review_clause(handled_by_agent),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: req.requested_at.or(pr.ready_at).unwrap_or(pr.created_at),
+            session_provider: None,
+        };
+    }
+
+    Classification {
+        group: AttentionGroup::Waiting,
+        reason: AttentionReason::DetailsPending,
+        row_status: RowStatus {
+            primary: RowClause::new(
+                RowClauseKind::DetailsPending,
+                RowClauseTone::Quiet,
+                "Details pending",
+            ),
+            secondary: None,
+            activity: None,
+        },
+        waiting_actor: None,
+        wait_started_at: pr.updated_at,
+        session_provider: None,
+    }
+}
+
+fn merge_conflicts_clause() -> RowClause {
+    RowClause::new(
+        RowClauseKind::MergeConflicts,
+        RowClauseTone::Bad,
+        "Merge conflicts",
+    )
+    .with_compact("Conflicts")
+    .urgent()
+}
+
+fn checks_failed_clause(pr: &PullRequest, check_rollup: &CheckRollup) -> Option<RowClause> {
+    if matches!(check_rollup, CheckRollup::Failed(_)) {
+        Some(
+            RowClause::new(
+                RowClauseKind::ChecksFailed,
+                RowClauseTone::Bad,
+                "Checks failed",
+            )
+            .urgent(),
+        )
+    } else if pr.mergeability == Mergeability::Unstable {
+        Some(
+            RowClause::new(
+                RowClauseKind::ChecksFailed,
+                RowClauseTone::Bad,
+                "Checks failing",
+            )
+            .urgent(),
+        )
+    } else {
+        None
+    }
+}
+
+fn open_threads_clause(pr: &PullRequest, threads: &ThreadSummary) -> Option<RowClause> {
+    if threads.open == 0 {
+        return None;
+    }
+    let text = if pr.threads_truncated {
+        if threads.open == 1 {
+            "At least 1 open thread".to_owned()
+        } else {
+            format!("At least {} open threads", threads.open)
+        }
+    } else if threads.open == 1 {
+        "1 open thread".to_owned()
+    } else {
+        format!("{} open threads", threads.open)
+    };
+    Some(RowClause::new(RowClauseKind::OpenThreads, RowClauseTone::Bad, text).urgent())
+}
+
+fn viewer_open_threads_clause(count: u32) -> RowClause {
+    let text = if count == 1 {
+        "You have 1 open thread".to_owned()
+    } else {
+        format!("You have {count} open threads")
+    };
+    let compact = format!("{count} of yours open");
+    RowClause::new(RowClauseKind::ViewerOpenThreads, RowClauseTone::Bad, text).with_compact(compact)
+}
+
+fn viewer_resolved_threads_clause(count: u32) -> RowClause {
+    let text = if count == 1 {
+        "Your thread resolved".to_owned()
+    } else {
+        format!("Your {count} threads resolved")
+    };
+    RowClause::new(
+        RowClauseKind::ViewerResolvedThreads,
+        RowClauseTone::Quiet,
+        text,
+    )
+}
+
+fn resolved_threads_context_clause(total: u32) -> RowClause {
+    let text = if total == 1 {
+        "1 thread resolved".to_owned()
+    } else {
+        format!("{total} threads resolved")
+    };
+    RowClause::new(RowClauseKind::ResolvedThreads, RowClauseTone::Quiet, text).optional_resolved()
+}
+
+fn needs_your_review_clause(handled_by_agent: bool) -> RowClause {
+    if handled_by_agent {
+        RowClause::new(
+            RowClauseKind::NeedsReview,
+            RowClauseTone::Action,
+            "Review requested",
+        )
+    } else {
+        RowClause::new(
+            RowClauseKind::NeedsReview,
+            RowClauseTone::Action,
+            "Needs your review",
+        )
+        .with_compact("Review requested")
+    }
+}
+
+fn incomplete_evidence_clause(pr: &PullRequest, check_rollup: &CheckRollup) -> Option<RowClause> {
+    if matches!(check_rollup, CheckRollup::Unknown) {
+        Some(RowClause::new(
+            RowClauseKind::IncompleteEvidence,
+            RowClauseTone::Quiet,
+            "Checks unknown",
+        ))
+    } else if pr.reviews_truncated {
+        Some(RowClause::new(
+            RowClauseKind::IncompleteEvidence,
+            RowClauseTone::Quiet,
+            "Reviews incomplete",
+        ))
+    } else if pr.threads_truncated {
+        Some(RowClause::new(
+            RowClauseKind::IncompleteEvidence,
+            RowClauseTone::Quiet,
+            "Threads incomplete",
+        ))
+    } else {
+        None
+    }
+}
+
+fn missing_approvals_count_clause(have: u32, required: u32) -> RowClause {
+    let remaining = required.saturating_sub(have);
+    let text = if have > 0 && remaining == 1 {
+        "Needs 1 more approval".to_owned()
+    } else if have > 0 && remaining > 1 {
+        format!("Needs {remaining} more approvals")
+    } else {
+        "Waiting for approval".to_owned()
+    };
+    RowClause::new(RowClauseKind::WaitingForReview, RowClauseTone::Quiet, text)
+}
+
+#[allow(clippy::too_many_lines)]
+fn classify_author_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
+    let threads = summarize_threads(pr, Some(viewer));
+    let reviews = summarize_reviews(pr);
+    let check_rollup = rollup_required_checks(pr);
+    let open_clause = open_threads_clause(pr, &threads);
+    let failed_checks = checks_failed_clause(pr, &check_rollup);
+
+    // 3. Conflict
+    if pr.mergeability == Mergeability::Conflicting {
+        let secondary = failed_checks.or(open_clause);
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::MergeConflicts,
+            row_status: RowStatus {
+                primary: merge_conflicts_clause(),
+                secondary,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 4. Failed checks or unstable state
+    if let Some(cf) = failed_checks {
+        let secondary = open_clause.or_else(|| {
+            (!reviews.changes_requested_by.is_empty()).then(|| {
+                RowClause::new(
+                    RowClauseKind::ChangesRequested,
+                    RowClauseTone::Bad,
+                    "Changes requested",
+                )
+                .urgent()
+            })
+        });
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::ChecksFailed,
+            row_status: RowStatus {
+                primary: cf,
+                secondary,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    // 5. Known unresolved threads (treats accompanying change request as related evidence)
+    if let Some(open_threads) = open_clause {
         return Classification {
             group: AttentionGroup::NeedsYou,
             reason: AttentionReason::ReviewPointsToAnswer,
-            status_sentence,
+            row_status: RowStatus {
+                primary: open_threads,
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: reviews
                 .earliest_changes_requested_at
@@ -834,108 +1463,468 @@ fn classify_author_pr(pr: &PullRequest) -> Classification {
         };
     }
 
-    if pr.mergeability == Mergeability::Conflicting {
+    // 6. Effective change request without unresolved threads
+    if !reviews.changes_requested_by.is_empty() {
         return Classification {
             group: AttentionGroup::NeedsYou,
-            reason: AttentionReason::MergeConflicts,
-            status_sentence: "Resolve merge conflicts".to_owned(),
+            reason: AttentionReason::ReviewPointsToAnswer,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ChangesRequested,
+                    RowClauseTone::Bad,
+                    "Changes requested",
+                )
+                .urgent(),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: reviews
+                .earliest_changes_requested_at
+                .unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    // 7. Branch behind
+    if pr.mergeability == Mergeability::Behind {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::BranchBehind,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::BranchBehind,
+                    RowClauseTone::Bad,
+                    "Branch behind",
+                )
+                .urgent(),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: pr.updated_at,
             session_provider: None,
         };
     }
 
-    let check_rollup = rollup_required_checks(pr);
-    if matches!(check_rollup, CheckRollup::Failed(_)) {
-        return Classification {
-            group: AttentionGroup::NeedsYou,
-            reason: AttentionReason::ChecksFailed,
-            status_sentence: "Checks failed".to_owned(),
-            waiting_actor: None,
-            wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
-            session_provider: None,
-        };
-    }
-
-    if is_merge_ready(pr) {
-        return Classification {
-            group: AttentionGroup::NeedsYou,
-            reason: AttentionReason::ReadyToMerge,
-            status_sentence: "Ready to merge".to_owned(),
-            waiting_actor: None,
-            wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
-            session_provider: None,
-        };
-    }
-
+    // 8. Required checks running
     if matches!(check_rollup, CheckRollup::Running(_)) {
         return Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::ChecksRunning,
-            status_sentence: "Checks running".to_owned(),
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ChecksRunning,
+                    RowClauseTone::Quiet,
+                    "Checks running",
+                ),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
             session_provider: None,
         };
     }
 
+    // 9. Missing required evidence
+    if let Some(inc) = incomplete_evidence_clause(pr, &check_rollup) {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::IncompleteEvidence,
+            row_status: RowStatus {
+                primary: inc,
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 10. Required approval shortfall
     let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
-    if is_stacked_base(pr)
-        && reviews.changes_requested_by.is_empty()
-        && approval_count >= pr.required_approvals
-    {
+    if approval_count < pr.required_approvals {
+        let mut wait =
+            waiting_for_review_classification(pr, None, approval_count, pr.required_approvals);
+        if threads.all_resolved() {
+            wait.row_status.secondary = Some(resolved_threads_context_clause(threads.total));
+        }
+        return wait;
+    }
+
+    // 11. Stacked base
+    if is_stacked_base(pr) {
         return Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::StackedBase,
-            status_sentence: format!("Targets {} (stacked)", clean_single_line(&pr.base_branch)),
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::StackedBase,
+                    RowClauseTone::Quiet,
+                    format!("Stacked on {}", clean_single_line(&pr.base_branch)),
+                ),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
             session_provider: None,
         };
     }
 
-    waiting_for_review_classification(pr, None)
+    // 12. Unexplained repository block
+    if pr.mergeability == Mergeability::Blocked {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::BlockedByRules,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::BlockedByRules,
+                    RowClauseTone::Bad,
+                    "Blocked by repo rules",
+                )
+                .urgent(),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 13. Unknown mergeability
+    if pr.mergeability == Mergeability::Unknown {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::MergeStatusUnknown,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::MergeStatusUnknown,
+                    RowClauseTone::Quiet,
+                    "Checking merge status",
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 14. Merge ready
+    if is_merge_ready(pr) {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::ReadyToMerge,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ReadyToMerge,
+                    RowClauseTone::Good,
+                    "Ready to merge",
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    // 15. Remaining inconsistent evidence
+    Classification {
+        group: AttentionGroup::Waiting,
+        reason: AttentionReason::IncompleteEvidence,
+        row_status: RowStatus {
+            primary: RowClause::new(
+                RowClauseKind::IncompleteEvidence,
+                RowClauseTone::Quiet,
+                "Readiness unknown",
+            ),
+            secondary: None,
+            activity: None,
+        },
+        waiting_actor: None,
+        wait_started_at: pr.updated_at,
+        session_provider: None,
+    }
 }
 
-fn classify_lander_pr(pr: &PullRequest) -> Classification {
-    match rollup_required_checks(pr) {
-        CheckRollup::Running(_) => Classification {
-            group: AttentionGroup::Waiting,
-            reason: AttentionReason::ChecksRunning,
-            status_sentence: "Checks running".to_owned(),
+#[allow(clippy::too_many_lines)]
+fn classify_lander_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
+    let threads = summarize_threads(pr, Some(viewer));
+    let reviews = summarize_reviews(pr);
+    let check_rollup = rollup_required_checks(pr);
+    let open_clause = open_threads_clause(pr, &threads);
+    let failed_checks = checks_failed_clause(pr, &check_rollup);
+
+    // 3. Conflicts
+    if pr.mergeability == Mergeability::Conflicting {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::MergeConflicts,
+            row_status: RowStatus {
+                primary: merge_conflicts_clause(),
+                secondary: failed_checks.or(open_clause),
+                activity: None,
+            },
             waiting_actor: None,
-            wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
+            wait_started_at: pr.updated_at,
             session_provider: None,
-        },
-        CheckRollup::Failed(_) => Classification {
+        };
+    }
+
+    // 4. Failed or unstable checks
+    if let Some(cf) = failed_checks {
+        return Classification {
             group: AttentionGroup::NeedsYou,
             reason: AttentionReason::ChecksFailed,
-            status_sentence: "Checks failed".to_owned(),
+            row_status: RowStatus {
+                primary: cf,
+                secondary: open_clause,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
             session_provider: None,
-        },
-        CheckRollup::Unknown | CheckRollup::NoneConfigured | CheckRollup::Passing => {
-            if pr.mergeability == Mergeability::Conflicting {
-                Classification {
-                    group: AttentionGroup::NeedsYou,
-                    reason: AttentionReason::MergeConflicts,
-                    status_sentence: "Resolve merge conflicts".to_owned(),
-                    waiting_actor: None,
-                    wait_started_at: pr.updated_at,
-                    session_provider: None,
-                }
-            } else {
-                Classification {
-                    group: AttentionGroup::NeedsYou,
-                    reason: AttentionReason::PackageUpdateReady,
-                    status_sentence: "Package update ready".to_owned(),
-                    waiting_actor: None,
-                    wait_started_at: pr.head_pushed_at.or(pr.ready_at).unwrap_or(pr.created_at),
-                    session_provider: None,
-                }
-            }
+        };
+    }
+
+    // 5. Unresolved threads
+    if let Some(open_threads) = open_clause {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::ReviewPointsToAnswer,
+            row_status: RowStatus {
+                primary: open_threads,
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: reviews
+                .earliest_changes_requested_at
+                .unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    // 6. Change requests
+    if !reviews.changes_requested_by.is_empty() {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::ReviewPointsToAnswer,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ChangesRequested,
+                    RowClauseTone::Bad,
+                    "Changes requested",
+                )
+                .urgent(),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: reviews
+                .earliest_changes_requested_at
+                .unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    // 7. Branch behind
+    if pr.mergeability == Mergeability::Behind {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::BranchBehind,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::BranchBehind,
+                    RowClauseTone::Bad,
+                    "Branch behind",
+                )
+                .urgent(),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 8. Running checks
+    if matches!(check_rollup, CheckRollup::Running(_)) {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::ChecksRunning,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ChecksRunning,
+                    RowClauseTone::Quiet,
+                    "Checks running",
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    // 9. Missing essential evidence
+    if let Some(inc) = incomplete_evidence_clause(pr, &check_rollup) {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::IncompleteEvidence,
+            row_status: RowStatus {
+                primary: inc,
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 10. Stacked base
+    if is_stacked_base(pr) {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::StackedBase,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::StackedBase,
+                    RowClauseTone::Quiet,
+                    format!("Stacked on {}", clean_single_line(&pr.base_branch)),
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 11 & 12. Approval required vs viewer already approved
+    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+    let viewer_approved = effective_review_by_viewer(pr, viewer)
+        .is_some_and(|rev| rev.verdict == ReviewVerdict::Approved);
+    if approval_count < pr.required_approvals {
+        if !viewer_approved {
+            return Classification {
+                group: AttentionGroup::NeedsYou,
+                reason: AttentionReason::ReviewPackageUpdate,
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::ReviewPackageUpdate,
+                        RowClauseTone::Action,
+                        "Review package update",
+                    ),
+                    secondary: None,
+                    activity: None,
+                },
+                waiting_actor: None,
+                wait_started_at: pr.head_pushed_at.or(pr.ready_at).unwrap_or(pr.created_at),
+                session_provider: None,
+            };
         }
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::WaitingForReview,
+            row_status: RowStatus {
+                primary: missing_approvals_count_clause(approval_count, pr.required_approvals),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    // 13. Unexplained block
+    if pr.mergeability == Mergeability::Blocked {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::BlockedByRules,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::BlockedByRules,
+                    RowClauseTone::Bad,
+                    "Blocked by repo rules",
+                )
+                .urgent(),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 14. Unknown mergeability
+    if pr.mergeability == Mergeability::Unknown {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::MergeStatusUnknown,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::MergeStatusUnknown,
+                    RowClauseTone::Quiet,
+                    "Checking merge status",
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 15. Complete merge readiness
+    if is_merge_ready(pr) {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::PackageUpdateReady,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::PackageUpdateReady,
+                    RowClauseTone::Good,
+                    "Package update ready",
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.head_pushed_at.or(pr.ready_at).unwrap_or(pr.created_at),
+            session_provider: None,
+        };
+    }
+
+    Classification {
+        group: AttentionGroup::Waiting,
+        reason: AttentionReason::IncompleteEvidence,
+        row_status: RowStatus {
+            primary: RowClause::new(
+                RowClauseKind::IncompleteEvidence,
+                RowClauseTone::Quiet,
+                "Readiness unknown",
+            ),
+            secondary: None,
+            activity: None,
+        },
+        waiting_actor: None,
+        wait_started_at: pr.updated_at,
+        session_provider: None,
     }
 }
 
@@ -944,174 +1933,465 @@ struct RequestMatch {
     requested_at: Option<Timestamp>,
 }
 
-fn classify_reviewer_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
-    let direct_req = direct_request_for_viewer(pr, viewer);
-    let team_req = team_request_for_viewer(pr, viewer);
-    let viewer_review = latest_review_by_viewer(pr, viewer);
-
-    if let Some(needs_you) = classify_reviewer_needs_you(pr, direct_req, team_req, viewer_review) {
-        return needs_you;
+fn has_new_commits_after_review(pr: &PullRequest, rev: &Review) -> Option<Timestamp> {
+    let commit_at = latest_commit_timestamp(pr)?;
+    if commit_at <= rev.submitted_at {
+        return None;
     }
-
-    classify_reviewer_waiting(pr, viewer, viewer_review)
+    let clean_head = clean_single_line(&pr.head_sha);
+    if let Some(rev_sha) = rev
+        .commit_sha
+        .as_deref()
+        .map(clean_single_line)
+        .filter(|s| !s.is_empty())
+        && !clean_head.is_empty()
+        && rev_sha == clean_head
+    {
+        return None;
+    }
+    Some(commit_at)
 }
 
-fn classify_reviewer_needs_you(
+#[allow(clippy::too_many_lines)]
+fn classify_reviewer_pr(
     pr: &PullRequest,
-    direct_req: Option<RequestMatch>,
-    team_req: Option<RequestMatch>,
-    viewer_review: Option<&Review>,
-) -> Option<Classification> {
-    // 1. Author pushed fixes after the viewer's previous review.
-    if let Some(rev) = viewer_review
-        && let Some(commit_at) = latest_commit_timestamp(pr)
-        && commit_at > rev.submitted_at
+    viewer: &Viewer,
+    handled_by_agent: bool,
+) -> Classification {
+    let direct_req = direct_request_for_viewer(pr, viewer);
+    let team_req = team_request_for_viewer(pr, viewer);
+    let last_submitted = latest_submitted_review_by_viewer(pr, viewer);
+    let effective = effective_review_by_viewer(pr, viewer);
+    let threads = summarize_threads(pr, Some(viewer));
+    let reviews = summarize_reviews(pr);
+    let check_rollup = rollup_required_checks(pr);
+    let clean_author = clean_single_line(&pr.author);
+
+    let unanswered_direct = direct_req.filter(|req| {
+        last_submitted.is_none_or(|rev| req.requested_at.is_none_or(|at| rev.submitted_at < at))
+    });
+
+    // 3. New commits after change request, dismissed review, explicit re-request, or a commented
+    //    review with viewer-owned threads. A new push after an effective approval without an
+    //    explicit re-request or dismissal does not trigger recheck.
+    if let Some(rev) = last_submitted
+        && let Some(commit_at) = has_new_commits_after_review(pr, rev)
     {
-        let needs_recheck = matches!(
-            rev.verdict,
-            ReviewVerdict::ChangesRequested | ReviewVerdict::Dismissed
-        ) || direct_req.is_some()
-            || (rev.verdict == ReviewVerdict::Commented
-                && review_progress(pr).is_some_and(|p| !p.all_resolved()));
+        let effective_is_approved = effective.is_some_and(|r| r.verdict == ReviewVerdict::Approved);
+        let needs_recheck = if effective_is_approved {
+            unanswered_direct.is_some()
+        } else {
+            effective.is_some_and(|r| {
+                matches!(
+                    r.verdict,
+                    ReviewVerdict::ChangesRequested | ReviewVerdict::Dismissed
+                )
+            }) || unanswered_direct.is_some()
+                || (effective.is_none()
+                    && (threads.viewer_open.is_some_and(|n| n > 0)
+                        || threads.viewer_resolved.is_some_and(|n| n > 0)
+                        || (!threads.viewer_attribution_complete && threads.open > 0)))
+        };
 
         if needs_recheck {
-            return Some(Classification {
+            let secondary = if threads.viewer_attribution_complete {
+                threads
+                    .viewer_open
+                    .filter(|&n| n > 0)
+                    .map(viewer_open_threads_clause)
+                    .or_else(|| {
+                        threads
+                            .viewer_resolved
+                            .filter(|&n| n > 0)
+                            .map(viewer_resolved_threads_clause)
+                    })
+                    .or_else(|| checks_failed_clause(pr, &check_rollup))
+            } else {
+                checks_failed_clause(pr, &check_rollup)
+            };
+            return Classification {
                 group: AttentionGroup::NeedsYou,
                 reason: AttentionReason::FixesReadyToReview,
-                status_sentence: "Fixes ready to review".to_owned(),
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::ReviewChanges,
+                        RowClauseTone::Action,
+                        "Review changes",
+                    ),
+                    secondary,
+                    activity: None,
+                },
                 waiting_actor: None,
                 wait_started_at: commit_at,
                 session_provider: None,
-            });
+            };
         }
     }
 
-    // 2. Direct review requested (either first review or explicit re-request).
-    if let Some(req) = direct_req {
-        let already_reviewed_after_request = viewer_review
-            .is_some_and(|rev| req.requested_at.is_some_and(|at| rev.submitted_at >= at));
-        if !already_reviewed_after_request {
-            return Some(Classification {
-                group: AttentionGroup::NeedsYou,
-                reason: AttentionReason::ReviewRequested,
-                status_sentence: "Review requested".to_owned(),
-                waiting_actor: None,
-                wait_started_at: req.requested_at.or(pr.ready_at).unwrap_or(pr.created_at),
-                session_provider: None,
-            });
-        }
-    }
-
-    // 3. Team review requested and viewer has not reviewed yet.
-    if viewer_review.is_none()
-        && let Some(req) = team_req
-    {
-        return Some(Classification {
+    // 4. Unanswered direct review request
+    if let Some(req) = unanswered_direct {
+        let secondary = checks_failed_clause(pr, &check_rollup).or_else(|| {
+            (pr.mergeability == Mergeability::Conflicting).then(merge_conflicts_clause)
+        });
+        return Classification {
             group: AttentionGroup::NeedsYou,
-            reason: AttentionReason::TeamReviewRequested,
-            status_sentence: "Your team was asked to review".to_owned(),
+            reason: AttentionReason::ReviewRequested,
+            row_status: RowStatus {
+                primary: needs_your_review_clause(handled_by_agent),
+                secondary,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: req.requested_at.or(pr.ready_at).unwrap_or(pr.created_at),
-            session_provider: None,
-        });
-    }
-
-    None
-}
-
-fn classify_reviewer_waiting(
-    pr: &PullRequest,
-    viewer: &Viewer,
-    viewer_review: Option<&Review>,
-) -> Classification {
-    let clean_author = clean_single_line(&pr.author);
-
-    // 4. Author is addressing review feedback.
-    let unresolved = review_progress(pr).map_or(0, ReviewProgress::unresolved);
-    let viewer_requested_changes =
-        viewer_review.is_some_and(|rev| rev.verdict == ReviewVerdict::ChangesRequested);
-    if viewer_requested_changes || (viewer_review.is_some() && unresolved > 0) {
-        return Classification {
-            group: AttentionGroup::Waiting,
-            reason: AttentionReason::AuthorFixingPoints,
-            status_sentence: format!("{clean_author} is fixing review points"),
-            waiting_actor: Some(clean_author),
-            wait_started_at: viewer_review.map_or(pr.updated_at, |r| r.submitted_at),
             session_provider: None,
         };
     }
 
-    // 5. Waiting on CI or conflicts.
-    match rollup_required_checks(pr) {
-        CheckRollup::Running(_) => {
-            return Classification {
-                group: AttentionGroup::Waiting,
-                reason: AttentionReason::ChecksRunning,
-                status_sentence: "Checks running".to_owned(),
-                waiting_actor: None,
-                wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
-                session_provider: None,
-            };
-        }
-        CheckRollup::Failed(_) => {
-            return Classification {
-                group: AttentionGroup::Waiting,
-                reason: AttentionReason::ChecksFailed,
-                status_sentence: "Checks failed".to_owned(),
-                waiting_actor: Some(clean_author),
-                wait_started_at: pr.updated_at,
-                session_provider: None,
-            };
-        }
-        CheckRollup::Unknown | CheckRollup::NoneConfigured | CheckRollup::Passing => {}
+    // 5. Team review requested and viewer has not reviewed yet
+    if last_submitted.is_none()
+        && let Some(req) = team_req
+    {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::TeamReviewRequested,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::NeedsReview,
+                    RowClauseTone::Action,
+                    "Team review requested",
+                ),
+                secondary: checks_failed_clause(pr, &check_rollup),
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: req.requested_at.or(pr.ready_at).unwrap_or(pr.created_at),
+            session_provider: None,
+        };
     }
 
-    if pr.mergeability == Mergeability::Conflicting {
+    // 6. Effective viewer approval
+    if let Some(app_rev) = effective.filter(|r| r.verdict == ReviewVerdict::Approved) {
+        let (rem_clause, rem_reason, rem_actor) = reviewer_remaining_condition(
+            pr,
+            viewer,
+            &threads,
+            &reviews,
+            &check_rollup,
+            &clean_author,
+        );
+        let reason = if rem_reason == AttentionReason::WaitingForAuthorToMerge {
+            AttentionReason::WaitingForAuthorToMerge
+        } else {
+            AttentionReason::YouApproved
+        };
         return Classification {
             group: AttentionGroup::Waiting,
-            reason: AttentionReason::MergeConflicts,
-            status_sentence: "Resolve merge conflicts".to_owned(),
+            reason,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ViewerApproved,
+                    RowClauseTone::Good,
+                    "You approved",
+                ),
+                secondary: Some(rem_clause),
+                activity: None,
+            },
+            waiting_actor: rem_actor,
+            wait_started_at: app_rev.submitted_at,
+            session_provider: None,
+        };
+    }
+
+    // 7. Viewer-owned unresolved threads
+    if threads.viewer_attribution_complete
+        && let Some(v_open) = threads.viewer_open.filter(|&n| n > 0)
+    {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::AuthorFixingPoints,
+            row_status: RowStatus {
+                primary: viewer_open_threads_clause(v_open),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: Some(clean_author),
+            wait_started_at: last_submitted.map_or(pr.updated_at, |r| r.submitted_at),
+            session_provider: None,
+        };
+    }
+
+    // 8. Effective viewer change request with all viewer threads known resolved (at least 1 existed)
+    let viewer_requested_changes =
+        effective.is_some_and(|r| r.verdict == ReviewVerdict::ChangesRequested);
+    if viewer_requested_changes
+        && threads.viewer_attribution_complete
+        && threads.viewer_open == Some(0)
+        && let Some(v_res) = threads.viewer_resolved.filter(|&n| n > 0)
+    {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::ReviewAgain,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ReviewAgain,
+                    RowClauseTone::Action,
+                    "Review again",
+                ),
+                secondary: Some(viewer_resolved_threads_clause(v_res)),
+                activity: None,
+            },
+            waiting_actor: None,
             wait_started_at: pr.updated_at,
             session_provider: None,
         };
     }
 
-    // 6. Approved and ready for author to merge, stacked on a non-default base, or waiting for
-    //    additional reviewers.
-    if is_merge_ready(pr) {
+    // 9. Effective viewer change request without confirmed resolution
+    if viewer_requested_changes {
         return Classification {
             group: AttentionGroup::Waiting,
-            reason: AttentionReason::WaitingForAuthorToMerge,
-            status_sentence: format!("Waiting for {clean_author} to merge"),
+            reason: AttentionReason::AuthorFixingPoints,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::WaitingForAuthor,
+                    RowClauseTone::Quiet,
+                    format!("Waiting for {clean_author} to make changes"),
+                )
+                .with_compact(format!("Waiting for {clean_author}"))
+                .with_actor(clean_author.clone()),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: Some(clean_author),
-            wait_started_at: viewer_review.map_or(pr.updated_at, |r| r.submitted_at),
+            wait_started_at: effective.map_or(pr.updated_at, |r| r.submitted_at),
             session_provider: None,
         };
     }
 
-    if is_stacked_base(pr) {
-        let reviews = summarize_reviews(pr);
-        let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
-        if reviews.changes_requested_by.is_empty() && approval_count >= pr.required_approvals {
-            return Classification {
-                group: AttentionGroup::Waiting,
-                reason: AttentionReason::StackedBase,
-                status_sentence: format!(
-                    "Targets {} (stacked)",
-                    clean_single_line(&pr.base_branch)
-                ),
-                waiting_actor: None,
-                wait_started_at: viewer_review.map_or(pr.updated_at, |r| r.submitted_at),
-                session_provider: None,
-            };
-        }
+    // 10. Viewer-owned threads resolved without active request or recheck trigger
+    if threads.viewer_attribution_complete
+        && threads.viewer_open == Some(0)
+        && let Some(v_res) = threads.viewer_resolved.filter(|&n| n > 0)
+    {
+        let (rem_clause, _, rem_actor) = reviewer_remaining_condition(
+            pr,
+            viewer,
+            &threads,
+            &reviews,
+            &check_rollup,
+            &clean_author,
+        );
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::ViewerThreadsResolved,
+            row_status: RowStatus {
+                primary: viewer_resolved_threads_clause(v_res),
+                secondary: Some(rem_clause),
+                activity: None,
+            },
+            waiting_actor: rem_actor,
+            wait_started_at: last_submitted.map_or(pr.updated_at, |r| r.submitted_at),
+            session_provider: None,
+        };
     }
 
-    waiting_for_review_classification(pr, Some(viewer))
+    // 11. Other unresolved threads or change requests
+    if let Some(open_threads) = open_threads_clause(pr, &threads) {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::AuthorFixingPoints,
+            row_status: RowStatus {
+                primary: open_threads,
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: Some(clean_author),
+            wait_started_at: last_submitted.map_or(pr.updated_at, |r| r.submitted_at),
+            session_provider: None,
+        };
+    }
+    if !reviews.changes_requested_by.is_empty() {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::AuthorFixingPoints,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ChangesRequested,
+                    RowClauseTone::Bad,
+                    "Changes requested",
+                )
+                .urgent(),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: Some(clean_author),
+            wait_started_at: reviews
+                .earliest_changes_requested_at
+                .unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+
+    // 12. Remaining PR state (excluding viewer and viewer's teams from pending reviews)
+    let (rem_clause, rem_reason, rem_actor) =
+        reviewer_remaining_condition(pr, viewer, &threads, &reviews, &check_rollup, &clean_author);
+    Classification {
+        group: AttentionGroup::Waiting,
+        reason: rem_reason,
+        row_status: RowStatus {
+            primary: rem_clause,
+            secondary: None,
+            activity: None,
+        },
+        waiting_actor: rem_actor,
+        wait_started_at: last_submitted.map_or(pr.updated_at, |r| r.submitted_at),
+        session_provider: None,
+    }
 }
 
-fn waiting_for_review_classification(pr: &PullRequest, exclude: Option<&Viewer>) -> Classification {
+#[allow(clippy::too_many_lines)]
+fn reviewer_remaining_condition(
+    pr: &PullRequest,
+    viewer: &Viewer,
+    threads: &ThreadSummary,
+    reviews: &crate::pull::ReviewSummary,
+    check_rollup: &CheckRollup,
+    clean_author: &str,
+) -> (RowClause, AttentionReason, Option<String>) {
+    if pr.mergeability == Mergeability::Conflicting {
+        return (
+            merge_conflicts_clause(),
+            AttentionReason::MergeConflicts,
+            Some(clean_author.to_owned()),
+        );
+    }
+    if let Some(cf) = checks_failed_clause(pr, check_rollup) {
+        return (
+            cf,
+            AttentionReason::ChecksFailed,
+            Some(clean_author.to_owned()),
+        );
+    }
+    if let Some(open_threads) = open_threads_clause(pr, threads) {
+        return (
+            open_threads,
+            AttentionReason::AuthorFixingPoints,
+            Some(clean_author.to_owned()),
+        );
+    }
+    if !reviews.changes_requested_by.is_empty() {
+        return (
+            RowClause::new(
+                RowClauseKind::ChangesRequested,
+                RowClauseTone::Bad,
+                "Changes requested",
+            )
+            .urgent(),
+            AttentionReason::AuthorFixingPoints,
+            Some(clean_author.to_owned()),
+        );
+    }
+    if pr.mergeability == Mergeability::Behind {
+        return (
+            RowClause::new(
+                RowClauseKind::BranchBehind,
+                RowClauseTone::Bad,
+                "Branch behind",
+            )
+            .urgent(),
+            AttentionReason::BranchBehind,
+            Some(clean_author.to_owned()),
+        );
+    }
+    if matches!(check_rollup, CheckRollup::Running(_)) {
+        return (
+            RowClause::new(
+                RowClauseKind::ChecksRunning,
+                RowClauseTone::Quiet,
+                "Checks running",
+            ),
+            AttentionReason::ChecksRunning,
+            None,
+        );
+    }
+    if let Some(inc) = incomplete_evidence_clause(pr, check_rollup) {
+        return (inc, AttentionReason::IncompleteEvidence, None);
+    }
+    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+    if approval_count < pr.required_approvals {
+        let wait = waiting_for_review_classification(
+            pr,
+            Some(viewer),
+            approval_count,
+            pr.required_approvals,
+        );
+        return (wait.row_status.primary, wait.reason, wait.waiting_actor);
+    }
+    if is_stacked_base(pr) {
+        return (
+            RowClause::new(
+                RowClauseKind::StackedBase,
+                RowClauseTone::Quiet,
+                format!("Stacked on {}", clean_single_line(&pr.base_branch)),
+            ),
+            AttentionReason::StackedBase,
+            None,
+        );
+    }
+    if pr.mergeability == Mergeability::Blocked {
+        return (
+            RowClause::new(
+                RowClauseKind::BlockedByRules,
+                RowClauseTone::Bad,
+                "Blocked by repo rules",
+            )
+            .urgent(),
+            AttentionReason::BlockedByRules,
+            None,
+        );
+    }
+    if pr.mergeability == Mergeability::Unknown {
+        return (
+            RowClause::new(
+                RowClauseKind::MergeStatusUnknown,
+                RowClauseTone::Quiet,
+                "Checking merge status",
+            ),
+            AttentionReason::MergeStatusUnknown,
+            None,
+        );
+    }
+    if is_merge_ready(pr) {
+        return (
+            RowClause::new(
+                RowClauseKind::WaitingForAuthor,
+                RowClauseTone::Quiet,
+                format!("Waiting for {clean_author} to merge"),
+            )
+            .with_compact(format!("{clean_author} to merge"))
+            .with_actor(clean_author.to_owned()),
+            AttentionReason::WaitingForAuthorToMerge,
+            Some(clean_author.to_owned()),
+        );
+    }
+    (
+        RowClause::new(
+            RowClauseKind::IncompleteEvidence,
+            RowClauseTone::Quiet,
+            "Readiness unknown",
+        ),
+        AttentionReason::IncompleteEvidence,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn waiting_for_review_classification(
+    pr: &PullRequest,
+    exclude: Option<&Viewer>,
+    approval_count: u32,
+    required_approvals: u32,
+) -> Classification {
     let mut direct_by_key: BTreeMap<String, (String, Option<Timestamp>)> = BTreeMap::new();
     let mut team_by_key: BTreeMap<String, (String, Option<Timestamp>)> = BTreeMap::new();
 
@@ -1163,12 +2443,12 @@ fn waiting_for_review_classification(pr: &PullRequest, exclude: Option<&Viewer>)
     }
 
     let shown_count = direct_by_key.len() + team_by_key.len();
-    let total_count = if pr.review_requests_truncated {
+    let reliable_total = if pr.review_requests_truncated {
         pr.review_requests_total
             .and_then(|n| usize::try_from(n).ok())
-            .map_or(shown_count, |n| n.max(shown_count))
+            .map(|n| n.max(shown_count))
     } else {
-        shown_count
+        Some(shown_count)
     };
 
     let earliest_requested = direct_by_key
@@ -1178,11 +2458,59 @@ fn waiting_for_review_classification(pr: &PullRequest, exclude: Option<&Viewer>)
         .min();
     let wait_started_at = earliest_requested.or(pr.ready_at).unwrap_or(pr.created_at);
 
-    if total_count >= 2 {
+    // When some approvals already exist and the viewer is on a teammate PR (exclude is Some),
+    // or when no pending reviewers are reliably known, prefer explicit remaining approval counts.
+    if exclude.is_some() && approval_count > 0 && shown_count == 0 {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::WaitingForReview,
+            row_status: RowStatus {
+                primary: missing_approvals_count_clause(approval_count, required_approvals),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at,
+            session_provider: None,
+        };
+    }
+
+    let pending_summary = summarize_pending_reviews(pr, exclude);
+    let unreliable_trunc = matches!(
+        pending_summary.completeness,
+        PendingReviewsCompleteness::Truncated { total_count: None }
+    );
+
+    if unreliable_trunc {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::WaitingForReview,
+            row_status: RowStatus {
+                primary: missing_approvals_count_clause(approval_count, required_approvals),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at,
+            session_provider: None,
+        };
+    }
+
+    if let Some(total) = reliable_total
+        && total >= 2
+    {
         Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::WaitingForReview,
-            status_sentence: format!("Waiting for {total_count} reviews"),
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::WaitingForReview,
+                    RowClauseTone::Quiet,
+                    format!("Waiting for {total} reviews"),
+                ),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at,
             session_provider: None,
@@ -1191,7 +2519,16 @@ fn waiting_for_review_classification(pr: &PullRequest, exclude: Option<&Viewer>)
         Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::WaitingForReview,
-            status_sentence: format!("Waiting for {actor} to review"),
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::WaitingForReview,
+                    RowClauseTone::Quiet,
+                    format!("Waiting for {actor}"),
+                )
+                .with_actor(actor.clone()),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: Some(actor),
             wait_started_at,
             session_provider: None,
@@ -1201,7 +2538,16 @@ fn waiting_for_review_classification(pr: &PullRequest, exclude: Option<&Viewer>)
         Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::WaitingForReview,
-            status_sentence: format!("Waiting for {actor} to review"),
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::WaitingForReview,
+                    RowClauseTone::Quiet,
+                    format!("Waiting for {actor}"),
+                )
+                .with_actor(actor.clone()),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: Some(actor),
             wait_started_at,
             session_provider: None,
@@ -1210,7 +2556,11 @@ fn waiting_for_review_classification(pr: &PullRequest, exclude: Option<&Viewer>)
         Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::WaitingForReview,
-            status_sentence: "Waiting for review".to_owned(),
+            row_status: RowStatus {
+                primary: missing_approvals_count_clause(approval_count, required_approvals),
+                secondary: None,
+                activity: None,
+            },
             waiting_actor: None,
             wait_started_at: pr.ready_at.unwrap_or(pr.created_at),
             session_provider: None,
@@ -1242,11 +2592,29 @@ fn team_request_for_viewer(pr: &PullRequest, viewer: &Viewer) -> Option<RequestM
     })
 }
 
-fn latest_review_by_viewer<'a>(pr: &'a PullRequest, viewer: &Viewer) -> Option<&'a Review> {
+fn latest_submitted_review_by_viewer<'a>(
+    pr: &'a PullRequest,
+    viewer: &Viewer,
+) -> Option<&'a Review> {
     pr.reviews
         .iter()
-        .filter(|r| viewer.is_login(&r.author))
-        .max_by_key(|r| r.submitted_at)
+        .enumerate()
+        .filter(|(_, r)| viewer.is_login(&r.author))
+        .max_by_key(|(idx, r)| (r.submitted_at, *idx))
+        .map(|(_, r)| r)
+}
+
+fn effective_review_by_viewer<'a>(pr: &'a PullRequest, viewer: &Viewer) -> Option<&'a Review> {
+    pr.reviews
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| viewer.is_login(&r.author) && r.verdict != ReviewVerdict::Commented)
+        .max_by_key(|(idx, r)| (r.submitted_at, *idx))
+        .map(|(_, r)| r)
+}
+
+fn latest_review_by_viewer<'a>(pr: &'a PullRequest, viewer: &Viewer) -> Option<&'a Review> {
+    latest_submitted_review_by_viewer(pr, viewer)
 }
 
 fn latest_commit_timestamp(pr: &PullRequest) -> Option<Timestamp> {
@@ -1357,6 +2725,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: vec![],
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![],
         }
     }
@@ -1524,21 +2895,13 @@ mod tests {
         assert_classified(
             &board,
             &[
-                (
-                    "acme/web-app#4",
-                    AttentionGroup::NeedsYou,
-                    "3 points to answer",
-                ),
-                (
-                    "acme/web-app#40",
-                    AttentionGroup::NeedsYou,
-                    "1 point to answer",
-                ),
+                ("acme/web-app#4", AttentionGroup::NeedsYou, "3 open threads"),
+                ("acme/web-app#40", AttentionGroup::NeedsYou, "1 open thread"),
                 ("acme/web-app#5", AttentionGroup::NeedsYou, "Checks failed"),
                 (
                     "acme/web-app#6",
                     AttentionGroup::NeedsYou,
-                    "Resolve merge conflicts",
+                    "Merge conflicts",
                 ),
                 ("acme/web-app#7", AttentionGroup::NeedsYou, "Ready to merge"),
                 ("acme/web-app#9", AttentionGroup::Waiting, "Checks running"),
@@ -1546,7 +2909,7 @@ mod tests {
                 (
                     "acme/design-kit#11",
                     AttentionGroup::Waiting,
-                    "Waiting for Aiko to review",
+                    "Waiting for Aiko",
                 ),
             ],
         );
@@ -1611,7 +2974,7 @@ mod tests {
                 (
                     "acme/design-kit#8",
                     AttentionGroup::NeedsYou,
-                    "Package update ready",
+                    "Review package update",
                 ),
                 (
                     "acme/design-kit#81",
@@ -1626,7 +2989,7 @@ mod tests {
                 (
                     "acme/design-kit#23",
                     AttentionGroup::NeedsYou,
-                    "Resolve merge conflicts",
+                    "Merge conflicts",
                 ),
             ],
         );
@@ -1712,26 +3075,22 @@ mod tests {
         assert_classified(
             &board,
             &[
-                ("acme/api#1", AttentionGroup::NeedsYou, "Review requested"),
+                ("acme/api#1", AttentionGroup::NeedsYou, "Needs your review"),
                 (
                     "acme/api#2",
                     AttentionGroup::NeedsYou,
-                    "Your team was asked to review",
+                    "Team review requested",
                 ),
-                (
-                    "acme/api#3",
-                    AttentionGroup::NeedsYou,
-                    "Fixes ready to review",
-                ),
+                ("acme/api#3", AttentionGroup::NeedsYou, "Review changes"),
                 (
                     "acme/api#12",
                     AttentionGroup::Waiting,
-                    "Mina is fixing review points",
+                    "Waiting for Mina to make changes",
                 ),
                 (
                     "acme/api#13",
                     AttentionGroup::Waiting,
-                    "Waiting for Mina to merge",
+                    "You approved \u{00B7} Waiting for Mina to merge",
                 ),
             ],
         );
@@ -1840,6 +3199,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn agent_sessions_and_unfiltered_team_counts() {
         let viewer = Viewer::new("jonas");
         let rules = teams();
@@ -1934,9 +3294,21 @@ mod tests {
                 (
                     "acme/web-app#98",
                     AttentionGroup::WithAgent,
-                    "Grok is watching",
+                    "Waiting for approval",
                 ),
             ],
+        );
+        let watched = board
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/web-app#98")
+            .expect("watched PR present");
+        assert_eq!(
+            watched.row_status.activity,
+            Some(RowActivity {
+                provider: AgentProvider::Grok,
+                verb: None,
+            })
         );
     }
 
@@ -1997,15 +3369,11 @@ mod tests {
         assert_classified(
             &board,
             &[
-                (
-                    "acme/api#20",
-                    AttentionGroup::NeedsYou,
-                    "Fixes ready to review",
-                ),
+                ("acme/api#20", AttentionGroup::NeedsYou, "Review changes"),
                 (
                     "acme/api#21",
                     AttentionGroup::Waiting,
-                    "Waiting for Mina to merge",
+                    "You approved \u{00B7} Waiting for Mina to merge",
                 ),
                 (
                     "acme/web-app#24",
@@ -2227,13 +3595,21 @@ mod tests {
         assert_classified(
             &board,
             &[
-                ("acme/api#30", AttentionGroup::NeedsYou, "Review requested"),
-                ("acme/api#31", AttentionGroup::Waiting, "Checks running"),
-                ("acme/api#32", AttentionGroup::Waiting, "Checks failed"),
+                ("acme/api#30", AttentionGroup::NeedsYou, "Needs your review"),
+                (
+                    "acme/api#31",
+                    AttentionGroup::Waiting,
+                    "You approved \u{00B7} Checks running",
+                ),
+                (
+                    "acme/api#32",
+                    AttentionGroup::Waiting,
+                    "You approved \u{00B7} Checks failed",
+                ),
                 (
                     "acme/api#33",
                     AttentionGroup::Waiting,
-                    "Resolve merge conflicts",
+                    "You approved \u{00B7} Merge conflicts",
                 ),
                 (
                     "acme/web-app#34",
@@ -2302,7 +3678,7 @@ mod tests {
             .expect("own stacked PR present");
         assert_eq!(own_item.group, AttentionGroup::Waiting);
         assert_eq!(own_item.reason, AttentionReason::StackedBase);
-        assert_eq!(own_item.status_sentence, "Targets feat/parent (stacked)");
+        assert_eq!(own_item.status_sentence, "Stacked on feat/parent");
         assert!(own_item.blockers.contains(&Blocker::StackedBase {
             base_branch: "feat/parent".to_owned(),
             default_branch: "main".to_owned(),
@@ -2314,8 +3690,11 @@ mod tests {
             .find(|i| i.key.slug() == "acme/api#71")
             .expect("reviewed stacked PR present");
         assert_eq!(rev_item.group, AttentionGroup::Waiting);
-        assert_eq!(rev_item.reason, AttentionReason::StackedBase);
-        assert_eq!(rev_item.status_sentence, "Targets feat/base-api (stacked)");
+        assert_eq!(rev_item.reason, AttentionReason::YouApproved);
+        assert_eq!(
+            rev_item.status_sentence,
+            "You approved \u{00B7} Stacked on feat/base-api"
+        );
     }
 
     #[test]
@@ -2591,7 +3970,7 @@ mod tests {
             .iter()
             .find(|i| i.key.slug() == "acme/design-kit#73")
             .expect("present");
-        assert_eq!(team_wait.status_sentence, "Waiting for team WEB to review");
+        assert_eq!(team_wait.status_sentence, "Waiting for team WEB");
         assert_eq!(team_wait.waiting_actor.as_deref(), Some("team WEB"));
 
         let unconf = board
@@ -2601,7 +3980,19 @@ mod tests {
             .expect("present");
         assert_eq!(unconf.group, AttentionGroup::NeedsYou);
         assert_eq!(unconf.reason, AttentionReason::ChecksFailed);
-        assert_eq!(unconf.status_sentence, "Checks failed");
+        assert_eq!(
+            unconf.status_sentence,
+            "Checks failed \u{00B7} Claude activity unknown"
+        );
+        assert_eq!(unconf.row_status.primary.text, "Checks failed");
+        assert_eq!(
+            unconf
+                .row_status
+                .secondary
+                .as_ref()
+                .map(|c| c.text.as_str()),
+            Some("Claude activity unknown")
+        );
         assert_eq!(unconf.session_provider, None);
         assert_eq!(unconf.unconfirmed_agent, Some(AgentProvider::Claude));
         assert_eq!(
@@ -2619,11 +4010,420 @@ mod tests {
             .find(|i| i.key.slug() == "acme/web-app#100")
             .expect("present");
         assert!(!ov.merge_ready);
+        assert_eq!(ov.status_sentence, "Details pending");
         assert!(
             ov.overview_facts
                 .iter()
                 .any(|f| f.text == "Reviews unknown")
         );
         assert!(!ov.overview_facts.iter().any(|f| f.text == "No approvals"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn blocker_first_engine_covers_mergeability_threads_reviews_bots_and_agents() {
+        use crate::pull::ReviewThreadSummary;
+
+        let now = parse_ts("2026-12-21T15:00:00Z");
+        let cal = WorkingCalendar::default_in(TimeZone::UTC);
+        let viewer = Viewer::with_teams("jonas", vec!["WEB".to_owned()]);
+        let teams = vec![TeamRule {
+            key: "WEB".to_owned(),
+            repos: vec!["acme/web-app".to_owned(), "acme/api".to_owned()],
+            finish: FinishMode::Hold,
+            agent: None,
+        }];
+        let configured = vec!["acme/web-app".to_owned(), "acme/api".to_owned()];
+        let bots = vec!["renovate[bot]".to_owned()];
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &teams,
+            configured_repos: &configured,
+            update_bots: &bots,
+            calendar: &cal,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+
+        // 1. Protected branch `Blocked` explained by missing approval -> no bogus merge obstacle.
+        let mut pr_blocked_explained = make_pr(
+            "acme/web-app#201",
+            "WEB-1 Protected awaiting review",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_blocked_explained.mergeability = Mergeability::Blocked;
+        pr_blocked_explained.review_requests = vec![ReviewRequest::Direct {
+            login: "Aiko".to_owned(),
+            requested_at: Some(parse_ts("2026-12-21T14:30:00Z")),
+        }];
+
+        // 2. Protected branch `Blocked` unexplained -> `Blocked by repo rules` (NeedsYou).
+        let mut pr_blocked_unexplained = make_pr(
+            "acme/web-app#202",
+            "WEB-2 Unexplained block",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_blocked_unexplained.mergeability = Mergeability::Blocked;
+        pr_blocked_unexplained.reviews = vec![Review {
+            author: "Aiko".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: parse_ts("2026-12-21T14:25:00Z"),
+            is_bot: false,
+            commit_sha: Some(pr_blocked_unexplained.head_sha.clone()),
+        }];
+
+        // 3. `Behind` and `Unstable` (no failed required check) close merge gate with unique reasons.
+        let mut pr_behind = make_pr(
+            "acme/web-app#203",
+            "WEB-3 Behind main",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_behind.mergeability = Mergeability::Behind;
+        pr_behind.reviews = pr_blocked_unexplained.reviews.clone();
+
+        let mut pr_unstable = make_pr(
+            "acme/web-app#204",
+            "WEB-4 Unstable checks",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_unstable.mergeability = Mergeability::Unstable;
+
+        // 4. Simultaneous urgent blockers: conflicts + failed checks, and failed checks + 2 open threads.
+        let mut pr_conf_fail = make_pr(
+            "acme/api#205",
+            "WEB-5 Conflicts and checks",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_conf_fail.mergeability = Mergeability::Conflicting;
+        pr_conf_fail.checks = Some(vec![CheckStatus::required(
+            "ci/test",
+            CheckConclusion::Failing,
+        )]);
+
+        let mut pr_fail_threads = make_pr(
+            "acme/api#206",
+            "WEB-6 Checks and threads",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_fail_threads.checks = Some(vec![CheckStatus::required(
+            "ci/test",
+            CheckConclusion::Failing,
+        )]);
+        pr_fail_threads.total_threads = 2;
+        pr_fail_threads.resolved_threads = 0;
+        pr_fail_threads.review_threads = vec![
+            ReviewThreadSummary {
+                is_resolved: false,
+                author: Some("Mina".to_owned()),
+            },
+            ReviewThreadSummary {
+                is_resolved: false,
+                author: Some("Mina".to_owned()),
+            },
+        ];
+
+        // 5. Effective approval followed by a comment-only review keeps approval effective,
+        //    and a later push without re-request does NOT force `Review changes`.
+        let mut pr_approved_then_comment = make_pr(
+            "acme/api#207",
+            "WEB-7 Approved then commented",
+            "Mina",
+            "2026-12-21T14:40:00Z",
+        );
+        pr_approved_then_comment.head_pushed_at = Some(parse_ts("2026-12-21T14:45:00Z"));
+        pr_approved_then_comment.reviews = vec![
+            Review {
+                author: "jonas".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                submitted_at: parse_ts("2026-12-21T14:10:00Z"),
+                is_bot: false,
+                commit_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+            },
+            Review {
+                author: "jonas".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                submitted_at: parse_ts("2026-12-21T14:20:00Z"),
+                is_bot: false,
+                commit_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+            },
+        ];
+
+        // 6. New commits after ChangesRequested triggers `Review changes` with viewer context,
+        //    whereas same-SHA commit timestamp does NOT spuriously trigger recheck.
+        let mut pr_recheck = make_pr(
+            "acme/api#208",
+            "WEB-8 New commits after CR",
+            "Mina",
+            "2026-12-21T14:40:00Z",
+        );
+        pr_recheck.head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+        pr_recheck.head_pushed_at = Some(parse_ts("2026-12-21T14:40:00Z"));
+        pr_recheck.reviews = vec![Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::ChangesRequested,
+            submitted_at: parse_ts("2026-12-21T14:00:00Z"),
+            is_bot: false,
+            commit_sha: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+        }];
+        pr_recheck.total_threads = 3;
+        pr_recheck.resolved_threads = 2;
+        pr_recheck.review_threads = vec![
+            ReviewThreadSummary {
+                is_resolved: true,
+                author: Some("jonas".to_owned()),
+            },
+            ReviewThreadSummary {
+                is_resolved: true,
+                author: Some("jonas".to_owned()),
+            },
+            ReviewThreadSummary {
+                is_resolved: false,
+                author: Some("Aiko".to_owned()),
+            },
+        ];
+
+        let mut pr_same_sha = pr_recheck.clone();
+        pr_same_sha.key = PrKey::parse("acme/api#209").expect("key");
+        pr_same_sha.reviews[0].commit_sha = Some(pr_same_sha.head_sha.clone());
+
+        // 7. Unknown/truncated thread authorship never invents personal viewer thread counts.
+        let mut pr_unknown_author = make_pr(
+            "acme/api#210",
+            "WEB-10 Unknown thread author",
+            "Mina",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_unknown_author.reviews = vec![Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::Commented,
+            submitted_at: parse_ts("2026-12-21T14:10:00Z"),
+            is_bot: false,
+            commit_sha: Some(pr_unknown_author.head_sha.clone()),
+        }];
+        pr_unknown_author.total_threads = 2;
+        pr_unknown_author.resolved_threads = 1;
+        pr_unknown_author.review_threads = vec![
+            ReviewThreadSummary {
+                is_resolved: true,
+                author: None,
+            },
+            ReviewThreadSummary {
+                is_resolved: false,
+                author: Some("Aiko".to_owned()),
+            },
+        ];
+
+        // 8. Overview-only bot PR never claims `Package update ready`.
+        let mut pr_bot_overview = make_pr(
+            "acme/web-app#211",
+            "Bump dep to 2.0",
+            "renovate[bot]",
+            "2026-12-21T14:30:00Z",
+        );
+        pr_bot_overview.author_is_bot = true;
+        pr_bot_overview.detail_loaded = false;
+        pr_bot_overview.checks = None;
+        pr_bot_overview.mergeability = Mergeability::Unknown;
+        pr_bot_overview.required_approvals = 0;
+
+        // 9. All 4 agent providers watching (provider only) vs actively working (provider + verb).
+        let mut pr_claude_watch = pr_blocked_explained.clone();
+        pr_claude_watch.key = PrKey::parse("acme/web-app#212").expect("key");
+        let mut pr_codex_fix = pr_blocked_explained.clone();
+        pr_codex_fix.key = PrKey::parse("acme/web-app#213").expect("key");
+        let mut pr_grok_rev = pr_blocked_explained.clone();
+        pr_grok_rev.key = PrKey::parse("acme/web-app#214").expect("key");
+        let mut pr_agy_work = pr_blocked_explained.clone();
+        pr_agy_work.key = PrKey::parse("acme/web-app#215").expect("key");
+
+        let mut s_claude = make_session(
+            AgentProvider::Claude,
+            "s-cl",
+            pr_claude_watch.key.clone(),
+            parse_ts("2026-12-21T14:55:00Z"),
+        );
+        s_claude.watching = true;
+        s_claude.heartbeat_at = Some(parse_ts("2026-12-21T14:59:50Z"));
+
+        let mut s_codex = make_session(
+            AgentProvider::Codex,
+            "s-cx",
+            pr_codex_fix.key.clone(),
+            parse_ts("2026-12-21T14:55:00Z"),
+        );
+        s_codex.activity = Some(AgentActivity::FixingPoints { count: 2 });
+        s_codex.heartbeat_at = Some(parse_ts("2026-12-21T14:59:50Z"));
+
+        let mut s_grok = make_session(
+            AgentProvider::Grok,
+            "s-gk",
+            pr_grok_rev.key.clone(),
+            parse_ts("2026-12-21T14:55:00Z"),
+        );
+        s_grok.activity = Some(AgentActivity::Reviewing);
+        s_grok.heartbeat_at = Some(parse_ts("2026-12-21T14:59:50Z"));
+
+        let mut s_agy = make_session(
+            AgentProvider::Antigravity,
+            "s-ag",
+            pr_agy_work.key.clone(),
+            parse_ts("2026-12-21T14:55:00Z"),
+        );
+        s_agy.activity = Some(AgentActivity::Working);
+        s_agy.heartbeat_at = Some(parse_ts("2026-12-21T14:59:50Z"));
+
+        let board = classify_board(
+            &[
+                pr_blocked_explained,
+                pr_blocked_unexplained,
+                pr_behind,
+                pr_unstable,
+                pr_conf_fail,
+                pr_fail_threads,
+                pr_approved_then_comment,
+                pr_recheck,
+                pr_same_sha,
+                pr_unknown_author,
+                pr_bot_overview,
+                pr_claude_watch,
+                pr_codex_fix,
+                pr_grok_rev,
+                pr_agy_work,
+            ],
+            &[s_claude, s_codex, s_grok, s_agy],
+            &ctx,
+        );
+        let find = |slug: &str| {
+            board
+                .items
+                .iter()
+                .find(|i| i.key.slug() == slug)
+                .expect("item")
+        };
+
+        let i1 = find("acme/web-app#201");
+        assert_eq!(i1.group, AttentionGroup::Waiting);
+        assert_eq!(i1.row_status.primary.text, "Waiting for Aiko");
+        assert!(!i1.merge_ready);
+        assert!(
+            !i1.readiness
+                .iter()
+                .any(|r| r.label.contains("Merge status"))
+        );
+        assert!(!i1.readiness.iter().any(|r| r.label.contains("Blocked")));
+
+        let i2 = find("acme/web-app#202");
+        assert_eq!(i2.group, AttentionGroup::NeedsYou);
+        assert_eq!(i2.row_status.primary.text, "Blocked by repo rules");
+        assert!(!i2.merge_ready);
+
+        let i3 = find("acme/web-app#203");
+        assert_eq!(i3.group, AttentionGroup::NeedsYou);
+        assert_eq!(i3.row_status.primary.text, "Branch behind");
+        assert!(!i3.merge_ready);
+
+        let i4 = find("acme/web-app#204");
+        assert_eq!(i4.group, AttentionGroup::NeedsYou);
+        assert_eq!(i4.row_status.primary.text, "Checks failing");
+        assert!(!i4.merge_ready);
+
+        let i5 = find("acme/api#205");
+        assert_eq!(i5.row_status.primary.text, "Merge conflicts");
+        assert_eq!(
+            i5.row_status.secondary.as_ref().map(|c| c.text.as_str()),
+            Some("Checks failed")
+        );
+
+        let i6 = find("acme/api#206");
+        assert_eq!(i6.row_status.primary.text, "Checks failed");
+        assert_eq!(
+            i6.row_status.secondary.as_ref().map(|c| c.text.as_str()),
+            Some("2 open threads")
+        );
+
+        let i7 = find("acme/api#207");
+        assert_eq!(i7.group, AttentionGroup::Waiting);
+        assert_eq!(i7.row_status.primary.text, "You approved");
+        assert_eq!(
+            i7.row_status.secondary.as_ref().map(|c| c.text.as_str()),
+            Some("Waiting for Mina to merge")
+        );
+        assert!(
+            i7.readiness
+                .iter()
+                .any(|r| r.label.contains("You approved earlier"))
+        );
+
+        let i8 = find("acme/api#208");
+        assert_eq!(i8.group, AttentionGroup::NeedsYou);
+        assert_eq!(i8.row_status.primary.text, "Review changes");
+        assert_eq!(
+            i8.row_status.secondary.as_ref().map(|c| c.text.as_str()),
+            Some("Your 2 threads resolved")
+        );
+        assert!(!i8.thread_summary.all_resolved());
+
+        let i9 = find("acme/api#209");
+        assert_eq!(i9.group, AttentionGroup::NeedsYou);
+        assert_eq!(i9.row_status.primary.text, "Review again");
+
+        let i10 = find("acme/api#210");
+        assert!(!i10.thread_summary.viewer_attribution_complete);
+        assert_eq!(i10.thread_summary.viewer_open, None);
+        assert_eq!(i10.thread_summary.viewer_resolved, None);
+        assert_eq!(i10.row_status.primary.text, "1 open thread");
+
+        let i11 = find("acme/web-app#211");
+        assert_eq!(i11.group, AttentionGroup::Waiting);
+        assert_eq!(i11.row_status.primary.text, "Details pending");
+        assert!(!i11.merge_ready);
+
+        let i12 = find("acme/web-app#212");
+        assert_eq!(i12.group, AttentionGroup::WithAgent);
+        assert_eq!(i12.row_status.primary.text, "Waiting for Aiko");
+        assert_eq!(
+            i12.row_status
+                .activity
+                .as_ref()
+                .map(RowActivity::display_text)
+                .as_deref(),
+            Some("Claude")
+        );
+
+        let i13 = find("acme/web-app#213");
+        assert_eq!(
+            i13.row_status
+                .activity
+                .as_ref()
+                .map(RowActivity::display_text)
+                .as_deref(),
+            Some("Codex fixing")
+        );
+
+        let i14 = find("acme/web-app#214");
+        assert_eq!(
+            i14.row_status
+                .activity
+                .as_ref()
+                .map(RowActivity::display_text)
+                .as_deref(),
+            Some("Grok reviewing")
+        );
+
+        let i15 = find("acme/web-app#215");
+        assert_eq!(
+            i15.row_status
+                .activity
+                .as_ref()
+                .map(RowActivity::display_text)
+                .as_deref(),
+            Some("Antigravity working")
+        );
     }
 }

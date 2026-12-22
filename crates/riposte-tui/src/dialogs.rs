@@ -23,10 +23,11 @@ use crate::interaction::{
 use crate::theme::{EMOJI_ASKS, Theme, ThemeRole};
 use crate::views::{
     BoardLayout, HitLayer, HitMap, HitTarget, LayoutBreakpoint, ModalScrollUpdate, OverlayContext,
-    RenderedRowLine, StyledRun, ViewContext, active_team_key, draw_box, draw_group_heading,
-    draw_horizontal_border, draw_row_line, format_all_keys, format_key_cap,
-    format_key_cap_with_glyphs, format_local_hhmm, format_primary_key, hold_verification_notice,
-    layout_done_pr_lines_styled, layout_open_pr_lines_styled, put_str_clipped,
+    PhoneCardLayout, RenderedRowLine, RepoDisplayContext, StyledRun, ViewContext, active_team_key,
+    draw_box, draw_group_heading, draw_horizontal_border, draw_phone_card_slice_frame_with_meta,
+    draw_row_line, format_all_keys, format_key_cap, format_key_cap_with_glyphs, format_local_hhmm,
+    format_primary_key, hold_verification_notice, layout_done_pr_lines_with_repos,
+    layout_open_pr_lines_with_repos, layout_phone_card_styled, put_str_clipped,
     render_phone_header_with_feedback, render_phone_header_zones_on_layer,
     resolve_phone_detail_pages, truncate_to_width, visible_board_items_filtered,
     wrap_text_to_width,
@@ -606,9 +607,13 @@ enum PhoneSheetBlock {
         bold: bool,
         target: Option<HitTarget>,
     },
+    GroupHeader {
+        group: AttentionGroup,
+        count: usize,
+    },
     PrCard {
         pr_key: PrKey,
-        lines: Vec<RenderedRowLine>,
+        card: PhoneCardLayout,
         selected: bool,
     },
 }
@@ -616,9 +621,9 @@ enum PhoneSheetBlock {
 impl PhoneSheetBlock {
     const fn height(&self) -> usize {
         match self {
-            Self::Prose { .. } | Self::Blank | Self::Rule => 1,
+            Self::Prose { .. } | Self::Blank | Self::Rule | Self::GroupHeader { .. } => 1,
             Self::Button { .. } => 3,
-            Self::PrCard { lines, .. } => lines.len() + 2,
+            Self::PrCard { card, .. } => card.lines.len() + 2,
         }
     }
 
@@ -941,9 +946,20 @@ fn render_phone_sheet(
                     hit_map.push_clipped(HitLayer::Overlay, btn_rect, body, t.clone());
                 }
             }
+            PhoneSheetBlock::GroupHeader { group, count } => {
+                draw_group_heading(
+                    buf,
+                    body.x + 1,
+                    cur_y,
+                    body.width.saturating_sub(2),
+                    *group,
+                    *count,
+                    theme,
+                );
+            }
             PhoneSheetBlock::PrCard {
                 pr_key,
-                lines,
+                card,
                 selected,
             } => {
                 let card_rect = Rect::new(body.x, cur_y, body.width, bh);
@@ -952,8 +968,18 @@ fn render_phone_sheet(
                 } else {
                     line_style
                 };
-                draw_box(buf, card_rect, b_style, g);
-                for (i, row_line) in lines.iter().enumerate() {
+                draw_phone_card_slice_frame_with_meta(
+                    buf,
+                    card_rect,
+                    true,
+                    true,
+                    &card.top_left,
+                    &card.top_right,
+                    &card.bottom_right,
+                    b_style,
+                    theme,
+                );
+                for (i, row_line) in card.lines.iter().enumerate() {
                     let ry = cur_y + 1 + u16::try_from(i).unwrap_or(0);
                     draw_row_line(
                         buf,
@@ -2022,8 +2048,13 @@ fn hold_checks_and_reviews(
                     ThemeRole::Bad,
                 )
             };
+            let open_suffix = match ev.unresolved_points {
+                0 => String::new(),
+                1 => format!(" {} 1 open thread", g.mid_dot),
+                n => format!(" {} {n} open threads", g.mid_dot),
+            };
             let reviews = if ev.approvers.is_empty() {
-                ("No approvals yet".to_owned(), ThemeRole::Quiet)
+                (format!("No approvals yet{open_suffix}"), ThemeRole::Quiet)
             } else {
                 let names: Vec<String> = ev
                     .approvers
@@ -2032,7 +2063,7 @@ fn hold_checks_and_reviews(
                     .filter(|a| !a.is_empty())
                     .collect();
                 (
-                    format!("{} Approved by {}", g.pass, names.join(", ")),
+                    format!("{} Approved by {}{open_suffix}", g.pass, names.join(", ")),
                     ThemeRole::Good,
                 )
             };
@@ -3392,6 +3423,7 @@ fn render_desktop_search(
     ];
 
     let row_inner_w = inner_w + 2;
+    let repo_ctx = RepoDisplayContext::from_items(&snapshot.board.items);
     let mut selected_row_range: Option<(usize, usize)> = None;
     if matches.is_empty() {
         rows.push(PanelRow::single_with_target(
@@ -3414,12 +3446,13 @@ fn render_desktop_search(
             let selected = sr.preview_selected_pr.as_ref() == Some(&item.key);
             let item_start = rows.len();
             if item.group == AttentionGroup::DoneToday {
-                for line in layout_done_pr_lines_styled(
+                for line in layout_done_pr_lines_with_repos(
                     item,
                     row_inner_w,
                     selected,
                     false,
                     Some(&filter),
+                    &repo_ctx,
                     ctx.time_zone,
                     theme,
                 ) {
@@ -3429,12 +3462,13 @@ fn render_desktop_search(
                     });
                 }
             } else {
-                for line in layout_open_pr_lines_styled(
+                for line in layout_open_pr_lines_with_repos(
                     item,
                     row_inner_w,
                     selected,
                     false,
                     Some(&filter),
+                    &repo_ctx,
                     theme,
                 ) {
                     rows.push(PanelRow::PrPreview {
@@ -3612,7 +3646,8 @@ fn render_phone_search(
         },
     ];
 
-    let card_inner_w = usize::from(area.width.saturating_sub(2));
+    let card_width = usize::from(area.width);
+    let repo_ctx = RepoDisplayContext::from_items(&snapshot.board.items);
     let mut selected_block_idx: Option<usize> = None;
     if matches.is_empty() {
         blocks.push(PhoneSheetBlock::Prose {
@@ -3626,34 +3661,33 @@ fn render_phone_search(
             hit: Some(HitTarget::SearchClear),
         });
     } else {
+        let mut last_group = None;
         for item in &matches {
+            if last_group != Some(item.group) {
+                let grp_count = matches.iter().filter(|m| m.group == item.group).count();
+                blocks.push(PhoneSheetBlock::GroupHeader {
+                    group: item.group,
+                    count: grp_count,
+                });
+                last_group = Some(item.group);
+            }
             let selected = sr.preview_selected_pr.as_ref() == Some(&item.key);
-            let lines = if item.group == AttentionGroup::DoneToday {
-                layout_done_pr_lines_styled(
-                    item,
-                    card_inner_w,
-                    selected,
-                    false,
-                    Some(&filter),
-                    ctx.time_zone,
-                    theme,
-                )
-            } else {
-                layout_open_pr_lines_styled(
-                    item,
-                    card_inner_w,
-                    selected,
-                    false,
-                    Some(&filter),
-                    theme,
-                )
-            };
+            let card = layout_phone_card_styled(
+                item,
+                card_width,
+                selected,
+                false,
+                Some(&filter),
+                &repo_ctx,
+                ctx.time_zone,
+                theme,
+            );
             if selected {
                 selected_block_idx = Some(blocks.len());
             }
             blocks.push(PhoneSheetBlock::PrCard {
                 pr_key: item.key.clone(),
-                lines,
+                card,
                 selected,
             });
         }

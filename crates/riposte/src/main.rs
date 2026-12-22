@@ -1900,6 +1900,50 @@ fn render_list_parts(
         AttentionGroup::Waiting,
         AttentionGroup::DoneToday,
     ];
+    let plain_byline = |item: &BoardItem| -> String {
+        match item.role {
+            riposte_core::agent::Role::Author => "by you".to_owned(),
+            riposte_core::agent::Role::Lander => "by bot".to_owned(),
+            riposte_core::agent::Role::Reviewer if item.is_bot => "by bot".to_owned(),
+            riposte_core::agent::Role::Reviewer => {
+                let clean = clean_single_line(&item.author);
+                let mut chars = clean.chars();
+                let capitalized = chars.next().map_or_else(String::new, |first| {
+                    let mut out = String::with_capacity(clean.len());
+                    for ch in first.to_uppercase() {
+                        out.push(ch);
+                    }
+                    out.push_str(chars.as_str());
+                    out
+                });
+                format!("by @{capitalized}")
+            }
+        }
+    };
+    let done_merged_label = |item: &BoardItem| -> String {
+        let status = clean_single_line(&item.status_sentence);
+        if let Some(rest) = status.strip_prefix("Merged at ")
+            && let Some(hhmm) = rest.split_whitespace().next()
+            && !hhmm.is_empty()
+        {
+            format!("Merged {hhmm}")
+        } else {
+            "Merged".to_owned()
+        }
+    };
+
+    // Align titles and statuses onto a shared column wide enough for every canonical slug and
+    // explicit ownership byline with at least two separating spaces (`docs/design.md`).
+    let col_start = visible
+        .iter()
+        .map(|item| {
+            let slug_end = 2 + clean_single_line(&item.key.slug()).chars().count() + 2;
+            let byline_end = 4 + plain_byline(item).chars().count() + 2;
+            slug_end.max(byline_end)
+        })
+        .max()
+        .unwrap_or(20);
+
     let mut printed_group = false;
 
     for group in groups {
@@ -1917,23 +1961,36 @@ fn render_list_parts(
         printed_group = true;
         let _ = writeln!(stdout, "{} ({})", group.label(), rows.len());
         for item in rows {
-            let slug = item.key.slug();
+            let slug = clean_single_line(&item.key.slug());
             let title = clean_single_line(&item.title);
-            let status = clean_single_line(&item.status_sentence);
+            let byline = plain_byline(item);
+            let slug_pad = " ".repeat(col_start.saturating_sub(2 + slug.chars().count()).max(2));
             if group == AttentionGroup::DoneToday {
-                let _ = writeln!(stdout, "  {slug}  {title}  \u{2014}  {status}");
+                let merged = done_merged_label(item);
+                let _ = writeln!(
+                    stdout,
+                    "  {slug}{slug_pad}{title}  \u{2014}  {byline} \u{00B7} {merged}"
+                );
             } else {
                 let age = format_age_label(item.working_wait_secs, item.overdue);
-                let _ = writeln!(stdout, "  {slug}  {title}  ({age})");
-                let mut overview = String::from(&status);
-                for fact in &item.overview_facts {
-                    let clean_fact = clean_single_line(&fact.text);
-                    if !clean_fact.is_empty() {
-                        overview.push_str(" \u{00B7} ");
-                        overview.push_str(&clean_fact);
+                let _ = writeln!(stdout, "  {slug}{slug_pad}{title}  ({age})");
+                let mut parts = vec![clean_single_line(&item.row_status.primary.text)];
+                if let Some(sec) = &item.row_status.secondary {
+                    let text = clean_single_line(&sec.text);
+                    if !text.is_empty() {
+                        parts.push(text);
                     }
                 }
-                let _ = writeln!(stdout, "    {overview}");
+                if let Some(act) = &item.row_status.activity {
+                    let text = clean_single_line(&act.display_text());
+                    if !text.is_empty() {
+                        parts.push(text);
+                    }
+                }
+                let byline_pad =
+                    " ".repeat(col_start.saturating_sub(4 + byline.chars().count()).max(2));
+                let status_line = parts.join(" \u{00B7} ");
+                let _ = writeln!(stdout, "    {byline}{byline_pad}{status_line}");
             }
         }
     }
@@ -1959,6 +2016,28 @@ fn board_item_to_json(item: &BoardItem) -> serde_json::Value {
         "shown_count": item.pending_reviews.shown_count(),
         "completeness": item.pending_reviews.completeness,
     });
+    let row_status = json!({
+        "primary": clean_single_line(&item.row_status.primary.text),
+        "secondary": item
+            .row_status
+            .secondary
+            .as_ref()
+            .map(|s| clean_single_line(&s.text)),
+        "activity": item
+            .row_status
+            .activity
+            .as_ref()
+            .map(|a| clean_single_line(&a.display_text())),
+    });
+    let thread_summary = json!({
+        "total": item.thread_summary.total,
+        "resolved": item.thread_summary.resolved,
+        "open": item.thread_summary.open,
+        "viewer_open": item.thread_summary.viewer_open,
+        "viewer_resolved": item.thread_summary.viewer_resolved,
+        "complete": item.thread_summary.complete,
+        "viewer_attribution_complete": item.thread_summary.viewer_attribution_complete,
+    });
     json!({
         "pr": item.key.slug(),
         "url": item.key.github_url(),
@@ -1981,6 +2060,9 @@ fn board_item_to_json(item: &BoardItem) -> serde_json::Value {
         "pending_reviews": pending_reviews,
         "provider": item.session_provider.map(AgentProvider::display_name),
         "unconfirmed_agent": item.unconfirmed_agent.map(AgentProvider::display_name),
+        "row_status": row_status,
+        "mergeability": item.mergeability.as_str(),
+        "thread_summary": thread_summary,
     })
 }
 
@@ -3731,6 +3813,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![
                 PrEvent {
                     id: "ev-1".to_owned(),
@@ -5309,19 +5394,50 @@ summary = "Squash WEB-311 into main."
         assert!(pos_needs < pos_agent && pos_agent < pos_wait && pos_wait < pos_done);
         assert!(plain.stdout.contains("acme/web-app#95"));
         assert!(plain.stdout.contains("Overdue"));
+        assert!(plain.stdout.contains("by you"));
+        assert!(plain.stdout.contains("by @Mina"));
+        assert!(plain.stdout.contains("by bot"));
+        assert!(
+            plain
+                .stdout
+                .contains("Waiting for Mina \u{00B7} 2 threads resolved \u{00B7} Grok")
+        );
+        assert!(plain.stdout.contains("by @Aiko \u{00B7} Merged "));
+        assert!(
+            !plain.stdout.contains("Grok is watching"),
+            "plain list should use concise provider activity under With agent:\n{}",
+            plain.stdout
+        );
 
-        // 2. JSON demo output is valid structured JSON with teams, items, done_today, demo=true.
+        // 2. JSON demo output is valid structured JSON with teams, items, done_today, demo=true,
+        //    preserving existing fields while adding `row_status`, `mergeability`, `thread_summary`.
         let json_out = run_cli_async(&["riposte", "list", "--demo", "--json"], &env, &deps).await;
         assert_eq!(json_out.exit, CliExit::Ok);
         let parsed: serde_json::Value = serde_json::from_str(&json_out.stdout).expect("valid JSON");
         assert_eq!(parsed["demo"], json!(true));
         assert_eq!(parsed["offline"], json!(false));
         assert_eq!(parsed["teams"].as_array().expect("teams").len(), 3);
-        assert_eq!(parsed["items"].as_array().expect("items").len(), 7);
+        let items = parsed["items"].as_array().expect("items");
+        assert_eq!(items.len(), 7);
         assert_eq!(
             parsed["done_today"].as_array().expect("done_today").len(),
             6
         );
+        let web98 = items
+            .iter()
+            .find(|i| i["pr"] == json!("acme/web-app#98"))
+            .expect("web-app#98 in json");
+        assert_eq!(web98["mergeability"], json!("blocked"));
+        assert_eq!(web98["row_status"]["primary"], json!("Waiting for Mina"));
+        assert_eq!(
+            web98["row_status"]["secondary"],
+            json!("2 threads resolved")
+        );
+        assert_eq!(web98["row_status"]["activity"], json!("Grok"));
+        assert_eq!(web98["thread_summary"]["total"], json!(2));
+        assert_eq!(web98["thread_summary"]["resolved"], json!(2));
+        assert_eq!(web98["thread_summary"]["complete"], json!(true));
+        assert!(web98["overview_facts"].is_array());
 
         // 3. Case-insensitive --team filter keeps only matching team PRs.
         let web_only = run_cli_async(
@@ -5896,6 +6012,9 @@ summary = "Squash WEB-311 into main."
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         };
         reader.set_backfill_prs("acme", vec![pr]);

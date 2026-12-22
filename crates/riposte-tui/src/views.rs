@@ -4,7 +4,7 @@
 //! Implements the exact coordinates, spacing, row shedding tiers, and visual vocabulary specified
 //! in `docs/design.md`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -18,12 +18,13 @@ use riposte_core::agent::{
     AgentProvider, FinishMode, HoldVerification, Role, SessionSignal, WorkflowKind,
 };
 use riposte_core::board::{
-    AttentionGroup, AttentionReason, BoardItem, DEFAULT_DONE_TODAY_CAP, OverviewFactKind,
-    OverviewFactTone, format_age_label, format_compact_age,
+    AttentionGroup, BoardItem, DEFAULT_DONE_TODAY_CAP, RowActivity, RowClause, RowClauseKind,
+    RowClauseTone, format_age_label, format_compact_age,
 };
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
-    PendingReviewsSummary, PrEvent, PrEventKind, PrKey, ReadinessState, ReviewTarget, ReviewVerdict,
+    PendingReviewsSummary, PrEvent, PrEventKind, PrKey, ReadinessKind, ReadinessState,
+    ReviewTarget, ReviewVerdict,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -607,8 +608,10 @@ pub struct Osc8Link {
     pub pr_key: PrKey,
     /// Final unobstructed visible sanitized link text rendered at `(col, row)`.
     pub label: String,
-    /// Visual style applied to the cell run.
+    /// Fallback visual style applied when `styled_runs` is empty.
     pub style: Style,
+    /// Optional per-span styled runs preserving individual colors/modifiers inside one `OSC 8` link.
+    pub styled_runs: Vec<(String, Style)>,
 }
 
 /// Resolved scroll bounds and completion visibility reported back from rendering the top modal.
@@ -2073,35 +2076,473 @@ pub(crate) fn apply_find_underline_to_runs(
     out
 }
 
-/// Computes the exact formatted lines for one open PR row at inner width `inner_w` (`C`).
+/// Repository display disambiguation context derived once per rendered board snapshot.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RepoDisplayContext {
+    colliding_repo_names: BTreeSet<String>,
+    distinct_slugs: Vec<(String, String)>,
+}
+
+impl RepoDisplayContext {
+    /// Identifies repository names shared across two or more distinct GitHub owners so those
+    /// repositories display as `owner/repo` while non-colliding repositories show `repo`.
+    pub(crate) fn from_items(items: &[BoardItem]) -> Self {
+        let mut owners_by_repo: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut slug_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+        for item in items {
+            let repo_lower = item.key.repo().to_ascii_lowercase();
+            let owner_lower = item.key.owner().to_ascii_lowercase();
+            owners_by_repo
+                .entry(repo_lower.clone())
+                .or_default()
+                .insert(owner_lower);
+            slug_pairs.insert((repo_lower, item.key.repo_slug()));
+        }
+        let colliding_repo_names: BTreeSet<String> = owners_by_repo
+            .into_iter()
+            .filter_map(|(repo, owners)| (owners.len() >= 2).then_some(repo))
+            .collect();
+        let distinct_slugs = slug_pairs
+            .into_iter()
+            .filter(|(repo_lower, _)| colliding_repo_names.contains(repo_lower))
+            .collect();
+        Self {
+            colliding_repo_names,
+            distinct_slugs,
+        }
+    }
+
+    /// Returns `owner/repo` when another owner shares the same repo name, else `repo`.
+    pub(crate) fn source_name(&self, key: &PrKey) -> String {
+        if self
+            .colliding_repo_names
+            .contains(&key.repo().to_ascii_lowercase())
+        {
+            key.repo_slug()
+        } else {
+            key.repo().to_owned()
+        }
+    }
+
+    /// Returns `true` when middle-ellipsizing `key`'s `owner/repo` into `budget` collides with
+    /// another owner's abbreviated slug at the same budget.
+    pub(crate) fn abbreviated_collides(&self, key: &PrKey, budget: usize, theme: &Theme) -> bool {
+        let repo_lower = key.repo().to_ascii_lowercase();
+        if !self.colliding_repo_names.contains(&repo_lower) {
+            return false;
+        }
+        let my_slug = key.repo_slug();
+        let my_abbrev = middle_truncate_to_width(&my_slug, budget, theme);
+        self.distinct_slugs.iter().any(|(r, other_slug)| {
+            *r == repo_lower
+                && !other_slug.eq_ignore_ascii_case(&my_slug)
+                && middle_truncate_to_width(other_slug, budget, theme)
+                    .eq_ignore_ascii_case(&my_abbrev)
+        })
+    }
+}
+
+/// Surface-derived fixed desktop repository column width `R` (`docs/design.md`).
+pub(crate) const fn desktop_repo_col_width(inner_w: usize) -> usize {
+    if inner_w >= 100 {
+        20
+    } else if inner_w >= 86 {
+        16
+    } else if inner_w >= 70 {
+        12
+    } else {
+        10
+    }
+}
+
+/// Semantic role used for PR `#number` across board rows, `Done today`, Find, and Details.
+pub(crate) const fn pr_number_role(role: Role) -> ThemeRole {
+    match role {
+        Role::Author => ThemeRole::Yours,
+        Role::Reviewer | Role::Lander => ThemeRole::Others,
+    }
+}
+
+/// Middle-ellipsizes `text` into at most `budget` cells preserving `ceil((budget - 1) * 0.6)`
+/// leading cells and trailing cells separated by the theme's ellipsis glyph without splitting
+/// grapheme clusters.
+pub(crate) fn middle_truncate_to_width(text: &str, budget: usize, theme: &Theme) -> String {
+    let clean = clean_single_line(text);
+    if budget == 0 {
+        return String::new();
+    }
+    if theme.display_width(&clean) <= budget {
+        return clean;
+    }
+    let ell = theme.glyphs().ellipsis;
+    let ell_w = theme.display_width(ell);
+    if budget <= ell_w {
+        return truncate_to_width(&clean, budget, theme);
+    }
+
+    let rem = budget - ell_w;
+    let lead_target = rem.saturating_mul(3).div_ceil(5);
+    let graphemes: Vec<(&str, usize)> = clean
+        .graphemes(true)
+        .map(|gr| (gr, theme.display_width(gr)))
+        .collect();
+
+    let mut lead = String::new();
+    let mut lead_w = 0usize;
+    let mut lead_end = 0usize;
+    for (idx, &(gr, gw)) in graphemes.iter().enumerate() {
+        if lead_w + gw > lead_target {
+            break;
+        }
+        lead.push_str(gr);
+        lead_w += gw;
+        lead_end = idx + 1;
+    }
+
+    let trail_budget = rem.saturating_sub(lead_w);
+    let mut trail_parts: Vec<&str> = Vec::new();
+    let mut trail_w = 0usize;
+    for &(gr, gw) in graphemes[lead_end..].iter().rev() {
+        if trail_w + gw > trail_budget {
+            break;
+        }
+        trail_parts.push(gr);
+        trail_w += gw;
+    }
+    trail_parts.reverse();
+
+    let mut out = String::with_capacity(lead.len() + ell.len() + trail_parts.len() * 2);
+    out.push_str(&lead);
+    out.push_str(ell);
+    for gr in trail_parts {
+        out.push_str(gr);
+    }
+    out
+}
+
+fn pad_right_spaces(runs: &mut Vec<StyledRun>, current_w: usize, target_w: usize, style: Style) {
+    if target_w > current_w {
+        runs.push(StyledRun {
+            text: " ".repeat(target_w - current_w),
+            style,
+        });
+    }
+}
+
+/// Formats explicit ownership byline runs (`by you`, `by @Mina`, `by bot`) fitted within `budget`.
+pub(crate) fn build_byline_runs(
+    item: &BoardItem,
+    budget: usize,
+    selected: bool,
+    theme: &Theme,
+) -> Vec<StyledRun> {
+    let style_for = |role: ThemeRole| -> Style {
+        if selected {
+            theme.selected_style(role)
+        } else {
+            theme.style(role)
+        }
+    };
+    let quiet = style_for(ThemeRole::Quiet);
+    if budget == 0 {
+        return Vec::new();
+    }
+    match item.role {
+        Role::Author => {
+            if budget >= 6 {
+                vec![
+                    StyledRun {
+                        text: "by ".to_owned(),
+                        style: quiet,
+                    },
+                    StyledRun {
+                        text: "you".to_owned(),
+                        style: style_for(ThemeRole::Yours),
+                    },
+                ]
+            } else {
+                vec![StyledRun {
+                    text: truncate_to_width("by you", budget, theme),
+                    style: style_for(ThemeRole::Yours),
+                }]
+            }
+        }
+        Role::Lander => {
+            if budget >= 6 {
+                vec![
+                    StyledRun {
+                        text: "by ".to_owned(),
+                        style: quiet,
+                    },
+                    StyledRun {
+                        text: "bot".to_owned(),
+                        style: style_for(ThemeRole::Others),
+                    },
+                ]
+            } else {
+                vec![StyledRun {
+                    text: truncate_to_width("by bot", budget, theme),
+                    style: style_for(ThemeRole::Others),
+                }]
+            }
+        }
+        Role::Reviewer if item.is_bot => vec![
+            StyledRun {
+                text: "by ".to_owned(),
+                style: quiet,
+            },
+            StyledRun {
+                text: "bot".to_owned(),
+                style: style_for(ThemeRole::Others),
+            },
+        ],
+        Role::Reviewer => {
+            let author = format_author_display(&item.author);
+            let login_budget = budget.saturating_sub(4);
+            let fitted_login = if author.is_empty() || login_budget == 0 {
+                String::new()
+            } else if theme.display_width(&author) <= login_budget {
+                author
+            } else {
+                // Preserve at least 1 login grapheme even at very tight budgets.
+                let trunc = truncate_to_width(&author, login_budget, theme);
+                if trunc == theme.glyphs().ellipsis {
+                    author.graphemes(true).next().unwrap_or("").to_owned()
+                } else {
+                    trunc
+                }
+            };
+            vec![
+                StyledRun {
+                    text: "by ".to_owned(),
+                    style: quiet,
+                },
+                StyledRun {
+                    text: format!("@{fitted_login}"),
+                    style: style_for(ThemeRole::Others),
+                },
+            ]
+        }
+    }
+}
+
+/// Builds styled runs for one [`RowClause`] using full or compact wording.
+fn style_row_clause(
+    clause: &RowClause,
+    use_compact: bool,
+    item: &BoardItem,
+    selected: bool,
+    theme: &Theme,
+) -> Vec<StyledRun> {
+    let g = theme.glyphs();
+    let style_for = |role: ThemeRole| -> Style {
+        if selected {
+            theme.selected_style(role)
+        } else {
+            theme.style(role)
+        }
+    };
+    let raw = if use_compact {
+        clause.compact_text.as_deref().unwrap_or(&clause.text)
+    } else {
+        &clause.text
+    };
+    let text = g.sanitize_chrome_text(&clean_single_line(raw));
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    let base_role = match clause.tone {
+        RowClauseTone::Action => ThemeRole::Text,
+        RowClauseTone::Good => ThemeRole::Good,
+        RowClauseTone::Bad => ThemeRole::Bad,
+        RowClauseTone::Quiet => ThemeRole::Quiet,
+    };
+    let base_style = style_for(base_role);
+
+    if clause.kind == RowClauseKind::AgentInterruption && item.session_provider.is_some() {
+        return style_status_segment(
+            &text,
+            item.session_provider,
+            base_style,
+            style_for(ThemeRole::Agent),
+        );
+    }
+    if clause.kind == RowClauseKind::UnconfirmedAgent && item.unconfirmed_agent.is_some() {
+        return style_status_segment(
+            &text,
+            item.unconfirmed_agent,
+            base_style,
+            style_for(ThemeRole::Agent),
+        );
+    }
+    if let Some(actor) = clause.highlight_actor.as_deref()
+        && !actor.is_empty()
+        && let Some(pos) = text.find(actor)
+    {
+        let mut out = Vec::with_capacity(3);
+        if pos > 0 {
+            out.push(StyledRun {
+                text: text[..pos].to_owned(),
+                style: base_style,
+            });
+        }
+        out.push(StyledRun {
+            text: actor.to_owned(),
+            style: style_for(ThemeRole::Others),
+        });
+        let rest = pos + actor.len();
+        if rest < text.len() {
+            out.push(StyledRun {
+                text: text[rest..].to_owned(),
+                style: base_style,
+            });
+        }
+        return out;
+    }
+
+    vec![StyledRun {
+        text,
+        style: base_style,
+    }]
+}
+
+/// Builds styled runs for the right-aligned `WithAgent` activity indicator (`Claude` or `Codex fixing`).
+fn build_activity_runs(activity: &RowActivity, selected: bool, theme: &Theme) -> Vec<StyledRun> {
+    let style_for = |role: ThemeRole| -> Style {
+        if selected {
+            theme.selected_style(role)
+        } else {
+            theme.style(role)
+        }
+    };
+    let mut runs = vec![StyledRun {
+        text: activity.provider.display_name().to_owned(),
+        style: style_for(ThemeRole::Agent),
+    }];
+    if let Some(verb) = activity.verb.as_deref().filter(|v| !v.is_empty()) {
+        runs.push(StyledRun {
+            text: format!(" {verb}"),
+            style: style_for(ThemeRole::Quiet),
+        });
+    }
+    runs
+}
+
+fn join_status_runs(
+    primary: Vec<StyledRun>,
+    secondary: Option<Vec<StyledRun>>,
+    sep: &StyledRun,
+) -> Vec<StyledRun> {
+    match secondary {
+        Some(sec) if !sec.is_empty() => {
+            let mut out = primary;
+            out.push(sep.clone());
+            out.extend(sec);
+            out
+        }
+        _ => primary,
+    }
+}
+
+/// Attempts single-line status shedding in exact `docs/design.md` priority order within `budget`.
+/// Returns `Some(runs)` if a valid single-line form fits without dropping mandatory clauses.
+fn fit_single_line_status_in_budget(
+    item: &BoardItem,
+    budget: usize,
+    allow_drop_nonurgent: bool,
+    selected: bool,
+    theme: &Theme,
+) -> Option<Vec<StyledRun>> {
+    let g = theme.glyphs();
+    let sep = StyledRun {
+        text: format!(" {} ", g.mid_dot),
+        style: if selected {
+            theme.selected_style(ThemeRole::Quiet)
+        } else {
+            theme.style(ThemeRole::Quiet)
+        },
+    };
+    let p_full = style_row_clause(&item.row_status.primary, false, item, selected, theme);
+    let p_compact = style_row_clause(&item.row_status.primary, true, item, selected, theme);
+    let s_opt = item.row_status.secondary.as_ref();
+
+    // 1. Full primary + full secondary.
+    if let Some(sec) = s_opt {
+        let s_full = style_row_clause(sec, false, item, selected, theme);
+        let cand = join_status_runs(p_full.clone(), Some(s_full), &sep);
+        if runs_width(&cand, theme) <= budget {
+            return Some(cand);
+        }
+    } else if runs_width(&p_full, theme) <= budget {
+        return Some(p_full);
+    }
+
+    // 2. Remove optional resolved-thread context first.
+    if s_opt.is_some_and(|s| s.optional_resolved) && runs_width(&p_full, theme) <= budget {
+        return Some(p_full);
+    }
+
+    // 3. Compact wording combinations (keeping secondary when present and non-optional).
+    if let Some(sec) = s_opt {
+        if !sec.optional_resolved {
+            let s_full = style_row_clause(sec, false, item, selected, theme);
+            let s_compact = style_row_clause(sec, true, item, selected, theme);
+            for (p, s) in [
+                (p_full.clone(), s_compact.clone()),
+                (p_compact.clone(), s_full),
+                (p_compact.clone(), s_compact),
+            ] {
+                let cand = join_status_runs(p, Some(s), &sep);
+                if runs_width(&cand, theme) <= budget {
+                    return Some(cand);
+                }
+            }
+        } else if runs_width(&p_compact, theme) <= budget {
+            return Some(p_compact);
+        }
+    } else if runs_width(&p_compact, theme) <= budget {
+        return Some(p_compact);
+    }
+
+    // 4. Optional non-urgent secondary shedding (only after borrowing/phone-border attempts).
+    if allow_drop_nonurgent && s_opt.is_some_and(|s| !s.urgent) {
+        if runs_width(&p_full, theme) <= budget {
+            return Some(p_full);
+        }
+        if runs_width(&p_compact, theme) <= budget {
+            return Some(p_compact);
+        }
+    }
+
+    None
+}
+
+/// Computes the exact formatted lines for one open PR row at desktop inner width `inner_w` (`C`).
 ///
-/// Enforces `docs/design.md#row-budget-and-shedding`:
-/// - Line 1: Title left + right-aligned `[points]  [author]  [repo#number]  [age]`
-///   - `C >= 54`: points, author, `repo#number`, age
-///   - `48..=53`: author, `repo#number`, age (points move to line 2)
-///   - `41..=47`: `repo#number`, age (points move to line 2)
-///   - `<= 40`: `#number`, age (points move to line 2)
-///   - Protects `T = max(12, min(22, measured_title_width))` before shedding author -> points,
-///     then 12 cells before shedding `repo` -> metadata continuation line.
-/// - Line 2: Full content width `P = C - 4` carrying lead sentence + ` · ` + deduplicated
-///   readiness overview facts, greedily packed by whole clause with zero edge separators.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Enforces repository-first desktop geometry:
+/// - Line 1: `[cursor 3][repo R] [#num 5]  [title ... age] [1]`
+/// - Line 2: `[blank  3][byline R+6]  [status ... activity] [1]`
+/// - Both title and status anchor at zero-based inner column `R + 11`.
+#[cfg(test)]
 fn layout_open_pr_lines(
     item: &BoardItem,
     inner_w: usize,
     selected: bool,
     theme: &Theme,
 ) -> Vec<RenderedRowLine> {
-    layout_open_pr_lines_styled(item, inner_w, selected, false, None, theme)
+    let repo_ctx = RepoDisplayContext::default();
+    layout_open_pr_lines_with_repos(item, inner_w, selected, false, None, &repo_ctx, theme)
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn layout_open_pr_lines_styled(
+pub(crate) fn layout_open_pr_lines_with_repos(
     item: &BoardItem,
     inner_w: usize,
     selected: bool,
     motion_highlighted: bool,
     find_filter: Option<&FindFilter>,
+    repo_ctx: &RepoDisplayContext,
     theme: &Theme,
 ) -> Vec<RenderedRowLine> {
     let g = theme.glyphs();
@@ -2117,6 +2558,13 @@ pub(crate) fn layout_open_pr_lines_styled(
             theme.style(role)
         }
     };
+    let bold_for = |role: ThemeRole| -> Style {
+        if selected {
+            theme.selected_bold(role)
+        } else {
+            theme.bold(role)
+        }
+    };
     let mut title_style = if selected {
         theme.selected_bold(ThemeRole::Text)
     } else {
@@ -2130,128 +2578,89 @@ pub(crate) fn layout_open_pr_lines_styled(
         );
     }
 
-    // --- Line 1 metadata fields: [points]  [author]  [repo#number]  [age] ---
+    let quiet = style_for(ThemeRole::Quiet);
+    let repo_style = bold_for(ThemeRole::Text);
+    let num_style = bold_for(pr_number_role(item.role));
+
+    let r_col = desktop_repo_col_width(inner_w);
+    let id_w = r_col + 6; // R + 1 space + 5-cell #num
+    let d_col = content_w.saturating_sub(id_w + 2);
+
+    let repo_source = repo_ctx.source_name(&item.key);
+    let pr_num = format!("#{}", item.key.number());
+    let num_w = theme.display_width(&pr_num);
+
+    let clean_title = clean_single_line(&item.title);
     let age_raw = format_age_label(item.working_wait_secs, item.overdue);
     let age_text = g.sanitize_chrome_text(&age_raw);
+    let age_w = theme.display_width(&age_text);
     let age_style = if item.overdue {
         style_for(ThemeRole::Bad)
     } else {
-        style_for(ThemeRole::Quiet)
+        quiet
     };
-    let show_author_allowed = item.role != Role::Author && !item.is_bot && !item.author.is_empty();
-    let author_display = format_author_display(&item.author);
-    let repo_name = item.key.repo().to_owned();
-    let pr_num = format!("#{}", item.key.number());
 
-    let num_style = if item.role == Role::Author {
-        style_for(ThemeRole::Yours)
+    // Determine whether [repo] [#num] fits cleanly in `id_w` (borrowing from R when num_w > 5).
+    let (id_fits_inline, repo_budget, num_pad) = if num_w <= 5 {
+        (true, r_col, 5 - num_w)
+    } else if num_w + 1 + 4 <= id_w {
+        (true, id_w - 1 - num_w, 0)
     } else {
-        style_for(ThemeRole::Quiet)
+        (false, r_col, 0)
     };
-    let repo_style = style_for(ThemeRole::Quiet);
-    let author_style = style_for(ThemeRole::Others);
 
-    let points_field = item.review_progress.map(|p| {
-        let role = if p.all_resolved() {
-            ThemeRole::Quiet
-        } else {
-            ThemeRole::Bad
-        };
-        StyledRun {
-            text: p.list_label(),
-            style: style_for(role),
-        }
-    });
+    let abbrev_collision =
+        id_fits_inline && repo_ctx.abbreviated_collides(&item.key, repo_budget, theme);
+    let mut lines: Vec<RenderedRowLine> = Vec::with_capacity(3);
+    let mut age_displaced = false;
 
-    let build_meta_fields =
-        |inc_points: bool, inc_author: bool, inc_repo: bool| -> Vec<Vec<StyledRun>> {
-            let mut fields = Vec::with_capacity(4);
-            if inc_points && let Some(ref pf) = points_field {
-                fields.push(vec![pf.clone()]);
-            }
-            if inc_author && show_author_allowed {
-                fields.push(vec![StyledRun {
-                    text: author_display.clone(),
-                    style: author_style,
-                }]);
-            }
-            let mut ref_runs = Vec::with_capacity(2);
-            if inc_repo {
-                ref_runs.push(StyledRun {
-                    text: repo_name.clone(),
-                    style: repo_style,
-                });
-            }
-            ref_runs.push(StyledRun {
-                text: pr_num.clone(),
+    if !id_fits_inline || d_col < MIN_ROW_LEFT_WIDTH {
+        // Rare oversized PR number or ultra-narrow desktop fallback: dedicated identity line.
+        let mut id_runs = vec![
+            StyledRun {
+                text: middle_truncate_to_width(
+                    &repo_source,
+                    content_w.saturating_sub(num_w + 1).max(4),
+                    theme,
+                ),
+                style: repo_style,
+            },
+            StyledRun {
+                text: " ".to_owned(),
+                style: quiet,
+            },
+            StyledRun {
+                text: pr_num,
                 style: num_style,
-            });
-            fields.push(ref_runs);
-            fields.push(vec![StyledRun {
+            },
+        ];
+        if runs_width(&id_runs, theme) > content_w {
+            id_runs = vec![StyledRun {
+                text: format!("#{}", item.key.number()),
+                style: num_style,
+            }];
+        }
+        let id_w_actual = runs_width(&id_runs, theme);
+        let title_line_right = if id_w_actual + MIN_ROW_META_GAP + age_w <= content_w {
+            vec![StyledRun {
                 text: age_text.clone(),
                 style: age_style,
-            }]);
-            fields
+            }]
+        } else {
+            age_displaced = true;
+            Vec::new()
         };
-
-    let flatten_fields = |fields: &[Vec<StyledRun>]| -> Vec<StyledRun> {
-        let mut out = Vec::new();
-        for (idx, field) in fields.iter().enumerate() {
-            if idx > 0 {
-                out.push(StyledRun {
-                    text: "  ".to_owned(),
-                    style: repo_style,
-                });
-            }
-            out.extend(field.iter().cloned());
-        }
-        out
-    };
-
-    // Start at the width-derived tier.
-    let mut inc_points = inner_w >= 54 && points_field.is_some();
-    let mut inc_author = inner_w >= 48 && show_author_allowed;
-    let mut inc_repo = inner_w >= 41;
-
-    let clean_title = clean_single_line(&item.title);
-    let measured_title_w = theme.display_width(&clean_title);
-    let target_title_w = measured_title_w
-        .clamp(MIN_ROW_LEFT_WIDTH, 22)
-        .min(content_w);
-
-    let mut meta_fields = build_meta_fields(inc_points, inc_author, inc_repo);
-    let mut meta_runs = flatten_fields(&meta_fields);
-    let mut meta_w = runs_width(&meta_runs, theme);
-
-    if content_w < meta_w + MIN_ROW_META_GAP + target_title_w && inc_author {
-        inc_author = false;
-        meta_fields = build_meta_fields(inc_points, inc_author, inc_repo);
-        meta_runs = flatten_fields(&meta_fields);
-        meta_w = runs_width(&meta_runs, theme);
-    }
-    if content_w < meta_w + MIN_ROW_META_GAP + target_title_w && inc_points {
-        inc_points = false;
-        meta_fields = build_meta_fields(inc_points, inc_author, inc_repo);
-        meta_runs = flatten_fields(&meta_fields);
-        meta_w = runs_width(&meta_runs, theme);
-    }
-    if content_w < meta_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH && inc_repo {
-        inc_repo = false;
-        meta_fields = build_meta_fields(inc_points, inc_author, inc_repo);
-        meta_runs = flatten_fields(&meta_fields);
-        meta_w = runs_width(&meta_runs, theme);
-    }
-    let meta_overflow = content_w < meta_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH;
-    let points_shown_on_line1 = inc_points && points_field.is_some();
-
-    let mut lines = Vec::with_capacity(3);
-    if meta_overflow {
-        let fitted_title = truncate_to_width(&clean_title, content_w, theme);
         lines.push(RenderedRowLine {
             has_cursor: selected,
+            left: apply_find_underline_to_runs(id_runs, find_filter, theme),
+            right: apply_find_underline_to_runs(title_line_right, find_filter, theme),
+            selected,
+        });
+        lines.push(RenderedRowLine {
+            has_cursor: false,
             left: apply_find_underline_to_runs(
                 vec![StyledRun {
-                    text: fitted_title,
+                    text: truncate_to_width(&clean_title, content_w, theme),
                     style: title_style,
                 }],
                 find_filter,
@@ -2260,156 +2669,293 @@ pub(crate) fn layout_open_pr_lines_styled(
             right: Vec::new(),
             selected,
         });
-        for field_line in pack_styled_clauses(
-            &meta_fields,
-            &StyledRun {
+    } else {
+        // Canonical desktop line 1: [repo R] [#num 5]  [title ... age]
+        let fitted_repo = middle_truncate_to_width(&repo_source, repo_budget, theme);
+        let fitted_repo_w = theme.display_width(&fitted_repo);
+        let mut left1 = vec![StyledRun {
+            text: fitted_repo,
+            style: repo_style,
+        }];
+        pad_right_spaces(&mut left1, fitted_repo_w, repo_budget, quiet);
+        left1.push(StyledRun {
+            text: " ".to_owned(),
+            style: quiet,
+        });
+        left1.push(StyledRun {
+            text: pr_num,
+            style: num_style,
+        });
+        pad_right_spaces(&mut left1, 0, num_pad + 2, quiet);
+
+        let right1 = if d_col >= age_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH {
+            let title_budget = d_col - age_w - MIN_ROW_META_GAP;
+            left1.push(StyledRun {
+                text: truncate_to_width(&clean_title, title_budget, theme),
+                style: title_style,
+            });
+            vec![StyledRun {
+                text: age_text.clone(),
+                style: age_style,
+            }]
+        } else {
+            age_displaced = true;
+            left1.push(StyledRun {
+                text: truncate_to_width(&clean_title, d_col, theme),
+                style: title_style,
+            });
+            Vec::new()
+        };
+
+        lines.push(RenderedRowLine {
+            has_cursor: selected,
+            left: apply_find_underline_to_runs(left1, find_filter, theme),
+            right: apply_find_underline_to_runs(right1, find_filter, theme),
+            selected,
+        });
+    }
+
+    // Disambiguating continuation when two cross-owner slugs abbreviate identically.
+    if abbrev_collision {
+        lines.push(RenderedRowLine {
+            has_cursor: false,
+            left: apply_find_underline_to_runs(
+                vec![StyledRun {
+                    text: truncate_to_width(&repo_source, content_w, theme),
+                    style: quiet,
+                }],
+                find_filter,
+                theme,
+            ),
+            right: Vec::new(),
+            selected,
+        });
+    }
+
+    // --- Line 2: [byline R+6]  [status ... activity] ---
+    let use_anchored_cols = id_fits_inline && d_col >= MIN_ROW_LEFT_WIDTH;
+    let byline_runs = build_byline_runs(
+        item,
+        if use_anchored_cols { id_w } else { content_w },
+        selected,
+        theme,
+    );
+    let byline_w = runs_width(&byline_runs, theme);
+
+    let mut right2_runs = item
+        .row_status
+        .activity
+        .as_ref()
+        .map_or_else(Vec::new, |act| build_activity_runs(act, selected, theme));
+    if age_displaced {
+        if !right2_runs.is_empty() {
+            right2_runs.push(StyledRun {
                 text: "  ".to_owned(),
-                style: repo_style,
-            },
-            content_w,
-            theme,
-        ) {
+                style: quiet,
+            });
+        }
+        right2_runs.push(StyledRun {
+            text: age_text,
+            style: age_style,
+        });
+    }
+    let right2_w = runs_width(&right2_runs, theme);
+    let right_reserve = if right2_w > 0 { right2_w + 2 } else { 0 };
+
+    if !use_anchored_cols {
+        // Ultra-narrow fallback: byline line, then wrapped status line.
+        lines.push(RenderedRowLine {
+            has_cursor: false,
+            left: apply_find_underline_to_runs(byline_runs, find_filter, theme),
+            right: apply_find_underline_to_runs(right2_runs, find_filter, theme),
+            selected,
+        });
+        let status_runs = fit_single_line_status_in_budget(item, content_w, true, selected, theme)
+            .unwrap_or_else(|| build_mandatory_status_runs(item, selected, theme));
+        for wrapped in wrap_styled_runs_to_width(&status_runs, content_w, theme) {
             lines.push(RenderedRowLine {
                 has_cursor: false,
-                left: apply_find_underline_to_runs(field_line, find_filter, theme),
+                left: apply_find_underline_to_runs(wrapped, find_filter, theme),
                 right: Vec::new(),
                 selected,
             });
         }
-    } else {
-        let title_budget = content_w.saturating_sub(meta_w + MIN_ROW_META_GAP);
-        let fitted_title = truncate_to_width(&clean_title, title_budget, theme);
-        lines.push(RenderedRowLine {
-            has_cursor: selected,
-            left: apply_find_underline_to_runs(
-                vec![StyledRun {
-                    text: fitted_title,
-                    style: title_style,
-                }],
-                find_filter,
-                theme,
-            ),
-            right: apply_find_underline_to_runs(meta_runs, find_filter, theme),
-            selected,
-        });
+        return lines;
     }
 
-    // --- Line 2: full-width lead sentence + typed readiness overview clauses ---
-    let mut clauses: Vec<Vec<StyledRun>> = Vec::with_capacity(1 + item.overview_facts.len());
-    clauses.push(build_lead_status_clause(item, selected, theme));
+    let normal_budget = d_col.saturating_sub(right_reserve);
+    let borrowed_budget = content_w
+        .saturating_sub(byline_w + 2)
+        .saturating_sub(right_reserve);
 
-    let agent_style = style_for(ThemeRole::Agent);
-    let quiet_style = style_for(ThemeRole::Quiet);
-    for fact in &item.overview_facts {
-        if fact.kind == OverviewFactKind::ReviewPoints && points_shown_on_line1 {
-            continue;
-        }
-        let fact_text = g.sanitize_chrome_text(&clean_single_line(&fact.text));
-        if fact_text.is_empty() {
-            continue;
-        }
-        if fact.kind == OverviewFactKind::UnconfirmedAgent {
-            clauses.push(style_status_segment(
-                &fact_text,
-                item.unconfirmed_agent,
-                quiet_style,
-                agent_style,
-            ));
-        } else {
-            let role = match fact.tone {
-                OverviewFactTone::Good => ThemeRole::Good,
-                OverviewFactTone::Bad => ThemeRole::Bad,
-                OverviewFactTone::Quiet => ThemeRole::Quiet,
-            };
-            clauses.push(vec![StyledRun {
-                text: fact_text,
-                style: style_for(role),
-            }]);
-        }
-    }
-
-    let sep_run = StyledRun {
-        text: format!(" {} ", g.mid_dot),
-        style: quiet_style,
-    };
-    for packed_line in pack_styled_clauses(&clauses, &sep_run, content_w, theme) {
+    // Try aligned at R + 11 first (steps 1-3).
+    if let Some(status_runs) =
+        fit_single_line_status_in_budget(item, normal_budget, false, selected, theme)
+    {
+        let mut left2 = byline_runs;
+        pad_right_spaces(&mut left2, byline_w, id_w + 2, quiet);
+        left2.extend(status_runs);
         lines.push(RenderedRowLine {
             has_cursor: false,
-            left: apply_find_underline_to_runs(packed_line, find_filter, theme),
-            right: Vec::new(),
+            left: apply_find_underline_to_runs(left2, find_filter, theme),
+            right: apply_find_underline_to_runs(right2_runs, find_filter, theme),
             selected,
         });
+        return lines;
+    }
+
+    // Step 4: Borrow unused space right of byline (preserving 2-cell gap).
+    if borrowed_budget > normal_budget
+        && let Some(status_runs) =
+            fit_single_line_status_in_budget(item, borrowed_budget, false, selected, theme)
+    {
+        let status_w = runs_width(&status_runs, theme);
+        let max_start = content_w
+            .saturating_sub(right_reserve)
+            .saturating_sub(status_w);
+        let start = max_start.min(id_w + 2).max(byline_w + 2);
+        let mut left2 = byline_runs;
+        pad_right_spaces(&mut left2, byline_w, start, quiet);
+        left2.extend(status_runs);
+        lines.push(RenderedRowLine {
+            has_cursor: false,
+            left: apply_find_underline_to_runs(left2, find_filter, theme),
+            right: apply_find_underline_to_runs(right2_runs, find_filter, theme),
+            selected,
+        });
+        return lines;
+    }
+
+    // Step 5: Drop non-urgent secondary (aligned first, then borrowed).
+    if let Some(status_runs) =
+        fit_single_line_status_in_budget(item, normal_budget, true, selected, theme)
+    {
+        let mut left2 = byline_runs;
+        pad_right_spaces(&mut left2, byline_w, id_w + 2, quiet);
+        left2.extend(status_runs);
+        lines.push(RenderedRowLine {
+            has_cursor: false,
+            left: apply_find_underline_to_runs(left2, find_filter, theme),
+            right: apply_find_underline_to_runs(right2_runs, find_filter, theme),
+            selected,
+        });
+        return lines;
+    }
+    if borrowed_budget > normal_budget
+        && let Some(status_runs) =
+            fit_single_line_status_in_budget(item, borrowed_budget, true, selected, theme)
+    {
+        let status_w = runs_width(&status_runs, theme);
+        let max_start = content_w
+            .saturating_sub(right_reserve)
+            .saturating_sub(status_w);
+        let start = max_start.min(id_w + 2).max(byline_w + 2);
+        let mut left2 = byline_runs;
+        pad_right_spaces(&mut left2, byline_w, start, quiet);
+        left2.extend(status_runs);
+        lines.push(RenderedRowLine {
+            has_cursor: false,
+            left: apply_find_underline_to_runs(left2, find_filter, theme),
+            right: apply_find_underline_to_runs(right2_runs, find_filter, theme),
+            selected,
+        });
+        return lines;
+    }
+
+    // Step 6: Mandatory continuation line(s) aligned at R + 11 (never truncating mandatory meaning).
+    let mandatory_clauses = build_mandatory_clause_list(item, selected, theme);
+    let sep = StyledRun {
+        text: format!(" {} ", g.mid_dot),
+        style: quiet,
+    };
+    let wrapped_lines = pack_styled_clauses(&mandatory_clauses, &sep, d_col.max(1), theme);
+    let last_idx = wrapped_lines.len().saturating_sub(1);
+    let mut right_placed = false;
+
+    for (idx, seg_runs) in wrapped_lines.into_iter().enumerate() {
+        let seg_w = runs_width(&seg_runs, theme);
+        let mut left_runs = if idx == 0 {
+            let mut r = byline_runs.clone();
+            pad_right_spaces(&mut r, byline_w, id_w + 2, quiet);
+            r
+        } else {
+            vec![StyledRun {
+                text: " ".repeat(id_w + 2),
+                style: quiet,
+            }]
+        };
+        left_runs.extend(seg_runs);
+
+        let row_right =
+            if !right_placed && !right2_runs.is_empty() && seg_w + right_reserve <= d_col {
+                right_placed = true;
+                right2_runs.clone()
+            } else {
+                Vec::new()
+            };
+
+        lines.push(RenderedRowLine {
+            has_cursor: false,
+            left: apply_find_underline_to_runs(left_runs, find_filter, theme),
+            right: apply_find_underline_to_runs(row_right, find_filter, theme),
+            selected,
+        });
+
+        if idx == last_idx && !right_placed && !right2_runs.is_empty() {
+            lines.push(RenderedRowLine {
+                has_cursor: false,
+                left: Vec::new(),
+                right: apply_find_underline_to_runs(right2_runs.clone(), find_filter, theme),
+                selected,
+            });
+        }
     }
 
     lines
 }
 
-fn build_lead_status_clause(item: &BoardItem, selected: bool, theme: &Theme) -> Vec<StyledRun> {
-    let style_for = |role: ThemeRole| -> Style {
-        if selected {
-            theme.selected_style(role)
-        } else {
-            theme.style(role)
-        }
-    };
-    let clean_status = clean_single_line(&item.status_sentence);
-    let agent_style = style_for(ThemeRole::Agent);
-    let quiet_style = style_for(ThemeRole::Quiet);
-
-    if item.session_provider.is_some() {
-        let rest_role = match item.reason {
-            AttentionReason::AgentStopped => ThemeRole::Bad,
-            AttentionReason::AgentActive | AttentionReason::AgentWatching => ThemeRole::Quiet,
-            _ => ThemeRole::Text,
-        };
-        return style_status_segment(
-            &clean_status,
-            item.session_provider,
-            style_for(rest_role),
-            agent_style,
-        );
-    }
-
-    if let Some(actor) = item.waiting_actor.as_deref()
-        && !actor.is_empty()
-        && let Some(pos) = clean_status.find(actor)
+fn build_mandatory_clause_list(
+    item: &BoardItem,
+    selected: bool,
+    theme: &Theme,
+) -> Vec<Vec<StyledRun>> {
+    let mut clauses = Vec::with_capacity(2);
+    let p_compact = item.row_status.primary.compact_text.is_some();
+    clauses.push(style_row_clause(
+        &item.row_status.primary,
+        p_compact,
+        item,
+        selected,
+        theme,
+    ));
+    if let Some(sec) = &item.row_status.secondary
+        && sec.urgent
     {
-        let mut out = Vec::with_capacity(3);
-        if pos > 0 {
-            out.push(StyledRun {
-                text: clean_status[..pos].to_owned(),
-                style: quiet_style,
-            });
-        }
-        out.push(StyledRun {
-            text: actor.to_owned(),
-            style: style_for(ThemeRole::Others),
-        });
-        let rest_start = pos + actor.len();
-        if rest_start < clean_status.len() {
-            out.push(StyledRun {
-                text: clean_status[rest_start..].to_owned(),
-                style: quiet_style,
-            });
-        }
-        return out;
+        let s_compact = sec.compact_text.is_some();
+        clauses.push(style_row_clause(sec, s_compact, item, selected, theme));
     }
+    clauses
+}
 
-    let role = match item.reason {
-        AttentionReason::ChecksFailed
-        | AttentionReason::MergeConflicts
-        | AttentionReason::ReviewPointsToAnswer => ThemeRole::Bad,
-        AttentionReason::ReadyToMerge => ThemeRole::Good,
-        AttentionReason::ReviewRequested
-        | AttentionReason::TeamReviewRequested
-        | AttentionReason::FixesReadyToReview
-        | AttentionReason::PackageUpdateReady => ThemeRole::Text,
-        _ => ThemeRole::Quiet,
+fn build_mandatory_status_runs(item: &BoardItem, selected: bool, theme: &Theme) -> Vec<StyledRun> {
+    let g = theme.glyphs();
+    let sep = StyledRun {
+        text: format!(" {} ", g.mid_dot),
+        style: if selected {
+            theme.selected_style(ThemeRole::Quiet)
+        } else {
+            theme.style(ThemeRole::Quiet)
+        },
     };
-    vec![StyledRun {
-        text: clean_status,
-        style: style_for(role),
-    }]
+    let clauses = build_mandatory_clause_list(item, selected, theme);
+    let mut out = Vec::new();
+    for (idx, clause) in clauses.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(sep.clone());
+        }
+        out.extend(clause);
+    }
+    out
 }
 
 /// Packs whole styled clauses greedily onto lines of width `max_w`, inserting `sep` only between
@@ -2533,17 +3079,41 @@ fn wrap_styled_runs_to_width(
     out
 }
 
-/// Computes the formatted line(s) for a `Done today` merged PR row at inner width `inner_w`.
+/// Computes the formatted line(s) for a `Done today` merged PR row at desktop inner width `inner_w`.
 ///
-/// Uses the same identity rules as open rows, replacing age with `Merged HH:MM` in `time_zone`
-/// and keeping rows single-line whenever possible.
-#[allow(clippy::too_many_lines)]
-pub(crate) fn layout_done_pr_lines_styled(
+/// Uses the same repository, number, and title anchors as open rows, allocating `clamp(D - 38, 9, 14)`
+/// cells for the explicit ownership byline followed by `Merged HH:MM`.
+#[cfg(test)]
+fn layout_done_pr_lines_styled(
     item: &BoardItem,
     inner_w: usize,
     selected: bool,
     motion_highlighted: bool,
     find_filter: Option<&FindFilter>,
+    time_zone: &TimeZone,
+    theme: &Theme,
+) -> Vec<RenderedRowLine> {
+    let repo_ctx = RepoDisplayContext::default();
+    layout_done_pr_lines_with_repos(
+        item,
+        inner_w,
+        selected,
+        motion_highlighted,
+        find_filter,
+        &repo_ctx,
+        time_zone,
+        theme,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn layout_done_pr_lines_with_repos(
+    item: &BoardItem,
+    inner_w: usize,
+    selected: bool,
+    motion_highlighted: bool,
+    find_filter: Option<&FindFilter>,
+    repo_ctx: &RepoDisplayContext,
     time_zone: &TimeZone,
     theme: &Theme,
 ) -> Vec<RenderedRowLine> {
@@ -2558,6 +3128,13 @@ pub(crate) fn layout_done_pr_lines_styled(
             theme.style(role)
         }
     };
+    let bold_for = |role: ThemeRole| -> Style {
+        if selected {
+            theme.selected_bold(role)
+        } else {
+            theme.bold(role)
+        }
+    };
     let mut title_style = if selected {
         theme.selected_bold(ThemeRole::Text)
     } else {
@@ -2570,96 +3147,391 @@ pub(crate) fn layout_done_pr_lines_styled(
                 .add_modifier(Modifier::UNDERLINED),
         );
     }
-    let show_author_allowed = item.role != Role::Author && !item.is_bot && !item.author.is_empty();
-    let author_display = format_author_display(&item.author);
-    let repo_name = item.key.repo().to_owned();
+
+    let quiet = style_for(ThemeRole::Quiet);
+    let repo_style = bold_for(ThemeRole::Text);
+    let num_style = bold_for(pr_number_role(item.role));
+    let merged_style = style_for(ThemeRole::Good);
+
+    let r_col = desktop_repo_col_width(inner_w);
+    let id_w = r_col + 6;
+    let d_col = content_w.saturating_sub(id_w + 2);
+
+    let repo_source = repo_ctx.source_name(&item.key);
     let pr_num = format!("#{}", item.key.number());
+    let num_w = theme.display_width(&pr_num);
     let merged_label = item.merged_at.map_or_else(
         || "Merged".to_owned(),
         |ts| format!("Merged {}", format_local_hhmm(ts, time_zone)),
     );
-    let num_style = if item.role == Role::Author {
-        style_for(ThemeRole::Yours)
-    } else {
-        style_for(ThemeRole::Quiet)
-    };
-    let repo_style = style_for(ThemeRole::Quiet);
-    let author_style = style_for(ThemeRole::Others);
-    let merged_style = style_for(ThemeRole::Good);
+    let merged_w = theme.display_width(&merged_label);
+    let clean_title = clean_single_line(&item.title);
 
-    let build_fields = |inc_author: bool, inc_repo: bool| -> Vec<Vec<StyledRun>> {
-        let mut fields = Vec::with_capacity(3);
-        if inc_author && show_author_allowed {
-            fields.push(vec![StyledRun {
-                text: author_display.clone(),
-                style: author_style,
-            }]);
-        }
-        let mut ref_runs = Vec::with_capacity(2);
-        if inc_repo {
-            ref_runs.push(StyledRun {
-                text: repo_name.clone(),
+    let (id_fits_inline, repo_budget, num_pad) = if num_w <= 5 {
+        (true, r_col, 5 - num_w)
+    } else if num_w + 1 + 4 <= id_w {
+        (true, id_w - 1 - num_w, 0)
+    } else {
+        (false, r_col, 0)
+    };
+
+    let byline_col_w = d_col.saturating_sub(38).clamp(9, 14);
+    let title_budget = d_col.saturating_sub(byline_col_w + 2 + merged_w + 2);
+
+    if !id_fits_inline || title_budget < MIN_ROW_LEFT_WIDTH {
+        // Fallback when terminal/panel is narrower than minimum desktop Done width.
+        let mut line1_left = vec![
+            StyledRun {
+                text: middle_truncate_to_width(
+                    &repo_source,
+                    content_w.saturating_sub(num_w + merged_w + 3).max(4),
+                    theme,
+                ),
                 style: repo_style,
+            },
+            StyledRun {
+                text: " ".to_owned(),
+                style: quiet,
+            },
+            StyledRun {
+                text: pr_num,
+                style: num_style,
+            },
+        ];
+        if runs_width(&line1_left, theme) + 2 + merged_w <= content_w {
+            let line1_right = vec![StyledRun {
+                text: merged_label,
+                style: merged_style,
+            }];
+            let byline = build_byline_runs(item, 14, selected, theme);
+            let bw = runs_width(&byline, theme);
+            let t_budget = content_w.saturating_sub(bw + 2);
+            let mut l2 = vec![StyledRun {
+                text: truncate_to_width(&clean_title, t_budget, theme),
+                style: title_style,
+            }];
+            let l2_w = runs_width(&l2, theme);
+            pad_right_spaces(&mut l2, l2_w, t_budget + 2, quiet);
+            l2.extend(byline);
+            return vec![
+                RenderedRowLine {
+                    has_cursor: selected,
+                    left: apply_find_underline_to_runs(line1_left, find_filter, theme),
+                    right: apply_find_underline_to_runs(line1_right, find_filter, theme),
+                    selected,
+                },
+                RenderedRowLine {
+                    has_cursor: false,
+                    left: apply_find_underline_to_runs(l2, find_filter, theme),
+                    right: Vec::new(),
+                    selected,
+                },
+            ];
+        }
+        line1_left = vec![StyledRun {
+            text: truncate_to_width(&clean_title, content_w, theme),
+            style: title_style,
+        }];
+        return vec![RenderedRowLine {
+            has_cursor: selected,
+            left: apply_find_underline_to_runs(line1_left, find_filter, theme),
+            right: Vec::new(),
+            selected,
+        }];
+    }
+
+    let fitted_repo = middle_truncate_to_width(&repo_source, repo_budget, theme);
+    let fitted_repo_w = theme.display_width(&fitted_repo);
+    let mut left = vec![StyledRun {
+        text: fitted_repo,
+        style: repo_style,
+    }];
+    pad_right_spaces(&mut left, fitted_repo_w, repo_budget, quiet);
+    left.push(StyledRun {
+        text: " ".to_owned(),
+        style: quiet,
+    });
+    left.push(StyledRun {
+        text: pr_num,
+        style: num_style,
+    });
+    pad_right_spaces(&mut left, 0, num_pad + 2, quiet);
+
+    let fitted_title = truncate_to_width(&clean_title, title_budget, theme);
+    let fitted_title_w = theme.display_width(&fitted_title);
+    left.push(StyledRun {
+        text: fitted_title,
+        style: title_style,
+    });
+    pad_right_spaces(&mut left, fitted_title_w, title_budget + 2, quiet);
+
+    let byline = build_byline_runs(item, byline_col_w, selected, theme);
+    let byline_w = runs_width(&byline, theme);
+    left.extend(byline);
+    pad_right_spaces(&mut left, byline_w, byline_col_w, quiet);
+
+    let right = vec![StyledRun {
+        text: merged_label,
+        style: merged_style,
+    }];
+
+    vec![RenderedRowLine {
+        has_cursor: selected,
+        left: apply_find_underline_to_runs(left, find_filter, theme),
+        right: apply_find_underline_to_runs(right, find_filter, theme),
+        selected,
+    }]
+}
+
+/// Complete narrow/phone card layout carrying top-border identity, optional bottom-border agent
+/// activity overflow, and inner content lines.
+#[derive(Debug, Clone)]
+pub(crate) struct PhoneCardLayout {
+    /// Styled `{repo}#{number} [by <owner>]` runs drawn inside the top card border.
+    pub(crate) top_left: Vec<StyledRun>,
+    /// Styled `{age}` or `Merged HH:MM` runs drawn at the right of the top card border.
+    pub(crate) top_right: Vec<StyledRun>,
+    /// Optional styled agent activity runs drawn at the right of the bottom card border.
+    pub(crate) bottom_right: Vec<StyledRun>,
+    /// Content rows rendered inside the card frame (2 rows for normal open PRs, 1 for Done today).
+    pub(crate) lines: Vec<RenderedRowLine>,
+}
+
+/// Computes the repository-first phone card layout for `card_width` (total outer card width `W`,
+/// e.g. `42` or `38`), moving identity into the top border and overflowing agent activity into the
+/// bottom border (`docs/design.md`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn layout_phone_card_styled(
+    item: &BoardItem,
+    card_width: usize,
+    selected: bool,
+    motion_highlighted: bool,
+    find_filter: Option<&FindFilter>,
+    repo_ctx: &RepoDisplayContext,
+    time_zone: &TimeZone,
+    theme: &Theme,
+) -> PhoneCardLayout {
+    let g = theme.glyphs();
+    let card_inner_w = card_width.saturating_sub(2);
+    let content_w = card_inner_w.saturating_sub(4);
+    let heading_budget = card_width.saturating_sub(8);
+
+    let style_for = |role: ThemeRole| -> Style {
+        if selected {
+            theme.selected_style(role)
+        } else {
+            theme.style(role)
+        }
+    };
+    let bold_for = |role: ThemeRole| -> Style {
+        if selected {
+            theme.selected_bold(role)
+        } else {
+            theme.bold(role)
+        }
+    };
+
+    // Border metadata always uses normal (un-tinted) styles on the border line itself.
+    let border_quiet = theme.style(ThemeRole::Quiet);
+    let border_repo_style = theme.bold(ThemeRole::Text);
+    let border_num_style = theme.bold(pr_number_role(item.role));
+    let is_done = item.group == AttentionGroup::DoneToday;
+
+    let right_text = if is_done {
+        item.merged_at.map_or_else(
+            || "Merged".to_owned(),
+            |ts| format!("Merged {}", format_local_hhmm(ts, time_zone)),
+        )
+    } else {
+        g.sanitize_chrome_text(&format_age_label(item.working_wait_secs, item.overdue))
+    };
+    let right_style = if is_done {
+        theme.style(ThemeRole::Good)
+    } else if item.overdue {
+        theme.style(ThemeRole::Bad)
+    } else {
+        border_quiet
+    };
+    let right_w = theme.display_width(&right_text);
+
+    let repo_source = repo_ctx.source_name(&item.key);
+    let pr_num = format!("#{}", item.key.number());
+    let num_w = theme.display_width(&pr_num);
+    let full_byline_border = build_byline_runs(item, usize::MAX, false, theme);
+    let full_byline_w = runs_width(&full_byline_border, theme);
+    let full_repo_w = theme.display_width(&repo_source);
+
+    // Phone shedding order for top border (`combined <= W - 8`):
+    // 1. Full heading: `{repo}#{num} {byline}` + `{right}`
+    // 2. Shorten teammate `@login` inside byline (retaining `by @` + >= 1 grapheme)
+    // 3. Middle-ellipsize repo (preserving >= 4 cells)
+    // 4. Move byline to right of title if title retains 12 cells
+    // 5. Move full age onto a separate metadata line inside card
+    let mut displaced_byline_to_title = false;
+    let mut displaced_age_to_body = false;
+
+    let build_top_id = |repo_txt: String, byline_opt: Option<Vec<StyledRun>>| -> Vec<StyledRun> {
+        let mut r = vec![
+            StyledRun {
+                text: repo_txt,
+                style: border_repo_style,
+            },
+            StyledRun {
+                text: pr_num.clone(),
+                style: border_num_style,
+            },
+        ];
+        if let Some(bl) = byline_opt
+            && !bl.is_empty()
+        {
+            r.push(StyledRun {
+                text: " ".to_owned(),
+                style: border_quiet,
+            });
+            r.extend(bl);
+        }
+        r
+    };
+
+    let (top_left, top_right) = if full_repo_w + num_w + 1 + full_byline_w + right_w
+        <= heading_budget
+    {
+        (
+            build_top_id(repo_source, Some(full_byline_border)),
+            vec![StyledRun {
+                text: right_text.clone(),
+                style: right_style,
+            }],
+        )
+    } else if item.role == Role::Reviewer
+        && !item.is_bot
+        && full_repo_w + num_w + 1 + 5 + right_w <= heading_budget
+    {
+        // Step 2: Shorten teammate `@login` (keeping `by @` + at least 1 grapheme).
+        let byline_budget = heading_budget - full_repo_w - num_w - 1 - right_w;
+        let short_bl = build_byline_runs(item, byline_budget, false, theme);
+        (
+            build_top_id(repo_source, Some(short_bl)),
+            vec![StyledRun {
+                text: right_text.clone(),
+                style: right_style,
+            }],
+        )
+    } else if 4 + num_w + 1 + full_byline_w.min(6) + right_w <= heading_budget {
+        // Step 3: Shorten byline if reviewer, then middle-ellipsize repo keeping >= 4 cells.
+        let min_bl = if item.role == Role::Reviewer && !item.is_bot {
+            5usize
+        } else {
+            full_byline_w
+        };
+        let repo_avail = heading_budget
+            .saturating_sub(num_w + 1 + min_bl + right_w)
+            .min(full_repo_w)
+            .max(4);
+        let bl_avail = heading_budget.saturating_sub(repo_avail + num_w + 1 + right_w);
+        let short_bl = build_byline_runs(item, bl_avail, false, theme);
+        let short_repo = middle_truncate_to_width(&repo_source, repo_avail, theme);
+        (
+            build_top_id(short_repo, Some(short_bl)),
+            vec![StyledRun {
+                text: right_text.clone(),
+                style: right_style,
+            }],
+        )
+    } else if 4 + num_w + right_w <= heading_budget {
+        // Step 4: Move byline off top border (to title right if title keeps 12 cells).
+        displaced_byline_to_title = true;
+        let repo_avail = heading_budget
+            .saturating_sub(num_w + right_w)
+            .min(full_repo_w)
+            .max(4);
+        let short_repo = middle_truncate_to_width(&repo_source, repo_avail, theme);
+        (
+            build_top_id(short_repo, None),
+            vec![StyledRun {
+                text: right_text.clone(),
+                style: right_style,
+            }],
+        )
+    } else {
+        // Step 5: Move age onto separate metadata line inside card.
+        displaced_age_to_body = true;
+        let repo_avail = heading_budget.saturating_sub(num_w).min(full_repo_w).max(4);
+        let short_repo = middle_truncate_to_width(&repo_source, repo_avail, theme);
+        let bl_space = heading_budget.saturating_sub(theme.display_width(&short_repo) + num_w + 1);
+        let top_bl = if bl_space >= 6 {
+            Some(build_byline_runs(item, bl_space, false, theme))
+        } else {
+            displaced_byline_to_title = true;
+            None
+        };
+        (build_top_id(short_repo, top_bl), Vec::new())
+    };
+
+    // --- Inner card line 1: Title (plus displaced byline if it fits with >= 12 title cells) ---
+    let mut title_style = if is_done && !selected {
+        theme.style(ThemeRole::Quiet)
+    } else if selected {
+        bold_for(ThemeRole::Text)
+    } else {
+        style_for(ThemeRole::Text)
+    };
+    if motion_highlighted {
+        title_style = theme.sanitize_style(
+            title_style
+                .add_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::UNDERLINED),
+        );
+    }
+    let clean_title = clean_single_line(&item.title);
+    let mut lines: Vec<RenderedRowLine> = Vec::with_capacity(3);
+    let mut byline_in_body_meta = false;
+
+    if displaced_byline_to_title {
+        let bl_runs = build_byline_runs(
+            item,
+            content_w.saturating_sub(MIN_ROW_LEFT_WIDTH + 2),
+            selected,
+            theme,
+        );
+        let bl_w = runs_width(&bl_runs, theme);
+        if content_w >= bl_w + 2 + MIN_ROW_LEFT_WIDTH {
+            let t_budget = content_w - bl_w - 2;
+            lines.push(RenderedRowLine {
+                has_cursor: selected,
+                left: apply_find_underline_to_runs(
+                    vec![StyledRun {
+                        text: truncate_to_width(&clean_title, t_budget, theme),
+                        style: title_style,
+                    }],
+                    find_filter,
+                    theme,
+                ),
+                right: apply_find_underline_to_runs(bl_runs, find_filter, theme),
+                selected,
+            });
+        } else {
+            byline_in_body_meta = true;
+            lines.push(RenderedRowLine {
+                has_cursor: selected,
+                left: apply_find_underline_to_runs(
+                    vec![StyledRun {
+                        text: truncate_to_width(&clean_title, content_w, theme),
+                        style: title_style,
+                    }],
+                    find_filter,
+                    theme,
+                ),
+                right: Vec::new(),
+                selected,
             });
         }
-        ref_runs.push(StyledRun {
-            text: pr_num.clone(),
-            style: num_style,
-        });
-        fields.push(ref_runs);
-        fields.push(vec![StyledRun {
-            text: merged_label.clone(),
-            style: merged_style,
-        }]);
-        fields
-    };
-
-    let flatten_fields = |fields: &[Vec<StyledRun>]| -> Vec<StyledRun> {
-        let mut out = Vec::new();
-        for (idx, field) in fields.iter().enumerate() {
-            if idx > 0 {
-                out.push(StyledRun {
-                    text: "  ".to_owned(),
-                    style: repo_style,
-                });
-            }
-            out.extend(field.iter().cloned());
-        }
-        out
-    };
-
-    let clean_title = clean_single_line(&item.title);
-    let measured_title_w = theme.display_width(&clean_title);
-    let target_title_w = measured_title_w
-        .clamp(MIN_ROW_LEFT_WIDTH, 22)
-        .min(content_w);
-
-    let mut inc_author = inner_w >= 48 && show_author_allowed;
-    let mut inc_repo = inner_w >= 41;
-    let mut fields = build_fields(inc_author, inc_repo);
-    let mut right = flatten_fields(&fields);
-    let mut right_w = runs_width(&right, theme);
-
-    if content_w < right_w + MIN_ROW_META_GAP + target_title_w && inc_author {
-        inc_author = false;
-        fields = build_fields(inc_author, inc_repo);
-        right = flatten_fields(&fields);
-        right_w = runs_width(&right, theme);
-    }
-    if content_w < right_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH && inc_repo {
-        inc_repo = false;
-        fields = build_fields(inc_author, inc_repo);
-        right = flatten_fields(&fields);
-        right_w = runs_width(&right, theme);
-    }
-
-    if content_w < right_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH {
-        let fitted_title = truncate_to_width(&clean_title, content_w, theme);
-        let mut out = vec![RenderedRowLine {
+    } else {
+        lines.push(RenderedRowLine {
             has_cursor: selected,
             left: apply_find_underline_to_runs(
                 vec![StyledRun {
-                    text: fitted_title,
+                    text: truncate_to_width(&clean_title, content_w, theme),
                     style: title_style,
                 }],
                 find_filter,
@@ -2667,41 +3539,180 @@ pub(crate) fn layout_done_pr_lines_styled(
             ),
             right: Vec::new(),
             selected,
-        }];
-        for meta_line in pack_styled_clauses(
-            &fields,
-            &StyledRun {
-                text: "  ".to_owned(),
-                style: repo_style,
-            },
-            content_w,
-            theme,
-        ) {
-            out.push(RenderedRowLine {
+        });
+    }
+
+    if displaced_age_to_body || byline_in_body_meta {
+        let mut meta_left = if byline_in_body_meta {
+            build_byline_runs(item, content_w, selected, theme)
+        } else {
+            Vec::new()
+        };
+        let meta_right = if displaced_age_to_body {
+            let age_body_style = if is_done {
+                style_for(ThemeRole::Good)
+            } else if item.overdue {
+                style_for(ThemeRole::Bad)
+            } else {
+                style_for(ThemeRole::Quiet)
+            };
+            vec![StyledRun {
+                text: right_text,
+                style: age_body_style,
+            }]
+        } else {
+            Vec::new()
+        };
+        if meta_left.is_empty() && !meta_right.is_empty() {
+            meta_left = meta_right;
+            lines.push(RenderedRowLine {
                 has_cursor: false,
-                left: apply_find_underline_to_runs(meta_line, find_filter, theme),
+                left: apply_find_underline_to_runs(meta_left, find_filter, theme),
                 right: Vec::new(),
                 selected,
             });
+        } else {
+            lines.push(RenderedRowLine {
+                has_cursor: false,
+                left: apply_find_underline_to_runs(meta_left, find_filter, theme),
+                right: apply_find_underline_to_runs(meta_right, find_filter, theme),
+                selected,
+            });
         }
-        return out;
     }
 
-    let title_budget = content_w.saturating_sub(right_w + MIN_ROW_META_GAP);
-    let fitted_title = truncate_to_width(&clean_title, title_budget, theme);
-    vec![RenderedRowLine {
-        has_cursor: selected,
-        left: apply_find_underline_to_runs(
-            vec![StyledRun {
-                text: fitted_title,
-                style: title_style,
-            }],
-            find_filter,
-            theme,
-        ),
-        right: apply_find_underline_to_runs(right, find_filter, theme),
-        selected,
-    }]
+    let mut bottom_right = Vec::new();
+    if !is_done {
+        let act_runs = item
+            .row_status
+            .activity
+            .as_ref()
+            .map_or_else(Vec::new, |act| build_activity_runs(act, selected, theme));
+        let act_w = runs_width(&act_runs, theme);
+        let inline_budget = if act_w > 0 {
+            content_w.saturating_sub(act_w + 2)
+        } else {
+            content_w
+        };
+
+        if let Some(status_runs) =
+            fit_single_line_status_in_budget(item, inline_budget, false, selected, theme)
+        {
+            lines.push(RenderedRowLine {
+                has_cursor: false,
+                left: apply_find_underline_to_runs(status_runs, find_filter, theme),
+                right: apply_find_underline_to_runs(act_runs, find_filter, theme),
+                selected,
+            });
+        } else {
+            // Step 3: Move agent activity into bottom border when status + activity cannot fit.
+            if let Some(act) = &item.row_status.activity {
+                bottom_right = build_activity_runs(act, false, theme);
+            }
+            if let Some(status_runs) =
+                fit_single_line_status_in_budget(item, content_w, true, selected, theme)
+            {
+                lines.push(RenderedRowLine {
+                    has_cursor: false,
+                    left: apply_find_underline_to_runs(status_runs, find_filter, theme),
+                    right: Vec::new(),
+                    selected,
+                });
+            } else {
+                let sep = StyledRun {
+                    text: format!(" {} ", g.mid_dot),
+                    style: style_for(ThemeRole::Quiet),
+                };
+                let mandatory = build_mandatory_clause_list(item, selected, theme);
+                for seg in pack_styled_clauses(&mandatory, &sep, content_w.max(1), theme) {
+                    lines.push(RenderedRowLine {
+                        has_cursor: false,
+                        left: apply_find_underline_to_runs(seg, find_filter, theme),
+                        right: Vec::new(),
+                        selected,
+                    });
+                }
+            }
+        }
+    }
+
+    PhoneCardLayout {
+        top_left: apply_find_underline_to_runs(top_left, find_filter, theme),
+        top_right: apply_find_underline_to_runs(top_right, find_filter, theme),
+        bottom_right: apply_find_underline_to_runs(bottom_right, find_filter, theme),
+        lines,
+    }
+}
+
+/// Draws a phone card border slice with styled top-border identity and optional bottom-border
+/// agent activity (`╭─ web-app#95 by you ─────── 21m ╮` / `╰──────────────── Codex fixing ──╯`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_phone_card_slice_frame_with_meta(
+    buf: &mut Buffer,
+    rect: Rect,
+    has_top_border: bool,
+    has_bottom_border: bool,
+    top_left: &[StyledRun],
+    top_right: &[StyledRun],
+    bottom_right: &[StyledRun],
+    border_style: Style,
+    theme: &Theme,
+) {
+    draw_phone_card_slice_frame(
+        buf,
+        rect,
+        has_top_border,
+        has_bottom_border,
+        border_style,
+        theme,
+    );
+    if rect.width < 10 || rect.height == 0 {
+        return;
+    }
+
+    if has_top_border && (!top_left.is_empty() || !top_right.is_empty()) {
+        let y = rect.y;
+        let max_x = rect.right().saturating_sub(1);
+        let right_w = u16::try_from(runs_width(top_right, theme)).unwrap_or(0);
+        let right_start = if right_w > 0 {
+            max_x.saturating_sub(right_w + 2)
+        } else {
+            max_x
+        };
+
+        if !top_left.is_empty() {
+            let mut x = rect.x + 2;
+            let left_limit = right_start.saturating_sub(1);
+            x = put_str_clipped(buf, x, y, left_limit, " ", border_style, theme);
+            for run in top_left {
+                x = put_str_clipped(buf, x, y, left_limit, &run.text, run.style, theme);
+            }
+            let _ = put_str_clipped(buf, x, y, right_start, " ", border_style, theme);
+        }
+
+        if right_w > 0 && right_start > rect.x + 2 {
+            let mut x = put_str_clipped(buf, right_start, y, max_x, " ", border_style, theme);
+            for run in top_right {
+                x = put_str_clipped(buf, x, y, max_x, &run.text, run.style, theme);
+            }
+            let _ = put_str_clipped(buf, x, y, max_x, " ", border_style, theme);
+        }
+    }
+
+    if has_bottom_border && !bottom_right.is_empty() {
+        let y = rect.bottom().saturating_sub(1);
+        let bw = u16::try_from(runs_width(bottom_right, theme)).unwrap_or(0);
+        // Reserve `──╯` (3 cells) on right and `╰─` (2 cells) on left.
+        let right_limit = rect.right().saturating_sub(3);
+        let start = right_limit.saturating_sub(bw + 2);
+        if bw > 0 && start >= rect.x + 2 {
+            let mut x = put_str_clipped(buf, start, y, right_limit, " ", border_style, theme);
+            for run in bottom_right {
+                x = put_str_clipped(buf, x, y, right_limit, &run.text, run.style, theme);
+            }
+            let _ = put_str_clipped(buf, x, y, right_limit, " ", border_style, theme);
+        }
+    }
 }
 
 /// Highlights only the provider name inside a row status sentence (`docs/design.md#theme-and-contrast`).
@@ -3024,6 +4035,7 @@ fn render_desktop_list(
 
     let theme = ctx.theme;
     let inner_w = usize::from(area.width);
+    let repo_ctx = RepoDisplayContext::from_items(&snapshot.board.items);
     let active_filter = overlay.applied_filter.filter(|f| !f.is_empty());
     let (visible, total_done_in_team) = visible_board_items_filtered(
         snapshot,
@@ -3108,12 +4120,13 @@ fn render_desktop_list(
                 } else {
                     for item in &needs_you {
                         let selected = ctx.selected_pr == Some(&item.key);
-                        for line in layout_open_pr_lines_styled(
+                        for line in layout_open_pr_lines_with_repos(
                             item,
                             inner_w,
                             selected,
                             is_highlighted(&item.key),
                             active_filter,
+                            &repo_ctx,
                             theme,
                         ) {
                             rows.push(DesktopListRow::PrLine {
@@ -3144,12 +4157,13 @@ fn render_desktop_list(
                 });
                 for item in group_items {
                     let selected = ctx.selected_pr == Some(&item.key);
-                    for line in layout_open_pr_lines_styled(
+                    for line in layout_open_pr_lines_with_repos(
                         item,
                         inner_w,
                         selected,
                         is_highlighted(&item.key),
                         active_filter,
+                        &repo_ctx,
                         theme,
                     ) {
                         rows.push(DesktopListRow::PrLine {
@@ -3172,12 +4186,13 @@ fn render_desktop_list(
             });
             for item in &done_today {
                 let selected = ctx.selected_pr == Some(&item.key);
-                for line in layout_done_pr_lines_styled(
+                for line in layout_done_pr_lines_with_repos(
                     item,
                     inner_w,
                     selected,
                     is_highlighted(&item.key),
                     active_filter,
+                    &repo_ctx,
                     ctx.time_zone,
                     theme,
                 ) {
@@ -3505,6 +4520,92 @@ fn selected_board_item<'a>(
     snapshot.board.items.iter().find(|item| &item.key == key)
 }
 
+fn build_details_slug_runs(item: &BoardItem, theme: &Theme) -> Vec<StyledRun> {
+    vec![
+        StyledRun {
+            text: format!("{}/", item.key.owner()),
+            style: theme.style(ThemeRole::Quiet),
+        },
+        StyledRun {
+            text: item.key.repo().to_owned(),
+            style: theme.bold(ThemeRole::Text),
+        },
+        StyledRun {
+            text: format!("#{}", item.key.number()),
+            style: theme.bold(pr_number_role(item.role)),
+        },
+    ]
+}
+
+fn build_details_identity_runs(
+    item: &BoardItem,
+    short_sha: Option<&str>,
+    theme: &Theme,
+) -> Vec<StyledRun> {
+    let g = theme.glyphs();
+    let quiet = theme.style(ThemeRole::Quiet);
+    let mut runs = build_details_slug_runs(item, theme);
+    if let Some(sha) = short_sha.filter(|s| !s.is_empty()) {
+        runs.push(StyledRun {
+            text: format!(" {} {sha}", g.mid_dot),
+            style: quiet,
+        });
+    }
+    runs.push(StyledRun {
+        text: format!(" {} ", g.mid_dot),
+        style: quiet,
+    });
+    runs.extend(build_byline_runs(item, usize::MAX, false, theme));
+    runs
+}
+
+/// Clips `runs` grapheme-by-grapheme to at most `max_width` cells, matching [`put_str_clipped`]
+/// cell-for-cell while preserving each run's sanitized style for `OSC 8` emission.
+fn clip_styled_runs_to_width(
+    runs: &[StyledRun],
+    max_width: usize,
+    theme: &Theme,
+) -> (Vec<(String, Style)>, String, u16) {
+    if max_width == 0 {
+        return (Vec::new(), String::new(), 0);
+    }
+    let mut out_runs: Vec<(String, Style)> = Vec::new();
+    let mut label = String::new();
+    let mut used = 0usize;
+
+    'outer: for run in runs {
+        let style = theme.sanitize_style(run.style);
+        let mut piece = String::new();
+        for grapheme in run.text.graphemes(true) {
+            let gw = theme.display_width(grapheme);
+            if gw == 0 {
+                continue;
+            }
+            if used + gw > max_width {
+                if !piece.is_empty() {
+                    out_runs.push((piece, style));
+                }
+                break 'outer;
+            }
+            piece.push_str(grapheme);
+            label.push_str(grapheme);
+            used += gw;
+        }
+        if !piece.is_empty() {
+            out_runs.push((piece, style));
+        }
+    }
+
+    (out_runs, label, u16::try_from(used).unwrap_or(u16::MAX))
+}
+
+const fn is_post_pending_readiness_kind(kind: ReadinessKind) -> bool {
+    matches!(
+        kind,
+        ReadinessKind::Mergeability | ReadinessKind::Threads | ReadinessKind::Completeness
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_wide_details(
     buf: &mut Buffer,
@@ -3568,31 +4669,19 @@ fn render_wide_details(
         lines.push(DetailLine::single(seg, title_style));
     }
 
-    // 2. Identity & 7-char head SHA.
+    // 2. Split-styled canonical identity, 7-char head SHA, and explicit byline.
     let short_sha = detail
         .map(|d| short_head_sha(&d.pull_request.head_sha))
         .filter(|s| !s.is_empty());
-    let id_style = if item.role == Role::Author {
-        theme.style(ThemeRole::Yours)
-    } else {
-        theme.style(ThemeRole::Quiet)
-    };
+    let slug_runs = build_details_slug_runs(item, theme);
+    let id_runs = build_details_identity_runs(item, short_sha.as_deref(), theme);
     let slug_line_idx = lines.len();
-    let slug_text = item.key.slug();
-    let mut id_runs = vec![StyledRun {
-        text: slug_text.clone(),
-        style: id_style,
-    }];
-    if let Some(sha) = short_sha {
-        id_runs.push(StyledRun {
-            text: format!(" {} {sha}", g.mid_dot),
-            style: theme.style(ThemeRole::Quiet),
+    for wrapped_id in wrap_styled_runs_to_width(&id_runs, inner_w, theme) {
+        lines.push(DetailLine {
+            runs: wrapped_id,
+            hits: Vec::new(),
         });
     }
-    lines.push(DetailLine {
-        runs: id_runs,
-        hits: Vec::new(),
-    });
 
     // 3. Provider · role · finish (or Next · Provider · source).
     lines.push(build_provider_meta_line(
@@ -3623,7 +4712,7 @@ fn render_wide_details(
         for check in &item.readiness {
             if !pending_inserted
                 && !pending_lines.is_empty()
-                && is_mergeability_readiness_label(&check.label)
+                && is_post_pending_readiness_kind(check.kind)
             {
                 lines.extend(pending_lines.clone());
                 pending_inserted = true;
@@ -3792,18 +4881,22 @@ fn render_wide_details(
         && slug_line_idx >= bounds.details_scroll
         && slug_line_idx < bounds.details_scroll + usize::from(inner.height)
     {
-        let (visible_label, visible_w) =
-            clip_str_to_width(&slug_text, usize::from(inner.width), theme);
+        let (styled_runs, visible_label, visible_w) =
+            clip_styled_runs_to_width(&slug_runs, usize::from(inner.width), theme);
         if visible_w > 0 {
             let link_row =
                 inner.y + u16::try_from(slug_line_idx - bounds.details_scroll).unwrap_or(0);
+            let fallback_style = styled_runs
+                .first()
+                .map_or_else(|| theme.style(ThemeRole::Quiet), |(_, st)| *st);
             osc8_links.push(Osc8Link {
                 col: inner.x,
                 row: link_row,
                 width: visible_w,
                 pr_key: item.key.clone(),
                 label: visible_label,
-                style: id_style,
+                style: fallback_style,
+                styled_runs,
             });
         }
     }
@@ -3848,44 +4941,49 @@ fn render_medium_details(
     let detail = snapshot.pr_details.get(&item.key);
     let mut lines: Vec<DetailLine> = Vec::new();
 
-    // Line 0: Title left + slug · 7-char-sha right aligned.
+    // Line 0: Full title + split-styled identity (`owner/repo#num · sha · by <owner>`).
+    // When full title and identity cannot share line 0, wrap full title (never ellipsizing) and
+    // place identity on its own line (`docs/design.md`).
     let short_sha = detail
         .map(|d| short_head_sha(&d.pull_request.head_sha))
         .filter(|s| !s.is_empty());
-    let slug_text = item.key.slug();
-    let right_id = short_sha.map_or_else(
-        || slug_text.clone(),
-        |sha| format!("{slug_text} {} {sha}", g.mid_dot),
-    );
-    let right_w = theme.display_width(&right_id);
+    let slug_runs = build_details_slug_runs(item, theme);
+    let id_runs = build_details_identity_runs(item, short_sha.as_deref(), theme);
+    let id_w = runs_width(&id_runs, theme);
     let title_clean = clean_single_line(&item.title);
-    let title_budget = inner_w.saturating_sub(right_w + 2);
-    let title_fitted = truncate_to_width(&title_clean, title_budget, theme);
-    let gap = inner_w.saturating_sub(theme.display_width(&title_fitted) + right_w);
-    let id_style = if item.role == Role::Author {
-        theme.style(ThemeRole::Yours)
-    } else {
-        theme.style(ThemeRole::Quiet)
-    };
-    let slug_col =
-        inner.x + u16::try_from(theme.display_width(&title_fitted) + gap.max(1)).unwrap_or(0);
-    lines.push(DetailLine {
-        runs: vec![
+    let title_w = theme.display_width(&title_clean);
+    let (slug_line_idx, slug_col) = if title_w + 2 + id_w <= inner_w {
+        let gap = inner_w - title_w - id_w;
+        let col = inner.x + u16::try_from(title_w + gap).unwrap_or(0);
+        let mut runs = vec![
             StyledRun {
-                text: title_fitted,
+                text: title_clean,
                 style: theme.bold(ThemeRole::Text),
             },
             StyledRun {
-                text: " ".repeat(gap.max(1)),
+                text: " ".repeat(gap),
                 style: theme.style(ThemeRole::Text),
             },
-            StyledRun {
-                text: right_id,
-                style: id_style,
-            },
-        ],
-        hits: Vec::new(),
-    });
+        ];
+        runs.extend(id_runs);
+        lines.push(DetailLine {
+            runs,
+            hits: Vec::new(),
+        });
+        (0usize, col)
+    } else {
+        for seg in wrap_text_to_width(&title_clean, inner_w, inner_w, theme) {
+            lines.push(DetailLine::single(seg, theme.bold(ThemeRole::Text)));
+        }
+        let line_idx = lines.len();
+        for wrapped_id in wrap_styled_runs_to_width(&id_runs, inner_w, theme) {
+            lines.push(DetailLine {
+                runs: wrapped_id,
+                hits: Vec::new(),
+            });
+        }
+        (line_idx, inner.x)
+    };
 
     // Line 1: Provider · role · finish.
     lines.push(build_provider_meta_line(
@@ -4033,8 +5131,9 @@ fn render_medium_details(
 
     lines.push(DetailLine::blank());
 
-    // Combined actions line (`[ g Go ahead ]   [ n Not yet ]  t Open agent  o Open browser  x Stop session`).
-    lines.push(build_medium_combined_action_line(
+    // Wrapped action lines (`[ g Go ahead ]   [ n Not yet ]  t Open agent ...`), never dropping
+    // any eligible action when a combined row overflows `inner_w`.
+    lines.extend(build_medium_action_lines(
         item,
         detail,
         &snapshot.config.keymap,
@@ -4051,17 +5150,28 @@ fn render_medium_details(
         theme,
         hit_map,
     );
-    if overlay.osc8_hyperlinks && bounds.details_scroll == 0 && slug_col < inner.right() {
+    if overlay.osc8_hyperlinks
+        && slug_line_idx >= bounds.details_scroll
+        && slug_line_idx < bounds.details_scroll + usize::from(inner.height)
+        && slug_col < inner.right()
+    {
         let avail_w = usize::from(inner.right().saturating_sub(slug_col));
-        let (visible_label, visible_w) = clip_str_to_width(&slug_text, avail_w, theme);
+        let (styled_runs, visible_label, visible_w) =
+            clip_styled_runs_to_width(&slug_runs, avail_w, theme);
         if visible_w > 0 {
+            let link_row =
+                inner.y + u16::try_from(slug_line_idx - bounds.details_scroll).unwrap_or(0);
+            let fallback_style = styled_runs
+                .first()
+                .map_or_else(|| theme.style(ThemeRole::Quiet), |(_, st)| *st);
             osc8_links.push(Osc8Link {
                 col: slug_col,
-                row: inner.y,
+                row: link_row,
                 width: visible_w,
                 pr_key: item.key.clone(),
                 label: visible_label,
-                style: id_style,
+                style: fallback_style,
+                styled_runs,
             });
         }
     }
@@ -4462,22 +5572,26 @@ fn build_desktop_secondary_action_lines(
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_medium_combined_action_line(
+fn build_medium_action_lines(
     item: &BoardItem,
     detail: Option<&PrDetailSnapshot>,
     keymap: &Keymap,
     inner_w: usize,
     theme: &Theme,
-) -> DetailLine {
+) -> Vec<DetailLine> {
+    let mut out: Vec<DetailLine> = Vec::new();
     let mut runs = Vec::new();
     let mut hits = Vec::new();
     let mut col = 0usize;
 
     let mut push_item = |text: String, style: Style, action: DetailsActionKind, gap: usize| {
         let w = theme.display_width(&text);
-        let needed = if col == 0 { w } else { gap + w };
-        if col + needed > inner_w {
-            return;
+        if col > 0 && col + gap + w > inner_w {
+            out.push(DetailLine {
+                runs: std::mem::take(&mut runs),
+                hits: std::mem::take(&mut hits),
+            });
+            col = 0;
         }
         if col > 0 {
             runs.push(StyledRun {
@@ -4540,7 +5654,7 @@ fn build_medium_combined_action_line(
         let has_session = detail
             .and_then(|d| d.session.as_ref())
             .is_some_and(|s| !s.session.stopped);
-        if let Some(&wf) = item.eligible_workflows.first() {
+        for (wf_idx, &wf) in item.eligible_workflows.iter().enumerate() {
             let (k, label) = start_key_and_label(keymap, wf);
             push_item(
                 format!("{k} {label}"),
@@ -4549,7 +5663,7 @@ fn build_medium_combined_action_line(
                     workflow: wf,
                     finish: FinishMode::Hold,
                 },
-                0,
+                if wf_idx == 0 { 0 } else { 2 },
             );
             if !has_session {
                 let (ak, _) = start_auto_key_and_label(keymap, wf);
@@ -4615,7 +5729,10 @@ fn build_medium_combined_action_line(
         );
     }
 
-    DetailLine { runs, hits }
+    if !runs.is_empty() {
+        out.push(DetailLine { runs, hits });
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -4795,14 +5912,14 @@ impl PhoneCardSlice {
 /// consecutive continuation slices so every wrapped status line remains reachable via paging.
 fn build_phone_card_slices(
     visible: &[&BoardItem],
-    cards: &[Vec<RenderedRowLine>],
+    cards: &[PhoneCardLayout],
     view_h: usize,
 ) -> Vec<PhoneCardSlice> {
     let max_card_h = view_h.saturating_sub(1);
     let mut slices = Vec::with_capacity(visible.len());
 
-    for (card_idx, (item, lines)) in visible.iter().zip(cards).enumerate() {
-        let total_lines = lines.len();
+    for (card_idx, (item, card)) in visible.iter().zip(cards).enumerate() {
+        let total_lines = card.lines.len();
         let full_h = total_lines + 2;
         if full_h <= max_card_h || max_card_h == 0 {
             slices.push(PhoneCardSlice {
@@ -4969,24 +6086,22 @@ pub fn phone_list_pr_at_scroll(
     if visible.is_empty() {
         return None;
     }
-    let card_inner_w = usize::from(layout.list.width.saturating_sub(2));
-    let cards: Vec<Vec<RenderedRowLine>> = visible
+    let repo_ctx = RepoDisplayContext::from_items(&snapshot.board.items);
+    let card_width = usize::from(layout.list.width);
+    let cards: Vec<PhoneCardLayout> = visible
         .iter()
         .map(|item| {
             let selected = ctx.selected_pr == Some(&item.key);
-            if item.group == AttentionGroup::DoneToday {
-                layout_done_pr_lines_styled(
-                    item,
-                    card_inner_w,
-                    selected,
-                    false,
-                    None,
-                    ctx.time_zone,
-                    ctx.theme,
-                )
-            } else {
-                layout_open_pr_lines_styled(item, card_inner_w, selected, false, None, ctx.theme)
-            }
+            layout_phone_card_styled(
+                item,
+                card_width,
+                selected,
+                false,
+                None,
+                &repo_ctx,
+                ctx.time_zone,
+                ctx.theme,
+            )
         })
         .collect();
     let slices = build_phone_card_slices(&visible, &cards, usize::from(layout.list.height));
@@ -5253,33 +6368,25 @@ fn render_phone_list_surface(
     } else {
         // Measure all card heights upfront so scroll resolution keeps the selected card visible
         // across every group and wrapped-status height.
+        let repo_ctx = RepoDisplayContext::from_items(&snapshot.board.items);
+        let card_width = usize::from(body.width);
         let is_highlighted =
             |key: &PrKey| -> bool { overlay.highlighted_prs.is_some_and(|set| set.contains(key)) };
-        let cards: Vec<Vec<RenderedRowLine>> = visible
+        let cards: Vec<PhoneCardLayout> = visible
             .iter()
             .map(|item| {
                 let selected = ctx.selected_pr == Some(&item.key);
                 let hl = is_highlighted(&item.key);
-                if item.group == AttentionGroup::DoneToday {
-                    layout_done_pr_lines_styled(
-                        item,
-                        card_inner_w,
-                        selected,
-                        hl,
-                        active_filter,
-                        ctx.time_zone,
-                        theme,
-                    )
-                } else {
-                    layout_open_pr_lines_styled(
-                        item,
-                        card_inner_w,
-                        selected,
-                        hl,
-                        active_filter,
-                        theme,
-                    )
-                }
+                layout_phone_card_styled(
+                    item,
+                    card_width,
+                    selected,
+                    hl,
+                    active_filter,
+                    &repo_ctx,
+                    ctx.time_zone,
+                    theme,
+                )
             })
             .collect();
         let slices = build_phone_card_slices(&visible, &cards, usize::from(body.height));
@@ -5303,7 +6410,8 @@ fn render_phone_list_surface(
                 break;
             }
             let item = visible[slice.card_idx];
-            let card_lines = &cards[slice.card_idx];
+            let card = &cards[slice.card_idx];
+            let card_lines = &card.lines;
             let selected = ctx.selected_pr == Some(&item.key);
             let slice_h = u16::try_from(slice.height()).unwrap_or(u16::MAX);
             let needs_heading = last_group != Some(slice.group);
@@ -5355,11 +6463,14 @@ fn render_phone_list_surface(
             } else {
                 line_style
             };
-            draw_phone_card_slice_frame(
+            draw_phone_card_slice_frame_with_meta(
                 buf,
                 card_rect,
                 slice.has_top_border,
                 slice.has_bottom_border,
+                &card.top_left,
+                &card.top_right,
+                &card.bottom_right,
                 border_style,
                 theme,
             );
@@ -5888,6 +6999,29 @@ fn render_phone_details_surface(
     let item = selected_board_item(snapshot, ctx.selected_pr);
     let detail = item.and_then(|i| snapshot.pr_details.get(&i.key));
 
+    // Precompute header slug capacity so overflowing canonical identity flows into the scrollable
+    // body instead of silently disappearing behind the SHA or right border.
+    let short_sha = detail
+        .map(|d| short_head_sha(&d.pull_request.head_sha))
+        .filter(|sha| !sha.is_empty());
+    let sha_entry = short_sha.as_deref().map(|sha| {
+        let sha_lbl = format!(" {sha} ");
+        let sw = u16::try_from(theme.display_width(&sha_lbl)).unwrap_or(0);
+        let sx = header.right().saturating_sub(1 + sw);
+        (sha_lbl, sx)
+    });
+    let right_border_limit = header.right().saturating_sub(2);
+    let slug_limit = sha_entry
+        .as_ref()
+        .map_or(right_border_limit, |(_, sx)| (*sx).min(right_border_limit));
+    let slug_start = header.x.saturating_add(3);
+    let avail_slug_w = usize::from(slug_limit.saturating_sub(slug_start));
+
+    let full_slug_runs = item.map(|it| build_details_slug_runs(it, theme));
+    let header_slug_overflows = full_slug_runs
+        .as_ref()
+        .is_some_and(|runs| runs_width(runs, theme) > avail_slug_w);
+
     // Build all body blocks first so we know whether the sheet overflows before drawing header.
     let prose_x = body.x + 2;
     let prose_w = usize::from(body.width.saturating_sub(4));
@@ -5905,33 +7039,83 @@ fn render_phone_details_surface(
             ])));
         }
 
-        // Provider · role · finish.
-        let meta = build_provider_meta_line(it, detail, overlay.picker_override, theme);
-        blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(meta.runs)));
+        // Full canonical identity in body when header slug overflows; otherwise keep explicit
+        // byline compactly attached to provider metadata.
+        let mut meta = build_provider_meta_line(it, detail, overlay.picker_override, theme);
+        if header_slug_overflows {
+            let id_runs = build_details_identity_runs(it, short_sha.as_deref(), theme);
+            for wrapped_id in wrap_styled_runs_to_width(&id_runs, prose_w, theme) {
+                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(wrapped_id)));
+            }
+            blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(meta.runs)));
+        } else {
+            let byline_runs = build_byline_runs(it, usize::MAX, false, theme);
+            let sep_run = StyledRun {
+                text: format!(" {} ", g.mid_dot),
+                style: theme.style(ThemeRole::Quiet),
+            };
+            let combined_w = runs_width(&meta.runs, theme)
+                + theme.display_width(&sep_run.text)
+                + runs_width(&byline_runs, theme);
+            if combined_w <= prose_w {
+                meta.runs.push(sep_run);
+                meta.runs.extend(byline_runs);
+                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(meta.runs)));
+            } else {
+                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(meta.runs)));
+                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(byline_runs)));
+            }
+        }
 
         // Readiness: pair items ONLY when both fit completely without truncation; otherwise render
-        // full-width wrapped lines. Pending reviews always occupy their own full-width line(s).
+        // full-width wrapped lines. Pending reviews are placed right before mergeability/threads/
+        // completeness using typed `ReadinessKind`.
         let half = prose_w / 2;
         let right_offset = u16::try_from(half).unwrap_or(0);
+        let pending_lines = build_pending_reviews_detail_lines(&it.pending_reviews, prose_w, theme);
+        let mut pending_inserted = false;
         let mut r_idx = 0usize;
         while r_idx < it.readiness.len() {
             let first = &it.readiness[r_idx];
+            if !pending_inserted
+                && !pending_lines.is_empty()
+                && is_post_pending_readiness_kind(first.kind)
+            {
+                for pending_line in &pending_lines {
+                    blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(
+                        pending_line.runs.clone(),
+                    )));
+                }
+                pending_inserted = true;
+            }
             let (g0, r0, l0) = readiness_glyph_and_roles(first.state, g);
             let left_text = g.sanitize_chrome_text(&compact_readiness_label(&first.label));
             let left_w = theme.display_width(&format!("{g0} {left_text}"));
 
-            let paired = it.readiness.get(r_idx + 1).and_then(|second| {
-                let (g1, r1, l1) = readiness_glyph_and_roles(second.state, g);
-                let right_text = g.sanitize_chrome_text(&compact_readiness_label(&second.label));
-                let right_w = theme.display_width(&format!("{g1} {right_text}"));
-                if left_w + 2 <= half && right_w <= prose_w.saturating_sub(half) {
-                    Some((g1, r1, l1, right_text))
-                } else {
-                    None
-                }
+            let can_pair_next = it.readiness.get(r_idx + 1).is_some_and(|second| {
+                pending_inserted
+                    || pending_lines.is_empty()
+                    || !is_post_pending_readiness_kind(second.kind)
             });
+            let paired = if can_pair_next {
+                it.readiness.get(r_idx + 1).and_then(|second| {
+                    let (g1, r1, l1) = readiness_glyph_and_roles(second.state, g);
+                    let right_text =
+                        g.sanitize_chrome_text(&compact_readiness_label(&second.label));
+                    let right_w = theme.display_width(&format!("{g1} {right_text}"));
+                    if left_w + 2 + right_w <= prose_w {
+                        let col = half.min(prose_w.saturating_sub(right_w)).max(left_w + 2);
+                        let col_u16 = u16::try_from(col).unwrap_or(right_offset);
+                        Some((g1, r1, l1, right_text, col_u16))
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
 
-            if let Some((g1, r1, l1, right_text)) = paired {
+            if let Some((g1, r1, l1, right_text, pair_offset)) = paired {
                 blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::TwoColumn {
                     left: vec![
                         StyledRun {
@@ -5943,7 +7127,7 @@ fn render_phone_details_surface(
                             style: theme.style(l0),
                         },
                     ],
-                    right_offset,
+                    right_offset: pair_offset,
                     right: vec![
                         StyledRun {
                             text: format!("{g1} "),
@@ -5986,11 +7170,12 @@ fn render_phone_details_surface(
             }
         }
 
-        for pending_line in build_pending_reviews_detail_lines(&it.pending_reviews, prose_w, theme)
-        {
-            blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(
-                pending_line.runs,
-            )));
+        if !pending_inserted && !pending_lines.is_empty() {
+            for pending_line in pending_lines {
+                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(
+                    pending_line.runs,
+                )));
+            }
         }
 
         if let Some((notice_text, notice_role)) = session_recovery_notice(
@@ -6166,26 +7351,36 @@ fn render_phone_details_surface(
         theme,
     );
     if let Some(it) = item {
-        let sha_entry = detail
-            .map(|d| short_head_sha(&d.pull_request.head_sha))
-            .filter(|sha| !sha.is_empty())
-            .map(|sha| {
-                let sha_lbl = format!(" {sha} ");
-                let sw = u16::try_from(theme.display_width(&sha_lbl)).unwrap_or(0);
-                let sx = header.right().saturating_sub(1 + sw);
-                (sha_lbl, sx)
-            });
+        let header_runs = if header_slug_overflows {
+            // Preserve the complete `#number` in the header while middle-ellipsizing the repo;
+            // the full canonical `owner/repo#number · sha · by <owner>` is shown in the body.
+            let pr_num = format!("#{}", it.key.number());
+            let num_w = theme.display_width(&pr_num);
+            if num_w + 4 <= avail_slug_w {
+                let repo_budget = avail_slug_w.saturating_sub(num_w);
+                vec![
+                    StyledRun {
+                        text: middle_truncate_to_width(it.key.repo(), repo_budget, theme),
+                        style: theme.bold(ThemeRole::Text),
+                    },
+                    StyledRun {
+                        text: pr_num,
+                        style: theme.bold(pr_number_role(it.role)),
+                    },
+                ]
+            } else {
+                vec![StyledRun {
+                    text: pr_num,
+                    style: theme.bold(pr_number_role(it.role)),
+                }]
+            }
+        } else {
+            full_slug_runs.unwrap_or_else(|| build_details_slug_runs(it, theme))
+        };
 
-        // Clip slug strictly before the SHA span (or right border when SHA is absent) so the
+        // Clip slug runs strictly before the SHA span (or right border when SHA is absent) so the
         // rendered text and any recorded OSC 8 span match cell-for-cell without overlapping.
-        let right_border_limit = header.right().saturating_sub(2);
-        let slug_limit = sha_entry
-            .as_ref()
-            .map_or(right_border_limit, |(_, sx)| (*sx).min(right_border_limit));
-        let slug_start = header.x.saturating_add(3);
-        let slug_inner = it.key.slug();
-        let slug_style = theme.bold(ThemeRole::Text);
-
+        let pad_style = theme.style(ThemeRole::Quiet);
         if header.x.saturating_add(2) < slug_limit {
             put_str_clipped(
                 buf,
@@ -6193,35 +7388,31 @@ fn render_phone_details_surface(
                 header.y,
                 slug_limit,
                 " ",
-                slug_style,
+                pad_style,
                 theme,
             );
         }
-        let avail_slug_w = usize::from(slug_limit.saturating_sub(slug_start));
-        let (visible_slug, visible_w) = clip_str_to_width(&slug_inner, avail_slug_w, theme);
+        let (styled_runs, visible_slug, visible_w) =
+            clip_styled_runs_to_width(&header_runs, avail_slug_w, theme);
         if visible_w > 0 {
-            let after_slug = put_str_clipped(
-                buf,
-                slug_start,
-                header.y,
-                slug_limit,
-                &visible_slug,
-                slug_style,
-                theme,
-            );
+            let mut after_slug = slug_start;
+            for (text, style) in &styled_runs {
+                after_slug =
+                    put_str_clipped(buf, after_slug, header.y, slug_limit, text, *style, theme);
+            }
             if after_slug < slug_limit {
-                put_str_clipped(
-                    buf, after_slug, header.y, slug_limit, " ", slug_style, theme,
-                );
+                put_str_clipped(buf, after_slug, header.y, slug_limit, " ", pad_style, theme);
             }
             if overlay.osc8_hyperlinks {
+                let fallback_style = styled_runs.first().map_or(pad_style, |(_, st)| *st);
                 osc8_links.push(Osc8Link {
                     col: slug_start,
                     row: header.y,
                     width: visible_w,
                     pr_key: it.key.clone(),
                     label: visible_slug,
-                    style: slug_style,
+                    style: fallback_style,
+                    styled_runs,
                 });
             }
         }
@@ -6716,13 +7907,6 @@ pub(crate) const fn hold_verification_notice(ver: &HoldVerification) -> &'static
         HoldVerification::Offline => "Offline. Cannot verify commit.",
         HoldVerification::MissingEvidence => "Readiness evidence incomplete.",
     }
-}
-
-fn is_mergeability_readiness_label(label: &str) -> bool {
-    matches!(
-        label,
-        "No merge conflicts" | "Resolve merge conflicts" | "Merge status pending"
-    )
 }
 
 fn session_recovery_notice(
@@ -7457,28 +8641,6 @@ fn set_cell(buf: &mut Buffer, x: u16, y: u16, symbol: &str, style: Style) {
     }
 }
 
-/// Clips `text` grapheme-by-grapheme to at most `max_width` display columns, matching
-/// [`put_str_clipped`] cell-for-cell.
-fn clip_str_to_width(text: &str, max_width: usize, theme: &Theme) -> (String, u16) {
-    if max_width == 0 {
-        return (String::new(), 0);
-    }
-    let mut out = String::new();
-    let mut used = 0usize;
-    for grapheme in text.graphemes(true) {
-        let gw = theme.display_width(grapheme);
-        if gw == 0 {
-            continue;
-        }
-        if used + gw > max_width {
-            break;
-        }
-        out.push_str(grapheme);
-        used += gw;
-    }
-    (out, u16::try_from(used).unwrap_or(u16::MAX))
-}
-
 /// Writes `text` grapheme-by-grapheme into `buf` starting at `(x, y)` without crossing `max_x` or
 /// buffer bounds, preserving wide-character continuation cells cleanly.
 pub(crate) fn put_str_clipped(
@@ -7616,7 +8778,7 @@ mod tests {
         let snap = demo.current_snapshot();
         let theme = test_theme(false, true);
 
-        // Pick Mina's API-408 item (has 1 open point, author Mina, repo api#121).
+        // Pick Mina's API-408 item (author Mina, repo api#121, open Antigravity question).
         let item = snap
             .board
             .items
@@ -7624,9 +8786,20 @@ mod tests {
             .find(|i| i.key.slug() == "acme/api#121")
             .expect("demo api#121");
 
-        // C = 64 (>= 54): line 1 carries labeled points + author + repo#num + age; NO bars or bare fractions;
-        // line 2 owns full width with lead sentence + overview facts (omitting ReviewPoints already on line 1).
+        // Repository-first desktop column allocation (`docs/design.md`):
+        // 59..=69 -> R=10, 70..=85 -> R=12, 86..=99 -> R=16, 100+ -> R=20.
+        assert_eq!(desktop_repo_col_width(59), 10);
+        assert_eq!(desktop_repo_col_width(64), 10);
+        assert_eq!(desktop_repo_col_width(69), 10);
+        assert_eq!(desktop_repo_col_width(70), 12);
+        assert_eq!(desktop_repo_col_width(78), 12);
+        assert_eq!(desktop_repo_col_width(86), 16);
+        assert_eq!(desktop_repo_col_width(100), 20);
+
+        // C = 64 (Wide 120): line 1 is `[repo 10] [#121 5]  [title ...]` + right age `45m`,
+        // line 2 is `[by @Mina 16]  [Antigravity asks — Include archives?]` with zero readiness dump.
         let wide_lines = layout_open_pr_lines(item, 64, false, &theme);
+        let l1_wide: String = wide_lines[0].left.iter().map(|r| r.text.as_str()).collect();
         let r1_wide: String = wide_lines[0]
             .right
             .iter()
@@ -7637,63 +8810,101 @@ mod tests {
             .flat_map(|l| l.left.iter())
             .map(|r| r.text.as_str())
             .collect();
-        assert!(!r1_wide.contains('\u{2588}'), "no progress bar: {r1_wide}");
-        assert!(!r1_wide.contains("1/2"), "no bare fraction: {r1_wide}");
-        assert_eq!(r1_wide, "1 open point  Mina  api#121  45m");
-        assert!(wide_lines[1].right.is_empty(), "line 2 owns full width");
+        assert!(!l1_wide.contains('\u{2588}') && !r1_wide.contains('\u{2588}'));
         assert!(
-            l2_wide.contains("Antigravity asks") && l2_wide.contains("Checks pass"),
-            "{l2_wide}"
+            l1_wide.starts_with("api        #121   API-408 Export history"),
+            "unexpected line 1: {l1_wide:?}"
+        );
+        assert_eq!(r1_wide, "45m");
+        assert!(
+            l2_wide.starts_with("by @Mina          Antigravity asks"),
+            "unexpected line 2: {l2_wide:?}"
         );
         assert!(
-            !l2_wide.contains("1 open point"),
-            "points shown on line 1 must not duplicate on line 2: {l2_wide}"
+            !l2_wide.contains("Checks pass") && !l2_wide.contains("No approvals"),
+            "agent interruption must own line 2 without readiness filler: {l2_wide:?}"
         );
 
-        // C = 50 (48..=53): line 1 drops points (moves them to line 2), keeps author + repo#num + age.
-        let med_lines = layout_open_pr_lines(item, 50, false, &theme);
-        let r1_med: String = med_lines[0].right.iter().map(|r| r.text.as_str()).collect();
-        let l2_med: String = med_lines[1..]
+        // Reviewer PR number gets bold Others emphasis (never Quiet), author PR gets bold Yours.
+        let num_run = wide_lines[0]
+            .left
             .iter()
-            .flat_map(|l| l.left.iter())
+            .find(|r| r.text == "#121")
+            .expect("#121 run");
+        assert_eq!(num_run.style, theme.bold(ThemeRole::Others));
+        let own_item = snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/web-app#95")
+            .expect("demo web-app#95");
+        let own_lines = layout_open_pr_lines(own_item, 64, false, &theme);
+        let own_num_run = own_lines[0]
+            .left
+            .iter()
+            .find(|r| r.text == "#95")
+            .expect("#95 run");
+        assert_eq!(own_num_run.style, theme.bold(ThemeRole::Yours));
+
+        // Phone card layout moves identity + age into top border and preserves full body width.
+        let repo_ctx = RepoDisplayContext::from_items(&snap.board.items);
+        let phone_card = layout_phone_card_styled(
+            item,
+            42,
+            false,
+            false,
+            None,
+            &repo_ctx,
+            &TimeZone::UTC,
+            &theme,
+        );
+        let top_l: String = phone_card
+            .top_left
+            .iter()
             .map(|r| r.text.as_str())
             .collect();
-        assert_eq!(r1_med, "Mina  api#121  45m");
-        assert!(
-            l2_med.contains("1 open point"),
-            "displaced points must move to line 2: {l2_med}"
+        let top_r: String = phone_card
+            .top_right
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(top_l, "api#121 by @Mina");
+        assert_eq!(top_r, "45m");
+
+        // Middle ellipsis preserves both prefix and suffix for long repo names.
+        assert_eq!(
+            middle_truncate_to_width("platform-web-frontend", 10, &theme),
+            "platfo\u{2026}end"
         );
 
-        // C = 44 (41..=47): drops author, keeps repo#num + age.
-        let narrow_med = layout_open_pr_lines(item, 44, false, &theme);
-        let r1_nm: String = narrow_med[0]
-            .right
-            .iter()
-            .map(|r| r.text.as_str())
-            .collect();
-        assert!(!r1_nm.contains("Mina"), "41-47 drops author: {r1_nm}");
-        assert_eq!(r1_nm, "api#121  45m");
+        // Cross-owner repo-name collision switches both items to `owner/repo` source form.
+        let mut collided = vec![item.clone(), own_item.clone()];
+        collided[1].key = PrKey::new("beta", "api", 77).expect("beta/api#77");
+        let collision_ctx = RepoDisplayContext::from_items(&collided);
+        assert_eq!(collision_ctx.source_name(&collided[0].key), "acme/api");
+        assert_eq!(collision_ctx.source_name(&collided[1].key), "beta/api");
 
-        // C = 36 (<= 40): drops repo, keeps #121 + age only, points live on line 2.
-        let narrow = layout_open_pr_lines(item, 36, false, &theme);
-        let r1_n: String = narrow[0].right.iter().map(|r| r.text.as_str()).collect();
-        let l2_n: String = narrow[1..]
-            .iter()
-            .flat_map(|l| l.left.iter())
-            .map(|r| r.text.as_str())
-            .collect();
-        assert_eq!(r1_n, "#121  45m");
-        assert!(l2_n.contains("1 open point"), "{l2_n}");
-
-        // Width sweep 38..=120 + 256 across both width modes: never overflows, never leaves edge separators,
-        // never contains bar cells.
+        // Width sweep 38..=120 + 256 across both width modes: desktop (>= 70) and phone (38..=69)
+        // never overflow, never leave edge separators, never contain bar cells.
         for ambiguous in [false, true] {
             let t = test_theme(ambiguous, true);
             for w in (38usize..=120).chain(std::iter::once(256)) {
                 let inner_w = w.saturating_sub(2);
                 let content_w = inner_w.saturating_sub(4);
                 for board_item in &snap.board.items {
-                    let lines = if board_item.group == AttentionGroup::DoneToday {
+                    let lines = if w < 70 {
+                        layout_phone_card_styled(
+                            board_item,
+                            w,
+                            false,
+                            false,
+                            None,
+                            &repo_ctx,
+                            &TimeZone::UTC,
+                            &t,
+                        )
+                        .lines
+                    } else if board_item.group == AttentionGroup::DoneToday {
                         layout_done_pr_lines_styled(
                             board_item,
                             inner_w,
@@ -7955,8 +9166,8 @@ mod tests {
             "ASCII top border: {top_border}"
         );
         assert!(
-            list_text.contains("> Fix \u{2014} width \u{00B7} test\u{2026}"),
-            "ASCII cursor '>' beside verbatim title:\n{list_text}"
+            list_text.contains("> web-app") && list_text.contains(punctuation_title),
+            "ASCII cursor '>' beside repo column and verbatim title:\n{list_text}"
         );
         assert!(
             list_text.contains("Overdue . 9h"),
@@ -8184,21 +9395,67 @@ mod tests {
             })
             .expect("draw wide");
         let wide_details = buffer_rect_text(&wide_buf, wide_layout.details);
-        let pos_pending = wide_details
-            .find("Pending reviews (2)  Aiko, team WEB")
-            .expect("pending reviews present in wide Details");
-        let pos_merge = wide_details
-            .find("No merge conflicts")
-            .expect("mergeability present in wide Details");
         assert!(
-            pos_pending < pos_merge,
-            "Pending reviews must appear before mergeability in Wide Details:\n{wide_details}"
+            wide_details.contains("Pending reviews (2)  Aiko, team WEB"),
+            "pending reviews present in wide Details:\n{wide_details}"
+        );
+        assert!(
+            !wide_details.contains("Merge status pending")
+                && !wide_details.contains("Blocked by repo rules"),
+            "explained protected-branch block omits generic mergeability filler:\n{wide_details}"
         );
         assert!(
             wide_details.contains("Asked Aiko to review")
                 && wide_details.contains("Asked team WEB to review")
                 && wide_details.contains("Mina's review dismissed by you"),
             "Wide Details missing named History events:\n{wide_details}"
+        );
+
+        // Verify typed ReadinessKind placement puts Pending reviews before Mergeability when
+        // a mergeability line is present.
+        let mut mergeable_snap = (*snap).clone();
+        if let Some(item) = mergeable_snap
+            .board
+            .items
+            .iter_mut()
+            .find(|i| i.key == kit72)
+        {
+            item.readiness.push(riposte_core::pull::ReadinessItem::new(
+                ReadinessKind::Mergeability,
+                ReadinessState::Pass,
+                "No merge conflicts",
+            ));
+        }
+        let mut merge_buf = Buffer::empty(Rect::new(0, 0, 120, 36));
+        let mut merge_layout = wide_layout;
+        let mut merge_hits = HitMap::default();
+        term_wide
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&kit72),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                merge_layout = render_dashboard(frame, &mergeable_snap, &ctx, &mut merge_hits);
+                merge_buf = frame.buffer_mut().clone();
+            })
+            .expect("draw wide mergeable");
+        let merge_details = buffer_rect_text(&merge_buf, merge_layout.details);
+        let pos_pending = merge_details
+            .find("Pending reviews (2)  Aiko, team WEB")
+            .expect("pending reviews present");
+        let pos_merge = merge_details
+            .find("No merge conflicts")
+            .expect("mergeability present");
+        assert!(
+            pos_pending < pos_merge,
+            "Pending reviews must appear before mergeability via typed ReadinessKind:\n{merge_details}"
         );
 
         // 2. Medium (80x28) places Pending reviews on its own full-width line and preserves named History.
@@ -8307,5 +9564,244 @@ mod tests {
                 ThemeRole::Quiet
             ))
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn acceptance_matrix_pr_number_emphasis_multi_repo_alignment_medium_wrap_and_widths() {
+        let base_snap = (*DemoBackend::new().current_snapshot()).clone();
+        let dark = test_theme(false, true);
+        let no_color = Theme::resolve(&ThemeInput {
+            capabilities: HostCapabilities {
+                no_color: true,
+                ..HostCapabilities::default()
+            },
+            bold_brightens_ansi: None,
+            ansi16_palette: None,
+            ambiguous_wide: false,
+            emoji: false,
+        });
+
+        // 1. Six author PRs + one reviewer PR under a single team `WEB` spanning `web-app` & `api`:
+        //    every PR number has bold role emphasis, and repo/#num/title columns align vertically.
+        let template_author = base_snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.role == Role::Author && i.group != AttentionGroup::DoneToday)
+            .expect("author item")
+            .clone();
+        let template_reviewer = base_snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.role == Role::Reviewer && i.group != AttentionGroup::DoneToday)
+            .expect("reviewer item")
+            .clone();
+        let template_lander = base_snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.role == Role::Lander && i.group != AttentionGroup::DoneToday)
+            .expect("lander item")
+            .clone();
+
+        let mut mix_items = Vec::new();
+        for idx in 0u64..6 {
+            let mut it = template_author.clone();
+            let repo = if idx % 2 == 0 { "web-app" } else { "api" };
+            it.key = PrKey::new("acme", repo, 300 + idx).expect("key");
+            it.team = Some("WEB".to_owned());
+            it.title = format!("WEB-{} Feature title {idx}", 400 + idx);
+            mix_items.push(it);
+        }
+        let mut rev_item = template_reviewer;
+        rev_item.key = PrKey::new("acme", "api", 98).expect("key");
+        rev_item.team = Some("WEB".to_owned());
+        mix_items.push(rev_item);
+        let mut lander_item = template_lander;
+        lander_item.key = PrKey::new("acme", "design-kit", 64).expect("key");
+        lander_item.team = Some("WEB".to_owned());
+        mix_items.push(lander_item);
+
+        let repo_ctx = RepoDisplayContext::from_items(&mix_items);
+        let mut title_cols = BTreeSet::new();
+        for item in &mix_items {
+            let lines =
+                layout_open_pr_lines_with_repos(item, 64, false, false, None, &repo_ctx, &dark);
+            let num_token = format!("#{}", item.key.number());
+            let num_run = lines[0]
+                .left
+                .iter()
+                .find(|r| r.text == num_token)
+                .expect("number run");
+            let expected_role = if item.role == Role::Author {
+                ThemeRole::Yours
+            } else {
+                ThemeRole::Others
+            };
+            assert_eq!(num_run.style, dark.bold(expected_role));
+            assert_ne!(num_run.style, dark.style(ThemeRole::Quiet));
+
+            // Title begins at exact fixed offset after `[repo 10] [#num 5]  ` (18 cells).
+            let mut col = 0usize;
+            for r in &lines[0].left {
+                if r.text.contains(&item.title[..8]) {
+                    title_cols.insert(col);
+                    break;
+                }
+                col += dark.display_width(&r.text);
+            }
+
+            // NO_COLOR distinguishes author (`by you`, bold+underline #num) from reviewer/lander.
+            let nc_lines =
+                layout_open_pr_lines_with_repos(item, 64, false, false, None, &repo_ctx, &no_color);
+            let nc_num = nc_lines[0]
+                .left
+                .iter()
+                .find(|r| r.text == num_token)
+                .expect("nc number run");
+            let nc_l2: String = nc_lines[1].left.iter().map(|r| r.text.as_str()).collect();
+            assert!(nc_num.style.add_modifier.contains(Modifier::BOLD));
+            if item.role == Role::Author {
+                assert!(nc_num.style.add_modifier.contains(Modifier::UNDERLINED));
+                assert!(nc_l2.starts_with("by you"));
+            } else if item.role == Role::Lander {
+                assert!(nc_l2.starts_with("by bot"));
+            } else {
+                assert!(nc_l2.starts_with("by @"));
+            }
+        }
+        assert_eq!(
+            title_cols.len(),
+            1,
+            "all repos in team WEB must align titles at one fixed column: {title_cols:?}"
+        );
+
+        // 2. Medium Details wraps long titles completely (no ellipsis) AND wraps overflowing
+        //    eligible actions onto additional lines so none are dropped.
+        let mut med_snap = base_snap.clone();
+        let target_key = PrKey::parse("acme/design-kit#64").expect("key");
+        let long_title = "Update design tokens and typography scales across every web and mobile package release";
+        if let Some(it) = med_snap
+            .board
+            .items
+            .iter_mut()
+            .find(|i| i.key == target_key)
+        {
+            it.title = long_title.to_owned();
+            it.eligible_workflows = vec![WorkflowKind::Fleche, WorkflowKind::Attack];
+        }
+        let mut med_buf = Buffer::empty(Rect::new(0, 0, 70, 24));
+        let mut med_hits = HitMap::default();
+        let mut med_layout =
+            compute_board_layout(Rect::new(0, 0, 70, 24), 0, false, PhoneSurface::List);
+        let mut term_med =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 24)).expect("term");
+        term_med
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&target_key),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &dark,
+                    time_zone: &TimeZone::UTC,
+                };
+                med_layout = render_dashboard(frame, &med_snap, &ctx, &mut med_hits);
+                med_buf = frame.buffer_mut().clone();
+            })
+            .expect("draw 70x24");
+        let med_details_text = buffer_rect_text(&med_buf, med_layout.details);
+        assert!(
+            med_details_text.contains("package release"),
+            "Medium Details must wrap complete title without ellipsizing:\n{med_details_text}"
+        );
+        // Scroll to bottom of Medium Details and confirm every eligible action is reachable!
+        let mut med_hits_bottom = HitMap::default();
+        term_med
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&target_key),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: med_layout.scroll.max_details_scroll,
+                    done_today_expanded: false,
+                    theme: &dark,
+                    time_zone: &TimeZone::UTC,
+                };
+                let _ = render_dashboard(frame, &med_snap, &ctx, &mut med_hits_bottom);
+            })
+            .expect("draw 70x24 scrolled");
+        assert!(
+            med_hits_bottom.entries().iter().any(|h| matches!(
+                h.target,
+                HitTarget::DetailsAction {
+                    action: DetailsActionKind::OpenBrowser,
+                    ..
+                }
+            )),
+            "wrapped Medium Details action rows must keep Open browser reachable"
+        );
+        assert!(
+            med_hits_bottom.entries().iter().any(|h| matches!(
+                h.target,
+                HitTarget::DetailsAction {
+                    action: DetailsActionKind::PickAgent,
+                    ..
+                }
+            )),
+            "wrapped Medium Details action rows must keep Pick agent reachable"
+        );
+
+        // 3. Full width/height/notice matrix sweep (38, 42, 69, 70, 80, 109, 110, 120, 160, 256).
+        let mut noticed_snap = base_snap;
+        noticed_snap.config.auto_exposure = Some(riposte_app::backend::AutoExposureSnapshot {
+            exposure_id: 1,
+            newly_exposed_teams: vec!["API".to_owned()],
+            newly_exposed_repos: Vec::new(),
+        });
+        for (w, h) in [
+            (38u16, 16u16),
+            (42, 24),
+            (69, 24),
+            (70, 16),
+            (80, 28),
+            (109, 28),
+            (110, 16),
+            (120, 36),
+            (160, 36),
+            (256, 40),
+        ] {
+            let mut hits = HitMap::default();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("term");
+            term.draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: noticed_snap.board.items.first().map(|i| &i.key),
+                    focused_pane: FocusedPane::List,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &dark,
+                    time_zone: &TimeZone::UTC,
+                };
+                let _ = render_dashboard(frame, &noticed_snap, &ctx, &mut hits);
+            })
+            .expect("render matrix frame");
+            assert!(
+                hits.entries()
+                    .iter()
+                    .any(|entry| matches!(entry.target, HitTarget::PrRow { .. })),
+                "expected at least one PR hit rect at {w}x{h}"
+            );
+        }
     }
 }

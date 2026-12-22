@@ -175,23 +175,23 @@
             <tr>
               <th scope="row">With agent</th>
               <td>A linked coding agent is actively working or watching via heartbeat.</td>
-              <td><code>Codex is checking fixes</code> · <code>Grok is watching</code></td>
+              <td><code>2 open threads · Codex fixing</code> · <code>Waiting for Aiko · Grok</code></td>
             </tr>
             <tr>
               <th scope="row">Waiting</th>
               <td>Waiting on a teammate, running checks, stacked base, or draft completion.</td>
-              <td><code>Checks running</code> · <code>Waiting for Aiko to review</code></td>
+              <td><code>Checks running</code> · <code>Waiting for Aiko</code></td>
             </tr>
             <tr>
               <th scope="row">Done today</th>
               <td>Authored or reviewed PRs merged since local midnight. Shows five newest; press <kbd>m</kbd> to expand.</td>
-              <td><code>Merged at 12:20 after 3 rounds and 3 hours</code></td>
+              <td><code>by you · Merged 12:20</code></td>
             </tr>
           </tbody>
         </table>
       </div>
       <p>
-        Wait time exceeding <code>[me].respond_within</code> (default <code>8h</code> in working hours) adds an <span class="tone-bad">Overdue</span> label. Each open PR row shows a concise second-line status overview combining the lead state with readiness facts (checks, merge obstacles, approvals, open review points, and pending reviewers) using labeled point counts like <code>1 open point</code> or <code>2 points resolved</code> instead of progress bars or bare fractions; unreviewed PRs omit empty review-point chrome. Selection stays pinned to the PR identifier across reorders and refreshes. Press <kbd>Space</kbd> to focus details and scroll history, or <kbd>Enter</kbd> for the contextual main action.
+        Wait time exceeding <code>[me].respond_within</code> (default <code>8h</code> in working hours) adds an <span class="tone-bad">Overdue</span> label. Each desktop row anchors to a fixed repository and bold role-colored <code>#number</code> column with an explicit ownership byline (<code>by you</code>, <code>by @Mina</code>, <code>by bot</code>) beneath it, showing the immediate blocker or next step (such as <code>2 open threads</code>, <code>Review changes · Your 2 threads resolved</code>, or <code>Waiting for Aiko</code>) alongside a concise right-aligned agent activity label under <strong>With agent</strong>. Complete readiness checklists, approvals, pending reviewers, and thread breakdowns stay in Details. Selection stays pinned to the PR identifier across reorders and refreshes. Press <kbd>Space</kbd> to focus details and scroll history, or <kbd>Enter</kbd> for the contextual main action.
       </p>
 
       <h3 id="find" class="docs-subhead">
@@ -199,7 +199,7 @@
         <a class="anchor-link" href="#find" aria-label="Link to Find on the board">#</a>
       </h3>
       <p>
-        Press <kbd>/</kbd> to filter the active team locally. Queries split on whitespace and match case-insensitively: each term must appear as an ordered subsequence within one field (title, team, repository slug, <code>#number</code>, author, provider, or status)—for example, <code>api fix</code> matches <code>API-402 Retry webhook</code> with status <code>Codex is checking fixes</code>. Preview matches with <kbd>↑</kbd>/<kbd>↓</kbd>, press <kbd>Enter</kbd> to apply, or <kbd>Esc</kbd> to restore or clear. Searching includes older <strong>Done today</strong> items while preserving unfiltered header counts.
+        Press <kbd>/</kbd> to filter the active team locally. Queries split on whitespace and match case-insensitively: each term must appear as an ordered subsequence within one field (title, team, repository slug, <code>#number</code>, author, byline, provider, or status)—for example, <code>api fix</code> matches <code>API-402 Retry webhook</code> with status <code>Codex rechecking</code>. Preview matches with <kbd>↑</kbd>/<kbd>↓</kbd>, press <kbd>Enter</kbd> to apply, or <kbd>Esc</kbd> to restore or clear. Searching includes older <strong>Done today</strong> items while preserving unfiltered header counts.
       </p>
 
       <h3 id="freshness" class="docs-subhead">

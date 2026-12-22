@@ -13,8 +13,8 @@ use jiff::tz::TimeZone;
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-    PullRequest, Review, ReviewRequest, ReviewTarget, ReviewVerdict, Viewer, is_update_bot,
-    is_valid_github_login, is_valid_github_owner,
+    PullRequest, Review, ReviewRequest, ReviewTarget, ReviewThreadSummary, ReviewVerdict, Viewer,
+    is_update_bot, is_valid_github_login, is_valid_github_owner,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -564,6 +564,9 @@ impl OverviewItem {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: self.thread_count,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         })
     }
@@ -912,6 +915,17 @@ pub fn sanitize_pull_request(mut pr: PullRequest) -> PullRequest {
         match req {
             ReviewRequest::Direct { login, .. } => *login = clean_single_line(login),
             ReviewRequest::Team { team_slug, .. } => *team_slug = clean_single_line(team_slug),
+        }
+    }
+
+    for thread in &mut pr.review_threads {
+        if let Some(author) = &mut thread.author {
+            let cleaned = clean_single_line(author);
+            if cleaned.is_empty() {
+                thread.author = None;
+            } else {
+                *author = cleaned;
+            }
         }
     }
 
@@ -2857,6 +2871,14 @@ fragment DetailPrFields on PullRequest {
     }
     nodes {
       isResolved
+      comments(first: 1) {
+        nodes {
+          author {
+            __typename
+            login
+          }
+        }
+      }
     }
   }
   timelineItems(last: 50) {
@@ -3443,7 +3465,7 @@ fn resolve_detail_approval_policy(
     author: &str,
     reviews: &[Review],
     mergeability: &mut Mergeability,
-) -> (u32, Option<bool>) {
+) -> (u32, Option<bool>, bool) {
     let protection_rule = node
         .get("baseRef")
         .and_then(|b| b.get("branchProtectionRule"))
@@ -3482,15 +3504,17 @@ fn resolve_detail_approval_policy(
         required_approvals = required_approvals.max(active_approvals.saturating_add(1));
         if review_decision == Some("CHANGES_REQUESTED") && *mergeability == Mergeability::Mergeable
         {
-            *mergeability = Mergeability::Unknown;
+            // Keep merge readiness fail-closed while preserving a known blocked state so
+            // approval-only holds do not stall as unknown evidence.
+            *mergeability = Mergeability::Blocked;
         }
     }
-    if reviews_truncated && *mergeability == Mergeability::Mergeable {
-        // Truncated review history could hide an older change request or dismissal; fail closed.
-        *mergeability = Mergeability::Unknown;
-    }
 
-    (required_approvals, requires_status_checks)
+    (
+        required_approvals,
+        requires_status_checks,
+        reviews_truncated,
+    )
 }
 
 fn parse_detail_pr_node(
@@ -3529,12 +3553,15 @@ fn parse_detail_pr_node(
     let mut mergeability = match (raw_mergeable, merge_state_status) {
         (Some("CONFLICTING"), _) | (_, Some("DIRTY")) => Mergeability::Conflicting,
         (Some("MERGEABLE"), Some("CLEAN" | "HAS_HOOKS")) => Mergeability::Mergeable,
-        // Fail closed on BLOCKED, BEHIND, UNSTABLE, UNKNOWN, DRAFT, or missing mergeStateStatus.
+        (_, Some("BEHIND")) => Mergeability::Behind,
+        (_, Some("BLOCKED")) => Mergeability::Blocked,
+        (_, Some("UNSTABLE")) => Mergeability::Unstable,
+        // Unknown, unavailable, missing, inconsistent clean evidence, or draft calculation.
         _ => Mergeability::Unknown,
     };
 
     let reviews = parse_review_nodes(node);
-    let (required_approvals, requires_status_checks) =
+    let (required_approvals, requires_status_checks, reviews_truncated) =
         resolve_detail_approval_policy(node, &author, &reviews, &mut mergeability);
 
     let head_commit = node
@@ -3549,7 +3576,8 @@ fn parse_detail_pr_node(
     let review_requests = parse_review_request_nodes(node);
     let (review_requests_total, review_requests_truncated) =
         parse_review_request_completeness(node);
-    let (resolved_threads, total_threads) = parse_thread_counts(node);
+    let (resolved_threads, total_threads, review_threads, threads_truncated) =
+        parse_thread_details(node);
     let timeline = parse_timeline_nodes(node);
 
     let ready_at = timeline
@@ -3584,6 +3612,9 @@ fn parse_detail_pr_node(
         review_requests_truncated,
         resolved_threads,
         total_threads,
+        review_threads,
+        threads_truncated,
+        reviews_truncated,
         timeline,
     })
 }
@@ -3739,9 +3770,9 @@ fn parse_review_request_completeness(node: &Value) -> (Option<u32>, bool) {
     (total, has_next_page)
 }
 
-fn parse_thread_counts(node: &Value) -> (u32, u32) {
+fn parse_thread_details(node: &Value) -> (u32, u32, Vec<ReviewThreadSummary>, bool) {
     let Some(threads) = node.get("reviewThreads") else {
-        return (0, 0);
+        return (0, 0, Vec::new(), false);
     };
     let total = threads
         .get("totalCount")
@@ -3753,26 +3784,43 @@ fn parse_thread_counts(node: &Value) -> (u32, u32) {
         .and_then(|p| p.get("hasNextPage"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let resolved = threads
-        .get("nodes")
-        .and_then(Value::as_array)
-        .map_or(0, |arr| {
-            let count = arr
-                .iter()
-                .filter(|n| {
-                    n.get("isResolved")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                })
-                .count();
-            u32::try_from(count).unwrap_or(u32::MAX)
-        });
-    if has_next_page {
-        // Truncated review threads cannot claim all threads are resolved; fail closed.
-        let safe_total = total.max(resolved.saturating_add(1));
-        return (resolved.min(safe_total.saturating_sub(1)), safe_total);
+    let mut parsed_threads = Vec::new();
+    let mut resolved = 0u32;
+    if let Some(arr) = threads.get("nodes").and_then(Value::as_array) {
+        parsed_threads.reserve(arr.len());
+        for entry in arr {
+            let is_resolved = entry
+                .get("isResolved")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_resolved {
+                resolved = resolved.saturating_add(1);
+            }
+            let author = entry
+                .get("comments")
+                .and_then(|c| c.get("nodes"))
+                .and_then(Value::as_array)
+                .and_then(|comments| comments.first())
+                .and_then(|first| first.get("author"))
+                .and_then(|a| a.get("login"))
+                .and_then(Value::as_str)
+                .map(clean_single_line)
+                .filter(|s| !s.is_empty());
+            parsed_threads.push(ReviewThreadSummary {
+                is_resolved,
+                author,
+            });
+        }
     }
-    (resolved.min(total), total)
+    let loaded = u32::try_from(parsed_threads.len()).unwrap_or(u32::MAX);
+    let truncated = has_next_page || (total > loaded && !parsed_threads.is_empty());
+    let total_effective = total.max(loaded);
+    (
+        resolved.min(total_effective),
+        total_effective,
+        parsed_threads,
+        truncated,
+    )
 }
 
 fn parse_review_dismissed_node(id: String, item: &Value) -> Option<PrEvent> {
@@ -5258,6 +5306,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         }
     }
@@ -6061,14 +6112,37 @@ mod tests {
             threads_has_next_page: true,
             ..DetailFixtureOpts::default()
         });
-        assert!(pr_trunc_threads.resolved_threads < pr_trunc_threads.total_threads);
+        assert!(pr_trunc_threads.threads_truncated);
         assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_threads));
 
         let pr_trunc_reviews = decode_single_detail(&DetailFixtureOpts {
             reviews_has_previous_page: true,
             ..DetailFixtureOpts::default()
         });
+        assert!(pr_trunc_reviews.reviews_truncated);
         assert!(!riposte_core::pull::is_merge_ready(&pr_trunc_reviews));
+
+        // Faithful mergeStateStatus mapping preserves distinct states while failing closed.
+        let pr_blocked = decode_single_detail(&DetailFixtureOpts {
+            merge_state_status: Some("BLOCKED"),
+            ..DetailFixtureOpts::default()
+        });
+        assert_eq!(pr_blocked.mergeability, Mergeability::Blocked);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_blocked));
+
+        let pr_behind = decode_single_detail(&DetailFixtureOpts {
+            merge_state_status: Some("BEHIND"),
+            ..DetailFixtureOpts::default()
+        });
+        assert_eq!(pr_behind.mergeability, Mergeability::Behind);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_behind));
+
+        let pr_unstable = decode_single_detail(&DetailFixtureOpts {
+            merge_state_status: Some("UNSTABLE"),
+            ..DetailFixtureOpts::default()
+        });
+        assert_eq!(pr_unstable.mergeability, Mergeability::Unstable);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_unstable));
 
         // Non-CLEAN/non-HAS_HOOKS mergeStateStatus values MUST fail closed.
         for status in [
@@ -7036,6 +7110,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         }
     }
@@ -8743,5 +8820,97 @@ mod tests {
         assert_eq!(pr.review_requests_total, Some(24));
         assert!(pr.review_requests_truncated);
         assert_eq!(pr.review_requests.len(), 2);
+    }
+
+    #[test]
+    fn detail_parser_maps_merge_state_status_and_thread_authors_without_comment_bodies() {
+        // Detail query fragment MUST select opening-comment authors only, NEVER comment bodies.
+        let compact_fragment = DETAIL_PR_FIELDS_FRAGMENT
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            compact_fragment
+                .contains("comments(first: 1) { nodes { author { __typename login } } }")
+        );
+        assert!(
+            !compact_fragment.contains("bodyText")
+                && !compact_fragment.contains("bodyHTML")
+                && !compact_fragment.contains(" body ")
+        );
+
+        let base_node = |mergeable: &str, merge_state: &str, decision: Option<&str>| {
+            serde_json::json!({
+                "number": 98,
+                "title": "WEB-315 Export history",
+                "state": "OPEN",
+                "isDraft": false,
+                "createdAt": "2026-12-21T10:00:00Z",
+                "updatedAt": "2026-12-21T14:56:00Z",
+                "mergedAt": null,
+                "baseRefName": "main",
+                "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+                "mergeable": mergeable,
+                "mergeStateStatus": merge_state,
+                "reviewDecision": decision,
+                "author": { "__typename": "User", "login": "Mina" },
+                "commits": { "nodes": [] },
+                "reviews": { "pageInfo": { "hasPreviousPage": false }, "nodes": [] },
+                "reviewRequests": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                "reviewThreads": {
+                    "totalCount": 3,
+                    "pageInfo": { "hasNextPage": true },
+                    "nodes": [
+                        {
+                            "isResolved": true,
+                            "comments": { "nodes": [{ "author": { "__typename": "User", "login": "jonas" } }] }
+                        },
+                        {
+                            "isResolved": false,
+                            "comments": { "nodes": [{ "author": null }] }
+                        }
+                    ]
+                },
+                "timelineItems": { "nodes": [] }
+            })
+        };
+
+        let key = PrKey::parse("acme/api#98").expect("key");
+        let cases = [
+            ("CONFLICTING", "BLOCKED", None, Mergeability::Conflicting),
+            ("MERGEABLE", "DIRTY", None, Mergeability::Conflicting),
+            ("MERGEABLE", "CLEAN", None, Mergeability::Mergeable),
+            ("MERGEABLE", "HAS_HOOKS", None, Mergeability::Mergeable),
+            ("MERGEABLE", "BEHIND", None, Mergeability::Behind),
+            ("MERGEABLE", "BLOCKED", None, Mergeability::Blocked),
+            ("MERGEABLE", "UNSTABLE", None, Mergeability::Unstable),
+            ("UNKNOWN", "UNKNOWN", None, Mergeability::Unknown),
+            (
+                "MERGEABLE",
+                "CLEAN",
+                Some("CHANGES_REQUESTED"),
+                Mergeability::Blocked,
+            ),
+        ];
+        for (m, s, dec, expected) in cases {
+            let pr =
+                parse_detail_pr_node(key.clone(), "main", &base_node(m, s, dec)).expect("parsed");
+            assert_eq!(
+                pr.mergeability, expected,
+                "mergeable={m} mergeStateStatus={s} decision={dec:?}"
+            );
+        }
+
+        // Verify truncated threads preserve exact observed nodes without fabricating fake open counts.
+        let pr = parse_detail_pr_node(key, "main", &base_node("MERGEABLE", "BLOCKED", None))
+            .expect("parsed");
+        assert!(pr.threads_truncated);
+        assert_eq!(pr.resolved_threads, 1);
+        assert_eq!(pr.total_threads, 3);
+        assert_eq!(pr.review_threads.len(), 2);
+        assert_eq!(pr.review_threads[0].author.as_deref(), Some("jonas"));
+        assert!(pr.review_threads[0].is_resolved);
+        assert_eq!(pr.review_threads[1].author, None);
+        assert!(!pr.review_threads[1].is_resolved);
     }
 }

@@ -367,12 +367,69 @@ impl PrLifecycleState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mergeability {
-    /// Clean merge with no conflicts.
+    /// Clean merge with no conflicts and passing branch rules (`CLEAN` / `HAS_HOOKS`).
     Mergeable,
-    /// Merge conflicts prevent merging.
+    /// Merge conflicts prevent merging (`CONFLICTING` / `DIRTY`).
     Conflicting,
-    /// GitHub is still calculating mergeability or data is unavailable.
+    /// Head branch is behind its base branch (`BEHIND`).
+    Behind,
+    /// Blocked by branch protection or repository rules (`BLOCKED`).
+    Blocked,
+    /// Mergeable with non-passing status checks (`UNSTABLE`).
+    Unstable,
+    /// GitHub is still calculating mergeability or data is unavailable (`UNKNOWN`).
     Unknown,
+}
+
+impl Mergeability {
+    /// Canonical lowercase `snake_case` identifier matching JSON output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mergeable => "mergeable",
+            Self::Conflicting => "conflicting",
+            Self::Behind => "behind",
+            Self::Blocked => "blocked",
+            Self::Unstable => "unstable",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Metadata for a single pull request review thread (zero comment bodies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewThreadSummary {
+    /// Whether this review thread is resolved.
+    pub is_resolved: bool,
+    /// Sanitized GitHub login of the comment author who opened the thread, if known.
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+/// Complete review-thread breakdown including viewer-initiated counts and completeness flags.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    /// Total review threads reported (`totalCount`, or loaded count if larger).
+    pub total: u32,
+    /// Observed resolved review threads.
+    pub resolved: u32,
+    /// Observed open (unresolved) review threads.
+    pub open: u32,
+    /// Unresolved threads opened by the viewer (`None` when viewer attribution is incomplete).
+    pub viewer_open: Option<u32>,
+    /// Resolved threads opened by the viewer (`None` when viewer attribution is incomplete).
+    pub viewer_resolved: Option<u32>,
+    /// `true` when `detail_loaded`, `!threads_truncated`, and all thread resolution states are known.
+    pub complete: bool,
+    /// `true` when every thread's opening author is known and `!threads_truncated`.
+    pub viewer_attribution_complete: bool,
+}
+
+impl ThreadSummary {
+    /// Returns `true` when complete thread evidence shows every thread is resolved and at least
+    /// one thread exists.
+    pub const fn all_resolved(self) -> bool {
+        self.complete && self.total > 0 && self.open == 0
+    }
 }
 
 /// Outcome of a single CI check run or commit status.
@@ -616,6 +673,15 @@ pub struct PullRequest {
     pub resolved_threads: u32,
     /// Count of total review threads (`0` means no review points exist).
     pub total_threads: u32,
+    /// Per-thread resolution and opening-author metadata (zero comment bodies).
+    #[serde(default)]
+    pub review_threads: Vec<ReviewThreadSummary>,
+    /// Whether GitHub truncated the `reviewThreads` page (`pageInfo.hasNextPage`).
+    #[serde(default)]
+    pub threads_truncated: bool,
+    /// Whether GitHub truncated the `reviews` page (`pageInfo.hasPreviousPage`).
+    #[serde(default)]
+    pub reviews_truncated: bool,
     /// Ordered or unordered timeline events (rules sort stably by timestamp).
     pub timeline: Vec<PrEvent>,
 }
@@ -843,6 +909,15 @@ pub enum Blocker {
     },
     /// Merge conflicts exist.
     MergeConflicts,
+    /// Head branch is behind its base branch.
+    BranchBehind {
+        /// Base branch name.
+        base_branch: String,
+    },
+    /// Blocked by repository or branch-protection rules without another visible blocker.
+    BlockedByRules,
+    /// GitHub reports an unstable merge state with non-passing status checks.
+    ChecksUnstable,
     /// One or more reviewers currently request changes.
     ChangesRequested {
         /// Logins of reviewers whose latest verdict is `ChangesRequested`.
@@ -874,13 +949,50 @@ pub enum ReadinessState {
     Pending,
 }
 
+/// Typed category of a [`ReadinessItem`] for deterministic Details layout without English string matching.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessKind {
+    /// Draft lifecycle state.
+    Draft,
+    /// Non-default stacked base branch.
+    StackedBase,
+    /// Required CI checks.
+    Checks,
+    /// Approval count and approvers.
+    Approvals,
+    /// Active change requests.
+    ChangesRequested,
+    /// Mergeability / conflict / branch-behind / ruleset state.
+    Mergeability,
+    /// Review thread resolution and viewer-owned thread breakdown.
+    Threads,
+    /// Incomplete or unknown evidence warning.
+    #[default]
+    Completeness,
+}
+
 /// Single plain-English line in a pull request's readiness checklist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadinessItem {
+    /// Typed category for deterministic ordering and pending-review placement.
+    #[serde(default)]
+    pub kind: ReadinessKind,
     /// Pass, fail, or pending indicator.
     pub state: ReadinessState,
     /// Plain-English status line.
     pub label: String,
+}
+
+impl ReadinessItem {
+    /// Constructs a typed [`ReadinessItem`].
+    pub fn new(kind: ReadinessKind, state: ReadinessState, label: impl Into<String>) -> Self {
+        Self {
+            kind,
+            state,
+            label: label.into(),
+        }
+    }
 }
 
 /// Per-role snapshot of what an agent or user had already seen on a pull request.
@@ -1069,14 +1181,117 @@ pub fn is_relevant_pr(
     }
 }
 
-/// Returns review point resolution progress, omitting empty progress when `total_threads == 0`.
+/// Computes complete review thread counts and viewer-initiated thread attribution cleanly
+/// without inventing counts when details or thread pages are incomplete.
+pub fn summarize_threads(pr: &PullRequest, viewer: Option<&Viewer>) -> ThreadSummary {
+    if !pr.detail_loaded {
+        return ThreadSummary {
+            total: pr.total_threads,
+            resolved: 0,
+            open: 0,
+            viewer_open: None,
+            viewer_resolved: None,
+            complete: false,
+            viewer_attribution_complete: false,
+        };
+    }
+
+    if !pr.review_threads.is_empty() {
+        let mut resolved = 0u32;
+        let mut open = 0u32;
+        let mut all_authors_known = true;
+        let mut v_open = 0u32;
+        let mut v_resolved = 0u32;
+
+        for thread in &pr.review_threads {
+            if thread.is_resolved {
+                resolved = resolved.saturating_add(1);
+            } else {
+                open = open.saturating_add(1);
+            }
+            let author = thread
+                .author
+                .as_deref()
+                .map(clean_single_line)
+                .filter(|a| !a.is_empty());
+            match author {
+                Some(login) => {
+                    if viewer.is_some_and(|v| v.is_login(&login)) {
+                        if thread.is_resolved {
+                            v_resolved = v_resolved.saturating_add(1);
+                        } else {
+                            v_open = v_open.saturating_add(1);
+                        }
+                    }
+                }
+                None => {
+                    all_authors_known = false;
+                }
+            }
+        }
+
+        let loaded = u32::try_from(pr.review_threads.len()).unwrap_or(u32::MAX);
+        let total = pr.total_threads.max(loaded);
+        let complete = !pr.threads_truncated && loaded >= total;
+        let viewer_attribution_complete = complete && viewer.is_some() && all_authors_known;
+        return ThreadSummary {
+            total,
+            resolved,
+            open,
+            viewer_open: viewer_attribution_complete.then_some(v_open),
+            viewer_resolved: viewer_attribution_complete.then_some(v_resolved),
+            complete,
+            viewer_attribution_complete,
+        };
+    }
+
+    if pr.total_threads == 0 && !pr.threads_truncated {
+        return ThreadSummary {
+            total: 0,
+            resolved: 0,
+            open: 0,
+            viewer_open: viewer.map(|_| 0),
+            viewer_resolved: viewer.map(|_| 0),
+            complete: true,
+            viewer_attribution_complete: viewer.is_some(),
+        };
+    }
+
+    if pr.threads_truncated {
+        return ThreadSummary {
+            total: pr.total_threads,
+            resolved: pr.resolved_threads.min(pr.total_threads),
+            open: 0,
+            viewer_open: None,
+            viewer_resolved: None,
+            complete: false,
+            viewer_attribution_complete: false,
+        };
+    }
+
+    let resolved = pr.resolved_threads.min(pr.total_threads);
+    let open = pr.total_threads.saturating_sub(resolved);
+    ThreadSummary {
+        total: pr.total_threads,
+        resolved,
+        open,
+        viewer_open: None,
+        viewer_resolved: None,
+        complete: true,
+        viewer_attribution_complete: false,
+    }
+}
+
+/// Returns review point resolution progress, omitting empty or incomplete progress when
+/// `total_threads == 0`, details are unloaded, or thread pages are truncated.
 pub fn review_progress(pr: &PullRequest) -> Option<ReviewProgress> {
-    if pr.total_threads == 0 {
+    let summary = summarize_threads(pr, None);
+    if !summary.complete || summary.total == 0 {
         return None;
     }
     Some(ReviewProgress {
-        resolved: pr.resolved_threads.min(pr.total_threads),
-        total: pr.total_threads,
+        resolved: summary.resolved.min(summary.total),
+        total: summary.total,
     })
 }
 
@@ -1084,6 +1299,7 @@ pub fn review_progress(pr: &PullRequest) -> Option<ReviewProgress> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReviewSummary {
     pub approvers: Vec<String>,
+    pub approver_commit_shas: BTreeMap<String, Option<String>>,
     pub changes_requested_by: Vec<String>,
     pub latest_approval_at: Option<Timestamp>,
     pub earliest_changes_requested_at: Option<Timestamp>,
@@ -1091,7 +1307,8 @@ pub(crate) struct ReviewSummary {
 
 pub(crate) fn summarize_reviews(pr: &PullRequest) -> ReviewSummary {
     // Track latest substantive verdict per reviewer (keyed by lowercase login, preserving display).
-    let mut latest: BTreeMap<String, (&str, ReviewVerdict, Timestamp)> = BTreeMap::new();
+    let mut latest: BTreeMap<String, (&str, ReviewVerdict, Timestamp, Option<&str>)> =
+        BTreeMap::new();
 
     for review in &pr.reviews {
         if review.author.eq_ignore_ascii_case(&pr.author) {
@@ -1104,25 +1321,37 @@ pub(crate) fn summarize_reviews(pr: &PullRequest) -> ReviewSummary {
         let key = review.author.to_ascii_lowercase();
         let replace = latest
             .get(&key)
-            .is_none_or(|(_, _, prev_at)| review.submitted_at >= *prev_at);
+            .is_none_or(|(_, _, prev_at, _)| review.submitted_at >= *prev_at);
         if replace {
             latest.insert(
                 key,
-                (review.author.as_str(), review.verdict, review.submitted_at),
+                (
+                    review.author.as_str(),
+                    review.verdict,
+                    review.submitted_at,
+                    review.commit_sha.as_deref(),
+                ),
             );
         }
     }
 
     let mut approvers = Vec::new();
+    let mut approver_commit_shas = BTreeMap::new();
     let mut changes_requested_by = Vec::new();
     let mut latest_approval_at: Option<Timestamp> = None;
     let mut earliest_changes_requested_at: Option<Timestamp> = None;
 
-    for (display, verdict, submitted_at) in latest.into_values() {
+    for (key, (display, verdict, submitted_at, commit_sha)) in latest {
         let clean_name = clean_single_line(display);
         match verdict {
             ReviewVerdict::Approved => {
                 approvers.push(clean_name);
+                approver_commit_shas.insert(
+                    key,
+                    commit_sha
+                        .map(clean_single_line)
+                        .filter(|sha| !sha.is_empty()),
+                );
                 latest_approval_at =
                     Some(latest_approval_at.map_or(submitted_at, |prev| prev.max(submitted_at)));
             }
@@ -1139,10 +1368,37 @@ pub(crate) fn summarize_reviews(pr: &PullRequest) -> ReviewSummary {
 
     ReviewSummary {
         approvers,
+        approver_commit_shas,
         changes_requested_by,
         latest_approval_at,
         earliest_changes_requested_at,
     }
+}
+
+/// Returns `true` when `Mergeability::Blocked` is already explained by an independent concrete
+/// blocker (approval shortfall, active change request, open thread, or failing/running checks).
+///
+/// Pending review assignments alone never explain a merge block.
+pub(crate) fn is_blocked_explained(pr: &PullRequest) -> bool {
+    if matches!(
+        rollup_required_checks(pr),
+        CheckRollup::Failed(_) | CheckRollup::Running(_)
+    ) {
+        return true;
+    }
+    if !pr.detail_loaded {
+        return false;
+    }
+    let threads = summarize_threads(pr, None);
+    if threads.open > 0 {
+        return true;
+    }
+    let reviews = summarize_reviews(pr);
+    if !reviews.changes_requested_by.is_empty() {
+        return true;
+    }
+    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+    approval_count < pr.required_approvals
 }
 
 /// Aggregated required-check state for a pull request.
@@ -1210,16 +1466,34 @@ pub fn blockers(pr: &PullRequest) -> Vec<Blocker> {
         });
     }
 
-    match rollup_required_checks(pr) {
-        CheckRollup::Failed(failed_checks) => out.push(Blocker::ChecksFailed { failed_checks }),
+    let check_rollup = rollup_required_checks(pr);
+    match &check_rollup {
+        CheckRollup::Failed(failed_checks) => out.push(Blocker::ChecksFailed {
+            failed_checks: failed_checks.clone(),
+        }),
         CheckRollup::Running(pending_checks) => {
-            out.push(Blocker::ChecksRunning { pending_checks });
+            out.push(Blocker::ChecksRunning {
+                pending_checks: pending_checks.clone(),
+            });
         }
         CheckRollup::Unknown | CheckRollup::NoneConfigured | CheckRollup::Passing => {}
     }
 
-    if pr.mergeability == Mergeability::Conflicting {
-        out.push(Blocker::MergeConflicts);
+    match pr.mergeability {
+        Mergeability::Conflicting => out.push(Blocker::MergeConflicts),
+        Mergeability::Behind => out.push(Blocker::BranchBehind {
+            base_branch: clean_single_line(&pr.base_branch),
+        }),
+        Mergeability::Unstable if !matches!(check_rollup, CheckRollup::Failed(_)) => {
+            out.push(Blocker::ChecksUnstable);
+        }
+        Mergeability::Blocked if pr.detail_loaded && !is_blocked_explained(pr) => {
+            out.push(Blocker::BlockedByRules);
+        }
+        Mergeability::Mergeable
+        | Mergeability::Blocked
+        | Mergeability::Unstable
+        | Mergeability::Unknown => {}
     }
 
     let reviews = summarize_reviews(pr);
@@ -1229,11 +1503,11 @@ pub fn blockers(pr: &PullRequest) -> Vec<Blocker> {
         });
     }
 
-    if let Some(progress) = review_progress(pr) {
-        let unresolved = progress.unresolved();
-        if unresolved > 0 {
-            out.push(Blocker::UnresolvedPoints { count: unresolved });
-        }
+    let threads = summarize_threads(pr, None);
+    if threads.open > 0 {
+        out.push(Blocker::UnresolvedPoints {
+            count: threads.open,
+        });
     }
 
     let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
@@ -1315,82 +1589,237 @@ pub fn readiness_items(pr: &PullRequest) -> Vec<ReadinessItem> {
     readiness_items_for_viewer(pr, None)
 }
 
-/// Produces the plain-English readiness checklist with viewer-aware `"You"` formatting and
-/// independent approval and change-request lines.
+/// Produces the plain-English readiness checklist for Details.
+///
+/// Includes viewer-aware `"You"` formatting, independent approval and change-request lines,
+/// faithful mergeability states, viewer thread breakdowns, and evidence-completeness warnings.
+#[allow(clippy::too_many_lines)]
 pub fn readiness_items_for_viewer(pr: &PullRequest, viewer: Option<&Viewer>) -> Vec<ReadinessItem> {
     let mut items = Vec::new();
 
     if pr.state == PrLifecycleState::Draft {
-        items.push(ReadinessItem {
-            state: ReadinessState::Pending,
-            label: "Draft".to_owned(),
-        });
+        items.push(ReadinessItem::new(
+            ReadinessKind::Draft,
+            ReadinessState::Pending,
+            "Draft",
+        ));
     }
 
     if is_stacked_base(pr) {
-        items.push(ReadinessItem {
-            state: ReadinessState::Pending,
-            label: format!("Targets {} (stacked)", clean_single_line(&pr.base_branch)),
-        });
+        items.push(ReadinessItem::new(
+            ReadinessKind::StackedBase,
+            ReadinessState::Pending,
+            format!("Targets {} (stacked)", clean_single_line(&pr.base_branch)),
+        ));
     }
 
-    let checks_item = match rollup_required_checks(pr) {
-        CheckRollup::Passing => ReadinessItem {
-            state: ReadinessState::Pass,
-            label: "Required checks passing".to_owned(),
-        },
-        CheckRollup::NoneConfigured => ReadinessItem {
-            state: ReadinessState::Pass,
-            label: "No required checks".to_owned(),
-        },
-        CheckRollup::Failed(_) => ReadinessItem {
-            state: ReadinessState::Fail,
-            label: "Checks failed".to_owned(),
-        },
-        CheckRollup::Running(_) => ReadinessItem {
-            state: ReadinessState::Pending,
-            label: "Checks running".to_owned(),
-        },
-        CheckRollup::Unknown => ReadinessItem {
-            state: ReadinessState::Pending,
-            label: "Checks unknown".to_owned(),
-        },
+    let check_rollup = rollup_required_checks(pr);
+    let checks_item = match &check_rollup {
+        CheckRollup::Passing => ReadinessItem::new(
+            ReadinessKind::Checks,
+            ReadinessState::Pass,
+            "Required checks passing",
+        ),
+        CheckRollup::NoneConfigured => ReadinessItem::new(
+            ReadinessKind::Checks,
+            ReadinessState::Pass,
+            "No required checks",
+        ),
+        CheckRollup::Failed(_) => {
+            ReadinessItem::new(ReadinessKind::Checks, ReadinessState::Fail, "Checks failed")
+        }
+        CheckRollup::Running(_) => ReadinessItem::new(
+            ReadinessKind::Checks,
+            ReadinessState::Pending,
+            "Checks running",
+        ),
+        CheckRollup::Unknown => ReadinessItem::new(
+            ReadinessKind::Checks,
+            ReadinessState::Pending,
+            "Checks unknown",
+        ),
     };
     items.push(checks_item);
 
     push_review_readiness_items(pr, viewer, &mut items);
-
-    let merge_item = match pr.mergeability {
-        Mergeability::Mergeable => ReadinessItem {
-            state: ReadinessState::Pass,
-            label: "No merge conflicts".to_owned(),
-        },
-        Mergeability::Conflicting => ReadinessItem {
-            state: ReadinessState::Fail,
-            label: "Resolve merge conflicts".to_owned(),
-        },
-        Mergeability::Unknown => ReadinessItem {
-            state: ReadinessState::Pending,
-            label: "Merge status pending".to_owned(),
-        },
-    };
-    items.push(merge_item);
-
-    if pr.detail_loaded
-        && let Some(progress) = review_progress(pr)
-    {
-        let state = if progress.all_resolved() {
-            ReadinessState::Pass
-        } else {
-            ReadinessState::Fail
-        };
-        items.push(ReadinessItem {
-            state,
-            label: progress.details_label(),
-        });
-    }
+    push_mergeability_readiness_item(pr, &check_rollup, &mut items);
+    push_thread_and_completeness_readiness_items(pr, viewer, &mut items);
 
     items
+}
+
+fn push_mergeability_readiness_item(
+    pr: &PullRequest,
+    check_rollup: &CheckRollup,
+    items: &mut Vec<ReadinessItem>,
+) {
+    if !pr.detail_loaded {
+        items.push(ReadinessItem::new(
+            ReadinessKind::Mergeability,
+            ReadinessState::Pending,
+            "Merge status unknown",
+        ));
+        return;
+    }
+
+    match pr.mergeability {
+        Mergeability::Mergeable => items.push(ReadinessItem::new(
+            ReadinessKind::Mergeability,
+            ReadinessState::Pass,
+            "No merge conflicts",
+        )),
+        Mergeability::Conflicting => items.push(ReadinessItem::new(
+            ReadinessKind::Mergeability,
+            ReadinessState::Fail,
+            "Resolve merge conflicts",
+        )),
+        Mergeability::Behind => items.push(ReadinessItem::new(
+            ReadinessKind::Mergeability,
+            ReadinessState::Fail,
+            format!("Branch behind {}", clean_single_line(&pr.base_branch)),
+        )),
+        Mergeability::Blocked => {
+            if !is_blocked_explained(pr) && !pr.reviews_truncated && !pr.threads_truncated {
+                items.push(ReadinessItem::new(
+                    ReadinessKind::Mergeability,
+                    ReadinessState::Fail,
+                    "Blocked by repo rules",
+                ));
+            }
+        }
+        Mergeability::Unstable => {
+            if !matches!(check_rollup, CheckRollup::Failed(_)) {
+                items.push(ReadinessItem::new(
+                    ReadinessKind::Mergeability,
+                    ReadinessState::Fail,
+                    "Check failures reported",
+                ));
+            }
+        }
+        Mergeability::Unknown => items.push(ReadinessItem::new(
+            ReadinessKind::Mergeability,
+            ReadinessState::Pending,
+            "Checking merge status",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn push_thread_and_completeness_readiness_items(
+    pr: &PullRequest,
+    viewer: Option<&Viewer>,
+    items: &mut Vec<ReadinessItem>,
+) {
+    if !pr.detail_loaded {
+        items.push(ReadinessItem::new(
+            ReadinessKind::Threads,
+            ReadinessState::Pending,
+            "Threads unknown",
+        ));
+        return;
+    }
+
+    let ts = summarize_threads(pr, viewer);
+    let viewer_is_reviewer = viewer.is_some_and(|v| !v.is_login(&pr.author));
+
+    if pr.threads_truncated {
+        if ts.open > 0 {
+            let open_label = if ts.open == 1 {
+                "At least 1 open thread \u{00B7} More not loaded".to_owned()
+            } else {
+                format!("At least {} open threads \u{00B7} More not loaded", ts.open)
+            };
+            items.push(ReadinessItem::new(
+                ReadinessKind::Threads,
+                ReadinessState::Fail,
+                open_label,
+            ));
+        } else {
+            items.push(ReadinessItem::new(
+                ReadinessKind::Completeness,
+                ReadinessState::Pending,
+                "Review threads incomplete",
+            ));
+        }
+    } else if ts.total > 0 {
+        if ts.open == 0 {
+            let base = if ts.total == 1 {
+                "1 thread resolved".to_owned()
+            } else {
+                format!("{} threads resolved", ts.total)
+            };
+            let label = if viewer_is_reviewer
+                && let Some(v_res) = ts.viewer_resolved
+                && v_res > 0
+            {
+                format!("{base} ({v_res} yours)")
+            } else {
+                base
+            };
+            items.push(ReadinessItem::new(
+                ReadinessKind::Threads,
+                ReadinessState::Pass,
+                label,
+            ));
+        } else if ts.resolved == 0 {
+            let label = if ts.open == 1 {
+                "1 open thread".to_owned()
+            } else {
+                format!("{} open threads", ts.open)
+            };
+            items.push(ReadinessItem::new(
+                ReadinessKind::Threads,
+                ReadinessState::Fail,
+                label,
+            ));
+        } else {
+            items.push(ReadinessItem::new(
+                ReadinessKind::Threads,
+                ReadinessState::Fail,
+                format!(
+                    "{} of {} threads resolved \u{00B7} {} open",
+                    ts.resolved, ts.total, ts.open
+                ),
+            ));
+        }
+
+        if viewer_is_reviewer {
+            if let (Some(v_res), Some(v_open)) = (ts.viewer_resolved, ts.viewer_open) {
+                let v_total = v_res.saturating_add(v_open);
+                // Show explicit viewer breakdown when threads are open or mixed with others.
+                if v_total > 0 && ts.open > 0 {
+                    let breakdown = match (v_res, v_open) {
+                        (0, o) => format!("Your threads \u{00B7} {o} open"),
+                        (r, 0) => format!("Your threads \u{00B7} {r} resolved"),
+                        (r, o) => format!("Your threads \u{00B7} {r} resolved \u{00B7} {o} open"),
+                    };
+                    items.push(ReadinessItem::new(
+                        ReadinessKind::Threads,
+                        if v_open > 0 {
+                            ReadinessState::Fail
+                        } else {
+                            ReadinessState::Pass
+                        },
+                        breakdown,
+                    ));
+                }
+            } else if !pr.review_threads.is_empty() {
+                items.push(ReadinessItem::new(
+                    ReadinessKind::Completeness,
+                    ReadinessState::Pending,
+                    "Thread authors incomplete",
+                ));
+            }
+        }
+    }
+
+    if pr.reviews_truncated {
+        items.push(ReadinessItem::new(
+            ReadinessKind::Completeness,
+            ReadinessState::Pending,
+            "Review history incomplete",
+        ));
+    }
 }
 
 fn push_review_readiness_items(
@@ -1399,12 +1828,42 @@ fn push_review_readiness_items(
     items: &mut Vec<ReadinessItem>,
 ) {
     if !pr.detail_loaded {
-        items.push(ReadinessItem {
-            state: ReadinessState::Pending,
-            label: "Reviews unknown".to_owned(),
-        });
+        items.push(ReadinessItem::new(
+            ReadinessKind::Approvals,
+            ReadinessState::Pending,
+            "Reviews unknown",
+        ));
         return;
     }
+
+    let reviews = summarize_reviews(pr);
+    let clean_head = clean_single_line(&pr.head_sha);
+    let viewer_approved_earlier = viewer.is_some_and(|v| {
+        let key = v.login.to_ascii_lowercase();
+        reviews
+            .approver_commit_shas
+            .get(&key)
+            .and_then(Option::as_deref)
+            .is_some_and(|sha| !clean_head.is_empty() && sha != clean_head)
+    });
+
+    let format_approver_names = |names: &[String]| -> String {
+        names
+            .iter()
+            .map(|name| {
+                if viewer.is_some_and(|v| v.is_login(name)) {
+                    if viewer_approved_earlier {
+                        "You (earlier)".to_owned()
+                    } else {
+                        "You".to_owned()
+                    }
+                } else {
+                    name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
 
     let format_names = |names: &[String]| -> String {
         names
@@ -1420,57 +1879,71 @@ fn push_review_readiness_items(
             .join(", ")
     };
 
-    let reviews = summarize_reviews(pr);
     let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
 
     // Approval status and change requests are independent review facts: display both when they
     // coexist rather than hiding existing approvals behind a change request.
     let approval_item = if approval_count >= pr.required_approvals && !reviews.approvers.is_empty()
     {
-        ReadinessItem {
-            state: ReadinessState::Pass,
-            label: format!("Approved by {}", format_names(&reviews.approvers)),
-        }
+        let label = if reviews.approvers.len() == 1
+            && viewer.is_some_and(|v| v.is_login(&reviews.approvers[0]))
+            && viewer_approved_earlier
+        {
+            "You approved earlier".to_owned()
+        } else {
+            format!("Approved by {}", format_approver_names(&reviews.approvers))
+        };
+        ReadinessItem::new(ReadinessKind::Approvals, ReadinessState::Pass, label)
     } else if pr.required_approvals == 0 {
-        ReadinessItem {
-            state: ReadinessState::Pass,
-            label: "No approvals required".to_owned(),
-        }
+        ReadinessItem::new(
+            ReadinessKind::Approvals,
+            ReadinessState::Pass,
+            "No approvals required",
+        )
     } else if approval_count == 0 {
-        ReadinessItem {
-            state: ReadinessState::Pending,
-            label: "No approvals yet".to_owned(),
-        }
+        ReadinessItem::new(
+            ReadinessKind::Approvals,
+            ReadinessState::Pending,
+            "No approvals yet",
+        )
     } else {
-        ReadinessItem {
-            state: ReadinessState::Pending,
-            label: format!(
+        ReadinessItem::new(
+            ReadinessKind::Approvals,
+            ReadinessState::Pending,
+            format!(
                 "{approval_count} of {} approvals \u{00B7} {}",
                 pr.required_approvals,
-                format_names(&reviews.approvers)
+                format_approver_names(&reviews.approvers)
             ),
-        }
+        )
     };
     if reviews.changes_requested_by.is_empty() || approval_count > 0 {
         items.push(approval_item);
     }
 
     if !reviews.changes_requested_by.is_empty() {
-        items.push(ReadinessItem {
-            state: ReadinessState::Fail,
-            label: format!(
+        items.push(ReadinessItem::new(
+            ReadinessKind::ChangesRequested,
+            ReadinessState::Fail,
+            format!(
                 "Changes requested by {}",
                 format_names(&reviews.changes_requested_by)
             ),
-        });
+        ));
     }
 }
 
-/// Returns `true` when an open, non-draft, non-stacked PR has passing (or no) required checks,
-/// clean merge status, required approvals met, no active change requests, and zero unresolved
-/// review points.
+/// Returns `true` when an open PR satisfies every fail-closed merge-readiness gate.
+///
+/// Requires a non-draft, non-stacked PR with complete review and thread evidence, passing (or no)
+/// required checks, clean merge status, met approvals, zero change requests, and zero open threads.
 pub fn is_merge_ready(pr: &PullRequest) -> bool {
-    if !pr.detail_loaded || pr.state != PrLifecycleState::Open || is_stacked_base(pr) {
+    if !pr.detail_loaded
+        || pr.reviews_truncated
+        || pr.threads_truncated
+        || pr.state != PrLifecycleState::Open
+        || is_stacked_base(pr)
+    {
         return false;
     }
     let checks_ok = matches!(
@@ -1480,7 +1953,8 @@ pub fn is_merge_ready(pr: &PullRequest) -> bool {
     if !checks_ok || pr.mergeability != Mergeability::Mergeable {
         return false;
     }
-    if review_progress(pr).is_some_and(|p| !p.all_resolved()) {
+    let threads = summarize_threads(pr, None);
+    if !threads.complete || threads.open > 0 {
         return false;
     }
     let reviews = summarize_reviews(pr);
@@ -1852,6 +2326,9 @@ mod tests {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: vec![],
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![],
         }
     }
@@ -2040,22 +2517,26 @@ mod tests {
         assert_eq!(
             readiness_items(&pr),
             vec![
-                ReadinessItem {
-                    state: ReadinessState::Pass,
-                    label: "Required checks passing".to_owned()
-                },
-                ReadinessItem {
-                    state: ReadinessState::Pass,
-                    label: "Approved by Mina".to_owned()
-                },
-                ReadinessItem {
-                    state: ReadinessState::Pass,
-                    label: "No merge conflicts".to_owned()
-                },
-                ReadinessItem {
-                    state: ReadinessState::Pass,
-                    label: "3 points resolved".to_owned()
-                },
+                ReadinessItem::new(
+                    ReadinessKind::Checks,
+                    ReadinessState::Pass,
+                    "Required checks passing",
+                ),
+                ReadinessItem::new(
+                    ReadinessKind::Approvals,
+                    ReadinessState::Pass,
+                    "Approved by Mina",
+                ),
+                ReadinessItem::new(
+                    ReadinessKind::Mergeability,
+                    ReadinessState::Pass,
+                    "No merge conflicts",
+                ),
+                ReadinessItem::new(
+                    ReadinessKind::Threads,
+                    ReadinessState::Pass,
+                    "3 threads resolved",
+                ),
             ]
         );
 
@@ -2397,24 +2878,27 @@ mod tests {
         let items = readiness_items(&unknown);
         assert_eq!(
             items[0],
-            ReadinessItem {
-                state: ReadinessState::Pending,
-                label: "Checks unknown".to_owned()
-            }
+            ReadinessItem::new(
+                ReadinessKind::Checks,
+                ReadinessState::Pending,
+                "Checks unknown",
+            )
         );
         assert_eq!(
             items[1],
-            ReadinessItem {
-                state: ReadinessState::Pending,
-                label: "No approvals yet".to_owned()
-            }
+            ReadinessItem::new(
+                ReadinessKind::Approvals,
+                ReadinessState::Pending,
+                "No approvals yet",
+            )
         );
         assert_eq!(
             items[2],
-            ReadinessItem {
-                state: ReadinessState::Pending,
-                label: "Merge status pending".to_owned()
-            }
+            ReadinessItem::new(
+                ReadinessKind::Mergeability,
+                ReadinessState::Pending,
+                "Checking merge status",
+            )
         );
 
         let mut none_configured = base_pr();
@@ -2423,17 +2907,19 @@ mod tests {
         let items_none = readiness_items(&none_configured);
         assert_eq!(
             items_none[0],
-            ReadinessItem {
-                state: ReadinessState::Pass,
-                label: "No required checks".to_owned()
-            }
+            ReadinessItem::new(
+                ReadinessKind::Checks,
+                ReadinessState::Pass,
+                "No required checks",
+            )
         );
         assert_eq!(
             items_none[1],
-            ReadinessItem {
-                state: ReadinessState::Pass,
-                label: "No approvals required".to_owned()
-            }
+            ReadinessItem::new(
+                ReadinessKind::Approvals,
+                ReadinessState::Pass,
+                "No approvals required",
+            )
         );
         assert!(is_merge_ready(&none_configured));
     }
@@ -2871,6 +3357,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn readiness_items_show_coexisting_verdicts_partial_approvals_and_labeled_points() {
         let viewer = Viewer::new("jonas");
         let mut pr = base_pr();
@@ -2896,18 +3383,21 @@ mod tests {
         pr.total_threads = 3;
 
         let items = readiness_items_for_viewer(&pr, Some(&viewer));
-        assert!(items.contains(&ReadinessItem {
-            state: ReadinessState::Pending,
-            label: "1 of 2 approvals \u{00B7} Mina".to_owned(),
-        }));
-        assert!(items.contains(&ReadinessItem {
-            state: ReadinessState::Fail,
-            label: "Changes requested by You".to_owned(),
-        }));
-        assert!(items.contains(&ReadinessItem {
-            state: ReadinessState::Fail,
-            label: "2 of 3 points resolved \u{00B7} 1 open".to_owned(),
-        }));
+        assert!(items.contains(&ReadinessItem::new(
+            ReadinessKind::Approvals,
+            ReadinessState::Pending,
+            "1 of 2 approvals \u{00B7} Mina",
+        )));
+        assert!(items.contains(&ReadinessItem::new(
+            ReadinessKind::ChangesRequested,
+            ReadinessState::Fail,
+            "Changes requested by You",
+        )));
+        assert!(items.contains(&ReadinessItem::new(
+            ReadinessKind::Threads,
+            ReadinessState::Fail,
+            "2 of 3 threads resolved \u{00B7} 1 open",
+        )));
 
         // Pending reviews are informational and do NOT block is_merge_ready.
         let mut ready_with_pending = base_pr();

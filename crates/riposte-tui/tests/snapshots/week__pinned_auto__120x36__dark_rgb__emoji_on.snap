@@ -84,19 +84,19 @@ hit_rects:
 [27, 36) x [1, 2) Board -> TeamTab { index: 1 }
 [38, 47) x [1, 2) Board -> TeamTab { index: 2 }
 [49, 58) x [1, 2) Board -> TeamTab { index: 3 }
-[1, 65) x [4, 7) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[1, 65) x [7, 10) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 65) x [4, 6) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 65) x [7, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
 [1, 65) x [10, 12) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
-[1, 65) x [13, 16) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
-[1, 65) x [16, 19) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
-[1, 65) x [20, 22) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 99 } }
-[1, 65) x [22, 24) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 72 } }
-[1, 65) x [25, 26) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 61 } }
-[1, 65) x [26, 27) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
-[1, 65) x [27, 28) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 94 } }
-[1, 65) x [28, 29) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
-[1, 65) x [29, 30) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 92 } }
-[4, 64) x [30, 31) Board -> ToggleDoneToday
+[1, 65) x [14, 16) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 65) x [17, 19) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[1, 65) x [21, 23) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 99 } }
+[1, 65) x [24, 26) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 72 } }
+[1, 65) x [28, 29) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 61 } }
+[1, 65) x [29, 30) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
+[1, 65) x [30, 31) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 94 } }
+[1, 65) x [31, 32) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
+[1, 65) x [32, 33) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 92 } }
+[4, 64) x [33, 34) Board -> ToggleDoneToday
 [67, 81) x [17, 18) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: GoAhead { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
 [84, 97) x [17, 18) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: NotYet { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
 [67, 79) x [25, 26) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: OpenAgent { session_id: "demo-sess-claude" } }

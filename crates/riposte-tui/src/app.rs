@@ -5806,7 +5806,14 @@ back = "left"
         );
         assert!(long_branch.len() >= 130);
         snap.board.items.truncate(1);
-        snap.board.items[0].status_sentence = format!("Targets {long_branch} (stacked)");
+        let stacked_status = format!("Targets {long_branch} (stacked)");
+        snap.board.items[0]
+            .status_sentence
+            .clone_from(&stacked_status);
+        snap.board.items[0].row_status.primary.text = stacked_status;
+        snap.board.items[0].row_status.primary.compact_text = None;
+        snap.board.items[0].row_status.secondary = None;
+        snap.board.items[0].row_status.activity = None;
 
         let theme_input = ThemeInput::from_capabilities(dark_caps(), true);
         let mut ui = UiState::new(theme_input, TimeZone::UTC);

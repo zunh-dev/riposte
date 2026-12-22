@@ -22,7 +22,7 @@ use riposte_core::board::{BoardContext, DEFAULT_RESPOND_WITHIN_SECS, assign_team
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-    PullRequest, Review, ReviewRequest, ReviewVerdict, Viewer,
+    PullRequest, Review, ReviewRequest, ReviewThreadSummary, ReviewVerdict, Viewer,
 };
 use riposte_core::week::{
     IsoWeek, ProviderParticipation, StuckPr, TrendDirection as CoreTrendDirection,
@@ -1000,7 +1000,7 @@ fn build_initial_demo_state() -> DemoState {
             mergeability: Mergeability::Mergeable,
             required_approvals: 1,
             reviews: vec![Review {
-                author: "mina".to_owned(),
+                author: "Mina".to_owned(),
                 verdict: ReviewVerdict::Approved,
                 submitted_at: demo_ts(-20 * 60),
                 is_bot: false,
@@ -1011,6 +1011,22 @@ fn build_initial_demo_state() -> DemoState {
             review_requests_truncated: false,
             resolved_threads: 3,
             total_threads: 3,
+            review_threads: vec![
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("mina".to_owned()),
+                },
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("mina".to_owned()),
+                },
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("mina".to_owned()),
+                },
+            ],
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![
                 PrEvent {
                     id: "web95-1".to_owned(),
@@ -1132,7 +1148,7 @@ fn build_initial_demo_state() -> DemoState {
                 "ci/api",
                 CheckConclusion::Passing,
             )]),
-            mergeability: Mergeability::Mergeable,
+            mergeability: Mergeability::Blocked,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "jonas".to_owned(),
@@ -1149,6 +1165,18 @@ fn build_initial_demo_state() -> DemoState {
             review_requests_truncated: false,
             resolved_threads: 1,
             total_threads: 2,
+            review_threads: vec![
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("jonas".to_owned()),
+                },
+                ReviewThreadSummary {
+                    is_resolved: false,
+                    author: Some("jonas".to_owned()),
+                },
+            ],
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![
                 PrEvent {
                     id: "api121-1".to_owned(),
@@ -1260,13 +1288,16 @@ fn build_initial_demo_state() -> DemoState {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Mergeable,
-            required_approvals: 1,
+            required_approvals: 0,
             reviews: Vec::new(),
             review_requests: Vec::new(),
             review_requests_total: None,
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![PrEvent {
                 id: "kit64-1".to_owned(),
                 at: demo_ts(-18 * 60),
@@ -1305,7 +1336,7 @@ fn build_initial_demo_state() -> DemoState {
                 "ci/api",
                 CheckConclusion::Passing,
             )]),
-            mergeability: Mergeability::Mergeable,
+            mergeability: Mergeability::Blocked,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "jonas".to_owned(),
@@ -1319,6 +1350,26 @@ fn build_initial_demo_state() -> DemoState {
             review_requests_truncated: false,
             resolved_threads: 3,
             total_threads: 4,
+            review_threads: vec![
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("jonas".to_owned()),
+                },
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("jonas".to_owned()),
+                },
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("jonas".to_owned()),
+                },
+                ReviewThreadSummary {
+                    is_resolved: false,
+                    author: Some("jonas".to_owned()),
+                },
+            ],
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![
                 PrEvent {
                     id: "api118-1".to_owned(),
@@ -1387,17 +1438,29 @@ fn build_initial_demo_state() -> DemoState {
                 "ci/test",
                 CheckConclusion::Passing,
             )]),
-            mergeability: Mergeability::Mergeable,
+            mergeability: Mergeability::Blocked,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: vec![ReviewRequest::Direct {
-                login: "mina".to_owned(),
+                login: "Mina".to_owned(),
                 requested_at: Some(demo_ts(-10 * 60)),
             }],
             review_requests_total: None,
             review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
+            review_threads: vec![
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("mina".to_owned()),
+                },
+                ReviewThreadSummary {
+                    is_resolved: true,
+                    author: Some("mina".to_owned()),
+                },
+            ],
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![PrEvent {
                 id: "web98-1".to_owned(),
                 at: demo_ts(-10 * 60),
@@ -1466,6 +1529,9 @@ fn build_initial_demo_state() -> DemoState {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: Vec::new(),
         },
     );
@@ -1493,7 +1559,7 @@ fn build_initial_demo_state() -> DemoState {
                 "ci/tokens",
                 CheckConclusion::Passing,
             )]),
-            mergeability: Mergeability::Mergeable,
+            mergeability: Mergeability::Blocked,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: vec![
@@ -1510,6 +1576,9 @@ fn build_initial_demo_state() -> DemoState {
             review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
+            review_threads: Vec::new(),
+            threads_truncated: false,
+            reviews_truncated: false,
             timeline: vec![
                 PrEvent {
                     id: "kit72-1".to_owned(),
@@ -1659,6 +1728,9 @@ fn build_initial_demo_state() -> DemoState {
                 review_requests_truncated: false,
                 resolved_threads: 1,
                 total_threads: 1,
+                review_threads: Vec::new(),
+                threads_truncated: false,
+                reviews_truncated: false,
                 timeline,
             },
         );
@@ -2224,6 +2296,9 @@ pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
         review_requests_truncated: false,
         resolved_threads: 1,
         total_threads: 1,
+        review_threads: Vec::new(),
+        threads_truncated: false,
+        reviews_truncated: false,
         timeline: Vec::new(),
     };
 

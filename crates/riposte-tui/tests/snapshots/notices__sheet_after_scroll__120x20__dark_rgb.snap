@@ -10,19 +10,19 @@ rows:
 02 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ──────────────────────────────────────────────────── Offline ╮|
 03 |├────────────────━━━━━━━────╭─ Notices ────────────────────────────────────────────────────╮───────────────────────────┤|
 04 |│ 🔔 Needs you  3 ──────────│   Repo  acme/sdk-rust                                        │                           │|
-05 |│ ▸ WEB-311 Mark months held│                                                              │                           │|
-06 |│   Claude holds for approva│ [ y Acknowledge ]                                            │                           │|
-07 |│   1 approval · 3 points re├──────────────────────────────────────────────────────────────┤                           │|
-08 |│   API-408 Export history  │ Config error · line 14 in config.toml                        │────────────────────────── │|
-09 |│   Antigravity asks — Inclu│ Unknown agent provider 'typo-agent'.                         │                           │|
-10 |│   No approvals · 1 review │ Use claude, antigravity, codex, or grok.                     │                           │|
-11 |│   Update tokens to 4.2.1  ├──────────────────────────────────────────────────────────────┤                           │|
-12 |│   Package update ready · C│ Offline since 14:15                                          │                           │|
-13 |│ 🤖 With agent  2 ─────────│ Showing saved PRs. Refresh to retry.                         │                           │|
-14 |│   API-402 Retry webhook   ├──────────────────────────────────────────────────────────────┤ and merge ─────────────── │|
-15 |│   Codex is checking fixes │ Time to draft your week.                                     │                           │|
-16 |│   No approvals            ├──────────────────────────────────────────────────────────────┤ge                         │|
-17 |│   WEB-319 Date picker     │ [ Esc Close ]                                                │                           │|
+05 |│ ▸ web-app    #95    WEB-31│                                                              │ · by you                  │|
+06 |│   by you            Claude│ [ y Acknowledge ]                                            │                           │|
+07 |│   api        #121   API-40├──────────────────────────────────────────────────────────────┤                           │|
+08 |│   by @Mina          Antigr│ Config error · line 14 in config.toml                        │────────────────────────── │|
+09 |│   design-kit #64    Update│ Unknown agent provider 'typo-agent'.                         │                           │|
+10 |│   by bot            Packag│ Use claude, antigravity, codex, or grok.                     │                           │|
+11 |│ 🤖 With agent  2 ─────────├──────────────────────────────────────────────────────────────┤                           │|
+12 |│   api        #118   API-40│ Offline since 14:15                                          │                           │|
+13 |│   by @Aiko  Review changes│ Showing saved PRs. Refresh to retry.                         │                           │|
+14 |│   web-app    #98    WEB-31├──────────────────────────────────────────────────────────────┤ and merge ─────────────── │|
+15 |│   by you            Waitin│ Time to draft your week.                                     │                           │|
+16 |│                           ├──────────────────────────────────────────────────────────────┤ge                         │|
+17 |│                           │ [ Esc Close ]                                                │                           │|
 18 |├───────────────────────────╰────────────────────────────────────────────────────────── ↑ ─╯───────────────────────────┤|
 19 |╰ ↑↓ Move    ←→ Team    Space Details    g Go ahead    n Not yet    / Find    w Week    r Refresh    ? Help    q Quit  ╯|
 style_runs:
@@ -31,19 +31,19 @@ style_runs:
 02: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..13:fg=#EBEDF2 bg=- mod=B] [13..17:fg=#EBEDF2 bg=- mod=-] [17..21:fg=#EBEDF2 bg=- mod=B] [21..24:fg=#FFD270 bg=- mod=B] [24..28:fg=#EBEDF2 bg=- mod=-] [28..32:fg=#B5BDCA bg=- mod=-] [32..35:fg=#FFD270 bg=- mod=-] [35..39:fg=#EBEDF2 bg=- mod=-] [39..43:fg=#B5BDCA bg=- mod=-] [43..46:fg=#FFD270 bg=- mod=-] [46..50:fg=#EBEDF2 bg=- mod=-] [50..54:fg=#B5BDCA bg=- mod=-] [54..57:fg=#FFD270 bg=- mod=-] [57..58:fg=#EBEDF2 bg=- mod=-] [58..110:fg=#A3ACBA bg=- mod=-] [110..119:fg=#B5BDCA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 03: [0..17:fg=#A3ACBA bg=- mod=-] [17..24:fg=#EBEDF2 bg=- mod=B] [24..28:fg=#A3ACBA bg=- mod=-] [28..30:fg=#FFD270 bg=- mod=-] [30..31:fg=#EBEDF2 bg=- mod=-] [31..38:fg=#FFD270 bg=- mod=B] [38..39:fg=#EBEDF2 bg=- mod=-] [39..92:fg=#FFD270 bg=- mod=-] [92..120:fg=#A3ACBA bg=- mod=-]
 04: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#FFD270 bg=- mod=B] [18..28:fg=#A3ACBA bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..51:fg=#EBEDF2 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-05: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..28:fg=#EBEDF2 bg=#2E2F3E mod=B] [28..29:fg=#FFD270 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-06: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..10:fg=#98BEFF bg=#2E2F3E mod=-] [10..28:fg=#EBEDF2 bg=#2E2F3E mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..47:fg=#FFD270 bg=- mod=B] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-07: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..14:fg=#76D89B bg=#2E2F3E mod=-] [14..28:fg=#B5BDCA bg=#2E2F3E mod=-] [28..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-08: [0..1:fg=#A3ACBA bg=- mod=-] [1..26:fg=#EBEDF2 bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..67:fg=#FF928D bg=- mod=B] [91..92:fg=#FFD270 bg=- mod=-] [92..118:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-09: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..15:fg=#98BEFF bg=- mod=-] [15..28:fg=#EBEDF2 bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..66:fg=#EBEDF2 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-10: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..28:fg=#B5BDCA bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..70:fg=#B5BDCA bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-11: [0..1:fg=#A3ACBA bg=- mod=-] [1..26:fg=#EBEDF2 bg=- mod=-] [28..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-12: [0..1:fg=#A3ACBA bg=- mod=-] [1..24:fg=#EBEDF2 bg=- mod=-] [24..27:fg=#B5BDCA bg=- mod=-] [27..28:fg=#76D89B bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..49:fg=#EBEDF2 bg=- mod=B] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-13: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#98BEFF bg=- mod=-] [19..28:fg=#A3ACBA bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..66:fg=#B5BDCA bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-14: [0..1:fg=#A3ACBA bg=- mod=-] [1..25:fg=#EBEDF2 bg=- mod=-] [28..92:fg=#FFD270 bg=- mod=-] [92..103:fg=#EBEDF2 bg=- mod=-] [103..118:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-15: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..9:fg=#98BEFF bg=- mod=-] [9..28:fg=#B5BDCA bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..54:fg=#EBEDF2 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-16: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..16:fg=#B5BDCA bg=- mod=-] [28..92:fg=#FFD270 bg=- mod=-] [92..94:fg=#B5BDCA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-17: [0..1:fg=#A3ACBA bg=- mod=-] [1..23:fg=#EBEDF2 bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..43:fg=#EBEDF2 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..11:fg=#EBEDF2 bg=#2E2F3E mod=B] [11..15:fg=#B5BDCA bg=#2E2F3E mod=-] [15..18:fg=#68DBDE bg=#2E2F3E mod=B] [18..22:fg=#B5BDCA bg=#2E2F3E mod=-] [22..28:fg=#EBEDF2 bg=#2E2F3E mod=B] [28..29:fg=#FFD270 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [92..98:fg=#B5BDCA bg=- mod=-] [98..101:fg=#68DBDE bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..7:fg=#B5BDCA bg=#2E2F3E mod=-] [7..10:fg=#68DBDE bg=#2E2F3E mod=-] [10..22:fg=#B5BDCA bg=#2E2F3E mod=-] [22..28:fg=#98BEFF bg=#2E2F3E mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..47:fg=#FFD270 bg=- mod=B] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#EBEDF2 bg=- mod=B] [7..15:fg=#B5BDCA bg=- mod=-] [15..19:fg=#FCA5DD bg=- mod=B] [19..22:fg=#B5BDCA bg=- mod=-] [22..28:fg=#EBEDF2 bg=- mod=-] [28..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#B5BDCA bg=- mod=-] [7..12:fg=#FCA5DD bg=- mod=-] [12..22:fg=#B5BDCA bg=- mod=-] [22..28:fg=#98BEFF bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..67:fg=#FF928D bg=- mod=B] [91..92:fg=#FFD270 bg=- mod=-] [92..118:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..14:fg=#EBEDF2 bg=- mod=B] [14..15:fg=#B5BDCA bg=- mod=-] [15..18:fg=#FCA5DD bg=- mod=B] [18..22:fg=#B5BDCA bg=- mod=-] [22..28:fg=#EBEDF2 bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..66:fg=#EBEDF2 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+10: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#B5BDCA bg=- mod=-] [7..10:fg=#FCA5DD bg=- mod=-] [10..22:fg=#B5BDCA bg=- mod=-] [22..28:fg=#76D89B bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..70:fg=#B5BDCA bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#98BEFF bg=- mod=-] [19..28:fg=#A3ACBA bg=- mod=-] [28..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#EBEDF2 bg=- mod=B] [7..15:fg=#B5BDCA bg=- mod=-] [15..19:fg=#FCA5DD bg=- mod=B] [19..22:fg=#B5BDCA bg=- mod=-] [22..28:fg=#EBEDF2 bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..49:fg=#EBEDF2 bg=- mod=B] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+13: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#B5BDCA bg=- mod=-] [7..12:fg=#FCA5DD bg=- mod=-] [12..14:fg=#B5BDCA bg=- mod=-] [14..28:fg=#EBEDF2 bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..66:fg=#B5BDCA bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+14: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..11:fg=#EBEDF2 bg=- mod=B] [11..15:fg=#B5BDCA bg=- mod=-] [15..18:fg=#68DBDE bg=- mod=B] [18..22:fg=#B5BDCA bg=- mod=-] [22..28:fg=#EBEDF2 bg=- mod=-] [28..92:fg=#FFD270 bg=- mod=-] [92..103:fg=#EBEDF2 bg=- mod=-] [103..118:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+15: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#B5BDCA bg=- mod=-] [7..10:fg=#68DBDE bg=- mod=-] [10..28:fg=#B5BDCA bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..54:fg=#EBEDF2 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+16: [0..1:fg=#A3ACBA bg=- mod=-] [28..92:fg=#FFD270 bg=- mod=-] [92..94:fg=#B5BDCA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+17: [0..1:fg=#A3ACBA bg=- mod=-] [28..29:fg=#FFD270 bg=- mod=-] [30..43:fg=#EBEDF2 bg=- mod=-] [91..92:fg=#FFD270 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 18: [0..28:fg=#A3ACBA bg=- mod=-] [28..87:fg=#FFD270 bg=- mod=-] [87..90:fg=#B5BDCA bg=- mod=-] [90..92:fg=#FFD270 bg=- mod=-] [92..120:fg=#A3ACBA bg=- mod=-]
 19: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#EBEDF2 bg=- mod=-] [4..13:fg=#B5BDCA bg=- mod=-] [13..15:fg=#EBEDF2 bg=- mod=-] [15..24:fg=#B5BDCA bg=- mod=-] [24..29:fg=#EBEDF2 bg=- mod=-] [29..41:fg=#B5BDCA bg=- mod=-] [41..42:fg=#EBEDF2 bg=- mod=-] [42..55:fg=#B5BDCA bg=- mod=-] [55..56:fg=#EBEDF2 bg=- mod=-] [56..68:fg=#B5BDCA bg=- mod=-] [68..69:fg=#EBEDF2 bg=- mod=-] [69..78:fg=#B5BDCA bg=- mod=-] [78..79:fg=#EBEDF2 bg=- mod=-] [79..88:fg=#B5BDCA bg=- mod=-] [88..89:fg=#EBEDF2 bg=- mod=-] [89..101:fg=#B5BDCA bg=- mod=-] [101..102:fg=#EBEDF2 bg=- mod=-] [102..111:fg=#B5BDCA bg=- mod=-] [111..112:fg=#EBEDF2 bg=- mod=-] [112..117:fg=#B5BDCA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 hit_rects:
@@ -53,11 +53,11 @@ hit_rects:
 [27, 36) x [2, 3) Board -> TeamTab { index: 1 }
 [38, 47) x [2, 3) Board -> TeamTab { index: 2 }
 [49, 58) x [2, 3) Board -> TeamTab { index: 3 }
-[1, 65) x [5, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[1, 65) x [8, 11) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
-[1, 65) x [11, 13) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
-[1, 65) x [14, 17) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
-[1, 65) x [17, 18) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[1, 65) x [5, 7) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 65) x [7, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 65) x [9, 11) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
+[1, 65) x [12, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 65) x [14, 16) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
 [2, 9) x [19, 20) Board -> FooterAction { action: Down }
 [13, 20) x [19, 20) Board -> FooterAction { action: NextTeam }
 [24, 37) x [19, 20) Board -> FooterAction { action: Details }
