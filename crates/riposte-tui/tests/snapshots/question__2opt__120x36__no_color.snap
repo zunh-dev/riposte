@@ -25,7 +25,7 @@ rows:
 17 |│   by you            Waitin│    Matches current mobile client expectations.               │                           │|
 18 |│                           │ 2 Drop header and bump version                               │                           │|
 19 |│ ⏳ Waiting  2 ────────────│    Cleaner API, needs follow-up in acme/web-app.             │────────────────────────── │|
-20 |│   web-app    #99    WEB-32├──────────────────────────────────────────────────────────────┤                           │|
+20 |│   web-app    #99    WEB-32├──────────────────────────────────────────────────────────────┤ments                      │|
 21 |│   by you            Checks│ r Write reply                       l Let Antigravity decide │1d88f                      │|
 22 |│                           │ Esc Back                                                     │                           │|
 23 |│   design-kit #72    KIT-90├──────────────────────────────────────────────────────────────┤rowser                     │|

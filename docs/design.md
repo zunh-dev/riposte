@@ -766,6 +766,7 @@ Lead with the action or the wait. Use names only when they explain who acts next
 | Awaiting reviewer / author | Waiting for Aiko / Waiting for team WEB / Waiting for 2 reviews / Waiting for Mina to make changes |
 | Assigned reviewers (Details) | Pending reviews (2)  Aiko, team WEB / Pending reviews (24) · 20 shown / Review requests unknown |
 | Review requested / dismissed (History) | Asked Aiko to review / Asked team WEB to review / Asked you to review / Mina's review dismissed by Jonas |
+| Comment-only review (History) | `💬 Mina left 1 comment` / `💬 Mina left 4 comments` (condensing same-author bursts within 5 min on the same local day) · `👀 Mina reviewed` (zero inline comments) |
 | Agent busy / watching (`With agent`) | Right-aligned `Claude` (watching), `Claude reviewing`, `Codex fixing`, `Codex rechecking`, `Antigravity working` beside underlying PR status |
 | Agent activity unconfirmed | {ordinary PR reason} · {Agent} activity unknown (Details: `{Agent} activity unknown. Last update 18m ago.`) |
 | BLOCKED | {Agent} asks — {full question} |

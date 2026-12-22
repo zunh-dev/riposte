@@ -4064,4 +4064,74 @@ mod tests {
         assert!(fl_ev.mergeable_clean);
         assert_eq!(fl_ev.mergeability, Some(Mergeability::Mergeable));
     }
+
+    #[tokio::test]
+    async fn history_condenses_comment_only_review_bursts_and_labels_inline_comments() {
+        let (_dir, store) = open_temp_store().await;
+        let now: Timestamp = "2026-12-22T17:08:00Z".parse().expect("ts");
+        let clock = TokioSyncedClock::new(now);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        let head = sha('9');
+        let comment_review = |id: &str, at: &str, author: &str, points_raised: u32| PrEvent {
+            id: id.to_owned(),
+            at: at.parse().expect("ts"),
+            kind: PrEventKind::ReviewSubmitted {
+                author: author.to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised,
+            },
+        };
+        let mut pr = make_pr("acme/web-app#95", "jonas", &head, now);
+        pr.timeline = vec![
+            comment_review("c-1", "2026-12-22T16:55:02Z", "Mina", 1),
+            comment_review("c-2", "2026-12-22T16:55:10Z", "Mina", 1),
+            comment_review("c-3", "2026-12-22T16:55:18Z", "Mina", 1),
+            comment_review("c-4", "2026-12-22T16:55:25Z", "Mina", 1),
+            PrEvent {
+                id: "p-1".to_owned(),
+                at: "2026-12-22T17:03:00Z".parse().expect("ts"),
+                kind: PrEventKind::CommitPushed {
+                    sha: head.clone(),
+                    author: "jonas".to_owned(),
+                },
+            },
+            comment_review("c-5", "2026-12-22T17:04:00Z", "Aiko", 1),
+            comment_review("c-6", "2026-12-22T17:05:00Z", "Jonas", 0),
+        ];
+        reader.set_detail(pr.clone());
+
+        let report = run_history(
+            &reader,
+            &store,
+            &clock,
+            HistoryRequest {
+                pr_key: pr.key,
+                role: Some(Role::Author),
+                calendar: WorkingCalendar::default_in(TimeZone::UTC),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("run history");
+
+        assert_eq!(report.summary.rounds, 1);
+        let text = format_history_report(&report);
+        assert!(
+            text.contains("16:55  Mina left 4 comments"),
+            "expected condensed burst entry:\n{text}"
+        );
+        assert!(
+            !text.contains("Reviewed by Mina"),
+            "comment-only burst must not render as reviewed:\n{text}"
+        );
+        assert!(
+            text.contains("17:04  Aiko left 1 comment"),
+            "expected isolated single comment:\n{text}"
+        );
+        assert!(
+            text.contains("17:05  Reviewed by Jonas"),
+            "expected zero-comment review summary to stay reviewed:\n{text}"
+        );
+    }
 }
