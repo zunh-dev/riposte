@@ -46,7 +46,7 @@ The system MUST run a 4-bucket aliased overview query filtered to configured own
 #### Scenario: Detail query captures review-request completeness metadata
 
 - **WHEN** a detailed pull request has `reviewRequests` with `totalCount = 24` and `pageInfo.hasNextPage = true`, `mergeStateStatus = BLOCKED` or `BEHIND`, `reviews.pageInfo.hasPreviousPage = true`, or `reviewThreads` with resolved/unresolved threads authored by Mina and Jonas
-- **THEN** Riposte records `review_requests_total = Some(24)`, `review_requests_truncated = true`, `Mergeability::Blocked` or `Mergeability::Behind`, independent `review_decision`, sanitized thread `id` and opening author logins with `threads_truncated` and `reviews_truncated` flags (failing closed on missing `reviewThreads` connections, missing/malformed `nodes`, or `loaded < totalCount`), and `detail_loaded = true`
+- **THEN** Riposte records `review_requests_total = Some(24)`, `review_requests_truncated = true`, faithful `Mergeability::Blocked` or `Mergeability::Behind` (never overwritten by `reviewDecision`), independent `review_decision`, sanitized thread `id` and opening author logins with `threads_truncated` and `reviews_truncated` flags (failing closed on missing/malformed `reviews` or `reviewThreads` connections, missing pagination metadata, count mismatches, or duplicate thread IDs), and `detail_loaded = true`
 
 ### Requirement: Refresh cadence, coalescing, budget, and rate-limit backoff
 

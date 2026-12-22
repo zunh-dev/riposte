@@ -3937,12 +3937,13 @@ mod tests {
             }
         );
 
-        // 5c. Aggregate GitHub `reviewDecision = CHANGES_REQUESTED` with no individual
-        //     ChangesRequested review in `pr.reviews`: ApproveAndMerge and Merge BOTH reject as
-        //     ReviewsChanged, while Approve still verifies!
+        // 5c. Aggregate GitHub `reviewDecision = CHANGES_REQUESTED` with faithful `CLEAN`
+        //     (`Mergeability::Mergeable`) and no individual ChangesRequested review: ApproveAndMerge
+        //     and Merge BOTH reject as ReviewsChanged, while Approve verifies and detects a
+        //     subsequent real `Mergeable -> Blocked` transition as `PlanChanged`!
         let mut pr_agg_cr = make_pr("acme/api#98", "renovate[bot]", &head, t0);
         pr_agg_cr.author_is_bot = true;
-        pr_agg_cr.mergeability = Mergeability::Blocked;
+        pr_agg_cr.mergeability = Mergeability::Mergeable;
         pr_agg_cr.review_decision = Some(riposte_core::pull::ReviewDecision::ChangesRequested);
         pr_agg_cr.required_approvals = 1;
         pr_agg_cr.reviews.clear();
@@ -3990,13 +3991,50 @@ mod tests {
                 &store,
                 &h_app_cr,
                 ts(t0.as_second() + 1),
-                detail_res(pr_agg_cr),
+                detail_res(pr_agg_cr.clone()),
             )
             .await,
             HoldVerification::Verified
         );
+        let mut pr_agg_cr_now_blocked = pr_agg_cr;
+        pr_agg_cr_now_blocked.mergeability = Mergeability::Blocked;
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_app_cr,
+                ts(t0.as_second() + 2),
+                detail_res(pr_agg_cr_now_blocked),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::PlanChanged,
+            }
+        );
 
-        // 5d. Clean Mergeable PR with 0 open threads and no change requests -> ApproveAndMerge
+        // 5d. Truncated or missing live review history (`reviews_truncated = true`) MUST fail
+        //     closed as `MissingEvidence` on `ApproveAndMerge`, `Merge`, and `Approve`.
+        let mut pr_missing_revs = make_pr("acme/api#98", "renovate[bot]", &head, t0);
+        pr_missing_revs.author_is_bot = true;
+        pr_missing_revs.mergeability = Mergeability::Mergeable;
+        pr_missing_revs.required_approvals = 1;
+        pr_missing_revs.reviews.clear();
+        pr_missing_revs.reviews_truncated = true;
+        let h_fl_trunc_rev = store
+            .upsert_hold_replacing_open(make_fleche_hold("h-fl-trev", "sess-fl-trev"), t0)
+            .await
+            .expect("insert fleche trunc rev");
+        assert_eq!(
+            verify_once(
+                &store,
+                &h_fl_trunc_rev,
+                ts(t0.as_second() + 1),
+                detail_res(pr_missing_revs),
+            )
+            .await,
+            HoldVerification::MissingEvidence
+        );
+
+        // 5e. Clean Mergeable PR with 0 open threads and no change requests -> ApproveAndMerge
         //     verifies cleanly with truthful `mergeable_clean = true, mergeability = Mergeable`.
         let mut pr_clean = make_pr("acme/api#98", "renovate[bot]", &head, t0);
         pr_clean.author_is_bot = true;

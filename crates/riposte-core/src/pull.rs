@@ -1412,7 +1412,9 @@ pub(crate) fn is_blocked_explained(pr: &PullRequest) -> bool {
         return true;
     }
     let reviews = summarize_reviews(pr);
-    if !reviews.changes_requested_by.is_empty() {
+    if !reviews.changes_requested_by.is_empty()
+        || pr.review_decision == Some(ReviewDecision::ChangesRequested)
+    {
         return true;
     }
     let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
