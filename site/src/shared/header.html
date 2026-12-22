@@ -21,14 +21,29 @@
       <a class="nav-link" href="/#board">Walkthrough</a>
       <a class="nav-link" href="/docs/" {{DOCS_CURRENT}}>Docs</a>
       <a class="nav-link" href="{{REPO_URL}}">GitHub</a>
-      <label class="theme-control" hidden>
-        <span class="theme-label">Theme</span>
-        <select class="theme-select" data-theme-select aria-label="Theme">
-          <option value="system">System</option>
-          <option value="dark">Dark</option>
-          <option value="light">Light</option>
-        </select>
-      </label>
+      <div class="theme-control theme-control-desktop" hidden>
+        <span class="theme-select-wrap">
+          <svg class="theme-icon" data-theme-icon="system" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+            <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor"/>
+          </svg>
+          <svg class="theme-icon" data-theme-icon="dark" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+            <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+          <svg class="theme-icon" data-theme-icon="light" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+            <circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 1.5v1.7M8 12.8v1.7M1.5 8h1.7M12.8 8h1.7M3.4 3.4l1.2 1.2M11.4 11.4l1.2 1.2M12.6 3.4l-1.2 1.2M4.6 11.4l-1.2 1.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <select class="theme-select" data-theme-select aria-label="Theme">
+            <option value="system">System</option>
+            <option value="dark">Dark</option>
+            <option value="light">Light</option>
+          </select>
+          <svg class="theme-chevron" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false">
+            <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </span>
+      </div>
     </nav>
 
     <div class="site-nav-mobile-bar">
@@ -42,11 +57,27 @@
           <a class="mobile-menu-link" href="{{RELEASE_URL}}">Release {{TAG}}</a>
           <label class="theme-control mobile-theme-control" hidden>
             <span class="theme-label">Theme</span>
-            <select class="theme-select" data-theme-select aria-label="Theme">
-              <option value="system">System</option>
-              <option value="dark">Dark</option>
-              <option value="light">Light</option>
-            </select>
+            <span class="theme-select-wrap">
+              <svg class="theme-icon" data-theme-icon="system" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+                <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+                <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor"/>
+              </svg>
+              <svg class="theme-icon" data-theme-icon="dark" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+                <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              </svg>
+              <svg class="theme-icon" data-theme-icon="light" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
+                <circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
+                <path d="M8 1.5v1.7M8 12.8v1.7M1.5 8h1.7M12.8 8h1.7M3.4 3.4l1.2 1.2M11.4 11.4l1.2 1.2M12.6 3.4l-1.2 1.2M4.6 11.4l-1.2 1.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+              <select class="theme-select" data-theme-select aria-label="Theme">
+                <option value="system">System</option>
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
+              </select>
+              <svg class="theme-chevron" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false">
+                <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
           </label>
         </div>
       </details>

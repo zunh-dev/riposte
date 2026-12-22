@@ -277,6 +277,7 @@
   (function initInstallTabs() {
     var root = document.querySelector("[data-install-tabs]");
     if (!root) return;
+    var spread = root.closest(".opening-spread");
     var nav = root.querySelector("[data-tab-list]");
     var links = Array.prototype.slice.call(nav.querySelectorAll("[data-tab-for]"));
     var panels = Array.prototype.slice.call(root.querySelectorAll("[data-tab-panel]"));
@@ -307,10 +308,17 @@
     }
 
     var activeId = "installer";
+    var initialized = false;
 
     function selectMethod(id, pushHistory) {
       if (methodIds.indexOf(id) === -1) return;
+      var changed = initialized && id !== activeId;
+      var navTop = pushHistory && spread ? nav.getBoundingClientRect().top : null;
       activeId = id;
+      if (changed) {
+        root.setAttribute("data-tabs-ready", "true");
+      }
+      if (spread) spread.toggleAttribute("data-compact-install", id !== "manual");
       for (var j = 0; j < tabButtons.length; j++) {
         var tid = methodIds[j];
         var selected = tid === activeId;
@@ -325,6 +333,17 @@
         var targetHash = "#" + activeId;
         if (window.location.hash !== targetHash && window.history && window.history.pushState) {
           window.history.pushState({ installMethod: activeId }, "", targetHash);
+        }
+        /* Keep the tab row anchored immediately even when smooth anchor scrolling is enabled. */
+        if (navTop !== null) {
+          var delta = nav.getBoundingClientRect().top - navTop;
+          if (Math.abs(delta) > 1) {
+            try {
+              window.scrollBy({ top: delta, behavior: "instant" });
+            } catch (_) {
+              window.scrollBy(0, delta);
+            }
+          }
         }
       }
     }
@@ -380,6 +399,7 @@
     var initialHash = (window.location.hash || "").replace(/^#/, "");
     var initial = methodForHash(window.location.hash) || "installer";
     selectMethod(initial, false);
+    initialized = true;
     if (initialHash && initialHash !== "install" && methodForHash(window.location.hash)) {
       var initialTarget = document.getElementById(initialHash);
       if (initialTarget && typeof initialTarget.scrollIntoView === "function") {
@@ -425,7 +445,15 @@
           panels[i].setAttribute("aria-labelledby", tabId);
         }
 
+        var activeIndex = -1;
+        var initialized = false;
+
         function selectStep(index) {
+          if (index === activeIndex) return;
+          if (initialized) {
+            stepper.setAttribute("data-stepper-ready", "true");
+          }
+          activeIndex = index;
           for (var j = 0; j < tabs.length; j++) {
             var active = j === index;
             tabs[j].setAttribute("aria-selected", active ? "true" : "false");
@@ -444,6 +472,7 @@
 
         attachManualTabKeyboard(tabs, selectStep);
         selectStep(0);
+        initialized = true;
       })(steppers[s]);
     }
   })();

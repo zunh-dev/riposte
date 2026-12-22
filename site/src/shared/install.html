@@ -28,7 +28,7 @@
     </div>
 
     <div id="installer" class="method-panel" data-tab-panel="installer">
-      <h3 class="sr-only">Installer</h3>
+      <h3>Installer</h3>
       <div class="code-box" data-copy-scope>
         <div class="code-box-head">
           <span class="code-lang">sh · writes ~/.local/bin/riposte</span>
@@ -45,7 +45,7 @@
     </div>
 
     <div id="mise" class="method-panel" data-tab-panel="mise">
-      <h3 class="sr-only">Install with mise</h3>
+      <h3>Install with mise</h3>
       <div class="code-box" data-copy-scope>
         <div class="code-box-head"><span class="code-lang">sh · install via mise (macOS ARM64 &amp; Linux)</span></div>
         <div class="code-box-row">
@@ -66,10 +66,10 @@
     </div>
 
     <div id="manual" class="method-panel" data-tab-panel="manual">
-      <h3 class="sr-only">Manual download and SHA-256 verification</h3>
+      <h3>Manual download and SHA-256 verification</h3>
       <ol class="manual-steps">
         <li>
-          Download <a href="{{CHECKSUMS_URL}}"><code>checksums.txt</code></a> and <strong>one archive</strong> from <a href="{{RELEASE_URL}}">Riposte {{TAG}}</a> into a new empty directory:
+          <p>Download <a href="{{CHECKSUMS_URL}}"><code>checksums.txt</code></a> and <strong>one archive</strong> from <a href="{{RELEASE_URL}}">Riposte {{TAG}}</a> into a new empty directory.</p>
           <div class="table-scroll" tabindex="0" role="region" aria-label="Release archives">
             <table class="data-table compact-table">
               <caption>Prebuilt archives for {{TAG}}</caption>
@@ -97,7 +97,7 @@
           </div>
         </li>
         <li>
-          Verify the archive digest in that directory before extracting:
+          <p>Verify the archive’s SHA-256 checksum in that directory before extracting.</p>
           <div class="code-box" data-copy-scope>
             <div class="code-box-head"><span class="code-lang">macOS</span></div>
             <div class="code-box-row">
@@ -114,17 +114,19 @@
           </div>
         </li>
         <li>
-          <div class="callout callout-bad">
-            <p class="callout-title">Check before continuing</p>
-            <p>Continue only if your selected archive prints <code>OK</code>. If the checksum mismatches or the file is missing, stop and re-download into an empty directory.</p>
-          </div>
-          <div class="code-box" data-copy-scope>
-            <div class="code-box-head"><span class="code-lang">sh · writes ~/.local/bin/riposte</span></div>
-            <div class="code-box-row">
-              <pre class="code-pre"><code data-copy-text>tar -xzf riposte-*.tar.gz
+          <div class="manual-extract">
+            <div class="callout callout-bad">
+              <p class="callout-title">Check before continuing</p>
+              <p>Continue only if your selected archive prints <code>OK</code>. If the checksum mismatches or the file is missing, stop and re-download into an empty directory.</p>
+            </div>
+            <div class="code-box" data-copy-scope>
+              <div class="code-box-head"><span class="code-lang">sh · writes ~/.local/bin/riposte</span></div>
+              <div class="code-box-row">
+                <pre class="code-pre code-wrap"><code data-copy-text>tar -xzf riposte-*.tar.gz
 mkdir -p "$HOME/.local/bin"
 install -m 755 riposte "$HOME/.local/bin/riposte"</code></pre>
-              <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+                <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+              </div>
             </div>
           </div>
         </li>
@@ -132,7 +134,7 @@ install -m 755 riposte "$HOME/.local/bin/riposte"</code></pre>
     </div>
 
     <div id="cargo" class="method-panel" data-tab-panel="cargo">
-      <h3 class="sr-only">Build from source with Cargo</h3>
+      <h3>Build from source with Cargo</h3>
       <p class="install-note">Requires Rust {{RUST_VERSION}} or newer and a C compiler for bundled SQLite. Installs to <code>~/.cargo/bin/riposte</code>.</p>
       <div class="code-box" data-copy-scope>
         <div class="code-box-head"><span class="code-lang">sh · writes ~/.cargo/bin/riposte</span></div>
