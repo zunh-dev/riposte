@@ -70,7 +70,7 @@ Every shown PR belongs to **exactly one** group at any moment:
 - **Group priority:** `Needs you` → `With agent` → `Waiting` → `Done today`.
 - **Within `Needs you`:** Longest wait appears at the top so stale obligations never hide beneath fresh notifications.
 - **Overdue threshold:** Any PR waiting on you longer than `[me].respond_within` (default `8h`, counted strictly in your working hours) is marked **overdue**.
-- **Review progress:** Once review feedback exists, each PR shows resolved review points out of total points (`resolved/total`). Unreviewed PRs omit empty progress chrome.
+- **Review progress:** Once review feedback exists, each PR shows labeled review-point counts (`1 open point`, `2 points resolved` on the board; `2 of 3 points resolved · 1 open` in Details) alongside a concise status overview of checks, blockers, approvals, and pending reviews. Unreviewed PRs omit empty progress chrome.
 - **Done today:** Shows the five most recently merged PRs by default (`m` expands the rest) so a productive day never pushes active PRs off screen.
 
 ## Teams

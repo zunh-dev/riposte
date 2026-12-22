@@ -553,8 +553,13 @@ pub struct PrEvent {
     pub kind: PrEventKind,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Pure input representation of a pull request for domain rule evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PullRequest {
     /// Validated GitHub PR identifier.
     pub key: PrKey,
@@ -569,6 +574,10 @@ pub struct PullRequest {
     /// deferred by budget.
     #[serde(default)]
     pub overview_viewer_involved: bool,
+    /// Whether full PR details (reviews, requests, threads, timeline) have been loaded.
+    /// Overview-only snapshots set this `false` so UI avoids manufacturing false empties.
+    #[serde(default = "default_true")]
+    pub detail_loaded: bool,
     /// Lifecycle state (`Open`, `Draft`, `Closed`, `Merged`).
     pub state: PrLifecycleState,
     /// Creation timestamp.
@@ -597,12 +606,145 @@ pub struct PullRequest {
     pub reviews: Vec<Review>,
     /// Pending direct and team review requests.
     pub review_requests: Vec<ReviewRequest>,
+    /// Total count of pending review requests reported by GitHub (`reviewRequests.totalCount`).
+    #[serde(default)]
+    pub review_requests_total: Option<u32>,
+    /// Whether GitHub truncated the `reviewRequests` page (`pageInfo.hasNextPage`).
+    #[serde(default)]
+    pub review_requests_truncated: bool,
     /// Count of resolved review threads.
     pub resolved_threads: u32,
     /// Count of total review threads (`0` means no review points exist).
     pub total_threads: u32,
     /// Ordered or unordered timeline events (rules sort stably by timestamp).
     pub timeline: Vec<PrEvent>,
+}
+
+/// Completeness of pending review assignment data on a pull request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingReviewsCompleteness {
+    /// Full review-request list is known and complete.
+    Complete,
+    /// Pull request details have not been loaded yet (overview-only snapshot).
+    Unknown,
+    /// GitHub truncated the page of review requests; `total_count` holds `totalCount` if known.
+    Truncated {
+        /// Total count reported by GitHub if available.
+        total_count: Option<u32>,
+    },
+}
+
+/// Single deduplicated pending review assignment (direct user or team).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PendingReviewer {
+    /// Direct user assignment (viewer rendered as `"You"` in display helpers).
+    Direct {
+        /// Cleaned GitHub login.
+        login: String,
+        /// `true` when this login matches the current viewer.
+        is_viewer: bool,
+    },
+    /// Team assignment (rendered as `"team <slug>"`).
+    Team {
+        /// Cleaned GitHub team slug.
+        slug: String,
+    },
+}
+
+impl PendingReviewer {
+    /// Display label matching `docs/design.md` (`"You"`, `<login>`, or `"team <slug>"`).
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::Direct {
+                is_viewer: true, ..
+            } => "You".to_owned(),
+            Self::Direct { login, .. } => clean_single_line(login),
+            Self::Team { slug } => format!("team {}", clean_single_line(slug)),
+        }
+    }
+}
+
+/// Deduplicated, deterministically ordered pending review assignments for a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReviewsSummary {
+    /// Direct users first (alphabetical case-insensitively), then teams (alphabetical).
+    pub reviewers: Vec<PendingReviewer>,
+    /// Completeness of the pending assignment list.
+    pub completeness: PendingReviewsCompleteness,
+}
+
+impl Default for PendingReviewsSummary {
+    fn default() -> Self {
+        Self {
+            reviewers: Vec::new(),
+            completeness: PendingReviewsCompleteness::Complete,
+        }
+    }
+}
+
+impl PendingReviewsSummary {
+    /// Returns `true` when no pending reviewers are recorded.
+    pub const fn is_empty(&self) -> bool {
+        self.reviewers.is_empty()
+    }
+
+    /// Number of distinct reviewers currently loaded.
+    pub const fn shown_count(&self) -> usize {
+        self.reviewers.len()
+    }
+
+    /// Best known total count of pending reviewers (uses `total_count` when truncated and known).
+    pub fn total_count(&self) -> usize {
+        match self.completeness {
+            PendingReviewsCompleteness::Truncated {
+                total_count: Some(total),
+            } => usize::try_from(total)
+                .unwrap_or(self.reviewers.len())
+                .max(self.reviewers.len()),
+            PendingReviewsCompleteness::Complete
+            | PendingReviewsCompleteness::Unknown
+            | PendingReviewsCompleteness::Truncated { total_count: None } => self.reviewers.len(),
+        }
+    }
+
+    /// Formatted display labels for every loaded reviewer in canonical order.
+    pub fn display_names(&self) -> Vec<String> {
+        self.reviewers
+            .iter()
+            .map(PendingReviewer::display_label)
+            .collect()
+    }
+
+    /// Details Readiness prefix label, or `None` when the assignment list is known empty.
+    pub fn details_label(&self) -> Option<String> {
+        match self.completeness {
+            PendingReviewsCompleteness::Unknown if self.reviewers.is_empty() => {
+                Some("Review requests unknown".to_owned())
+            }
+            PendingReviewsCompleteness::Complete if self.reviewers.is_empty() => None,
+            PendingReviewsCompleteness::Truncated {
+                total_count: Some(total),
+            } => {
+                let shown = self.reviewers.len();
+                let total_usize = usize::try_from(total).unwrap_or(shown).max(shown);
+                if total_usize > shown {
+                    Some(format!(
+                        "Pending reviews ({total_usize}) \u{00B7} {shown} shown"
+                    ))
+                } else {
+                    Some(format!("Pending reviews ({shown} shown)"))
+                }
+            }
+            PendingReviewsCompleteness::Truncated { total_count: None } => {
+                Some(format!("Pending reviews ({} shown)", self.reviewers.len()))
+            }
+            PendingReviewsCompleteness::Complete | PendingReviewsCompleteness::Unknown => {
+                Some(format!("Pending reviews ({})", self.reviewers.len()))
+            }
+        }
+    }
 }
 
 /// Review point resolution progress (`resolved / total`).
@@ -625,7 +767,47 @@ impl ReviewProgress {
         self.resolved >= self.total
     }
 
-    /// Filled cells out of 4 for the progress bar (`floor(4 * resolved / total)`).
+    /// Compact labeled count shown on board list rows (`1 open point`, `2 points resolved`).
+    pub fn list_label(self) -> String {
+        let open = self.unresolved();
+        if open > 0 {
+            if open == 1 {
+                "1 open point".to_owned()
+            } else {
+                format!("{open} open points")
+            }
+        } else if self.total == 1 {
+            "1 point resolved".to_owned()
+        } else {
+            format!("{} points resolved", self.total)
+        }
+    }
+
+    /// Explicit readiness label shown in Details (`1 open point`, `2 of 3 points resolved · 1 open`,
+    /// `2 points resolved`).
+    pub fn details_label(self) -> String {
+        let open = self.unresolved();
+        if open == 0 {
+            if self.total == 1 {
+                "1 point resolved".to_owned()
+            } else {
+                format!("{} points resolved", self.total)
+            }
+        } else if self.resolved == 0 {
+            if open == 1 {
+                "1 open point".to_owned()
+            } else {
+                format!("{open} open points")
+            }
+        } else {
+            format!(
+                "{} of {} points resolved \u{00B7} {open} open",
+                self.resolved, self.total
+            )
+        }
+    }
+
+    /// Filled cells out of 4 for legacy progress-bar callers (`floor(4 * resolved / total)`).
     pub fn filled_bar_cells(self) -> usize {
         if self.total == 0 {
             return 0;
@@ -1065,8 +1247,77 @@ pub fn blockers(pr: &PullRequest) -> Vec<Blocker> {
     out
 }
 
+/// Deduplicates and orders pending review assignments for `pr`.
+///
+/// Direct users appear first (alphabetical case-insensitively), followed by teams (alphabetical
+/// case-insensitively), deduplicated case-insensitively within each kind while preserving cleaned
+/// display spelling.
+pub fn summarize_pending_reviews(
+    pr: &PullRequest,
+    viewer: Option<&Viewer>,
+) -> PendingReviewsSummary {
+    let mut direct_by_key: BTreeMap<String, PendingReviewer> = BTreeMap::new();
+    let mut team_by_key: BTreeMap<String, PendingReviewer> = BTreeMap::new();
+
+    for req in &pr.review_requests {
+        match req {
+            ReviewRequest::Direct { login, .. } => {
+                let clean = clean_single_line(login);
+                if clean.is_empty() {
+                    continue;
+                }
+                let key = clean.to_ascii_lowercase();
+                let is_viewer = viewer.is_some_and(|v| v.is_login(&clean));
+                direct_by_key.entry(key).or_insert(PendingReviewer::Direct {
+                    login: clean,
+                    is_viewer,
+                });
+            }
+            ReviewRequest::Team { team_slug, .. } => {
+                let clean = clean_single_line(team_slug);
+                if clean.is_empty() {
+                    continue;
+                }
+                let key = clean.to_ascii_lowercase();
+                team_by_key
+                    .entry(key)
+                    .or_insert(PendingReviewer::Team { slug: clean });
+            }
+        }
+    }
+
+    let mut reviewers = Vec::with_capacity(direct_by_key.len() + team_by_key.len());
+    reviewers.extend(direct_by_key.into_values());
+    reviewers.extend(team_by_key.into_values());
+
+    let completeness = if !pr.detail_loaded {
+        PendingReviewsCompleteness::Unknown
+    } else if pr.review_requests_truncated
+        || pr
+            .review_requests_total
+            .is_some_and(|total| usize::try_from(total).unwrap_or(usize::MAX) > reviewers.len())
+    {
+        PendingReviewsCompleteness::Truncated {
+            total_count: pr.review_requests_total,
+        }
+    } else {
+        PendingReviewsCompleteness::Complete
+    };
+
+    PendingReviewsSummary {
+        reviewers,
+        completeness,
+    }
+}
+
 /// Produces the plain-English readiness checklist displayed in the Details pane and hold dialogs.
 pub fn readiness_items(pr: &PullRequest) -> Vec<ReadinessItem> {
+    readiness_items_for_viewer(pr, None)
+}
+
+/// Produces the plain-English readiness checklist with viewer-aware `"You"` formatting and
+/// independent approval and change-request lines.
+pub fn readiness_items_for_viewer(pr: &PullRequest, viewer: Option<&Viewer>) -> Vec<ReadinessItem> {
     let mut items = Vec::new();
 
     if pr.state == PrLifecycleState::Draft {
@@ -1107,38 +1358,7 @@ pub fn readiness_items(pr: &PullRequest) -> Vec<ReadinessItem> {
     };
     items.push(checks_item);
 
-    let reviews = summarize_reviews(pr);
-    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
-    let review_item = if !reviews.changes_requested_by.is_empty() {
-        ReadinessItem {
-            state: ReadinessState::Fail,
-            label: format!(
-                "Changes requested by {}",
-                reviews.changes_requested_by.join(", ")
-            ),
-        }
-    } else if approval_count >= pr.required_approvals && !reviews.approvers.is_empty() {
-        ReadinessItem {
-            state: ReadinessState::Pass,
-            label: format!("Approved by {}", reviews.approvers.join(", ")),
-        }
-    } else if pr.required_approvals == 0 {
-        ReadinessItem {
-            state: ReadinessState::Pass,
-            label: "No approvals required".to_owned(),
-        }
-    } else if approval_count == 0 {
-        ReadinessItem {
-            state: ReadinessState::Pending,
-            label: "No approvals yet".to_owned(),
-        }
-    } else {
-        ReadinessItem {
-            state: ReadinessState::Pending,
-            label: format!("{approval_count}/{} approvals", pr.required_approvals),
-        }
-    };
-    items.push(review_item);
+    push_review_readiness_items(pr, viewer, &mut items);
 
     let merge_item = match pr.mergeability {
         Mergeability::Mergeable => ReadinessItem {
@@ -1156,7 +1376,9 @@ pub fn readiness_items(pr: &PullRequest) -> Vec<ReadinessItem> {
     };
     items.push(merge_item);
 
-    if let Some(progress) = review_progress(pr) {
+    if pr.detail_loaded
+        && let Some(progress) = review_progress(pr)
+    {
         let state = if progress.all_resolved() {
             ReadinessState::Pass
         } else {
@@ -1164,18 +1386,91 @@ pub fn readiness_items(pr: &PullRequest) -> Vec<ReadinessItem> {
         };
         items.push(ReadinessItem {
             state,
-            label: format!("{}/{} points resolved", progress.resolved, progress.total),
+            label: progress.details_label(),
         });
     }
 
     items
 }
 
+fn push_review_readiness_items(
+    pr: &PullRequest,
+    viewer: Option<&Viewer>,
+    items: &mut Vec<ReadinessItem>,
+) {
+    if !pr.detail_loaded {
+        items.push(ReadinessItem {
+            state: ReadinessState::Pending,
+            label: "Reviews unknown".to_owned(),
+        });
+        return;
+    }
+
+    let format_names = |names: &[String]| -> String {
+        names
+            .iter()
+            .map(|name| {
+                if viewer.is_some_and(|v| v.is_login(name)) {
+                    "You".to_owned()
+                } else {
+                    name.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let reviews = summarize_reviews(pr);
+    let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+
+    // Approval status and change requests are independent review facts: display both when they
+    // coexist rather than hiding existing approvals behind a change request.
+    let approval_item = if approval_count >= pr.required_approvals && !reviews.approvers.is_empty()
+    {
+        ReadinessItem {
+            state: ReadinessState::Pass,
+            label: format!("Approved by {}", format_names(&reviews.approvers)),
+        }
+    } else if pr.required_approvals == 0 {
+        ReadinessItem {
+            state: ReadinessState::Pass,
+            label: "No approvals required".to_owned(),
+        }
+    } else if approval_count == 0 {
+        ReadinessItem {
+            state: ReadinessState::Pending,
+            label: "No approvals yet".to_owned(),
+        }
+    } else {
+        ReadinessItem {
+            state: ReadinessState::Pending,
+            label: format!(
+                "{approval_count} of {} approvals \u{00B7} {}",
+                pr.required_approvals,
+                format_names(&reviews.approvers)
+            ),
+        }
+    };
+    if reviews.changes_requested_by.is_empty() || approval_count > 0 {
+        items.push(approval_item);
+    }
+
+    if !reviews.changes_requested_by.is_empty() {
+        items.push(ReadinessItem {
+            state: ReadinessState::Fail,
+            label: format!(
+                "Changes requested by {}",
+                format_names(&reviews.changes_requested_by)
+            ),
+        });
+    }
+}
+
 /// Returns `true` when an open, non-draft, non-stacked PR has passing (or no) required checks,
 /// clean merge status, required approvals met, no active change requests, and zero unresolved
 /// review points.
 pub fn is_merge_ready(pr: &PullRequest) -> bool {
-    if pr.state != PrLifecycleState::Open || is_stacked_base(pr) {
+    if !pr.detail_loaded || pr.state != PrLifecycleState::Open || is_stacked_base(pr) {
         return false;
     }
     let checks_ok = matches!(
@@ -1538,6 +1833,7 @@ mod tests {
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: ts(1_766_300_000),
             updated_at: ts(1_766_300_600),
@@ -1552,6 +1848,8 @@ mod tests {
             required_approvals: 1,
             reviews: vec![],
             review_requests: vec![],
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: vec![],
@@ -1756,7 +2054,7 @@ mod tests {
                 },
                 ReadinessItem {
                     state: ReadinessState::Pass,
-                    label: "3/3 points resolved".to_owned()
+                    label: "3 points resolved".to_owned()
                 },
             ]
         );
@@ -2485,5 +2783,197 @@ mod tests {
             assert!(!is_valid_github_owner(invalid), "owner reject {invalid:?}");
             assert!(!is_valid_github_login(invalid), "login reject {invalid:?}");
         }
+    }
+
+    #[test]
+    fn summarize_pending_reviews_deduplicates_orders_and_tracks_completeness() {
+        let viewer = Viewer::with_teams("Jonas", vec!["WEB".to_owned()]);
+        let mut pr = base_pr();
+        pr.review_requests = vec![
+            ReviewRequest::Team {
+                team_slug: "WEB".to_owned(),
+                requested_at: None,
+            },
+            ReviewRequest::Direct {
+                login: "Mina".to_owned(),
+                requested_at: None,
+            },
+            ReviewRequest::Direct {
+                login: "aiko".to_owned(),
+                requested_at: None,
+            },
+            ReviewRequest::Direct {
+                login: "AIKO".to_owned(),
+                requested_at: None,
+            },
+            ReviewRequest::Direct {
+                login: "jonas".to_owned(),
+                requested_at: None,
+            },
+            ReviewRequest::Team {
+                team_slug: "api".to_owned(),
+                requested_at: None,
+            },
+            ReviewRequest::Team {
+                team_slug: "web".to_owned(),
+                requested_at: None,
+            },
+        ];
+
+        let summary = summarize_pending_reviews(&pr, Some(&viewer));
+        assert_eq!(summary.completeness, PendingReviewsCompleteness::Complete);
+        assert_eq!(
+            summary.display_names(),
+            vec!["aiko", "You", "Mina", "team api", "team WEB"]
+        );
+        assert_eq!(
+            summary.details_label().as_deref(),
+            Some("Pending reviews (5)")
+        );
+
+        // Truncated with known totalCount.
+        pr.review_requests_truncated = true;
+        pr.review_requests_total = Some(24);
+        let truncated = summarize_pending_reviews(&pr, Some(&viewer));
+        assert_eq!(
+            truncated.completeness,
+            PendingReviewsCompleteness::Truncated {
+                total_count: Some(24)
+            }
+        );
+        assert_eq!(
+            truncated.details_label().as_deref(),
+            Some("Pending reviews (24) \u{00B7} 5 shown")
+        );
+
+        // Truncated without totalCount.
+        pr.review_requests_total = None;
+        let truncated_no_total = summarize_pending_reviews(&pr, Some(&viewer));
+        assert_eq!(
+            truncated_no_total.details_label().as_deref(),
+            Some("Pending reviews (5 shown)")
+        );
+
+        // Overview-only snapshot reports unknown rather than empty.
+        let mut overview = base_pr();
+        overview.detail_loaded = false;
+        let unknown = summarize_pending_reviews(&overview, Some(&viewer));
+        assert_eq!(unknown.completeness, PendingReviewsCompleteness::Unknown);
+        assert_eq!(
+            unknown.details_label().as_deref(),
+            Some("Review requests unknown")
+        );
+        assert!(!is_merge_ready(&overview));
+
+        // Complete empty list omits the pending label.
+        let empty = summarize_pending_reviews(&base_pr(), Some(&viewer));
+        assert_eq!(empty.details_label(), None);
+    }
+
+    #[test]
+    fn readiness_items_show_coexisting_verdicts_partial_approvals_and_labeled_points() {
+        let viewer = Viewer::new("jonas");
+        let mut pr = base_pr();
+        pr.author = "aiko".to_owned();
+        pr.required_approvals = 2;
+        pr.reviews = vec![
+            Review {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                submitted_at: ts(1_766_300_300),
+                is_bot: false,
+                commit_sha: None,
+            },
+            Review {
+                author: "jonas".to_owned(),
+                verdict: ReviewVerdict::ChangesRequested,
+                submitted_at: ts(1_766_300_400),
+                is_bot: false,
+                commit_sha: None,
+            },
+        ];
+        pr.resolved_threads = 2;
+        pr.total_threads = 3;
+
+        let items = readiness_items_for_viewer(&pr, Some(&viewer));
+        assert!(items.contains(&ReadinessItem {
+            state: ReadinessState::Pending,
+            label: "1 of 2 approvals \u{00B7} Mina".to_owned(),
+        }));
+        assert!(items.contains(&ReadinessItem {
+            state: ReadinessState::Fail,
+            label: "Changes requested by You".to_owned(),
+        }));
+        assert!(items.contains(&ReadinessItem {
+            state: ReadinessState::Fail,
+            label: "2 of 3 points resolved \u{00B7} 1 open".to_owned(),
+        }));
+
+        // Pending reviews are informational and do NOT block is_merge_ready.
+        let mut ready_with_pending = base_pr();
+        ready_with_pending.reviews.push(Review {
+            author: "Mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(1_766_300_300),
+            is_bot: false,
+            commit_sha: None,
+        });
+        ready_with_pending
+            .review_requests
+            .push(ReviewRequest::Direct {
+                login: "Aiko".to_owned(),
+                requested_at: None,
+            });
+        assert!(is_merge_ready(&ready_with_pending));
+
+        // ReviewProgress list and details labels cover singular/plural/partial forms.
+        assert_eq!(
+            ReviewProgress {
+                resolved: 0,
+                total: 1
+            }
+            .list_label(),
+            "1 open point"
+        );
+        assert_eq!(
+            ReviewProgress {
+                resolved: 0,
+                total: 1
+            }
+            .details_label(),
+            "1 open point"
+        );
+        assert_eq!(
+            ReviewProgress {
+                resolved: 1,
+                total: 1
+            }
+            .list_label(),
+            "1 point resolved"
+        );
+        assert_eq!(
+            ReviewProgress {
+                resolved: 2,
+                total: 2
+            }
+            .list_label(),
+            "2 points resolved"
+        );
+        assert_eq!(
+            ReviewProgress {
+                resolved: 12,
+                total: 15
+            }
+            .list_label(),
+            "3 open points"
+        );
+        assert_eq!(
+            ReviewProgress {
+                resolved: 12,
+                total: 15
+            }
+            .details_label(),
+            "12 of 15 points resolved \u{00B7} 3 open"
+        );
     }
 }

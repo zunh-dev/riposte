@@ -2,6 +2,7 @@
 //! deterministic ordering, overdue tracking, and plain-English status sentences.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -12,10 +13,11 @@ use crate::agent::{
 };
 use crate::clean::clean_single_line;
 use crate::pull::{
-    Blocker, CheckRollup, Mergeability, PrEventKind, PrKey, PrLifecycleState, PullRequest,
-    ReadinessItem, Review, ReviewProgress, ReviewRequest, ReviewVerdict, Viewer, blockers,
-    count_rounds, eligible_workflows, is_merge_ready, is_stacked_base, is_update_bot, primary_role,
-    readiness_items, review_progress, rollup_required_checks, summarize_reviews,
+    Blocker, CheckRollup, Mergeability, PendingReviewsSummary, PrEventKind, PrKey,
+    PrLifecycleState, PullRequest, ReadinessItem, Review, ReviewProgress, ReviewRequest,
+    ReviewVerdict, Viewer, blockers, count_rounds, eligible_workflows, is_merge_ready,
+    is_stacked_base, is_update_bot, primary_role, readiness_items_for_viewer, review_progress,
+    rollup_required_checks, summarize_pending_reviews, summarize_reviews,
 };
 pub use crate::week::{
     Weekday, WorkHours, WorkingCalendar, WorkingSchedule, format_compact_age, format_duration_words,
@@ -144,6 +146,51 @@ pub struct BoardContext<'a> {
     pub now: Timestamp,
 }
 
+/// Identity of a structured readiness or session fact displayed in PR list rows and plain CLI output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewFactKind {
+    /// Required check rollup (`Checks failed`, `Checks running`, `Checks pass`, `No required checks`, `Checks unknown`).
+    Checks,
+    /// Merge obstacle (`Merge conflicts`, `Merge status pending`). Clean mergeability is omitted in list rows.
+    MergeObstacle,
+    /// Effective change request (`Changes requested`).
+    ChangesRequested,
+    /// Draft or stacked base (`Draft`, `Stacked`).
+    Lifecycle,
+    /// Approval progress (`No approvals`, `1 approval`, `2 approvals`, `1 of 2 approvals`, `No approvals required`, `Reviews unknown`).
+    Approvals,
+    /// Labeled review points (`1 open point`, `2 points resolved`) when displaced from line one.
+    ReviewPoints,
+    /// Outstanding review assignments (`1 review pending`, `2 reviews pending`).
+    PendingReviews,
+    /// Unconfirmed agent activity (`{Agent} activity unknown`).
+    UnconfirmedAgent,
+}
+
+/// Semantic tone of an [`OverviewFact`] used by TUI palettes and plain-text summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverviewFactTone {
+    /// Positive satisfied state (for example `Checks pass`, `1 approval`, `No approvals required`).
+    Good,
+    /// Failing or blocking state (for example `Checks failed`, `Merge conflicts`, `Changes requested`, `1 open point`).
+    Bad,
+    /// Neutral, waiting, or informational state (for example `Checks running`, `No approvals`, `2 points resolved`).
+    Quiet,
+}
+
+/// One typed, deduplicated status overview clause shared by the TUI board and plain `riposte list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverviewFact {
+    /// Fact identity used to suppress duplicate clauses already conveyed by the lead sentence or line one.
+    pub kind: OverviewFactKind,
+    /// Semantic display tone.
+    pub tone: OverviewFactTone,
+    /// Plain-English clause text (never ellipsized).
+    pub text: String,
+}
+
 /// Fully classified dashboard row ready for CLI, TUI, or GUI rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardItem {
@@ -185,12 +232,24 @@ pub struct BoardItem {
     pub blockers: Vec<Blocker>,
     /// Readiness checklist items.
     pub readiness: Vec<ReadinessItem>,
+    /// Authoritative merge readiness (`is_merge_ready`), independent of informational pending reviews.
+    #[serde(default)]
+    pub merge_ready: bool,
+    /// Deduplicated pending review assignments for Details and plain list output.
+    #[serde(default)]
+    pub pending_reviews: PendingReviewsSummary,
+    /// Typed, deduplicated overview clauses appended after `status_sentence` on open PRs.
+    #[serde(default)]
+    pub overview_facts: Vec<OverviewFact>,
     /// Completed review rounds.
     pub rounds: u32,
     /// Merge timestamp for `DoneToday` items.
     pub merged_at: Option<Timestamp>,
-    /// Linked agent provider, when an active session governs this row.
+    /// Linked agent provider, when an active or stopped session directly governs `status_sentence`.
     pub session_provider: Option<AgentProvider>,
+    /// Linked agent provider whose activity is currently unconfirmed (PR fell back to ordinary status).
+    #[serde(default)]
+    pub unconfirmed_agent: Option<AgentProvider>,
 }
 
 /// Complete classified dashboard board including unfiltered team counts and `DoneToday` cap metadata.
@@ -404,6 +463,14 @@ fn is_configured_repo(pr_key: &PrKey, teams: &[TeamRule], configured_repos: &[St
         })
 }
 
+fn viewer_involved_on_bot_pr(pr: &PullRequest, viewer: &Viewer) -> bool {
+    viewer.is_login(&pr.author)
+        || pr.overview_viewer_involved
+        || direct_request_for_viewer(pr, viewer).is_some()
+        || team_request_for_viewer(pr, viewer).is_some()
+        || latest_review_by_viewer(pr, viewer).is_some()
+}
+
 fn classify_single_pr(
     pr: &PullRequest,
     sessions: &[AgentSessionState],
@@ -421,9 +488,12 @@ fn classify_single_pr(
     let workflows = eligible_workflows(pr, ctx.viewer, ctx.update_bots);
     let progress = review_progress(pr);
     let pr_blockers = blockers(pr);
-    let readiness = readiness_items(pr);
+    let readiness = readiness_items_for_viewer(pr, Some(ctx.viewer));
+    let merge_ready = is_merge_ready(pr);
+    let pending_reviews = summarize_pending_reviews(pr, Some(ctx.viewer));
     let rounds = count_rounds(pr);
 
+    let mut unconfirmed_agent = None;
     let classification = if pr.state == PrLifecycleState::Merged {
         let merged_at = pr.merged_at?;
         if !ctx.calendar.is_same_local_day(merged_at, ctx.now) {
@@ -439,20 +509,29 @@ fn classify_single_pr(
             session_provider: None,
         }
     } else if let Some(signal) = best_session_signal(&pr.key, sessions, ctx.now) {
-        classify_from_session(&signal)
-    } else {
-        if is_bot && !is_configured_repo(&pr.key, ctx.teams, ctx.configured_repos) {
-            let viewer_involved = ctx.viewer.is_login(&pr.author)
-                || pr.overview_viewer_involved
-                || direct_request_for_viewer(pr, ctx.viewer).is_some()
-                || team_request_for_viewer(pr, ctx.viewer).is_some()
-                || latest_review_by_viewer(pr, ctx.viewer).is_some();
-            if !viewer_involved {
-                return None;
+        match signal {
+            SessionSignal::Unconfirmed { provider, .. } => {
+                unconfirmed_agent = Some(provider);
+                classify_without_session(pr, role, ctx.viewer)
             }
+            other => classify_from_session(&other),
+        }
+    } else {
+        if is_bot
+            && !is_configured_repo(&pr.key, ctx.teams, ctx.configured_repos)
+            && !viewer_involved_on_bot_pr(pr, ctx.viewer)
+        {
+            return None;
         }
         classify_without_session(pr, role, ctx.viewer)
     };
+
+    let overview_facts = build_overview_facts(
+        pr,
+        &pending_reviews,
+        classification.reason,
+        unconfirmed_agent,
+    );
 
     let wait_duration_secs = u64::try_from(
         ctx.now
@@ -488,6 +567,9 @@ fn classify_single_pr(
         review_progress: progress,
         blockers: pr_blockers,
         readiness,
+        merge_ready,
+        pending_reviews,
+        overview_facts,
         rounds,
         merged_at: if pr.state == PrLifecycleState::Merged {
             pr.merged_at
@@ -495,6 +577,7 @@ fn classify_single_pr(
             None
         },
         session_provider: classification.session_provider,
+        unconfirmed_agent,
     })
 }
 
@@ -505,7 +588,7 @@ fn best_session_signal(
 ) -> Option<SessionSignal> {
     sessions
         .iter()
-        .filter(|s| &s.pr_key == pr_key)
+        .filter(|s| &s.pr_key == pr_key && (!s.stopped || s.unexpectedly_stopped))
         .map(|s| resolve_session_signal(s, now))
         .min_by(|a, b| {
             a.priority_rank()
@@ -525,7 +608,9 @@ fn classify_from_session(signal: &SessionSignal) -> Classification {
         SessionSignal::SignInRequired { .. } => AttentionReason::AgentSignIn,
         SessionSignal::Question { .. } => AttentionReason::AgentQuestion,
         SessionSignal::Hold { action_kind, .. } => AttentionReason::AgentHold(*action_kind),
-        SessionSignal::Active { .. } => AttentionReason::AgentActive,
+        SessionSignal::Active { .. } | SessionSignal::Unconfirmed { .. } => {
+            AttentionReason::AgentActive
+        }
         SessionSignal::Watching { .. } => AttentionReason::AgentWatching,
         SessionSignal::Stopped { .. } => AttentionReason::AgentStopped,
     };
@@ -538,6 +623,174 @@ fn classify_from_session(signal: &SessionSignal) -> Classification {
         wait_started_at: signal.since(),
         session_provider: Some(signal.provider()),
     }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_overview_facts(
+    pr: &PullRequest,
+    pending_reviews: &PendingReviewsSummary,
+    reason: AttentionReason,
+    unconfirmed_agent: Option<AgentProvider>,
+) -> Vec<OverviewFact> {
+    if reason == AttentionReason::MergedToday {
+        return Vec::new();
+    }
+
+    let mut facts = Vec::new();
+
+    if let Some(provider) = unconfirmed_agent {
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::UnconfirmedAgent,
+            tone: OverviewFactTone::Quiet,
+            text: format!("{} activity unknown", provider.display_name()),
+        });
+    }
+
+    let unresolved = review_progress(pr).map_or(0, ReviewProgress::unresolved);
+    let consumes_checks = matches!(
+        reason,
+        AttentionReason::ChecksFailed | AttentionReason::ChecksRunning
+    );
+    let consumes_merge_obstacle = reason == AttentionReason::MergeConflicts;
+    let consumes_changes_requested =
+        reason == AttentionReason::ReviewPointsToAnswer && unresolved == 0;
+    let consumes_draft = reason == AttentionReason::Draft;
+    let consumes_stacked = reason == AttentionReason::StackedBase;
+    let consumes_review_points = reason == AttentionReason::ReviewPointsToAnswer && unresolved > 0;
+    let consumes_pending_reviews = reason == AttentionReason::WaitingForReview
+        || (matches!(
+            reason,
+            AttentionReason::ReviewRequested | AttentionReason::TeamReviewRequested
+        ) && pending_reviews.total_count() <= 1);
+
+    // 1. Required checks
+    if !consumes_checks {
+        let (tone, text) = match rollup_required_checks(pr) {
+            CheckRollup::Failed(_) => (OverviewFactTone::Bad, "Checks failed"),
+            CheckRollup::Running(_) => (OverviewFactTone::Quiet, "Checks running"),
+            CheckRollup::Passing => (OverviewFactTone::Good, "Checks pass"),
+            CheckRollup::NoneConfigured => (OverviewFactTone::Quiet, "No required checks"),
+            CheckRollup::Unknown => (OverviewFactTone::Quiet, "Checks unknown"),
+        };
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::Checks,
+            tone,
+            text: text.to_owned(),
+        });
+    }
+
+    // 2. Merge obstacle (clean mergeability is omitted from list rows; Details retains it)
+    if !consumes_merge_obstacle {
+        match pr.mergeability {
+            Mergeability::Conflicting => facts.push(OverviewFact {
+                kind: OverviewFactKind::MergeObstacle,
+                tone: OverviewFactTone::Bad,
+                text: "Merge conflicts".to_owned(),
+            }),
+            Mergeability::Unknown => facts.push(OverviewFact {
+                kind: OverviewFactKind::MergeObstacle,
+                tone: OverviewFactTone::Quiet,
+                text: "Merge status pending".to_owned(),
+            }),
+            Mergeability::Mergeable => {}
+        }
+    }
+
+    // 3. Effective change request
+    let reviews = summarize_reviews(pr);
+    if pr.detail_loaded && !consumes_changes_requested && !reviews.changes_requested_by.is_empty() {
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::ChangesRequested,
+            tone: OverviewFactTone::Bad,
+            text: "Changes requested".to_owned(),
+        });
+    }
+
+    // 4. Draft or stacked
+    if pr.state == PrLifecycleState::Draft && !consumes_draft {
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::Lifecycle,
+            tone: OverviewFactTone::Quiet,
+            text: "Draft".to_owned(),
+        });
+    }
+    if is_stacked_base(pr) && !consumes_stacked {
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::Lifecycle,
+            tone: OverviewFactTone::Quiet,
+            text: "Stacked".to_owned(),
+        });
+    }
+
+    // 5. Approvals
+    if pr.detail_loaded {
+        let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
+        let (tone, text) = if approval_count >= pr.required_approvals && approval_count > 0 {
+            let label = if approval_count == 1 {
+                "1 approval".to_owned()
+            } else {
+                format!("{approval_count} approvals")
+            };
+            (OverviewFactTone::Good, label)
+        } else if pr.required_approvals == 0 {
+            (OverviewFactTone::Good, "No approvals required".to_owned())
+        } else if approval_count == 0 {
+            (OverviewFactTone::Quiet, "No approvals".to_owned())
+        } else {
+            (
+                OverviewFactTone::Quiet,
+                format!("{approval_count} of {} approvals", pr.required_approvals),
+            )
+        };
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::Approvals,
+            tone,
+            text,
+        });
+    } else {
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::Approvals,
+            tone: OverviewFactTone::Quiet,
+            text: "Reviews unknown".to_owned(),
+        });
+    }
+
+    // 6. Review points (TUI suppresses this clause when line 1 already displays review points)
+    if pr.detail_loaded
+        && !consumes_review_points
+        && let Some(progress) = review_progress(pr)
+    {
+        let tone = if progress.all_resolved() {
+            OverviewFactTone::Quiet
+        } else {
+            OverviewFactTone::Bad
+        };
+        facts.push(OverviewFact {
+            kind: OverviewFactKind::ReviewPoints,
+            tone,
+            text: progress.list_label(),
+        });
+    }
+
+    // 7. Outstanding assignments
+    if !consumes_pending_reviews {
+        let count = pending_reviews.total_count();
+        if count == 1 {
+            facts.push(OverviewFact {
+                kind: OverviewFactKind::PendingReviews,
+                tone: OverviewFactTone::Quiet,
+                text: "1 review pending".to_owned(),
+            });
+        } else if count > 1 {
+            facts.push(OverviewFact {
+                kind: OverviewFactKind::PendingReviews,
+                tone: OverviewFactTone::Quiet,
+                text: format!("{count} reviews pending"),
+            });
+        }
+    }
+
+    facts
 }
 
 fn classify_without_session(pr: &PullRequest, role: Role, viewer: &Viewer) -> Classification {
@@ -859,45 +1112,109 @@ fn classify_reviewer_waiting(
 }
 
 fn waiting_for_review_classification(pr: &PullRequest, exclude: Option<&Viewer>) -> Classification {
-    let direct_actor = pr.review_requests.iter().find_map(|req| match req {
-        ReviewRequest::Direct {
-            login,
-            requested_at,
-        } if !exclude.is_some_and(|v| v.is_login(login)) => {
-            Some((clean_single_line(login), *requested_at))
-        }
-        _ => None,
-    });
+    let mut direct_by_key: BTreeMap<String, (String, Option<Timestamp>)> = BTreeMap::new();
+    let mut team_by_key: BTreeMap<String, (String, Option<Timestamp>)> = BTreeMap::new();
 
-    let actor_and_time = direct_actor.or_else(|| {
-        pr.review_requests.iter().find_map(|req| match req {
+    for req in &pr.review_requests {
+        match req {
+            ReviewRequest::Direct {
+                login,
+                requested_at,
+            } => {
+                if exclude.is_some_and(|v| v.is_login(login)) {
+                    continue;
+                }
+                let clean = clean_single_line(login);
+                if clean.is_empty() {
+                    continue;
+                }
+                let key = clean.to_ascii_lowercase();
+                direct_by_key
+                    .entry(key)
+                    .and_modify(|(_, prev)| {
+                        if let Some(ts) = requested_at {
+                            *prev = Some(prev.map_or(*ts, |p| p.min(*ts)));
+                        }
+                    })
+                    .or_insert((clean, *requested_at));
+            }
             ReviewRequest::Team {
                 team_slug,
                 requested_at,
-            } if !exclude.is_some_and(|v| v.is_in_team(team_slug)) => {
-                Some((clean_single_line(team_slug), *requested_at))
+            } => {
+                if exclude.is_some_and(|v| v.is_in_team(team_slug)) {
+                    continue;
+                }
+                let clean = clean_single_line(team_slug);
+                if clean.is_empty() {
+                    continue;
+                }
+                let key = clean.to_ascii_lowercase();
+                team_by_key
+                    .entry(key)
+                    .and_modify(|(_, prev)| {
+                        if let Some(ts) = requested_at {
+                            *prev = Some(prev.map_or(*ts, |p| p.min(*ts)));
+                        }
+                    })
+                    .or_insert((clean, *requested_at));
             }
-            _ => None,
-        })
-    });
+        }
+    }
 
-    match actor_and_time {
-        Some((actor, requested_at)) if !actor.is_empty() => Classification {
+    let shown_count = direct_by_key.len() + team_by_key.len();
+    let total_count = if pr.review_requests_truncated {
+        pr.review_requests_total
+            .and_then(|n| usize::try_from(n).ok())
+            .map_or(shown_count, |n| n.max(shown_count))
+    } else {
+        shown_count
+    };
+
+    let earliest_requested = direct_by_key
+        .values()
+        .chain(team_by_key.values())
+        .filter_map(|(_, ts)| *ts)
+        .min();
+    let wait_started_at = earliest_requested.or(pr.ready_at).unwrap_or(pr.created_at);
+
+    if total_count >= 2 {
+        Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::WaitingForReview,
+            status_sentence: format!("Waiting for {total_count} reviews"),
+            waiting_actor: None,
+            wait_started_at,
+            session_provider: None,
+        }
+    } else if let Some((actor, _)) = direct_by_key.into_values().next() {
+        Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::WaitingForReview,
             status_sentence: format!("Waiting for {actor} to review"),
             waiting_actor: Some(actor),
-            wait_started_at: requested_at.or(pr.ready_at).unwrap_or(pr.created_at),
+            wait_started_at,
             session_provider: None,
-        },
-        _ => Classification {
+        }
+    } else if let Some((team_slug, _)) = team_by_key.into_values().next() {
+        let actor = format!("team {team_slug}");
+        Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::WaitingForReview,
+            status_sentence: format!("Waiting for {actor} to review"),
+            waiting_actor: Some(actor),
+            wait_started_at,
+            session_provider: None,
+        }
+    } else {
+        Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::WaitingForReview,
             status_sentence: "Waiting for review".to_owned(),
             waiting_actor: None,
             wait_started_at: pr.ready_at.unwrap_or(pr.created_at),
             session_provider: None,
-        },
+        }
     }
 }
 
@@ -1021,6 +1338,7 @@ mod tests {
             author: author.to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at,
             updated_at: created_at,
@@ -1035,6 +1353,8 @@ mod tests {
             required_approvals: 1,
             reviews: vec![],
             review_requests: vec![],
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: vec![],
@@ -1096,6 +1416,7 @@ mod tests {
             watching: false,
             terminal_prompt: None,
             stopped: false,
+            unexpectedly_stopped: false,
             open_question: None,
             open_hold: None,
             state_changed_at,
@@ -1542,6 +1863,7 @@ mod tests {
         );
         let mut s_web = make_session(AgentProvider::Claude, "s-web", pr_web.key.clone(), now);
         s_web.stopped = true;
+        s_web.unexpectedly_stopped = true;
 
         let pr_api = make_pr("acme/api#121", "API-408", "mina", "2026-12-21T15:10:00Z");
         let mut s_api = make_session(AgentProvider::Antigravity, "s-api", pr_api.key.clone(), now);
@@ -1602,7 +1924,7 @@ mod tests {
                 (
                     "acme/web-app#95",
                     AttentionGroup::NeedsYou,
-                    "Claude stopped. Open agent to resume.",
+                    "Claude stopped",
                 ),
                 (
                     "acme/infra#5",
@@ -2166,5 +2488,142 @@ mod tests {
                 "acme/other-tool#15"
             ]
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn overview_facts_multi_reviewer_waiting_and_unconfirmed_agent_fallback() {
+        let viewer = Viewer::new("jonas");
+        let rules = teams();
+        let cal = WorkingCalendar::default_in(TimeZone::UTC);
+        let now = parse_ts("2026-12-21T15:00:00Z");
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &rules,
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+
+        // 1. Multiple pending reviewers -> `Waiting for 2 reviews`, suppresses PendingReviews fact.
+        let mut pr_multi_wait = make_pr(
+            "acme/design-kit#72",
+            "KIT-90 Form labels",
+            "jonas",
+            "2026-12-21T14:56:00Z",
+        );
+        pr_multi_wait.review_requests = vec![
+            ReviewRequest::Direct {
+                login: "Aiko".to_owned(),
+                requested_at: Some(parse_ts("2026-12-21T14:56:00Z")),
+            },
+            ReviewRequest::Team {
+                team_slug: "WEB".to_owned(),
+                requested_at: Some(parse_ts("2026-12-21T14:56:00Z")),
+            },
+        ];
+
+        // 2. Single team reviewer -> `Waiting for team WEB to review`.
+        let mut pr_team_wait = make_pr(
+            "acme/design-kit#73",
+            "KIT-91 Team wait",
+            "jonas",
+            "2026-12-21T14:56:00Z",
+        );
+        pr_team_wait.review_requests = vec![ReviewRequest::Team {
+            team_slug: "WEB".to_owned(),
+            requested_at: Some(parse_ts("2026-12-21T14:56:00Z")),
+        }];
+
+        // 3. Stale/unconfirmed session falls back to ordinary PR classification + `Claude activity unknown`.
+        let mut pr_unconfirmed = make_pr(
+            "acme/web-app#99",
+            "WEB-320 Stale watch",
+            "jonas",
+            "2026-12-21T14:00:00Z",
+        );
+        pr_unconfirmed.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Failing)]);
+        let mut s_stale = make_session(
+            AgentProvider::Claude,
+            "s-stale",
+            pr_unconfirmed.key.clone(),
+            parse_ts("2026-12-21T14:00:00Z"),
+        );
+        s_stale.watching = true;
+        s_stale.heartbeat_at = Some(parse_ts("2026-12-21T14:58:00Z")); // 120s old -> unconfirmed
+
+        // 4. Overview-only PR reports `Reviews unknown` rather than `No approvals`.
+        let mut pr_overview = make_pr(
+            "acme/web-app#100",
+            "WEB-321 Overview only",
+            "jonas",
+            "2026-12-21T14:50:00Z",
+        );
+        pr_overview.detail_loaded = false;
+        pr_overview.mergeability = Mergeability::Unknown;
+
+        let board = classify_board(
+            &[pr_multi_wait, pr_team_wait, pr_unconfirmed, pr_overview],
+            &[s_stale],
+            &ctx,
+        );
+
+        let multi = board
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/design-kit#72")
+            .expect("present");
+        assert_eq!(multi.status_sentence, "Waiting for 2 reviews");
+        assert_eq!(multi.waiting_actor, None);
+        assert_eq!(
+            multi
+                .overview_facts
+                .iter()
+                .map(|f| f.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Checks pass", "No approvals"]
+        );
+
+        let team_wait = board
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/design-kit#73")
+            .expect("present");
+        assert_eq!(team_wait.status_sentence, "Waiting for team WEB to review");
+        assert_eq!(team_wait.waiting_actor.as_deref(), Some("team WEB"));
+
+        let unconf = board
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/web-app#99")
+            .expect("present");
+        assert_eq!(unconf.group, AttentionGroup::NeedsYou);
+        assert_eq!(unconf.reason, AttentionReason::ChecksFailed);
+        assert_eq!(unconf.status_sentence, "Checks failed");
+        assert_eq!(unconf.session_provider, None);
+        assert_eq!(unconf.unconfirmed_agent, Some(AgentProvider::Claude));
+        assert_eq!(
+            unconf
+                .overview_facts
+                .iter()
+                .map(|f| f.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Claude activity unknown", "No approvals"]
+        );
+
+        let ov = board
+            .items
+            .iter()
+            .find(|i| i.key.slug() == "acme/web-app#100")
+            .expect("present");
+        assert!(!ov.merge_ready);
+        assert!(
+            ov.overview_facts
+                .iter()
+                .any(|f| f.text == "Reviews unknown")
+        );
+        assert!(!ov.overview_facts.iter().any(|f| f.text == "No approvals"));
     }
 }

@@ -15,34 +15,34 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 ```text
 ╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────────────────────────────────────────────── Up to date ╮
 ├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤
-│ 🔔 Needs you  3 ────────────────────────────────────────────── │ WEB-311 Mark months held                            │
-│ ▸ WEB-311 Mark months held             ████ 3/3   Overdue · 9h │ acme/web-app#95 · 3f9c2ab                           │
-│   Claude holds for merge                           web-app #95 │ Claude · author · hold                              │
-│                                                                │                                                     │
-│   API-408 Export history                        ██░░ 1/2   45m │ Ready to merge ──────────────────────────────────── │
-│   Antigravity asks — Include archives?          Mina  api #121 │ ✓ Required checks passing                           │
-│                                                                │ ✓ Approved by Mina                                  │
-│   Update tokens to 4.2.1                                   18m │ ✓ No merge conflicts                                │
-│   Package update ready                          design-kit #64 │ ✓ 3/3 points resolved                               │
-│                                                                │                                                     │
-│ 🤖 With agent  2 ───────────────────────────────────────────── │ Claude holds for merge ──────────────────────────── │
-│   API-402 Retry webhook                         ███░ 3/4   15m │ Squash into main                                    │
-│   Codex is checking fixes                      Jonas  api #118 │ Deploys web-app after merge                         │
-│                                                                │                                                     │
-│   WEB-319 Date picker                           ████ 2/2   10m │ [ g Go ahead ]   [ n Not yet ]                      │
-│   Grok is watching                                 web-app #98 │                                                     │
-│                                                                │ History ─────────────────────────────────────────── │
-│ ⏳ Waiting  2 ──────────────────────────────────────────────── │ 14:39   ✅ Approved by Mina                         │
-│   WEB-324 Sidebar width                                     5m │ 14:22   🔧 Claude fixed 3 points                    │
-│   Checks running                                   web-app #99 │ 13:55   👀 Mina reviewed                            │
-│                                                                │ 11:20   🔧 You pushed 3f9c2ab                       │
-│   KIT-90 Form labels                                        4m │                                                     │
-│   Waiting for Aiko to review                    design-kit #72 │ t Open agent     o Open browser                     │
-│                                                                │ x Stop session                                      │
+│ 🔔 Needs you  3 ────────────────────────────────────────────── │ KIT-90 Form labels                                  │
+│   WEB-311 Mark months held            web-app#95  Overdue · 9h │ acme/design-kit#72 · 3f9c2ab                        │
+│   Claude holds for merge · Checks pass · 1 approval            │ Next · Grok · default · author · hold               │
+│   3 points resolved                                            │                                                     │
+│   API-408 Export history      1 open point  Mina  api#121  45m │ Readiness ───────────────────────────────────────── │
+│   Antigravity asks — Include archives? · Checks pass           │ ✓ Required checks passing                           │
+│   No approvals · 1 review pending                              │ ○ No approvals yet                                  │
+│   Update tokens to 4.2.1                    design-kit#64  18m │ ○ Pending reviews (2)  Aiko, team WEB               │
+│   Package update ready · Checks pass · No approvals            │ ✓ No merge conflicts                                │
+│ 🤖 With agent  2 ───────────────────────────────────────────── │                                                     │
+│   API-402 Retry webhook       1 open point  Aiko  api#118  15m │ History ─────────────────────────────────────────── │
+│   Codex is checking fixes · Checks pass · Changes requested    │ 14:39   👀 Asked Aiko to review                     │
+│   No approvals                                                 │ 14:37   👀 Asked team WEB to review                 │
+│   WEB-319 Date picker       2 points resolved  web-app#98  10m │ 14:22   👀 Mina's review dismissed by Jonas         │
+│   Grok is watching · Checks pass · No approvals                │                                                     │
+│ ⏳ Waiting  2 ──────────────────────────────────────────────── │ d Defend     D Defend · auto                        │
+│   WEB-324 Sidebar width                         web-app#99  5m │ p Pick agent     o Open browser                     │
+│   Checks running · No approvals                                │                                                     │
+│ ▸ KIT-90 Form labels                         design-kit#72  4m │                                                     │
+│   Waiting for 2 reviews · Checks pass · No approvals           │                                                     │
 │ 🎉 Done today  3 ───────────────────────────────────────────── │                                                     │
-│   KIT-88 Focus rings                      Aiko  design-kit #61 │                                                     │
-│   API-399 Parse dates                                 api #115 │                                                     │
-│   WEB-307 Save filters                             web-app #94 │                                                     │
+│   KIT-88 Focus rings         Aiko  design-kit#61  Merged 13:50 │                                                     │
+│   API-399 Parse dates                    api#115  Merged 13:10 │                                                     │
+│   WEB-307 Save filters                web-app#94  Merged 12:20 │                                                     │
+│                                                                │                                                     │
+│                                                                │                                                     │
+│                                                                │                                                     │
+│                                                                │                                                     │
 │                                                                │                                                     │
 │                                                                │                                                     │
 │                                                                │                                                     │
@@ -57,27 +57,27 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 ╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────── Up to date ╮
 ├────────────────━━━━━━━───────────────────────────────────────────────────────┤
 │ 🔔 Needs you  3 ──────────────────────────────────────────────────────────── │
-│ ▸ WEB-311 Mark months held                           ████ 3/3   Overdue · 9h │
-│   Claude holds for merge                                         web-app #95 │
-│   API-408 Export history                                      ██░░ 1/2   45m │
-│   Antigravity asks — Include archives?                        Mina  api #121 │
-│   Update tokens to 4.2.1                                                 18m │
-│   Package update ready                                        design-kit #64 │
+│   WEB-311 Mark months held       3 points resolved  web-app#95  Overdue · 9h │
+│   Claude holds for merge · Checks pass · 1 approval                          │
+│   API-408 Export history                    1 open point  Mina  api#121  45m │
+│   Antigravity asks — Include archives? · Checks pass · No approvals          │
 │ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │
-│   API-402 Retry webhook                                       ███░ 3/4   15m │
-│   Codex is checking fixes                                    Jonas  api #118 │
-│   WEB-319 Date picker                                         ████ 2/2   10m │
-│   Grok is watching                                               web-app #98 │
+│   API-402 Retry webhook                     1 open point  Aiko  api#118  15m │
+│   Codex is checking fixes · Checks pass · Changes requested · No approvals   │
+│   WEB-319 Date picker                     2 points resolved  web-app#98  10m │
+│   Grok is watching · Checks pass · No approvals                              │
+│ ⏳ Waiting  1 ────────────────────────────────────────────────────────────── │
+│ ▸ KIT-90 Form labels                                       design-kit#72  4m │
 ├─ Details ──────────────────────────────────────────────────────────── List ↓ ┤
-│ WEB-311 Mark months held                          acme/web-app#95 · 3f9c2ab  │
-│ Claude · author · hold                                                       │
+│ KIT-90 Form labels                              acme/design-kit#72 · 3f9c2ab │
+│ Next · Grok · default · author · hold                                        │
 │                                                                              │
-│ ✓ Checks passing     ✓ Approved by Mina     ✓ Clean    ✓ 3/3 points resolved │
+│ ✓ Checks passing   ○ No approvals yet   ✓ Clean                              │
+│ ○ Pending reviews (2)  Aiko, team WEB                                        │
 │                                                                              │
-│ Claude holds for merge · Squash into main · Deploys web-app after merge      │
-│ 14:39  ✅ Approved by Mina       14:22  🔧 Claude fixed 3 points             │
+│ 14:39  👀 Asked Aiko to review        14:37  👀 Asked team WEB to review     │
 │                                                                              │
-│ [ g Go ahead ]   [ n Not yet ]  t Open agent  o Open browser  x Stop session │
+│ d Defend  D Defend · auto  p Pick agent  o Open browser                      │
 │                                                                              │
 │                                                                              │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -86,28 +86,28 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 
 ### Phone · list · 42×24
 
-Scrolled one card into a four-item group. Its label stays visible. The question uses a third text line.
+Scrolled one card into a three-item group. Its label stays visible. Status and readiness overview wrap across full card content width.
 
 ```text
 ╭─ 🤺 Riposte ─────────────── Up to date ╮
-│  All (4)   WEB (2)   API (1)   KIT (1) │
+│  All (3)   WEB (1)   API (1)   KIT (1) │
 ├──━━━━━━━───────────────────────────────┤
-│ 🔔 Needs you  4 ────────────────────── │
+│ 🔔 Needs you  3 ────────────────────── │
 ╭────────────────────────────────────────╮
-│ ▸ WEB-311 Mark mo…  3/3   Overdue · 9h │
-│   Claude holds for merge           #95 │
+│ ▸ WEB-311 Mark mon…  #95  Overdue · 9h │
+│   Claude holds for merge · Checks pass │
+│   1 approval · 3 points resolved       │
 ╰────────────────────────────────────────╯
 │                                        │
 ╭────────────────────────────────────────╮
-│   API-408 Export history     1/2   45m │
-│   Antigravity asks — Include      #121 │
-│   archives?                            │
+│   API-408 Export history     #121  45m │
+│   Antigravity asks — Include archives? │
+│   Checks pass · No approvals           │
+│   1 open point · 1 review pending      │
 ╰────────────────────────────────────────╯
 │                                        │
-╭────────────────────────────────────────╮
-│   Update tokens to 4.2.1           18m │
-│   Package update ready             #64 │
-╰────────────────────────────────────────╯
+│                                        │
+│                                        │
 │                                        │
 │                                        │
 ├────────────────────────────────────────┤
@@ -117,7 +117,7 @@ Scrolled one card into a four-item group. Its label stays visible. The question 
 
 ### Phone · PR details · 42×24
 
-History opens the scrollable timeline. The browser and session actions keep Stop four button positions away from Go ahead.
+History opens the scrollable timeline. Pending reviews always occupy a full-width line wrapping cleanly at commas with a two-cell hanging indent. The browser and session actions keep Stop four button positions away from Go ahead.
 
 ```text
 ╭─ acme/web-app#95 ───────────── 3f9c2ab ╮
@@ -126,7 +126,7 @@ History opens the scrollable timeline. The browser and session actions keep Stop
 │ ▸ WEB-311 Mark months held             │
 │ Claude · author · hold                 │
 │ ✓ Checks passing   ✓ Approved by Mina  │
-│ ✓ Clean            ✓ 3/3 resolved      │
+│ ✓ Clean            ✓ 3 points resolved │
 │ Squash into main · Deploys web-app     │
 │                                        │
 ╭────────────────────────────────────────╮
@@ -605,18 +605,20 @@ First reserve `L(B)` at the very top for notices. On desktop use one line per no
 
 ### Row budget and shedding
 
-Let `C` be desktop list width between rails or narrow card width minus two border cells. The first three inner cells are space, cursor or space, space. Reserve the last cell as padding. Both lines use the same `C - 4` content width. Right align each metadata run against the final pad, leaving **at least two spaces** before it. Give the left side at least 12 cells on each line. Measure cleaned grapheme clusters before fitting. Always use display widths, never byte counts.
+Let `C` be desktop list width between rails or narrow card width minus two border cells. The first three inner cells are space, cursor or space, space. Reserve the last cell as padding. Both lines use the same `P = C - 4` content width. Separate right-aligned metadata fields by exactly two spaces, leaving **at least two spaces** between the title and metadata. Measure cleaned grapheme clusters before fitting. Always use display widths, never byte counts.
 
-| Inner width `C` | Line one, right | Line two, right |
+| Inner width `C` | Maximum line-one metadata, in display order | Line two |
 |---|---|---|
-| 54+ | Four-cell bar, one space, fraction, three spaces, age | Author, two spaces, repo, space, #number |
-| 48–53 | Fraction and age | Author, repo, #number |
-| 41–47 | Fraction and age | Repo and #number |
-| 40 or fewer | Fraction and age | #number |
+| 54+ | Labeled points, author, `repo#number`, age | Full `P` (lead + readiness overview clauses) |
+| 48–53 | Author, `repo#number`, age | Full `P`, include displaced points |
+| 41–47 | `repo#number`, age | Full `P`, include displaced points |
+| 40 or fewer | `#number`, age | Full `P`, include displaced points |
 
-These are upper bounds. If either left minimum fails, advance one tier at a time even at wide sizes. Omit an absent field and its gap. Skip author for your own or bot PRs. Use `Overdue · 9h` as one age unit. With no points omit both fraction and bar. Otherwise draw `floor(4 × resolved / total)` filled `█` then `░` for the rest. Never lose a number to a bar.
+No progress bars or bare `resolved/total` fractions appear on the board or in Find (keep Week sparklines unchanged). Use labeled review-point counts (`1 open point`, `3 open points` in Bad; `1 point resolved`, `2 points resolved` in Quiet on the list and Good in Details; `2 of 3 points resolved · 1 open` in Details). Omit points when total threads equal 0. Skip author for your own or bot PRs. Use `Overdue · 9h` as one age unit.
 
-After shedding, ellipsize only the title at a grapheme boundary. Wrap the status at the last fitting space, then at grapheme boundaries for long words, aligned to the title. Use all content cells on continuation lines. If the last metadata tier still breaks the minimum, put the metadata on its own following line, wrapping if necessary. Show full title in Details. Merged desktop rows use one line with title and identity. On phone wrap every open row in top and bottom rules (at least four rows total), merged rows in three rows minimum, followed by one inert row in both cases.
+Start at the width-derived tier and let `T = max(12, min(22, measured_title_width))`. If `P - metadata_width - 2 < T`, remove author, then move labeled points to line two. If still below 12 cells, shorten `repo#number` to `#number`. If even that breaks 12 cells, move metadata to a following line wrapped by field without splitting `#number` or age. Ellipsize only the title at a grapheme boundary.
+
+Line two owns the entire content width `P`, leading with the authoritative action or wait sentence followed by ` · ` (` . ` in ASCII chrome) and deduplicated typed readiness facts in order: checks, merge obstacle (omitting clean mergeability in list rows), change requests, draft/stacked, approvals (`No approvals`, `1 approval`, `1 of 2 approvals`, `No approvals required`, or `Reviews unknown` on overview-only snapshots), displaced review points, pending reviews, and unconfirmed agent activity (`{Agent} activity unknown`). Pack whole clauses greedily across lines with zero edge separators; split an oversized clause only at word then grapheme boundaries and never ellipsize status facts. Show full title and full pending reviewer names (`Pending reviews (2)  Aiko, team WEB`) in Details. Merged rows use the same identity rules, replacing age with `Merged HH:MM` in local time and omitting points. On phone wrap every open row in top and bottom rules (at least four rows total), merged rows in three rows minimum, followed by one inert row in both cases.
 
 ## Theme and contrast
 
@@ -761,14 +763,17 @@ Lead with the action or the wait. Use names only when they explain who acts next
 | BOT_PR | Package update ready |
 | SLA breach | Overdue · 9h |
 | PENDING / DRAFT | Checks running / Draft |
-| Awaiting reviewer / author | Waiting for Aiko to review / Mina is fixing review points |
+| Awaiting reviewer / author | Waiting for Aiko to review / Waiting for team WEB to review / Waiting for 2 reviews / Mina is fixing review points |
+| Assigned reviewers (Details) | Pending reviews (2)  Aiko, team WEB / Pending reviews (24) · 20 shown / Review requests unknown |
+| Review requested / dismissed (History) | Asked Aiko to review / Asked team WEB to review / Asked you to review / Mina's review dismissed by Jonas |
 | Agent busy / rechecking | Claude is reviewing / Codex is checking fixes |
 | Agent working / idle watch | Antigravity is fixing 2 points / Grok is watching |
+| Agent activity unconfirmed | {ordinary PR reason} · {Agent} activity unknown (Details: `{Agent} activity unknown. Last update 18m ago.`) |
 | BLOCKED | {Agent} asks — {full question} |
 | Permission / login | {Agent} asks for permission / {Agent} needs sign-in |
-| Agent exited | {Agent} stopped. Open agent to resume. |
+| Confirmed unexpected exit | {Agent} stopped (Details: `{Agent} stopped. Open agent to resume.` or `{Agent} stopped. Start Defend again to continue.`) |
 | HOLD, by plan | {Agent} holds for merge / {Agent} holds for approval / {Agent} holds for approval and merge |
-| Invalidated | New commit. Nothing sent. / Reviews changed. Nothing sent. / Checks changed. Nothing sent. |
+| Invalidated / expired hold | New commit. Nothing sent. / Reviews changed. Nothing sent. / Checks changed. Nothing sent. / Hold expired. Nothing sent. |
 | Question gone / session gone | Already answered. Close to return. / Session ended. Nothing stopped. |
 | GO queued / NOT YET | Decision sent to {Agent}. / {Agent} will wait. |
 | Success! | Merged at 11:20 after 3 rounds and 2 days |
@@ -822,7 +827,7 @@ Readiness uses single-cell `✓`, `✗`, `○` beside explicit outcomes. If ambi
 | `─ ━ │` and all corners and joins | `-`, `=`, vertical bar, `+` for every corner and join |
 | `▸ ▲ ▼ ▏` | `> ^ v` and vertical bar |
 | `← ↑ → ↓` | `< ^ > v` |
-| `█ ░` in progress and `▁▂▃▄▅▆▇█` in charts | `# .` and `12345678` |
+| `▁▂▃▄▅▆▇█` in Week charts | `12345678` |
 | `· … — – × ’` | `. ~ - - x '` |
 
 ## Backend handoff

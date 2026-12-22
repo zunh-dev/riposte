@@ -577,8 +577,12 @@ pub fn extract_active_alerts(
         }
     }
 
-    // Reason 2: PersonNeeded — linked agent asking, holding, needing permission/sign-in, or stopped.
+    // Reason 2: PersonNeeded — linked agent asking, holding, needing permission/sign-in, or
+    // confirmed unexpected exit (never intentionally ended or unconfirmed sessions).
     for session in sessions {
+        if session.stopped && !session.unexpectedly_stopped {
+            continue;
+        }
         let Some(&title) = active_board_prs.get(&session.pr_key) else {
             continue;
         };
@@ -604,7 +608,9 @@ pub fn extract_active_alerts(
                 })
             }),
             SessionSignal::Stopped { .. } => Some(PersonNeededKind::Stopped),
-            SessionSignal::Active { .. } | SessionSignal::Watching { .. } => None,
+            SessionSignal::Active { .. }
+            | SessionSignal::Watching { .. }
+            | SessionSignal::Unconfirmed { .. } => None,
         };
 
         if let Some(kind) = needed_kind {
@@ -913,6 +919,7 @@ mod tests {
             author: author.to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state,
             created_at: Timestamp::from_second(now.as_second() - 7_200).expect("valid ts"),
             updated_at: Timestamp::from_second(now.as_second() - 1_800).expect("valid ts"),
@@ -933,6 +940,8 @@ mod tests {
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: Vec::new(),
@@ -956,6 +965,7 @@ mod tests {
             watching: true,
             terminal_prompt: None,
             stopped: false,
+            unexpectedly_stopped: false,
             open_question: None,
             open_hold: None,
             state_changed_at: Timestamp::from_second(now.as_second() - 300).expect("valid ts"),
@@ -1166,6 +1176,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn person_needed_covers_question_permission_signin_and_unexpected_stop() {
         let now = ts("2026-03-18T14:30:00Z");
         let viewer = Viewer::new("jonas");
@@ -1236,10 +1247,44 @@ mod tests {
 
         let mut s_x = sample_session("acme/api#124", "s-x", AgentProvider::Grok, now);
         s_x.watching = false;
+        s_x.stopped = true;
+        s_x.unexpectedly_stopped = true;
         s_x.heartbeat_at = Some(Timestamp::from_second(now.as_second() - 120).expect("ts"));
 
-        let prs = vec![pr_question, pr_permission, pr_signin, pr_stopped];
-        let sessions = vec![s_q, s_p, s_s, s_x];
+        // Unconfirmed stale session and intentionally stopped session MUST NOT emit alerts.
+        let pr_unconfirmed = sample_pr(
+            "acme/api#125",
+            "API-412 Cache",
+            "jonas",
+            PrLifecycleState::Open,
+            now,
+        );
+        let mut s_unconfirmed = sample_session("acme/api#125", "s-unc", AgentProvider::Claude, now);
+        s_unconfirmed.watching = true;
+        s_unconfirmed.heartbeat_at =
+            Some(Timestamp::from_second(now.as_second() - 120).expect("ts"));
+
+        let pr_intentional = sample_pr(
+            "acme/api#126",
+            "API-413 Cleanup",
+            "jonas",
+            PrLifecycleState::Open,
+            now,
+        );
+        let mut s_intentional = sample_session("acme/api#126", "s-int", AgentProvider::Codex, now);
+        s_intentional.watching = false;
+        s_intentional.stopped = true;
+        s_intentional.unexpectedly_stopped = false;
+
+        let prs = vec![
+            pr_question,
+            pr_permission,
+            pr_signin,
+            pr_stopped,
+            pr_unconfirmed,
+            pr_intentional,
+        ];
+        let sessions = vec![s_q, s_p, s_s, s_x, s_unconfirmed, s_intentional];
         let ctx = BoardContext {
             viewer: &viewer,
             teams: &[],
@@ -1256,6 +1301,8 @@ mod tests {
         assert!(keys.contains("needed:acme/api#121:s-q:ask:q-1:2"));
         assert!(keys.contains("needed:acme/api#122:s-p:permission"));
         assert!(keys.contains("needed:acme/api#123:s-s:sign_in"));
+        assert!(!keys.contains("needed:acme/api#125:s-unc:stopped"));
+        assert!(!keys.contains("needed:acme/api#126:s-int:stopped"));
         assert!(keys.contains("needed:acme/api#124:s-x:stopped"));
     }
 

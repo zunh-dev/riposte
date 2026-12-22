@@ -45,7 +45,7 @@ const INIT_RETRY_MAX_BACKOFF_MS: u64 = 100;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// Latest embedded SQLite schema migration version.
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 6;
 
 /// Alias matching the trait/handle naming in `docs/architecture.md`.
 pub type StoreHandle = SqliteStore;
@@ -252,6 +252,10 @@ pub struct StoredSession {
     /// Launch lifecycle state distinguishing active sessions from in-flight/cancelling launches.
     #[serde(default)]
     pub launch_state: SessionLaunchState,
+    /// Timestamp when an unexpected exit was confirmed by live provider or Rex evidence (`None`
+    /// for active sessions and intentionally stopped sessions).
+    #[serde(default)]
+    pub unexpected_exit_at: Option<Timestamp>,
     /// Most recent 30 s process heartbeat.
     pub heartbeat_at: Option<Timestamp>,
     /// Timestamp when the current session state began.
@@ -281,6 +285,7 @@ impl StoredSession {
             watching: self.watching,
             terminal_prompt: self.terminal_prompt,
             stopped: self.stopped,
+            unexpectedly_stopped: self.unexpected_exit_at.is_some(),
             open_question,
             open_hold,
             state_changed_at: self.state_changed_at,
@@ -1202,6 +1207,72 @@ impl SqliteStore {
         .await
     }
 
+    /// Atomically transitions a live session from waiting (`watch`/`hold`) back into active work
+    /// (`watching = false`, `activity = Working`, fresh heartbeat and `state_changed_at`), guarded
+    /// by `(session_id, pr_key)` and `stopped = 0` so ended or replaced sessions are never touched.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn resume_session_working(
+        &self,
+        session_id: String,
+        pr_key: PrKey,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::ResumeSessionWorking {
+            session_id,
+            pr_key,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Refreshes live provider observation (`activity`, `terminal_prompt`, `heartbeat_at`) for an
+    /// active session without erasing an active watch wait or reviving an ended session.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn update_session_live_observation(
+        &self,
+        session_id: String,
+        pr_key: PrKey,
+        activity: Option<AgentActivity>,
+        terminal_prompt: Option<TerminalPrompt>,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::UpdateSessionLiveObservation {
+            session_id,
+            pr_key,
+            activity,
+            terminal_prompt,
+            now,
+            reply,
+        })
+        .await
+    }
+
+    /// Atomically records a confirmed unexpected exit for an active session (`stopped = 1`
+    /// releasing the PR reservation for replacement launch, `unexpected_exit_at = now` keeping
+    /// the actionable exit record visible, and closing any open holds and questions).
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn mark_session_unexpectedly_stopped(
+        &self,
+        session_id: String,
+        pr_key: PrKey,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        self.call(|reply| StoreRequest::MarkSessionUnexpectedlyStopped {
+            session_id,
+            pr_key,
+            now,
+            reply,
+        })
+        .await
+    }
+
     /// Refreshes the hold-specific heartbeat timestamp for an open `(hold_id, revision)` row so
     /// dashboards observe fresh liveness on `riposte hold`.
     ///
@@ -1876,6 +1947,26 @@ enum StoreRequest {
         now: Timestamp,
         reply: oneshot::Sender<Result<bool, StoreError>>,
     },
+    ResumeSessionWorking {
+        session_id: String,
+        pr_key: PrKey,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    UpdateSessionLiveObservation {
+        session_id: String,
+        pr_key: PrKey,
+        activity: Option<AgentActivity>,
+        terminal_prompt: Option<TerminalPrompt>,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    MarkSessionUnexpectedlyStopped {
+        session_id: String,
+        pr_key: PrKey,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
     UpdateHoldHeartbeat {
         hold_id: String,
         revision: u64,
@@ -2271,6 +2362,13 @@ CREATE TABLE past_prs (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX idx_past_prs_owner_updated ON past_prs (owner, updated_at);
+",
+    },
+    Migration {
+        version: 6,
+        name: "0006_session_unexpected_exit",
+        sql: r"
+ALTER TABLE sessions ADD COLUMN unexpected_exit_at INTEGER;
 ",
     },
 ];
@@ -2672,6 +2770,49 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
                 reply,
             } => {
                 let res = handle_update_session_heartbeat(&mut conn, &session_id, watching, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::ResumeSessionWorking {
+                session_id,
+                pr_key,
+                now,
+                reply,
+            } => {
+                let res = handle_resume_session_working(&mut conn, &session_id, &pr_key, now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::UpdateSessionLiveObservation {
+                session_id,
+                pr_key,
+                activity,
+                terminal_prompt,
+                now,
+                reply,
+            } => {
+                let res = handle_update_session_live_observation(
+                    &mut conn,
+                    &session_id,
+                    &pr_key,
+                    activity.as_ref(),
+                    terminal_prompt,
+                    now,
+                );
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::MarkSessionUnexpectedlyStopped {
+                session_id,
+                pr_key,
+                now,
+                reply,
+            } => {
+                let res =
+                    handle_mark_session_unexpectedly_stopped(&mut conn, &session_id, &pr_key, now);
                 let ok = res.is_ok();
                 let _ = reply.send(res);
                 ok
@@ -3379,6 +3520,7 @@ type RawSessionRow = (
     i64,
     String,
     Option<i64>,
+    Option<i64>,
     i64,
     i64,
     i64,
@@ -3410,9 +3552,10 @@ fn extract_raw_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawSession
         r.get::<_, i64>(10)?,
         r.get::<_, String>(11)?,
         r.get::<_, Option<i64>>(12)?,
-        r.get::<_, i64>(13)?,
+        r.get::<_, Option<i64>>(13)?,
         r.get::<_, i64>(14)?,
         r.get::<_, i64>(15)?,
+        r.get::<_, i64>(16)?,
     ))
 }
 
@@ -3430,6 +3573,7 @@ fn decode_session_row(row: RawSessionRow) -> Result<StoredSession, StoreError> {
         prompt_json,
         stopped,
         launch_state_s,
+        unexpected_exit_at,
         heartbeat_at,
         state_changed_at,
         created_at,
@@ -3465,6 +3609,7 @@ fn decode_session_row(row: RawSessionRow) -> Result<StoredSession, StoreError> {
         terminal_prompt,
         stopped: stopped != 0,
         launch_state,
+        unexpected_exit_at: opt_nanos_to_ts(unexpected_exit_at)?,
         heartbeat_at: opt_nanos_to_ts(heartbeat_at)?,
         state_changed_at: nanos_to_ts(state_changed_at)?,
         created_at: nanos_to_ts(created_at)?,
@@ -3508,12 +3653,19 @@ fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Resu
         .map(serde_json::to_string)
         .transpose()?;
 
+    if !session.stopped {
+        tx.execute(
+            "UPDATE sessions SET unexpected_exit_at = NULL WHERE pr_key = ?1 AND unexpected_exit_at IS NOT NULL",
+            params![target_slug],
+        )?;
+    }
+
     tx.execute(
         "INSERT INTO sessions (session_id, pr_key, provider, role, finish_mode,
                                external_session_id, rex_block_id, activity_json, watching,
-                               terminal_prompt, stopped, launch_state, heartbeat_at,
-                               state_changed_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                               terminal_prompt, stopped, launch_state, unexpected_exit_at,
+                               heartbeat_at, state_changed_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(session_id) DO UPDATE SET
             provider = excluded.provider,
             role = excluded.role,
@@ -3524,6 +3676,7 @@ fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Resu
             watching = excluded.watching,
             terminal_prompt = excluded.terminal_prompt,
             stopped = excluded.stopped,
+            unexpected_exit_at = excluded.unexpected_exit_at,
             heartbeat_at = excluded.heartbeat_at,
             state_changed_at = excluded.state_changed_at,
             updated_at = excluded.updated_at",
@@ -3540,6 +3693,7 @@ fn handle_upsert_session(conn: &mut Connection, session: &StoredSession) -> Resu
             prompt_json,
             i64::from(session.stopped),
             session.launch_state.as_str(),
+            opt_ts_to_nanos(session.unexpected_exit_at)?,
             opt_ts_to_nanos(session.heartbeat_at)?,
             ts_to_nanos(session.state_changed_at)?,
             ts_to_nanos(session.created_at)?,
@@ -3561,7 +3715,7 @@ fn handle_reserve_active_session(
         .query_row(
             "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
                     rex_block_id, activity_json, watching, terminal_prompt, stopped,
-                    launch_state, heartbeat_at, state_changed_at, created_at, updated_at
+                    launch_state, unexpected_exit_at, heartbeat_at, state_changed_at, created_at, updated_at
              FROM sessions WHERE session_id = ?1",
             params![session.session_id],
             extract_raw_session_row,
@@ -3588,7 +3742,7 @@ fn handle_reserve_active_session(
         .query_row(
             "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
                     rex_block_id, activity_json, watching, terminal_prompt, stopped,
-                    launch_state, heartbeat_at, state_changed_at, created_at, updated_at
+                    launch_state, unexpected_exit_at, heartbeat_at, state_changed_at, created_at, updated_at
              FROM sessions
              WHERE pr_key = ?1 AND stopped = 0
              ORDER BY updated_at DESC, session_id ASC
@@ -3603,6 +3757,7 @@ fn handle_reserve_active_session(
 
     let mut reserved = session.clone();
     reserved.stopped = false;
+    reserved.unexpected_exit_at = None;
     let activity_json = reserved
         .activity
         .as_ref()
@@ -3614,12 +3769,18 @@ fn handle_reserve_active_session(
         .map(serde_json::to_string)
         .transpose()?;
 
+    // Starting a replacement session clears any prior unresolved unexpected exit on this PR.
+    tx.execute(
+        "UPDATE sessions SET unexpected_exit_at = NULL WHERE pr_key = ?1 AND unexpected_exit_at IS NOT NULL",
+        params![target_slug],
+    )?;
+
     tx.execute(
         "INSERT INTO sessions (session_id, pr_key, provider, role, finish_mode,
                                external_session_id, rex_block_id, activity_json, watching,
-                               terminal_prompt, stopped, launch_state, heartbeat_at,
-                               state_changed_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, ?12, ?13, ?14, ?15)",
+                               terminal_prompt, stopped, launch_state, unexpected_exit_at,
+                               heartbeat_at, state_changed_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11, NULL, ?12, ?13, ?14, ?15)",
         params![
             reserved.session_id,
             target_slug,
@@ -3671,7 +3832,7 @@ fn handle_finalize_session_launch(
         .query_row(
             "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
                     rex_block_id, activity_json, watching, terminal_prompt, stopped,
-                    launch_state, heartbeat_at, state_changed_at, created_at, updated_at
+                    launch_state, unexpected_exit_at, heartbeat_at, state_changed_at, created_at, updated_at
              FROM sessions WHERE session_id = ?1 AND pr_key = ?2",
             params![session_id, slug],
             extract_raw_session_row,
@@ -3707,7 +3868,7 @@ fn handle_finalize_session_launch(
             .query_row(
                 "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
                         rex_block_id, activity_json, watching, terminal_prompt, stopped,
-                        launch_state, heartbeat_at, state_changed_at, created_at, updated_at
+                        launch_state, unexpected_exit_at, heartbeat_at, state_changed_at, created_at, updated_at
                  FROM sessions WHERE session_id = ?1",
                 params![session_id],
                 extract_raw_session_row,
@@ -3740,7 +3901,7 @@ fn handle_finalize_session_launch(
         .query_row(
             "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
                     rex_block_id, activity_json, watching, terminal_prompt, stopped,
-                    launch_state, heartbeat_at, state_changed_at, created_at, updated_at
+                    launch_state, unexpected_exit_at, heartbeat_at, state_changed_at, created_at, updated_at
              FROM sessions WHERE session_id = ?1",
             params![session_id],
             extract_raw_session_row,
@@ -3765,7 +3926,7 @@ fn handle_request_cancel_pending_launch(
         .query_row(
             "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
                     rex_block_id, activity_json, watching, terminal_prompt, stopped,
-                    launch_state, heartbeat_at, state_changed_at, created_at, updated_at
+                    launch_state, unexpected_exit_at, heartbeat_at, state_changed_at, created_at, updated_at
              FROM sessions WHERE session_id = ?1",
             params![session_id],
             extract_raw_session_row,
@@ -3794,7 +3955,7 @@ fn handle_request_cancel_pending_launch(
                 .query_row(
                     "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
                             rex_block_id, activity_json, watching, terminal_prompt, stopped,
-                            launch_state, heartbeat_at, state_changed_at, created_at, updated_at
+                            launch_state, unexpected_exit_at, heartbeat_at, state_changed_at, created_at, updated_at
                      FROM sessions WHERE session_id = ?1",
                     params![session_id],
                     extract_raw_session_row,
@@ -3841,21 +4002,21 @@ fn handle_stop_session_matching(
 ) -> Result<StopSessionStoreOutcome, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let slug = pr_key.slug();
-    let existing: Option<(String, i64)> = tx
+    let existing: Option<(String, i64, Option<i64>)> = tx
         .query_row(
-            "SELECT pr_key, stopped FROM sessions WHERE session_id = ?1",
+            "SELECT pr_key, stopped, unexpected_exit_at FROM sessions WHERE session_id = ?1",
             params![session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
 
-    let Some((actual_pr, stopped_flag)) = existing else {
+    let Some((actual_pr, stopped_flag, unexpected_exit)) = existing else {
         return Ok(StopSessionStoreOutcome::NotFound);
     };
     if actual_pr != slug {
         return Ok(StopSessionStoreOutcome::PrMismatch { actual_pr });
     }
-    if stopped_flag != 0 {
+    if stopped_flag != 0 && unexpected_exit.is_none() {
         return Ok(StopSessionStoreOutcome::AlreadyStopped);
     }
 
@@ -3863,8 +4024,8 @@ fn handle_stop_session_matching(
     tx.execute(
         "UPDATE sessions
          SET stopped = 1, watching = 0, activity_json = NULL, launch_state = 'active',
-             state_changed_at = ?1, updated_at = ?1
-         WHERE session_id = ?2 AND pr_key = ?3 AND stopped = 0",
+             unexpected_exit_at = NULL, state_changed_at = ?1, updated_at = ?1
+         WHERE session_id = ?2 AND pr_key = ?3",
         params![now_nanos, session_id, slug],
     )?;
 
@@ -3898,7 +4059,7 @@ fn handle_load_sessions(conn: &Connection) -> Result<Vec<StoredSession>, StoreEr
     let mut stmt = conn.prepare(
         "SELECT session_id, pr_key, provider, role, finish_mode, external_session_id,
                 rex_block_id, activity_json, watching, terminal_prompt, stopped,
-                launch_state, heartbeat_at, state_changed_at, created_at, updated_at
+                launch_state, unexpected_exit_at, heartbeat_at, state_changed_at, created_at, updated_at
          FROM sessions
          ORDER BY updated_at DESC, session_id ASC",
     )?;
@@ -3939,6 +4100,121 @@ fn handle_update_session_heartbeat(
             params![now_nanos, session_id],
         )?,
     };
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+fn handle_resume_session_working(
+    conn: &mut Connection,
+    session_id: &str,
+    pr_key: &PrKey,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now_nanos = ts_to_nanos(now)?;
+    let working_json = serde_json::to_string(&AgentActivity::Working)?;
+    let updated = tx.execute(
+        "UPDATE sessions
+         SET watching = 0, activity_json = ?1, heartbeat_at = ?2,
+             state_changed_at = ?2, updated_at = ?2
+         WHERE session_id = ?3 AND pr_key = ?4 AND stopped = 0",
+        params![working_json, now_nanos, session_id, pr_key.slug()],
+    )?;
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+fn handle_update_session_live_observation(
+    conn: &mut Connection,
+    session_id: &str,
+    pr_key: &PrKey,
+    activity: Option<&AgentActivity>,
+    terminal_prompt: Option<TerminalPrompt>,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let slug = pr_key.slug();
+    let existing: Option<(i64, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT watching, activity_json, terminal_prompt FROM sessions
+             WHERE session_id = ?1 AND pr_key = ?2 AND stopped = 0",
+            params![session_id, slug],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((watching_flag, prev_activity, prev_prompt)) = existing else {
+        tx.commit()?;
+        return Ok(false);
+    };
+    let now_nanos = ts_to_nanos(now)?;
+    let prompt_json = terminal_prompt
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    let next_activity = if watching_flag != 0 {
+        prev_activity.clone()
+    } else if let Some(act) = activity {
+        Some(serde_json::to_string(act)?)
+    } else {
+        prev_activity.clone()
+    };
+    let state_changed = next_activity != prev_activity || prompt_json != prev_prompt;
+    let updated = if state_changed {
+        tx.execute(
+            "UPDATE sessions
+             SET activity_json = ?1, terminal_prompt = ?2, heartbeat_at = ?3,
+                 state_changed_at = ?3, updated_at = ?3
+             WHERE session_id = ?4 AND pr_key = ?5 AND stopped = 0",
+            params![next_activity, prompt_json, now_nanos, session_id, slug],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE sessions
+             SET heartbeat_at = ?1, updated_at = ?1
+             WHERE session_id = ?2 AND pr_key = ?3 AND stopped = 0",
+            params![now_nanos, session_id, slug],
+        )?
+    };
+    tx.commit()?;
+    Ok(updated == 1)
+}
+
+fn handle_mark_session_unexpectedly_stopped(
+    conn: &mut Connection,
+    session_id: &str,
+    pr_key: &PrKey,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let slug = pr_key.slug();
+    let now_nanos = ts_to_nanos(now)?;
+    let updated = tx.execute(
+        "UPDATE sessions
+         SET stopped = 1, watching = 0, activity_json = NULL, terminal_prompt = NULL,
+             launch_state = 'active', unexpected_exit_at = ?1,
+             state_changed_at = ?1, updated_at = ?1
+         WHERE session_id = ?2 AND pr_key = ?3 AND stopped = 0",
+        params![now_nanos, session_id, slug],
+    )?;
+    if updated == 1 {
+        let gone_state = serde_json::to_string(&HoldState::Gone {
+            reason: Some("Agent exited unexpectedly".to_owned()),
+        })?;
+        let settled_state = serde_json::to_string(&QuestionState::Settled)?;
+        tx.execute(
+            "UPDATE holds
+             SET state_kind = 'gone', state_json = ?1, updated_at = ?2
+             WHERE session_id = ?3 AND pr_key = ?4
+                   AND state_kind IN ('open', 'approved') AND dispatched_at IS NULL",
+            params![gone_state, now_nanos, session_id, slug],
+        )?;
+        tx.execute(
+            "UPDATE questions
+             SET state_kind = 'settled', state_json = ?1, updated_at = ?2
+             WHERE session_id = ?3 AND pr_key = ?4 AND state_kind IN ('open', 'answered')",
+            params![settled_state, now_nanos, session_id, slug],
+        )?;
+    }
     tx.commit()?;
     Ok(updated == 1)
 }
@@ -4633,9 +4909,13 @@ fn handle_decide_hold(
 
     let next_state = match &req.decision {
         HoldDecision::Go => {
-            if let Err(err) =
-                record.validate_for_go(&req.hold_id, req.revision, &req.session_id, &req.head_sha)
-            {
+            if let Err(err) = record.validate_for_go_at(
+                &req.hold_id,
+                req.revision,
+                &req.session_id,
+                &req.head_sha,
+                now,
+            ) {
                 return Ok(HoldDecisionOutcome::Rejected(
                     HoldDecisionRejection::Validation(err),
                 ));
@@ -4974,7 +5254,7 @@ fn handle_finish_workflow_for_pr(
         )?;
         let active_stopped = tx.execute(
             "UPDATE sessions
-             SET watching = 0, stopped = 1, activity_json = NULL,
+             SET watching = 0, stopped = 1, activity_json = NULL, unexpected_exit_at = NULL,
                  state_changed_at = ?1, updated_at = ?1
              WHERE session_id = ?2 AND pr_key = ?3 AND launch_state = 'active'",
             params![now_nanos, sid, slug],
@@ -5001,9 +5281,10 @@ fn handle_finish_workflow_for_pr(
         )?;
         let active_stopped = tx.execute(
             "UPDATE sessions
-             SET watching = 0, stopped = 1, activity_json = NULL,
+             SET watching = 0, stopped = 1, activity_json = NULL, unexpected_exit_at = NULL,
                  state_changed_at = ?1, updated_at = ?1
-             WHERE pr_key = ?2 AND launch_state = 'active' AND (watching = 1 OR stopped = 0)",
+             WHERE pr_key = ?2 AND launch_state = 'active'
+                   AND (watching = 1 OR stopped = 0 OR unexpected_exit_at IS NOT NULL)",
             params![now_nanos, slug],
         )?;
         (holds, questions, pending_cancelled + active_stopped)
@@ -5561,6 +5842,7 @@ mod tests {
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: ts(1_766_300_000),
             updated_at: ts(1_766_300_600),
@@ -5575,6 +5857,8 @@ mod tests {
             required_approvals: 1,
             reviews: vec![],
             review_requests: vec![],
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 3,
             total_threads: 3,
             timeline: vec![],
@@ -6371,6 +6655,7 @@ mod tests {
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -6911,7 +7196,7 @@ mod tests {
             store.schema_version().await.expect("version"),
             LATEST_SCHEMA_VERSION
         );
-        assert_eq!(LATEST_SCHEMA_VERSION, 5);
+        assert_eq!(LATEST_SCHEMA_VERSION, 6);
 
         let sessions = store.load_sessions().await.expect("load sessions");
         let active: Vec<&StoredSession> = sessions.iter().filter(|s| !s.stopped).collect();

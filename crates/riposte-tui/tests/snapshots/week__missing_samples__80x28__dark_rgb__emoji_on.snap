@@ -68,10 +68,10 @@ hit_rects:
 [38, 47) x [0, 1) Board -> TeamTab { index: 2 }
 [49, 58) x [0, 1) Board -> TeamTab { index: 3 }
 [1, 79) x [3, 5) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[1, 79) x [5, 7) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
-[1, 79) x [7, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
-[1, 79) x [10, 12) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
-[1, 79) x [12, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[1, 79) x [5, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 79) x [8, 10) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
+[1, 79) x [11, 13) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 79) x [13, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
 [2, 11) x [14, 15) Board -> FocusDetails
 [2, 16) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: GoAhead { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
 [19, 32) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: NotYet { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }

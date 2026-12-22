@@ -14,12 +14,17 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use riposte_app::backend::{DashboardSnapshot, PrDetailSnapshot};
 use riposte_app::config::{KeyAction, KeyCode, Keymap};
-use riposte_core::agent::{AgentProvider, FinishMode, HoldVerification, Role, WorkflowKind};
+use riposte_core::agent::{
+    AgentProvider, FinishMode, HoldVerification, Role, SessionSignal, WorkflowKind,
+};
 use riposte_core::board::{
-    AttentionGroup, AttentionReason, BoardItem, DEFAULT_DONE_TODAY_CAP, format_age_label,
+    AttentionGroup, AttentionReason, BoardItem, DEFAULT_DONE_TODAY_CAP, OverviewFactKind,
+    OverviewFactTone, format_age_label, format_compact_age,
 };
 use riposte_core::clean::clean_single_line;
-use riposte_core::pull::{PrEvent, PrEventKind, PrKey, ReadinessState, ReviewVerdict};
+use riposte_core::pull::{
+    PendingReviewsSummary, PrEvent, PrEventKind, PrKey, ReadinessState, ReviewTarget, ReviewVerdict,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::dialogs::{ModalRenderOutput, render_top_modal};
@@ -2071,13 +2076,15 @@ pub(crate) fn apply_find_underline_to_runs(
 /// Computes the exact formatted lines for one open PR row at inner width `inner_w` (`C`).
 ///
 /// Enforces `docs/design.md#row-budget-and-shedding`:
-/// - `C >= 54`: 4-cell progress bar + fraction + age; author + repo + `#num`
-/// - `48..=53`: fraction + age; author + repo + `#num`
-/// - `41..=47`: fraction + age; repo + `#num`
-/// - `<= 40`: fraction + age; `#num`
-/// - Minimum 12 cells on left side and `>= 2` spaces before right metadata; advances tiers
-///   automatically when the left minimum fails; moves metadata to a following line if the narrowest
-///   tier still exceeds the left minimum.
+/// - Line 1: Title left + right-aligned `[points]  [author]  [repo#number]  [age]`
+///   - `C >= 54`: points, author, `repo#number`, age
+///   - `48..=53`: author, `repo#number`, age (points move to line 2)
+///   - `41..=47`: `repo#number`, age (points move to line 2)
+///   - `<= 40`: `#number`, age (points move to line 2)
+///   - Protects `T = max(12, min(22, measured_title_width))` before shedding author -> points,
+///     then 12 cells before shedding `repo` -> metadata continuation line.
+/// - Line 2: Full content width `P = C - 4` carrying lead sentence + ` · ` + deduplicated
+///   readiness overview facts, greedily packed by whole clause with zero edge separators.
 #[cfg_attr(not(test), allow(dead_code))]
 fn layout_open_pr_lines(
     item: &BoardItem,
@@ -2123,7 +2130,7 @@ pub(crate) fn layout_open_pr_lines_styled(
         );
     }
 
-    // --- Line 1 right metadata: progress bar + fraction + age ---
+    // --- Line 1 metadata fields: [points]  [author]  [repo#number]  [age] ---
     let age_raw = format_age_label(item.working_wait_secs, item.overdue);
     let age_text = g.sanitize_chrome_text(&age_raw);
     let age_style = if item.overdue {
@@ -2131,68 +2138,114 @@ pub(crate) fn layout_open_pr_lines_styled(
     } else {
         style_for(ThemeRole::Quiet)
     };
+    let show_author_allowed = item.role != Role::Author && !item.is_bot && !item.author.is_empty();
+    let author_display = format_author_display(&item.author);
+    let repo_name = item.key.repo().to_owned();
+    let pr_num = format!("#{}", item.key.number());
 
-    let build_line1_right = |include_bar: bool, include_fraction: bool| -> Vec<StyledRun> {
-        let mut runs = Vec::new();
-        if let Some(progress) = item.review_progress {
-            if include_bar {
-                let filled = progress.filled_bar_cells();
-                let empty = 4usize.saturating_sub(filled);
-                if filled > 0 {
-                    runs.push(StyledRun {
-                        text: g.bar_filled.repeat(filled),
-                        style: style_for(ThemeRole::Good),
-                    });
-                }
-                if empty > 0 {
-                    runs.push(StyledRun {
-                        text: g.bar_empty.repeat(empty),
-                        style: style_for(ThemeRole::Quiet),
-                    });
-                }
-                runs.push(StyledRun {
-                    text: " ".to_owned(),
-                    style: style_for(ThemeRole::Quiet),
-                });
-            }
-            if include_fraction {
-                runs.push(StyledRun {
-                    text: format!("{}/{}", progress.resolved, progress.total),
-                    style: style_for(ThemeRole::Quiet),
-                });
-                runs.push(StyledRun {
-                    text: "   ".to_owned(),
-                    style: style_for(ThemeRole::Quiet),
-                });
-            }
+    let num_style = if item.role == Role::Author {
+        style_for(ThemeRole::Yours)
+    } else {
+        style_for(ThemeRole::Quiet)
+    };
+    let repo_style = style_for(ThemeRole::Quiet);
+    let author_style = style_for(ThemeRole::Others);
+
+    let points_field = item.review_progress.map(|p| {
+        let role = if p.all_resolved() {
+            ThemeRole::Quiet
+        } else {
+            ThemeRole::Bad
+        };
+        StyledRun {
+            text: p.list_label(),
+            style: style_for(role),
         }
-        runs.push(StyledRun {
-            text: age_text.clone(),
-            style: age_style,
-        });
-        runs
+    });
+
+    let build_meta_fields =
+        |inc_points: bool, inc_author: bool, inc_repo: bool| -> Vec<Vec<StyledRun>> {
+            let mut fields = Vec::with_capacity(4);
+            if inc_points && let Some(ref pf) = points_field {
+                fields.push(vec![pf.clone()]);
+            }
+            if inc_author && show_author_allowed {
+                fields.push(vec![StyledRun {
+                    text: author_display.clone(),
+                    style: author_style,
+                }]);
+            }
+            let mut ref_runs = Vec::with_capacity(2);
+            if inc_repo {
+                ref_runs.push(StyledRun {
+                    text: repo_name.clone(),
+                    style: repo_style,
+                });
+            }
+            ref_runs.push(StyledRun {
+                text: pr_num.clone(),
+                style: num_style,
+            });
+            fields.push(ref_runs);
+            fields.push(vec![StyledRun {
+                text: age_text.clone(),
+                style: age_style,
+            }]);
+            fields
+        };
+
+    let flatten_fields = |fields: &[Vec<StyledRun>]| -> Vec<StyledRun> {
+        let mut out = Vec::new();
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(StyledRun {
+                    text: "  ".to_owned(),
+                    style: repo_style,
+                });
+            }
+            out.extend(field.iter().cloned());
+        }
+        out
     };
 
-    // Start at the width-derived tier and shed automatically if left minimum (12) + gap (2) fails.
-    let mut line1_tier = u8::from(inner_w < 54);
-    let mut line1_right = build_line1_right(line1_tier == 0, true);
-    let mut line1_overflow_meta = false;
-
-    while runs_width(&line1_right, theme) + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH > content_w {
-        if line1_tier == 0 && item.review_progress.is_some() {
-            // Advance from Tier 0 -> Tier 1 (drop bar, keep fraction).
-            line1_tier = 1;
-            line1_right = build_line1_right(false, true);
-        } else {
-            // Even the narrowest tier breaks the 12-cell minimum: move metadata to its own line.
-            line1_overflow_meta = true;
-            break;
-        }
-    }
+    // Start at the width-derived tier.
+    let mut inc_points = inner_w >= 54 && points_field.is_some();
+    let mut inc_author = inner_w >= 48 && show_author_allowed;
+    let mut inc_repo = inner_w >= 41;
 
     let clean_title = clean_single_line(&item.title);
+    let measured_title_w = theme.display_width(&clean_title);
+    let target_title_w = measured_title_w
+        .clamp(MIN_ROW_LEFT_WIDTH, 22)
+        .min(content_w);
+
+    let mut meta_fields = build_meta_fields(inc_points, inc_author, inc_repo);
+    let mut meta_runs = flatten_fields(&meta_fields);
+    let mut meta_w = runs_width(&meta_runs, theme);
+
+    if content_w < meta_w + MIN_ROW_META_GAP + target_title_w && inc_author {
+        inc_author = false;
+        meta_fields = build_meta_fields(inc_points, inc_author, inc_repo);
+        meta_runs = flatten_fields(&meta_fields);
+        meta_w = runs_width(&meta_runs, theme);
+    }
+    if content_w < meta_w + MIN_ROW_META_GAP + target_title_w && inc_points {
+        inc_points = false;
+        meta_fields = build_meta_fields(inc_points, inc_author, inc_repo);
+        meta_runs = flatten_fields(&meta_fields);
+        meta_w = runs_width(&meta_runs, theme);
+    }
+    if content_w < meta_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH && inc_repo {
+        inc_repo = false;
+        meta_fields = build_meta_fields(inc_points, inc_author, inc_repo);
+        meta_runs = flatten_fields(&meta_fields);
+        meta_w = runs_width(&meta_runs, theme);
+    }
+    let meta_overflow = content_w < meta_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH;
+    let points_shown_on_line1 = inc_points && points_field.is_some();
+
     let mut lines = Vec::with_capacity(3);
-    if line1_overflow_meta {
+    if meta_overflow {
         let fitted_title = truncate_to_width(&clean_title, content_w, theme);
         lines.push(RenderedRowLine {
             has_cursor: selected,
@@ -2207,19 +2260,24 @@ pub(crate) fn layout_open_pr_lines_styled(
             right: Vec::new(),
             selected,
         });
-        for meta_line in
-            wrap_runs_plain(&line1_right, content_w, style_for(ThemeRole::Quiet), theme)
-        {
+        for field_line in pack_styled_clauses(
+            &meta_fields,
+            &StyledRun {
+                text: "  ".to_owned(),
+                style: repo_style,
+            },
+            content_w,
+            theme,
+        ) {
             lines.push(RenderedRowLine {
                 has_cursor: false,
-                left: meta_line,
+                left: apply_find_underline_to_runs(field_line, find_filter, theme),
                 right: Vec::new(),
                 selected,
             });
         }
     } else {
-        let right_w = runs_width(&line1_right, theme);
-        let title_budget = content_w.saturating_sub(right_w + MIN_ROW_META_GAP);
+        let title_budget = content_w.saturating_sub(meta_w + MIN_ROW_META_GAP);
         let fitted_title = truncate_to_width(&clean_title, title_budget, theme);
         lines.push(RenderedRowLine {
             has_cursor: selected,
@@ -2231,141 +2289,268 @@ pub(crate) fn layout_open_pr_lines_styled(
                 find_filter,
                 theme,
             ),
-            right: line1_right,
+            right: apply_find_underline_to_runs(meta_runs, find_filter, theme),
             selected,
         });
     }
 
-    // --- Line 2 right metadata: [author] [repo] #number ---
-    let show_author_allowed = item.role != Role::Author && !item.is_bot && !item.author.is_empty();
-    let author_display = format_author_display(&item.author);
-    let repo_name = item.key.repo().to_owned();
-    let pr_num = format!("#{}", item.key.number());
+    // --- Line 2: full-width lead sentence + typed readiness overview clauses ---
+    let mut clauses: Vec<Vec<StyledRun>> = Vec::with_capacity(1 + item.overview_facts.len());
+    clauses.push(build_lead_status_clause(item, selected, theme));
 
-    let num_style = if item.role == Role::Author {
-        style_for(ThemeRole::Yours)
-    } else {
-        style_for(ThemeRole::Quiet)
-    };
-    let repo_style = style_for(ThemeRole::Quiet);
-    let author_style = style_for(ThemeRole::Others);
-
-    let build_line2_right = |tier: u8| -> Vec<StyledRun> {
-        let mut runs = Vec::new();
-        let include_author = tier <= 1 && show_author_allowed;
-        let include_repo = tier <= 2;
-
-        if include_author {
-            runs.push(StyledRun {
-                text: author_display.clone(),
-                style: author_style,
-            });
-            runs.push(StyledRun {
-                text: "  ".to_owned(),
-                style: repo_style,
-            });
+    let agent_style = style_for(ThemeRole::Agent);
+    let quiet_style = style_for(ThemeRole::Quiet);
+    for fact in &item.overview_facts {
+        if fact.kind == OverviewFactKind::ReviewPoints && points_shown_on_line1 {
+            continue;
         }
-        if include_repo {
-            runs.push(StyledRun {
-                text: format!("{repo_name} "),
-                style: repo_style,
-            });
+        let fact_text = g.sanitize_chrome_text(&clean_single_line(&fact.text));
+        if fact_text.is_empty() {
+            continue;
         }
-        runs.push(StyledRun {
-            text: pr_num.clone(),
-            style: num_style,
-        });
-        runs
-    };
-
-    let mut line2_tier: u8 = if inner_w >= 54 {
-        0
-    } else if inner_w >= 48 {
-        1
-    } else if inner_w >= 41 {
-        2
-    } else {
-        3
-    };
-    let mut line2_right = build_line2_right(line2_tier);
-    let mut line2_overflow_meta = false;
-
-    while runs_width(&line2_right, theme) + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH > content_w {
-        if line2_tier < 2 && show_author_allowed {
-            line2_tier = 2;
-            line2_right = build_line2_right(line2_tier);
-        } else if line2_tier < 3 {
-            line2_tier = 3;
-            line2_right = build_line2_right(line2_tier);
+        if fact.kind == OverviewFactKind::UnconfirmedAgent {
+            clauses.push(style_status_segment(
+                &fact_text,
+                item.unconfirmed_agent,
+                quiet_style,
+                agent_style,
+            ));
         } else {
-            line2_overflow_meta = true;
-            break;
+            let role = match fact.tone {
+                OverviewFactTone::Good => ThemeRole::Good,
+                OverviewFactTone::Bad => ThemeRole::Bad,
+                OverviewFactTone::Quiet => ThemeRole::Quiet,
+            };
+            clauses.push(vec![StyledRun {
+                text: fact_text,
+                style: style_for(role),
+            }]);
         }
     }
 
-    let clean_status = clean_single_line(&item.status_sentence);
-    let base_status_role = match item.reason {
-        AttentionReason::ChecksFailed | AttentionReason::MergeConflicts => ThemeRole::Bad,
-        AttentionReason::ReadyToMerge => ThemeRole::Good,
-        _ => ThemeRole::Quiet,
+    let sep_run = StyledRun {
+        text: format!(" {} ", g.mid_dot),
+        style: quiet_style,
     };
-    let base_status_style = style_for(base_status_role);
-    let agent_style = style_for(ThemeRole::Agent);
-
-    if line2_overflow_meta {
-        let wrapped = wrap_text_to_width(&clean_status, content_w, content_w, theme);
-        for seg in wrapped {
-            let styled =
-                style_status_segment(&seg, item.session_provider, base_status_style, agent_style);
-            lines.push(RenderedRowLine {
-                has_cursor: false,
-                left: apply_find_underline_to_runs(styled, find_filter, theme),
-                right: Vec::new(),
-                selected,
-            });
-        }
-        for meta_line in wrap_runs_plain(&line2_right, content_w, repo_style, theme) {
-            lines.push(RenderedRowLine {
-                has_cursor: false,
-                left: apply_find_underline_to_runs(meta_line, find_filter, theme),
-                right: Vec::new(),
-                selected,
-            });
-        }
-    } else {
-        let right_w = runs_width(&line2_right, theme);
-        let first_budget = content_w.saturating_sub(right_w + MIN_ROW_META_GAP);
-        let wrapped = wrap_text_to_width(&clean_status, first_budget, content_w, theme);
-        let line2_right_hl = apply_find_underline_to_runs(line2_right, find_filter, theme);
-        for (idx, seg) in wrapped.into_iter().enumerate() {
-            let styled =
-                style_status_segment(&seg, item.session_provider, base_status_style, agent_style);
-            lines.push(RenderedRowLine {
-                has_cursor: false,
-                left: apply_find_underline_to_runs(styled, find_filter, theme),
-                right: if idx == 0 {
-                    line2_right_hl.clone()
-                } else {
-                    Vec::new()
-                },
-                selected,
-            });
-        }
+    for packed_line in pack_styled_clauses(&clauses, &sep_run, content_w, theme) {
+        lines.push(RenderedRowLine {
+            has_cursor: false,
+            left: apply_find_underline_to_runs(packed_line, find_filter, theme),
+            right: Vec::new(),
+            selected,
+        });
     }
 
     lines
 }
 
-/// Computes the single formatted line for a `Done today` merged PR row at inner width `inner_w`.
-pub(crate) fn layout_done_pr_line_styled(
+fn build_lead_status_clause(item: &BoardItem, selected: bool, theme: &Theme) -> Vec<StyledRun> {
+    let style_for = |role: ThemeRole| -> Style {
+        if selected {
+            theme.selected_style(role)
+        } else {
+            theme.style(role)
+        }
+    };
+    let clean_status = clean_single_line(&item.status_sentence);
+    let agent_style = style_for(ThemeRole::Agent);
+    let quiet_style = style_for(ThemeRole::Quiet);
+
+    if item.session_provider.is_some() {
+        let rest_role = match item.reason {
+            AttentionReason::AgentStopped => ThemeRole::Bad,
+            AttentionReason::AgentActive | AttentionReason::AgentWatching => ThemeRole::Quiet,
+            _ => ThemeRole::Text,
+        };
+        return style_status_segment(
+            &clean_status,
+            item.session_provider,
+            style_for(rest_role),
+            agent_style,
+        );
+    }
+
+    if let Some(actor) = item.waiting_actor.as_deref()
+        && !actor.is_empty()
+        && let Some(pos) = clean_status.find(actor)
+    {
+        let mut out = Vec::with_capacity(3);
+        if pos > 0 {
+            out.push(StyledRun {
+                text: clean_status[..pos].to_owned(),
+                style: quiet_style,
+            });
+        }
+        out.push(StyledRun {
+            text: actor.to_owned(),
+            style: style_for(ThemeRole::Others),
+        });
+        let rest_start = pos + actor.len();
+        if rest_start < clean_status.len() {
+            out.push(StyledRun {
+                text: clean_status[rest_start..].to_owned(),
+                style: quiet_style,
+            });
+        }
+        return out;
+    }
+
+    let role = match item.reason {
+        AttentionReason::ChecksFailed
+        | AttentionReason::MergeConflicts
+        | AttentionReason::ReviewPointsToAnswer => ThemeRole::Bad,
+        AttentionReason::ReadyToMerge => ThemeRole::Good,
+        AttentionReason::ReviewRequested
+        | AttentionReason::TeamReviewRequested
+        | AttentionReason::FixesReadyToReview
+        | AttentionReason::PackageUpdateReady => ThemeRole::Text,
+        _ => ThemeRole::Quiet,
+    };
+    vec![StyledRun {
+        text: clean_status,
+        style: style_for(role),
+    }]
+}
+
+/// Packs whole styled clauses greedily onto lines of width `max_w`, inserting `sep` only between
+/// clauses on the same line (never at a line edge) and splitting oversized single clauses only at
+/// word boundaries, then grapheme boundaries.
+fn pack_styled_clauses(
+    clauses: &[Vec<StyledRun>],
+    sep: &StyledRun,
+    max_w: usize,
+    theme: &Theme,
+) -> Vec<Vec<StyledRun>> {
+    if max_w == 0 || clauses.is_empty() {
+        return Vec::new();
+    }
+    let sep_w = theme.display_width(&sep.text);
+    let mut lines: Vec<Vec<StyledRun>> = Vec::new();
+    let mut cur: Vec<StyledRun> = Vec::new();
+    let mut cur_w = 0usize;
+
+    for clause in clauses {
+        let clause_w = runs_width(clause, theme);
+        if clause_w == 0 {
+            continue;
+        }
+        if !cur.is_empty() && cur_w + sep_w + clause_w <= max_w {
+            cur.push(sep.clone());
+            cur.extend(clause.iter().cloned());
+            cur_w += sep_w + clause_w;
+            continue;
+        }
+        if !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0;
+        }
+        if clause_w <= max_w {
+            cur.extend(clause.iter().cloned());
+            cur_w = clause_w;
+        } else {
+            let split_lines = wrap_styled_runs_to_width(clause, max_w, theme);
+            let last_idx = split_lines.len().saturating_sub(1);
+            for (idx, line) in split_lines.into_iter().enumerate() {
+                if idx == last_idx {
+                    cur_w = runs_width(&line, theme);
+                    cur = line;
+                } else {
+                    lines.push(line);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Wraps a sequence of styled runs across lines of width `max_w` at word boundaries, falling back
+/// to grapheme boundaries only when a single word exceeds `max_w`.
+fn wrap_styled_runs_to_width(
+    runs: &[StyledRun],
+    max_w: usize,
+    theme: &Theme,
+) -> Vec<Vec<StyledRun>> {
+    if max_w == 0 {
+        return Vec::new();
+    }
+    let mut flat: Vec<(String, Style, usize)> = Vec::new();
+    for run in runs {
+        for g in run.text.graphemes(true) {
+            flat.push((g.to_owned(), run.style, theme.display_width(g)));
+        }
+    }
+    if flat.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<Vec<StyledRun>> = Vec::new();
+    let mut idx = 0usize;
+    while idx < flat.len() {
+        while idx < flat.len() && flat[idx].0 == " " && !out.is_empty() {
+            idx += 1;
+        }
+        if idx >= flat.len() {
+            break;
+        }
+        let mut width = 0usize;
+        let mut end = idx;
+        let mut last_space = None;
+        while end < flat.len() {
+            let w = flat[end].2;
+            if width + w > max_w && end > idx {
+                break;
+            }
+            if flat[end].0 == " " {
+                last_space = Some(end);
+            }
+            width += w;
+            end += 1;
+        }
+        let cut = if end < flat.len() {
+            last_space.filter(|&sp| sp > idx).unwrap_or(end)
+        } else {
+            end
+        };
+        let mut line_runs: Vec<StyledRun> = Vec::new();
+        for (gr, st, _) in &flat[idx..cut] {
+            if let Some(prev) = line_runs.last_mut()
+                && prev.style == *st
+            {
+                prev.text.push_str(gr);
+            } else {
+                line_runs.push(StyledRun {
+                    text: gr.clone(),
+                    style: *st,
+                });
+            }
+        }
+        out.push(line_runs);
+        idx = cut;
+    }
+    out
+}
+
+/// Computes the formatted line(s) for a `Done today` merged PR row at inner width `inner_w`.
+///
+/// Uses the same identity rules as open rows, replacing age with `Merged HH:MM` in `time_zone`
+/// and keeping rows single-line whenever possible.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn layout_done_pr_lines_styled(
     item: &BoardItem,
     inner_w: usize,
     selected: bool,
     motion_highlighted: bool,
     find_filter: Option<&FindFilter>,
+    time_zone: &TimeZone,
     theme: &Theme,
-) -> RenderedRowLine {
+) -> Vec<RenderedRowLine> {
     let content_w = inner_w.saturating_sub(4);
+    if content_w == 0 {
+        return Vec::new();
+    }
     let style_for = |role: ThemeRole| -> Style {
         if selected {
             theme.selected_style(role)
@@ -2389,6 +2574,10 @@ pub(crate) fn layout_done_pr_line_styled(
     let author_display = format_author_display(&item.author);
     let repo_name = item.key.repo().to_owned();
     let pr_num = format!("#{}", item.key.number());
+    let merged_label = item.merged_at.map_or_else(
+        || "Merged".to_owned(),
+        |ts| format!("Merged {}", format_local_hhmm(ts, time_zone)),
+    );
     let num_style = if item.role == Role::Author {
         style_for(ThemeRole::Yours)
     } else {
@@ -2396,58 +2585,111 @@ pub(crate) fn layout_done_pr_line_styled(
     };
     let repo_style = style_for(ThemeRole::Quiet);
     let author_style = style_for(ThemeRole::Others);
+    let merged_style = style_for(ThemeRole::Good);
 
-    let build_right = |tier: u8| -> Vec<StyledRun> {
-        let mut runs = Vec::new();
-        if tier <= 1 && show_author_allowed {
-            runs.push(StyledRun {
+    let build_fields = |inc_author: bool, inc_repo: bool| -> Vec<Vec<StyledRun>> {
+        let mut fields = Vec::with_capacity(3);
+        if inc_author && show_author_allowed {
+            fields.push(vec![StyledRun {
                 text: author_display.clone(),
                 style: author_style,
-            });
-            runs.push(StyledRun {
-                text: "  ".to_owned(),
+            }]);
+        }
+        let mut ref_runs = Vec::with_capacity(2);
+        if inc_repo {
+            ref_runs.push(StyledRun {
+                text: repo_name.clone(),
                 style: repo_style,
             });
         }
-        if tier <= 2 {
-            runs.push(StyledRun {
-                text: format!("{repo_name} "),
-                style: repo_style,
-            });
-        }
-        runs.push(StyledRun {
+        ref_runs.push(StyledRun {
             text: pr_num.clone(),
             style: num_style,
         });
-        runs
+        fields.push(ref_runs);
+        fields.push(vec![StyledRun {
+            text: merged_label.clone(),
+            style: merged_style,
+        }]);
+        fields
     };
 
-    let mut tier: u8 = if inner_w >= 48 {
-        1
-    } else if inner_w >= 41 {
-        2
-    } else {
-        3
-    };
-    let mut right = build_right(tier);
-    while runs_width(&right, theme) + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH > content_w {
-        if tier < 2 && show_author_allowed {
-            tier = 2;
-            right = build_right(tier);
-        } else if tier < 3 {
-            tier = 3;
-            right = build_right(tier);
-        } else {
-            break;
+    let flatten_fields = |fields: &[Vec<StyledRun>]| -> Vec<StyledRun> {
+        let mut out = Vec::new();
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(StyledRun {
+                    text: "  ".to_owned(),
+                    style: repo_style,
+                });
+            }
+            out.extend(field.iter().cloned());
         }
+        out
+    };
+
+    let clean_title = clean_single_line(&item.title);
+    let measured_title_w = theme.display_width(&clean_title);
+    let target_title_w = measured_title_w
+        .clamp(MIN_ROW_LEFT_WIDTH, 22)
+        .min(content_w);
+
+    let mut inc_author = inner_w >= 48 && show_author_allowed;
+    let mut inc_repo = inner_w >= 41;
+    let mut fields = build_fields(inc_author, inc_repo);
+    let mut right = flatten_fields(&fields);
+    let mut right_w = runs_width(&right, theme);
+
+    if content_w < right_w + MIN_ROW_META_GAP + target_title_w && inc_author {
+        inc_author = false;
+        fields = build_fields(inc_author, inc_repo);
+        right = flatten_fields(&fields);
+        right_w = runs_width(&right, theme);
+    }
+    if content_w < right_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH && inc_repo {
+        inc_repo = false;
+        fields = build_fields(inc_author, inc_repo);
+        right = flatten_fields(&fields);
+        right_w = runs_width(&right, theme);
     }
 
-    let right_w = runs_width(&right, theme);
-    let title_budget = content_w.saturating_sub(right_w + MIN_ROW_META_GAP);
-    let clean_title = clean_single_line(&item.title);
-    let fitted_title = truncate_to_width(&clean_title, title_budget, theme);
+    if content_w < right_w + MIN_ROW_META_GAP + MIN_ROW_LEFT_WIDTH {
+        let fitted_title = truncate_to_width(&clean_title, content_w, theme);
+        let mut out = vec![RenderedRowLine {
+            has_cursor: selected,
+            left: apply_find_underline_to_runs(
+                vec![StyledRun {
+                    text: fitted_title,
+                    style: title_style,
+                }],
+                find_filter,
+                theme,
+            ),
+            right: Vec::new(),
+            selected,
+        }];
+        for meta_line in pack_styled_clauses(
+            &fields,
+            &StyledRun {
+                text: "  ".to_owned(),
+                style: repo_style,
+            },
+            content_w,
+            theme,
+        ) {
+            out.push(RenderedRowLine {
+                has_cursor: false,
+                left: apply_find_underline_to_runs(meta_line, find_filter, theme),
+                right: Vec::new(),
+                selected,
+            });
+        }
+        return out;
+    }
 
-    RenderedRowLine {
+    let title_budget = content_w.saturating_sub(right_w + MIN_ROW_META_GAP);
+    let fitted_title = truncate_to_width(&clean_title, title_budget, theme);
+    vec![RenderedRowLine {
         has_cursor: selected,
         left: apply_find_underline_to_runs(
             vec![StyledRun {
@@ -2459,7 +2701,7 @@ pub(crate) fn layout_done_pr_line_styled(
         ),
         right: apply_find_underline_to_runs(right, find_filter, theme),
         selected,
-    }
+    }]
 }
 
 /// Highlights only the provider name inside a row status sentence (`docs/design.md#theme-and-contrast`).
@@ -2930,19 +3172,21 @@ fn render_desktop_list(
             });
             for item in &done_today {
                 let selected = ctx.selected_pr == Some(&item.key);
-                let line = layout_done_pr_line_styled(
+                for line in layout_done_pr_lines_styled(
                     item,
                     inner_w,
                     selected,
                     is_highlighted(&item.key),
                     active_filter,
+                    ctx.time_zone,
                     theme,
-                );
-                rows.push(DesktopListRow::PrLine {
-                    pr_key: item.key.clone(),
-                    group: AttentionGroup::DoneToday,
-                    line,
-                });
+                ) {
+                    rows.push(DesktopListRow::PrLine {
+                        pr_key: item.key.clone(),
+                        group: AttentionGroup::DoneToday,
+                        line,
+                    });
+                }
             }
             if active_filter.is_none() && total_done_in_team > DEFAULT_DONE_TODAY_CAP {
                 rows.push(DesktopListRow::DoneToggle {
@@ -3367,19 +3611,25 @@ fn render_wide_details(
             lines.push(DetailLine::single(seg, theme.style(ThemeRole::Good)));
         }
     } else {
-        let heading = if item
-            .readiness
-            .iter()
-            .all(|r| r.state == ReadinessState::Pass)
-        {
+        let heading = if item.merge_ready {
             "Ready to merge"
         } else {
             "Readiness"
         };
         lines.push(build_section_rule(heading, inner_w, theme));
+        let pending_lines =
+            build_pending_reviews_detail_lines(&item.pending_reviews, inner_w, theme);
+        let mut pending_inserted = false;
         for check in &item.readiness {
+            if !pending_inserted
+                && !pending_lines.is_empty()
+                && is_mergeability_readiness_label(&check.label)
+            {
+                lines.extend(pending_lines.clone());
+                pending_inserted = true;
+            }
             let (glyph, g_role, label_role) = readiness_glyph_and_roles(check.state, g);
-            let label = clean_single_line(&check.label);
+            let label = g.sanitize_chrome_text(&clean_single_line(&check.label));
             let text_budget = inner_w.saturating_sub(2);
             for (i, seg) in wrap_text_to_width(&label, text_budget, text_budget, theme)
                 .into_iter()
@@ -3407,10 +3657,21 @@ fn render_wide_details(
                 }
             }
         }
+        if !pending_inserted && !pending_lines.is_empty() {
+            lines.extend(pending_lines);
+        }
     }
 
-    // 5. Active hold / open question / missing repo folder diagnostic.
+    // 5. Active hold / open question / stopped or unconfirmed session notice / missing repo folder.
     if let Some(d) = detail {
+        if let Some((notice_text, notice_role)) =
+            session_recovery_notice(item, d.session.as_ref(), snapshot.captured_at)
+        {
+            lines.push(DetailLine::blank());
+            for seg in wrap_text_to_width(&notice_text, inner_w, inner_w, theme) {
+                lines.push(DetailLine::single(seg, theme.style(notice_role)));
+            }
+        }
         if let Some(hold) = &d.open_hold {
             lines.push(DetailLine::blank());
             let provider = d
@@ -3432,7 +3693,13 @@ fn render_wide_details(
                     lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
                 }
             }
-            if let Some(ver) = &d.hold_verification
+            if !hold.is_heartbeat_fresh(snapshot.captured_at) {
+                for seg in
+                    wrap_text_to_width("Hold expired. Nothing sent.", inner_w, inner_w, theme)
+                {
+                    lines.push(DetailLine::single(seg, theme.style(ThemeRole::Bad)));
+                }
+            } else if let Some(ver) = &d.hold_verification
                 && !ver.can_confirm()
             {
                 let note = hold_verification_notice(ver);
@@ -3492,7 +3759,7 @@ fn render_wide_details(
             lines.push(build_section_rule("History", inner_w, theme));
             let viewer_login = snapshot.refresh.viewer_login.as_deref();
             for event in d.history.iter().take(6) {
-                lines.push(format_history_detail_line(
+                lines.extend(format_history_detail_lines(
                     event,
                     viewer_login,
                     ctx.time_zone,
@@ -3672,23 +3939,40 @@ fn render_medium_details(
                 hits: Vec::new(),
             });
         }
+        // Pending reviews always get their own full-width line in Medium Details.
+        lines.extend(build_pending_reviews_detail_lines(
+            &item.pending_reviews,
+            inner_w,
+            theme,
+        ));
     }
 
     lines.push(DetailLine::blank());
 
-    // Packed hold / question summary + 2-up latest history.
+    // Packed hold / question / recovery summary + adaptive 2-up/stacked latest history.
     if let Some(d) = detail {
+        if let Some((notice_text, notice_role)) =
+            session_recovery_notice(item, d.session.as_ref(), snapshot.captured_at)
+        {
+            for seg in wrap_text_to_width(&notice_text, inner_w, inner_w, theme) {
+                lines.push(DetailLine::single(seg, theme.style(notice_role)));
+            }
+        }
         if let Some(hold) = &d.open_hold {
             let provider = d
                 .session
                 .as_ref()
                 .map_or(d.next_launch.provider, |s| s.session.provider);
             let mut parts = vec![hold.action_kind.status_sentence(provider)];
-            if let Some(plan) = &hold.merge_plan {
-                parts.push(clean_single_line(&plan.method.describe(&plan.base_branch)));
-            }
-            if let Some(impact) = &hold.impact {
-                parts.push(clean_single_line(impact));
+            if hold.is_heartbeat_fresh(snapshot.captured_at) {
+                if let Some(plan) = &hold.merge_plan {
+                    parts.push(clean_single_line(&plan.method.describe(&plan.base_branch)));
+                }
+                if let Some(impact) = &hold.impact {
+                    parts.push(clean_single_line(impact));
+                }
+            } else {
+                parts.push("Hold expired. Nothing sent.".to_owned());
             }
             let sep = format!(" {} ", g.mid_dot);
             let joined = parts.join(&sep);
@@ -3715,18 +3999,34 @@ fn render_medium_details(
             let half_w = inner_w / 2;
             let first =
                 format_history_compact_text(&d.history[0], viewer_login, ctx.time_zone, theme);
-            let first_fit = truncate_to_width(&first, half_w.saturating_sub(2), theme);
             if let Some(second_ev) = d.history.get(1) {
                 let second =
                     format_history_compact_text(second_ev, viewer_login, ctx.time_zone, theme);
-                let second_fit = truncate_to_width(&second, inner_w.saturating_sub(half_w), theme);
-                let pad = half_w.saturating_sub(theme.display_width(&first_fit));
-                lines.push(DetailLine::single(
-                    format!("{first_fit}{}{second_fit}", " ".repeat(pad.max(2))),
-                    theme.style(ThemeRole::Quiet),
-                ));
+                let first_w = theme.display_width(&first);
+                let second_w = theme.display_width(&second);
+                // Pack 2-up ONLY when both compact entries fit completely without truncating a target.
+                if first_w <= half_w.saturating_sub(2) && second_w <= inner_w.saturating_sub(half_w)
+                {
+                    let pad = half_w.saturating_sub(first_w);
+                    lines.push(DetailLine::single(
+                        format!("{first}{}{second}", " ".repeat(pad.max(2))),
+                        theme.style(ThemeRole::Quiet),
+                    ));
+                } else {
+                    for seg in wrap_text_to_width(&first, inner_w, inner_w.saturating_sub(2), theme)
+                    {
+                        lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
+                    }
+                    for seg in
+                        wrap_text_to_width(&second, inner_w, inner_w.saturating_sub(2), theme)
+                    {
+                        lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
+                    }
+                }
             } else {
-                lines.push(DetailLine::single(first_fit, theme.style(ThemeRole::Quiet)));
+                for seg in wrap_text_to_width(&first, inner_w, inner_w.saturating_sub(2), theme) {
+                    lines.push(DetailLine::single(seg, theme.style(ThemeRole::Quiet)));
+                }
             }
         }
     }
@@ -3975,7 +4275,14 @@ fn build_desktop_secondary_action_lines(
     let mut lines = Vec::new();
     let browser_key = format_primary_key(keymap, KeyAction::Browser);
 
-    if let Some(sess) = detail.and_then(|d| d.session.as_ref()) {
+    let active_sess = detail
+        .and_then(|d| d.session.as_ref())
+        .filter(|s| !s.session.stopped);
+    let stopped_sess = detail
+        .and_then(|d| d.session.as_ref())
+        .filter(|s| s.session.stopped && s.session.unexpected_exit_at.is_some());
+
+    if let Some(sess) = active_sess {
         let mut row1_runs = Vec::new();
         let mut row1_hits = Vec::new();
         let mut col = 0usize;
@@ -4115,6 +4422,26 @@ fn build_desktop_secondary_action_lines(
                 },
             ],
         });
+        if let Some(sess) = stopped_sess
+            && sess.can_stop
+        {
+            let stop_key = format_primary_key(keymap, KeyAction::Stop);
+            let stop_txt = format!("{stop_key} Stop session");
+            let stop_w = theme.display_width(&stop_txt);
+            lines.push(DetailLine {
+                runs: vec![StyledRun {
+                    text: stop_txt,
+                    style: theme.style(ThemeRole::Text),
+                }],
+                hits: vec![DetailActionHit {
+                    start_col: 0,
+                    width: stop_w,
+                    action: DetailsActionKind::StopSession {
+                        session_id: sess.session.session_id.clone(),
+                    },
+                }],
+            });
+        }
     } else {
         let open_txt = format!("{browser_key} Open browser");
         let open_w = theme.display_width(&open_txt);
@@ -4210,7 +4537,9 @@ fn build_medium_combined_action_line(
         );
     } else if item.group != AttentionGroup::DoneToday {
         let g = theme.glyphs();
-        let has_session = detail.and_then(|d| d.session.as_ref()).is_some();
+        let has_session = detail
+            .and_then(|d| d.session.as_ref())
+            .is_some_and(|s| !s.session.stopped);
         if let Some(&wf) = item.eligible_workflows.first() {
             let (k, label) = start_key_and_label(keymap, wf);
             push_item(
@@ -4646,14 +4975,15 @@ pub fn phone_list_pr_at_scroll(
         .map(|item| {
             let selected = ctx.selected_pr == Some(&item.key);
             if item.group == AttentionGroup::DoneToday {
-                vec![layout_done_pr_line_styled(
+                layout_done_pr_lines_styled(
                     item,
                     card_inner_w,
                     selected,
                     false,
                     None,
+                    ctx.time_zone,
                     ctx.theme,
-                )]
+                )
             } else {
                 layout_open_pr_lines_styled(item, card_inner_w, selected, false, None, ctx.theme)
             }
@@ -4931,14 +5261,15 @@ fn render_phone_list_surface(
                 let selected = ctx.selected_pr == Some(&item.key);
                 let hl = is_highlighted(&item.key);
                 if item.group == AttentionGroup::DoneToday {
-                    vec![layout_done_pr_line_styled(
+                    layout_done_pr_lines_styled(
                         item,
                         card_inner_w,
                         selected,
                         hl,
                         active_filter,
+                        ctx.time_zone,
                         theme,
-                    )]
+                    )
                 } else {
                     layout_open_pr_lines_styled(
                         item,
@@ -5578,65 +5909,137 @@ fn render_phone_details_surface(
         let meta = build_provider_meta_line(it, detail, overlay.picker_override, theme);
         blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(meta.runs)));
 
-        // Readiness packed 2-up (`✓ Checks passing   ✓ Approved by Mina`).
+        // Readiness: pair items ONLY when both fit completely without truncation; otherwise render
+        // full-width wrapped lines. Pending reviews always occupy their own full-width line(s).
         let half = prose_w / 2;
         let right_offset = u16::try_from(half).unwrap_or(0);
-        for pair in it.readiness.chunks(2) {
-            let (g0, r0, l0) = readiness_glyph_and_roles(pair[0].state, g);
-            let left_text = compact_readiness_label(&pair[0].label);
-            let left_fit = truncate_to_width(&left_text, half.saturating_sub(3), theme);
-            let left_runs = vec![
-                StyledRun {
-                    text: format!("{g0} "),
-                    style: theme.style(r0),
-                },
-                StyledRun {
-                    text: left_fit,
-                    style: theme.style(l0),
-                },
-            ];
-            let right_runs = pair.get(1).map_or_else(Vec::new, |second| {
+        let mut r_idx = 0usize;
+        while r_idx < it.readiness.len() {
+            let first = &it.readiness[r_idx];
+            let (g0, r0, l0) = readiness_glyph_and_roles(first.state, g);
+            let left_text = g.sanitize_chrome_text(&compact_readiness_label(&first.label));
+            let left_w = theme.display_width(&format!("{g0} {left_text}"));
+
+            let paired = it.readiness.get(r_idx + 1).and_then(|second| {
                 let (g1, r1, l1) = readiness_glyph_and_roles(second.state, g);
-                let right_text = compact_readiness_label(&second.label);
-                let right_budget = prose_w.saturating_sub(half + 2);
-                let right_fit = truncate_to_width(&right_text, right_budget, theme);
-                vec![
-                    StyledRun {
-                        text: format!("{g1} "),
-                        style: theme.style(r1),
-                    },
-                    StyledRun {
-                        text: right_fit,
-                        style: theme.style(l1),
-                    },
-                ]
+                let right_text = g.sanitize_chrome_text(&compact_readiness_label(&second.label));
+                let right_w = theme.display_width(&format!("{g1} {right_text}"));
+                if left_w + 2 <= half && right_w <= prose_w.saturating_sub(half) {
+                    Some((g1, r1, l1, right_text))
+                } else {
+                    None
+                }
             });
-            blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::TwoColumn {
-                left: left_runs,
-                right_offset,
-                right: right_runs,
-            }));
+
+            if let Some((g1, r1, l1, right_text)) = paired {
+                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::TwoColumn {
+                    left: vec![
+                        StyledRun {
+                            text: format!("{g0} "),
+                            style: theme.style(r0),
+                        },
+                        StyledRun {
+                            text: left_text,
+                            style: theme.style(l0),
+                        },
+                    ],
+                    right_offset,
+                    right: vec![
+                        StyledRun {
+                            text: format!("{g1} "),
+                            style: theme.style(r1),
+                        },
+                        StyledRun {
+                            text: right_text,
+                            style: theme.style(l1),
+                        },
+                    ],
+                }));
+                r_idx += 2;
+            } else {
+                let text_budget = prose_w.saturating_sub(2);
+                for (seg_i, seg) in wrap_text_to_width(&left_text, text_budget, text_budget, theme)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if seg_i == 0 {
+                        blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(vec![
+                            StyledRun {
+                                text: format!("{g0} "),
+                                style: theme.style(r0),
+                            },
+                            StyledRun {
+                                text: seg,
+                                style: theme.style(l0),
+                            },
+                        ])));
+                    } else {
+                        blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(vec![
+                            StyledRun {
+                                text: format!("  {seg}"),
+                                style: theme.style(l0),
+                            },
+                        ])));
+                    }
+                }
+                r_idx += 1;
+            }
+        }
+
+        for pending_line in build_pending_reviews_detail_lines(&it.pending_reviews, prose_w, theme)
+        {
+            blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(
+                pending_line.runs,
+            )));
+        }
+
+        if let Some((notice_text, notice_role)) = session_recovery_notice(
+            it,
+            detail.and_then(|d| d.session.as_ref()),
+            snapshot.captured_at,
+        ) {
+            for seg in wrap_text_to_width(&notice_text, prose_w, prose_w, theme) {
+                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(vec![
+                    StyledRun {
+                        text: seg,
+                        style: theme.style(notice_role),
+                    },
+                ])));
+            }
         }
 
         // Hold / impact compact line.
         if let Some(hold) = detail.and_then(|d| d.open_hold.as_ref()) {
-            let mut parts = Vec::new();
-            if let Some(plan) = &hold.merge_plan {
-                parts.push(clean_single_line(&plan.method.describe(&plan.base_branch)));
-            }
-            if let Some(impact) = &hold.impact {
-                parts.push(clean_single_line(impact));
-            }
-            if !parts.is_empty() {
-                let sep = format!(" {} ", g.mid_dot);
-                let line = parts.join(&sep);
-                let fitted = truncate_to_width(&line, prose_w, theme);
-                blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(vec![
-                    StyledRun {
-                        text: fitted,
-                        style: theme.style(ThemeRole::Quiet),
-                    },
-                ])));
+            if hold.is_heartbeat_fresh(snapshot.captured_at) {
+                let mut parts = Vec::new();
+                if let Some(plan) = &hold.merge_plan {
+                    parts.push(clean_single_line(&plan.method.describe(&plan.base_branch)));
+                }
+                if let Some(impact) = &hold.impact {
+                    parts.push(clean_single_line(impact));
+                }
+                if !parts.is_empty() {
+                    let sep = format!(" {} ", g.mid_dot);
+                    let line = parts.join(&sep);
+                    let fitted = truncate_to_width(&line, prose_w, theme);
+                    blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(vec![
+                        StyledRun {
+                            text: fitted,
+                            style: theme.style(ThemeRole::Quiet),
+                        },
+                    ])));
+                }
+            } else {
+                for seg in
+                    wrap_text_to_width("Hold expired. Nothing sent.", prose_w, prose_w, theme)
+                {
+                    blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(vec![
+                        StyledRun {
+                            text: seg,
+                            style: theme.style(ThemeRole::Bad),
+                        },
+                    ])));
+                }
             }
         }
 
@@ -5649,7 +6052,9 @@ fn render_phone_details_surface(
         if let Some(hold) = detail.and_then(|d| d.open_hold.as_ref()) {
             blocks.push(PhoneDetailBlock::Button {
                 label: "Go ahead".to_owned(),
-                role: if hold.verification.can_confirm() {
+                role: if hold.verification.can_confirm()
+                    && hold.is_heartbeat_fresh(snapshot.captured_at)
+                {
                     ThemeRole::Good
                 } else {
                     ThemeRole::Quiet
@@ -6081,14 +6486,27 @@ fn render_phone_history_surface(
     let detail = item.and_then(|i| snapshot.pr_details.get(&i.key));
 
     let viewer_login = snapshot.refresh.viewer_login.as_deref();
+    let prose_w = usize::from(body.width.saturating_sub(4));
     let lines: Vec<String> = detail.map_or_else(Vec::new, |d| {
         if d.history.is_empty() {
             vec!["No timeline events yet.".to_owned()]
         } else {
-            d.history
-                .iter()
-                .map(|ev| format_history_compact_text(ev, viewer_login, ctx.time_zone, theme))
-                .collect()
+            let mut wrapped = Vec::new();
+            for ev in &d.history {
+                let compact = format_history_compact_text(ev, viewer_login, ctx.time_zone, theme);
+                for (idx, seg) in
+                    wrap_text_to_width(&compact, prose_w, prose_w.saturating_sub(2), theme)
+                        .into_iter()
+                        .enumerate()
+                {
+                    if idx == 0 {
+                        wrapped.push(seg);
+                    } else {
+                        wrapped.push(format!("  {seg}"));
+                    }
+                }
+            }
+            wrapped
         }
     });
     let view_h = usize::from(body.height);
@@ -6284,12 +6702,7 @@ fn compact_readiness_label(label: &str) -> String {
     match label {
         "Required checks passing" => "Checks passing".to_owned(),
         "No merge conflicts" => "Clean".to_owned(),
-        other => {
-            let cleaned = clean_single_line(other);
-            cleaned
-                .strip_suffix(" points resolved")
-                .map_or_else(|| cleaned.clone(), |prefix| format!("{prefix} resolved"))
-        }
+        other => clean_single_line(other),
     }
 }
 
@@ -6305,12 +6718,228 @@ pub(crate) const fn hold_verification_notice(ver: &HoldVerification) -> &'static
     }
 }
 
+fn is_mergeability_readiness_label(label: &str) -> bool {
+    matches!(
+        label,
+        "No merge conflicts" | "Resolve merge conflicts" | "Merge status pending"
+    )
+}
+
+fn session_recovery_notice(
+    item: &BoardItem,
+    session: Option<&riposte_app::backend::SessionSnapshot>,
+    now: Timestamp,
+) -> Option<(String, ThemeRole)> {
+    let sess = session?;
+    match sess.signal {
+        SessionSignal::Stopped { provider, .. } => {
+            let msg = if sess.can_attach {
+                format!("{} stopped. Open agent to resume.", provider.display_name())
+            } else if let Some(wf) = item.eligible_workflows.first() {
+                format!(
+                    "{} stopped. Start {} again to continue.",
+                    provider.display_name(),
+                    wf.display_name()
+                )
+            } else {
+                format!("{} stopped.", provider.display_name())
+            };
+            Some((msg, ThemeRole::Bad))
+        }
+        SessionSignal::Unconfirmed { provider, since } => {
+            let elapsed_secs =
+                u64::try_from(now.as_second().saturating_sub(since.as_second())).unwrap_or(0);
+            let age = format_compact_age(elapsed_secs);
+            Some((
+                format!(
+                    "{} activity unknown. Last update {age} ago.",
+                    provider.display_name()
+                ),
+                ThemeRole::Quiet,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Formats informational pending review assignments for Details Readiness:
+/// `○ Pending reviews (2)  Aiko, team WEB` (Quiet glyph + Quiet label + Text names), wrapping
+/// cleanly at commas with a 2-cell hanging indent and moving names below the label on narrow
+/// viewports when label + first name cannot share line 1.
+#[allow(clippy::too_many_lines)]
+fn build_pending_reviews_detail_lines(
+    summary: &PendingReviewsSummary,
+    width: usize,
+    theme: &Theme,
+) -> Vec<DetailLine> {
+    let Some(raw_label) = summary.details_label() else {
+        return Vec::new();
+    };
+    let g = theme.glyphs();
+    let label = g.sanitize_chrome_text(&raw_label);
+    let glyph_prefix = format!("{} ", g.pending);
+    let names = summary.display_names();
+
+    if names.is_empty() {
+        let budget = width.saturating_sub(2);
+        return wrap_text_to_width(&label, budget, budget, theme)
+            .into_iter()
+            .enumerate()
+            .map(|(i, seg)| {
+                if i == 0 {
+                    DetailLine {
+                        runs: vec![
+                            StyledRun {
+                                text: glyph_prefix.clone(),
+                                style: theme.style(ThemeRole::Quiet),
+                            },
+                            StyledRun {
+                                text: seg,
+                                style: theme.style(ThemeRole::Quiet),
+                            },
+                        ],
+                        hits: Vec::new(),
+                    }
+                } else {
+                    DetailLine::single(format!("  {seg}"), theme.style(ThemeRole::Quiet))
+                }
+            })
+            .collect();
+    }
+
+    let label_w = theme.display_width(&glyph_prefix) + theme.display_width(&label);
+    let first_name_w = theme.display_width(&names[0]);
+    let comma_suffix =
+        |idx: usize, len: usize| -> &'static str { if idx + 1 < len { "," } else { "" } };
+
+    let mut lines = Vec::new();
+    let mut cur_runs: Vec<StyledRun> = vec![
+        StyledRun {
+            text: glyph_prefix,
+            style: theme.style(ThemeRole::Quiet),
+        },
+        StyledRun {
+            text: label,
+            style: theme.style(ThemeRole::Quiet),
+        },
+    ];
+    let mut cur_w = label_w;
+    let mut on_first_line = true;
+    let mut names_on_cur_line = 0usize;
+
+    // At 38 columns, move names below the label if the first name cannot fit alongside the label.
+    if cur_w + 2 + first_name_w + usize::from(names.len() > 1) > width {
+        lines.push(DetailLine {
+            runs: std::mem::take(&mut cur_runs),
+            hits: Vec::new(),
+        });
+        cur_runs.push(StyledRun {
+            text: "  ".to_owned(),
+            style: theme.style(ThemeRole::Text),
+        });
+        cur_w = 2;
+        on_first_line = false;
+    }
+
+    for (idx, name) in names.iter().enumerate() {
+        let piece = format!("{name}{}", comma_suffix(idx, names.len()));
+        let piece_w = theme.display_width(&piece);
+        let gap = if names_on_cur_line == 0 {
+            if on_first_line { "  " } else { "" }
+        } else {
+            " "
+        };
+        let gap_w = gap.len();
+
+        if names_on_cur_line > 0 && cur_w + gap_w + piece_w > width {
+            lines.push(DetailLine {
+                runs: std::mem::take(&mut cur_runs),
+                hits: Vec::new(),
+            });
+            cur_runs.push(StyledRun {
+                text: "  ".to_owned(),
+                style: theme.style(ThemeRole::Text),
+            });
+            cur_w = 2;
+            on_first_line = false;
+            names_on_cur_line = 0;
+        }
+
+        let eff_gap = if names_on_cur_line == 0 {
+            if on_first_line { "  " } else { "" }
+        } else {
+            " "
+        };
+        if !eff_gap.is_empty() {
+            cur_runs.push(StyledRun {
+                text: eff_gap.to_owned(),
+                style: theme.style(ThemeRole::Text),
+            });
+            cur_w += eff_gap.len();
+        }
+
+        if cur_w + piece_w <= width || names_on_cur_line > 0 {
+            cur_runs.push(StyledRun {
+                text: piece,
+                style: theme.style(ThemeRole::Text),
+            });
+            cur_w += piece_w;
+            names_on_cur_line += 1;
+        } else {
+            // Unusually long single name: wrap cleanly with 2-cell hanging indent.
+            let segs = wrap_text_to_width(
+                &piece,
+                width.saturating_sub(2),
+                width.saturating_sub(2),
+                theme,
+            );
+            for (seg_i, seg) in segs.into_iter().enumerate() {
+                if seg_i > 0 {
+                    lines.push(DetailLine {
+                        runs: std::mem::take(&mut cur_runs),
+                        hits: Vec::new(),
+                    });
+                    cur_runs.push(StyledRun {
+                        text: "  ".to_owned(),
+                        style: theme.style(ThemeRole::Text),
+                    });
+                    cur_w = 2;
+                }
+                cur_w += theme.display_width(&seg);
+                cur_runs.push(StyledRun {
+                    text: seg,
+                    style: theme.style(ThemeRole::Text),
+                });
+            }
+            names_on_cur_line = 1;
+        }
+    }
+
+    if !cur_runs.is_empty() {
+        lines.push(DetailLine {
+            runs: cur_runs,
+            hits: Vec::new(),
+        });
+    }
+    lines
+}
+
 fn format_history_event_parts(
     event: &PrEvent,
     viewer_login: Option<&str>,
 ) -> (&'static str, String) {
+    format_history_event_parts_sized(event, viewer_login, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn format_history_event_parts_sized(
+    event: &PrEvent,
+    viewer_login: Option<&str>,
+    compact: bool,
+) -> (&'static str, String) {
+    let is_viewer = |login: &str| viewer_login.is_some_and(|v| v.eq_ignore_ascii_case(login));
     let actor_label = |author: &str| -> String {
-        if viewer_login.is_some_and(|v| v.eq_ignore_ascii_case(author)) {
+        if is_viewer(author) {
             "You".to_owned()
         } else {
             format_author_display(author)
@@ -6359,10 +6988,78 @@ fn format_history_event_parts(
             (EMOJI_MERGED, text)
         }
         PrEventKind::ThreadResolved { .. } => (EMOJI_FIXED, "Resolved review point".to_owned()),
-        PrEventKind::ReviewRequested { .. } => (EMOJI_REVIEWED, "Review requested".to_owned()),
+        PrEventKind::ReviewRequested { target } => {
+            let text = match target {
+                ReviewTarget::User { login } => {
+                    let clean = clean_single_line(login);
+                    if clean.is_empty() {
+                        "Review requested".to_owned()
+                    } else if is_viewer(&clean) {
+                        "Asked you to review".to_owned()
+                    } else {
+                        format!("Asked {} to review", format_author_display(&clean))
+                    }
+                }
+                ReviewTarget::Team { team_slug } => {
+                    let clean = clean_single_line(team_slug);
+                    if clean.is_empty() {
+                        "Review requested".to_owned()
+                    } else {
+                        format!("Asked team {clean} to review")
+                    }
+                }
+            };
+            (EMOJI_REVIEWED, text)
+        }
         PrEventKind::MarkedReadyForReview => (EMOJI_APPROVED, "Marked ready".to_owned()),
         PrEventKind::ConvertedToDraft => (EMOJI_WAITING, "Converted to draft".to_owned()),
-        PrEventKind::ReviewDismissed { .. } => (EMOJI_REVIEWED, "Review dismissed".to_owned()),
+        PrEventKind::ReviewDismissed {
+            reviewer,
+            dismissed_by,
+            ..
+        } => {
+            let clean_rev = reviewer
+                .as_deref()
+                .map(clean_single_line)
+                .filter(|s| !s.is_empty());
+            let clean_actor = dismissed_by
+                .as_deref()
+                .map(clean_single_line)
+                .filter(|s| !s.is_empty());
+            let text = match (clean_rev, clean_actor) {
+                (Some(rev), Some(actor)) if !compact => {
+                    let poss = if is_viewer(&rev) {
+                        "Your".to_owned()
+                    } else {
+                        format!("{}'s", format_author_display(&rev))
+                    };
+                    let by = if is_viewer(&actor) {
+                        "you".to_owned()
+                    } else {
+                        format_author_display(&actor)
+                    };
+                    format!("{poss} review dismissed by {by}")
+                }
+                (Some(rev), _) => {
+                    let poss = if is_viewer(&rev) {
+                        "Your".to_owned()
+                    } else {
+                        format!("{}'s", format_author_display(&rev))
+                    };
+                    format!("{poss} review dismissed")
+                }
+                (None, Some(actor)) => {
+                    let by = if is_viewer(&actor) {
+                        "you".to_owned()
+                    } else {
+                        format_author_display(&actor)
+                    };
+                    format!("Review dismissed by {by}")
+                }
+                (None, None) => "Review dismissed".to_owned(),
+            };
+            (EMOJI_REVIEWED, text)
+        }
         PrEventKind::Closed => (EMOJI_COMMENTED, "Closed".to_owned()),
         PrEventKind::Reopened => (EMOJI_COMMENTED, "Reopened".to_owned()),
     }
@@ -6375,36 +7072,57 @@ fn format_history_compact_text(
     theme: &Theme,
 ) -> String {
     let hhmm = format_local_hhmm(event.at, tz);
-    let (emoji, summary) = format_history_event_parts(event, viewer_login);
+    let (emoji, summary) = format_history_event_parts_sized(event, viewer_login, true);
     format!("{hhmm}  {}{summary}", theme.emoji_prefix(emoji))
 }
 
-fn format_history_detail_line(
+fn format_history_detail_lines(
     event: &PrEvent,
     viewer_login: Option<&str>,
     tz: &TimeZone,
     inner_w: usize,
     theme: &Theme,
-) -> DetailLine {
+) -> Vec<DetailLine> {
     let hhmm = format_local_hhmm(event.at, tz);
-    let (emoji, summary) = format_history_event_parts(event, viewer_login);
     let prefix = format!("{hhmm}   ");
-    let body = format!("{}{summary}", theme.emoji_prefix(emoji));
-    let body_budget = inner_w.saturating_sub(theme.display_width(&prefix));
-    let fitted = truncate_to_width(&body, body_budget, theme);
-    DetailLine {
-        runs: vec![
-            StyledRun {
-                text: prefix,
-                style: theme.style(ThemeRole::Quiet),
-            },
-            StyledRun {
-                text: fitted,
-                style: theme.style(ThemeRole::Text),
-            },
-        ],
-        hits: Vec::new(),
-    }
+    let prefix_w = theme.display_width(&prefix);
+    let body_budget = inner_w.saturating_sub(prefix_w);
+
+    let (emoji, preferred) = format_history_event_parts(event, viewer_login);
+    let emoji_prefix = theme.emoji_prefix(emoji);
+    let preferred_body = format!("{emoji_prefix}{preferred}");
+    let body = if theme.display_width(&preferred_body) <= body_budget {
+        preferred_body
+    } else {
+        let (_, compact) = format_history_event_parts_sized(event, viewer_login, true);
+        format!("{emoji_prefix}{compact}")
+    };
+
+    let cont_indent = " ".repeat(prefix_w + theme.display_width(&emoji_prefix));
+    let cont_budget = inner_w.saturating_sub(prefix_w + theme.display_width(&emoji_prefix));
+    let segs = wrap_text_to_width(&body, body_budget, cont_budget.max(1), theme);
+    segs.into_iter()
+        .enumerate()
+        .map(|(i, seg)| {
+            if i == 0 {
+                DetailLine {
+                    runs: vec![
+                        StyledRun {
+                            text: prefix.clone(),
+                            style: theme.style(ThemeRole::Quiet),
+                        },
+                        StyledRun {
+                            text: seg,
+                            style: theme.style(ThemeRole::Text),
+                        },
+                    ],
+                    hits: Vec::new(),
+                }
+            } else {
+                DetailLine::single(format!("{cont_indent}{seg}"), theme.style(ThemeRole::Text))
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn format_primary_key(keymap: &Keymap, action: KeyAction) -> String {
@@ -6509,19 +7227,6 @@ pub(crate) fn start_auto_key_and_label(
 
 fn runs_width(runs: &[StyledRun], theme: &Theme) -> usize {
     runs.iter().map(|r| theme.display_width(&r.text)).sum()
-}
-
-fn wrap_runs_plain(
-    runs: &[StyledRun],
-    width: usize,
-    style: Style,
-    theme: &Theme,
-) -> Vec<Vec<StyledRun>> {
-    let combined: String = runs.iter().map(|r| r.text.as_str()).collect();
-    wrap_text_to_width(&combined, width, width, theme)
-        .into_iter()
-        .map(|seg| vec![StyledRun { text: seg, style }])
-        .collect()
 }
 
 /// Truncates `text` strictly at extended grapheme cluster boundaries so its terminal display width
@@ -6905,12 +7610,13 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn row_shedding_tiers_and_unicode_grapheme_truncation_never_overflow() {
         let demo = DemoBackend::new();
         let snap = demo.current_snapshot();
         let theme = test_theme(false, true);
 
-        // Pick Mina's API-408 item (has progress 1/2, author Mina, repo api #121).
+        // Pick Mina's API-408 item (has 1 open point, author Mina, repo api#121).
         let item = snap
             .board
             .items
@@ -6918,51 +7624,179 @@ mod tests {
             .find(|i| i.key.slug() == "acme/api#121")
             .expect("demo api#121");
 
-        // C = 64 (>= 54): includes 4-cell bar + fraction + age AND author + repo + #121.
+        // C = 64 (>= 54): line 1 carries labeled points + author + repo#num + age; NO bars or bare fractions;
+        // line 2 owns full width with lead sentence + overview facts (omitting ReviewPoints already on line 1).
         let wide_lines = layout_open_pr_lines(item, 64, false, &theme);
         let r1_wide: String = wide_lines[0]
             .right
             .iter()
             .map(|r| r.text.as_str())
             .collect();
-        let r2_wide: String = wide_lines[1]
-            .right
+        let l2_wide: String = wide_lines[1..]
             .iter()
+            .flat_map(|l| l.left.iter())
             .map(|r| r.text.as_str())
             .collect();
+        assert!(!r1_wide.contains('\u{2588}'), "no progress bar: {r1_wide}");
+        assert!(!r1_wide.contains("1/2"), "no bare fraction: {r1_wide}");
+        assert_eq!(r1_wide, "1 open point  Mina  api#121  45m");
+        assert!(wide_lines[1].right.is_empty(), "line 2 owns full width");
         assert!(
-            r1_wide.contains('\u{2588}'),
-            "wide tier includes bar: {r1_wide}"
+            l2_wide.contains("Antigravity asks") && l2_wide.contains("Checks pass"),
+            "{l2_wide}"
         );
         assert!(
-            r1_wide.contains("1/2"),
-            "wide tier includes fraction: {r1_wide}"
-        );
-        assert!(
-            r2_wide.contains("Mina") && r2_wide.contains("api #121"),
-            "{r2_wide}"
+            !l2_wide.contains("1 open point"),
+            "points shown on line 1 must not duplicate on line 2: {l2_wide}"
         );
 
-        // C = 50 (48..=53): drops bar, keeps fraction + author + repo + #121.
+        // C = 50 (48..=53): line 1 drops points (moves them to line 2), keeps author + repo#num + age.
         let med_lines = layout_open_pr_lines(item, 50, false, &theme);
         let r1_med: String = med_lines[0].right.iter().map(|r| r.text.as_str()).collect();
-        assert!(!r1_med.contains('\u{2588}'), "48-53 drops bar: {r1_med}");
-        assert!(r1_med.contains("1/2"), "{r1_med}");
+        let l2_med: String = med_lines[1..]
+            .iter()
+            .flat_map(|l| l.left.iter())
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(r1_med, "Mina  api#121  45m");
+        assert!(
+            l2_med.contains("1 open point"),
+            "displaced points must move to line 2: {l2_med}"
+        );
 
-        // C = 44 (41..=47): drops author, keeps repo + #121.
+        // C = 44 (41..=47): drops author, keeps repo#num + age.
         let narrow_med = layout_open_pr_lines(item, 44, false, &theme);
-        let r2_nm: String = narrow_med[1]
+        let r1_nm: String = narrow_med[0]
             .right
             .iter()
             .map(|r| r.text.as_str())
             .collect();
-        assert!(!r2_nm.contains("Mina"), "41-47 drops author: {r2_nm}");
-        assert!(r2_nm.contains("api #121"), "{r2_nm}");
+        assert!(!r1_nm.contains("Mina"), "41-47 drops author: {r1_nm}");
+        assert_eq!(r1_nm, "api#121  45m");
 
-        // C = 36 (<= 40): drops repo, keeps #121 only.
+        // C = 36 (<= 40): drops repo, keeps #121 + age only, points live on line 2.
         let narrow = layout_open_pr_lines(item, 36, false, &theme);
-        let r2_n: String = narrow[1].right.iter().map(|r| r.text.as_str()).collect();
-        assert_eq!(r2_n, "#121");
+        let r1_n: String = narrow[0].right.iter().map(|r| r.text.as_str()).collect();
+        let l2_n: String = narrow[1..]
+            .iter()
+            .flat_map(|l| l.left.iter())
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(r1_n, "#121  45m");
+        assert!(l2_n.contains("1 open point"), "{l2_n}");
+
+        // Width sweep 38..=120 + 256 across both width modes: never overflows, never leaves edge separators,
+        // never contains bar cells.
+        for ambiguous in [false, true] {
+            let t = test_theme(ambiguous, true);
+            for w in (38usize..=120).chain(std::iter::once(256)) {
+                let inner_w = w.saturating_sub(2);
+                let content_w = inner_w.saturating_sub(4);
+                for board_item in &snap.board.items {
+                    let lines = if board_item.group == AttentionGroup::DoneToday {
+                        layout_done_pr_lines_styled(
+                            board_item,
+                            inner_w,
+                            false,
+                            false,
+                            None,
+                            &TimeZone::UTC,
+                            &t,
+                        )
+                    } else {
+                        layout_open_pr_lines(board_item, inner_w, false, &t)
+                    };
+                    for line in lines {
+                        let left_text: String = line.left.iter().map(|r| r.text.as_str()).collect();
+                        let right_text: String =
+                            line.right.iter().map(|r| r.text.as_str()).collect();
+                        assert!(
+                            !left_text.contains('\u{2588}') && !right_text.contains('\u{2588}')
+                        );
+                        assert!(
+                            !left_text.starts_with(" \u{00B7}")
+                                && !left_text.ends_with("\u{00B7} ")
+                        );
+                        assert!(!left_text.starts_with(" . ") && !left_text.ends_with(" . "));
+                        let lw = runs_width(&line.left, &t);
+                        let rw = runs_width(&line.right, &t);
+                        if rw > 0 {
+                            assert!(
+                                lw + MIN_ROW_META_GAP + rw <= content_w,
+                                "row overflow at w={w} ambiguous={ambiguous}: {left_text:?} | {right_text:?}"
+                            );
+                        } else {
+                            assert!(
+                                lw <= content_w,
+                                "line overflow at w={w} ambiguous={ambiguous}: {left_text:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Named History request and dismissal formatting (preferred vs compact).
+        let req_user = PrEvent {
+            id: "h1".to_owned(),
+            at: Timestamp::UNIX_EPOCH,
+            kind: PrEventKind::ReviewRequested {
+                target: ReviewTarget::User {
+                    login: "aiko".to_owned(),
+                },
+            },
+        };
+        assert_eq!(
+            format_history_event_parts(&req_user, Some("jonas")).1,
+            "Asked Aiko to review"
+        );
+        let req_viewer = PrEvent {
+            id: "h2".to_owned(),
+            at: Timestamp::UNIX_EPOCH,
+            kind: PrEventKind::ReviewRequested {
+                target: ReviewTarget::User {
+                    login: "jonas".to_owned(),
+                },
+            },
+        };
+        assert_eq!(
+            format_history_event_parts(&req_viewer, Some("jonas")).1,
+            "Asked you to review"
+        );
+        let req_team = PrEvent {
+            id: "h3".to_owned(),
+            at: Timestamp::UNIX_EPOCH,
+            kind: PrEventKind::ReviewRequested {
+                target: ReviewTarget::Team {
+                    team_slug: "WEB".to_owned(),
+                },
+            },
+        };
+        assert_eq!(
+            format_history_event_parts(&req_team, Some("jonas")).1,
+            "Asked team WEB to review"
+        );
+        let dismissed = PrEvent {
+            id: "h4".to_owned(),
+            at: Timestamp::UNIX_EPOCH,
+            kind: PrEventKind::ReviewDismissed {
+                reviewer: Some("Mina".to_owned()),
+                dismissed_by: Some("Jonas".to_owned()),
+                previous_verdict: Some(ReviewVerdict::Approved),
+            },
+        };
+        assert_eq!(
+            format_history_event_parts_sized(&dismissed, Some("aiko"), false).1,
+            "Mina's review dismissed by Jonas"
+        );
+        assert_eq!(
+            format_history_event_parts_sized(&dismissed, Some("aiko"), true).1,
+            "Mina's review dismissed"
+        );
+        assert_eq!(
+            format_history_event_parts_sized(&dismissed, Some("mina"), false).1,
+            "Your review dismissed by Jonas"
+        );
 
         // Grapheme truncation preserves combining marks and CJK double-width glyphs.
         let accented = "Cafe\u{0301} 日本語 タイトル";
@@ -7315,5 +8149,163 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn details_renders_pending_reviews_named_history_and_stopped_unconfirmed_recovery() {
+        let demo = DemoBackend::new();
+        let snap = demo.current_snapshot();
+        let kit72 = PrKey::parse("acme/design-kit#72").expect("key");
+        let theme = test_theme(false, true);
+
+        // 1. Wide (120x36) shows Pending reviews before mergeability and named History events.
+        let mut wide_buf = Buffer::empty(Rect::new(0, 0, 120, 36));
+        let mut wide_layout =
+            compute_board_layout(Rect::new(0, 0, 120, 36), 0, false, PhoneSurface::List);
+        let mut wide_hits = HitMap::default();
+        let mut term_wide =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 36)).expect("term");
+        term_wide
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&kit72),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                wide_layout = render_dashboard(frame, &snap, &ctx, &mut wide_hits);
+                wide_buf = frame.buffer_mut().clone();
+            })
+            .expect("draw wide");
+        let wide_details = buffer_rect_text(&wide_buf, wide_layout.details);
+        let pos_pending = wide_details
+            .find("Pending reviews (2)  Aiko, team WEB")
+            .expect("pending reviews present in wide Details");
+        let pos_merge = wide_details
+            .find("No merge conflicts")
+            .expect("mergeability present in wide Details");
+        assert!(
+            pos_pending < pos_merge,
+            "Pending reviews must appear before mergeability in Wide Details:\n{wide_details}"
+        );
+        assert!(
+            wide_details.contains("Asked Aiko to review")
+                && wide_details.contains("Asked team WEB to review")
+                && wide_details.contains("Mina's review dismissed by you"),
+            "Wide Details missing named History events:\n{wide_details}"
+        );
+
+        // 2. Medium (80x28) places Pending reviews on its own full-width line and preserves named History.
+        let mut med_buf = Buffer::empty(Rect::new(0, 0, 80, 28));
+        let mut med_layout =
+            compute_board_layout(Rect::new(0, 0, 80, 28), 0, false, PhoneSurface::List);
+        let mut med_hits = HitMap::default();
+        let mut term_med =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 28)).expect("term");
+        term_med
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&kit72),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                med_layout = render_dashboard(frame, &snap, &ctx, &mut med_hits);
+                med_buf = frame.buffer_mut().clone();
+            })
+            .expect("draw med");
+        let med_details = buffer_rect_text(&med_buf, med_layout.details);
+        assert!(
+            med_details.contains("Pending reviews (2)  Aiko, team WEB"),
+            "Medium Details missing full-width pending reviews:\n{med_details}"
+        );
+        assert!(
+            med_details.contains("Asked Aiko to review")
+                && med_details.contains("Asked team WEB to review"),
+            "Medium Details missing named History:\n{med_details}"
+        );
+
+        // 3. Phone (38x16) wraps Pending reviews cleanly with 2-cell hanging indent without truncating names.
+        let mut phone_buf = Buffer::empty(Rect::new(0, 0, 38, 16));
+        let mut phone_layout =
+            compute_board_layout(Rect::new(0, 0, 38, 16), 0, false, PhoneSurface::Details);
+        let mut phone_hits = HitMap::default();
+        let mut term_phone =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(38, 16)).expect("term");
+        term_phone
+            .draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: Some(&kit72),
+                    focused_pane: FocusedPane::Details,
+                    phone_surface: PhoneSurface::Details,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                phone_layout = render_dashboard(frame, &snap, &ctx, &mut phone_hits);
+                phone_buf = frame.buffer_mut().clone();
+            })
+            .expect("draw phone");
+        let phone_details = buffer_rect_text(&phone_buf, phone_layout.details);
+        assert!(
+            phone_details.contains("Pending reviews (2)")
+                && phone_details.contains("Aiko,")
+                && phone_details.contains("team WEB"),
+            "Phone 38x16 Details must preserve full pending reviewer names:\n{phone_details}"
+        );
+
+        // 4. Stopped recovery (non-attachable) and Unconfirmed session notices render exact copy.
+        let item_kit72 = snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.key == kit72)
+            .expect("item");
+        let base_sess = snap
+            .pr_details
+            .get(&PrKey::parse("acme/web-app#95").expect("k"))
+            .and_then(|d| d.session.clone())
+            .expect("demo session");
+
+        let mut stopped_sess = base_sess.clone();
+        stopped_sess.can_attach = false;
+        stopped_sess.signal = SessionSignal::Stopped {
+            provider: AgentProvider::Claude,
+            since: snap.captured_at,
+        };
+        assert_eq!(
+            session_recovery_notice(item_kit72, Some(&stopped_sess), snap.captured_at),
+            Some((
+                "Claude stopped. Start Defend again to continue.".to_owned(),
+                ThemeRole::Bad
+            ))
+        );
+
+        let mut unconf_sess = base_sess;
+        unconf_sess.signal = SessionSignal::Unconfirmed {
+            provider: AgentProvider::Claude,
+            since: Timestamp::from_second(snap.captured_at.as_second() - 18 * 60).expect("ts"),
+        };
+        assert_eq!(
+            session_recovery_notice(item_kit72, Some(&unconf_sess), snap.captured_at),
+            Some((
+                "Claude activity unknown. Last update 18m ago.".to_owned(),
+                ThemeRole::Quiet
+            ))
+        );
     }
 }

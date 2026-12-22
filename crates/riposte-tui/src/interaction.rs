@@ -308,8 +308,12 @@ pub struct QuestionModalState {
     pub question: Option<QuestionRecord>,
     /// Native terminal permission or sign-in prompt blocking this session.
     pub terminal_prompt: Option<TerminalPrompt>,
-    /// `true` when opened for a stopped session needing resume.
+    /// `true` when opened for a stopped session needing recovery.
     pub session_stopped: bool,
+    /// Whether an attachable destination exists (controls whether `Open agent` is offered).
+    pub can_attach: bool,
+    /// Suggested workflow to restart when a stopped session has no attachable resume handle.
+    pub recovery_workflow: Option<riposte_core::agent::WorkflowKind>,
     /// Non-`None` once answered, settled, replaced, or session ended while open (never auto-closes!).
     pub frozen_reason: Option<String>,
     /// Active custom reply editor (`r Write reply`), rendered inline on desktop or as a sheet on phone.

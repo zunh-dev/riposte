@@ -10,11 +10,11 @@ rows:
 02 |├─━━━━━━━────────────────────────────┤|
 03 |│ 🔔 Needs you  3 ────────────────── │|
 04 |╭────────────────────────────────────╮|
-05 |│ ▸ WEB-311 Mar…  3/3   Overdue · 9h │|
-06 |│   Claude holds for approval    #95 │|
-07 |│   and merge                        │|
-08 |╰────────────────────────────────────╯|
-09 |│                                    │|
+05 |│ ▸ WEB-311 Mark…  #95  Overdue · 9h │|
+06 |│   Claude holds for approval and    │|
+07 |│   merge · Checks pass · 1 approval │|
+08 |│   3 points resolved                │|
+09 |╰────────────────────────────────────╯|
 10 |│                                    │|
 11 |│                                    │|
 12 |│                                    │|
@@ -27,11 +27,11 @@ style_runs:
 02: [0..2:fg=#A3ACBA bg=- mod=-] [2..9:fg=#EBEDF2 bg=- mod=B] [9..38:fg=#A3ACBA bg=- mod=-]
 03: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#FFD270 bg=- mod=B] [18..36:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 04: [0..38:fg=#EBEDF2 bg=- mod=-]
-05: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..16:fg=#EBEDF2 bg=#2E2F3E mod=B] [16..18:fg=- bg=#2E2F3E mod=-] [18..24:fg=#B5BDCA bg=#2E2F3E mod=-] [24..36:fg=#FF928D bg=#2E2F3E mod=-] [36..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
-06: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..10:fg=#98BEFF bg=#2E2F3E mod=-] [10..29:fg=#B5BDCA bg=#2E2F3E mod=-] [29..33:fg=- bg=#2E2F3E mod=-] [33..36:fg=#68DBDE bg=#2E2F3E mod=-] [36..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
-07: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..13:fg=#B5BDCA bg=#2E2F3E mod=-] [13..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
-08: [0..38:fg=#EBEDF2 bg=- mod=-]
-09: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..17:fg=#EBEDF2 bg=#2E2F3E mod=B] [17..19:fg=- bg=#2E2F3E mod=-] [19..22:fg=#68DBDE bg=#2E2F3E mod=-] [22..24:fg=#B5BDCA bg=#2E2F3E mod=-] [24..36:fg=#FF928D bg=#2E2F3E mod=-] [36..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
+06: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..10:fg=#98BEFF bg=#2E2F3E mod=-] [10..33:fg=#EBEDF2 bg=#2E2F3E mod=-] [33..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
+07: [0..1:fg=#EBEDF2 bg=- mod=-] [1..9:fg=#EBEDF2 bg=#2E2F3E mod=-] [9..12:fg=#B5BDCA bg=#2E2F3E mod=-] [12..23:fg=#76D89B bg=#2E2F3E mod=-] [23..26:fg=#B5BDCA bg=#2E2F3E mod=-] [26..36:fg=#76D89B bg=#2E2F3E mod=-] [36..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
+08: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..21:fg=#B5BDCA bg=#2E2F3E mod=-] [21..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
+09: [0..38:fg=#EBEDF2 bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 11: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 12: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
@@ -43,7 +43,7 @@ hit_rects:
 [10, 19) x [1, 2) Board -> TeamTab { index: 1 }
 [19, 28) x [1, 2) Board -> TeamTab { index: 2 }
 [28, 37) x [1, 2) Board -> TeamTab { index: 3 }
-[0, 38) x [4, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[0, 38) x [4, 10) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
 [1, 10) x [13, 16) Board -> PhonePageUp
 [10, 19) x [13, 16) Board -> PhoneFind
 [19, 28) x [13, 16) Board -> PhoneMenu

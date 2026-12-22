@@ -11,7 +11,7 @@ rows:
 03 |│ ▸ WEB-311 Mark months held             │|
 04 |│ Claude · author · hold                 │|
 05 |│ ✓ Checks passing   ✓ Approved by mina  │|
-06 |│ ✓ Clean            ✓ 3/3 resolved      │|
+06 |│ ✓ Clean            ✓ 3 points resolved │|
 07 |│ Squash into main · Deploys web-app af… │|
 08 |│                                        │|
 09 |╭────────────────────────────────────────╮|
@@ -36,7 +36,7 @@ style_runs:
 03: [0..1:fg=#A3ACBA bg=- mod=-] [2..28:fg=#EBEDF2 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
 04: [0..1:fg=#A3ACBA bg=- mod=-] [2..8:fg=#98BEFF bg=- mod=-] [8..24:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 05: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..18:fg=#EBEDF2 bg=- mod=-] [21..23:fg=#76D89B bg=- mod=-] [23..39:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-06: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..9:fg=#EBEDF2 bg=- mod=-] [21..23:fg=#76D89B bg=- mod=-] [23..35:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..9:fg=#EBEDF2 bg=- mod=-] [21..23:fg=#76D89B bg=- mod=-] [23..40:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 07: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#B5BDCA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 08: [0..1:fg=#A3ACBA bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 09: [0..42:fg=#A3ACBA bg=- mod=-]

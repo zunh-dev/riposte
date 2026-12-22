@@ -545,6 +545,7 @@ impl OverviewItem {
             author: self.author.clone(),
             author_is_bot: self.author_is_bot,
             overview_viewer_involved: self.viewer_involved,
+            detail_loaded: false,
             state: self.state,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -559,6 +560,8 @@ impl OverviewItem {
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: self.thread_count,
             timeline: Vec::new(),
@@ -1728,6 +1731,7 @@ pub fn build_backfill_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
 ///
 /// # Errors
 /// Returns [`ReadOnlyQueryError`] if neither bucket is enabled or read-only validation fails.
+#[allow(clippy::too_many_lines)]
 pub fn build_backfill_page_query(
     include_authored: bool,
     include_reviewed: bool,
@@ -1812,6 +1816,10 @@ fragment BackfillPrFields on PullRequest {{
     }}
   }}
   reviewRequests(first: 20) {{
+    totalCount
+    pageInfo {{
+      hasNextPage
+    }}
     nodes {{
       requestedReviewer {{
         __typename
@@ -2830,6 +2838,10 @@ fragment DetailPrFields on PullRequest {
     }
   }
   reviewRequests(first: 20) {
+    totalCount
+    pageInfo {
+      hasNextPage
+    }
     nodes {
       requestedReviewer {
         __typename
@@ -3535,6 +3547,8 @@ fn parse_detail_pr_node(
     let checks = parse_detail_checks(head_commit, requires_status_checks);
 
     let review_requests = parse_review_request_nodes(node);
+    let (review_requests_total, review_requests_truncated) =
+        parse_review_request_completeness(node);
     let (resolved_threads, total_threads) = parse_thread_counts(node);
     let timeline = parse_timeline_nodes(node);
 
@@ -3551,6 +3565,7 @@ fn parse_detail_pr_node(
         author,
         author_is_bot,
         overview_viewer_involved: false,
+        detail_loaded: true,
         state,
         created_at,
         updated_at,
@@ -3565,6 +3580,8 @@ fn parse_detail_pr_node(
         required_approvals,
         reviews,
         review_requests,
+        review_requests_total,
+        review_requests_truncated,
         resolved_threads,
         total_threads,
         timeline,
@@ -3704,6 +3721,22 @@ fn parse_review_request_nodes(node: &Value) -> Vec<ReviewRequest> {
         }
     }
     out
+}
+
+fn parse_review_request_completeness(node: &Value) -> (Option<u32>, bool) {
+    let Some(requests) = node.get("reviewRequests") else {
+        return (None, false);
+    };
+    let total = requests
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let has_next_page = requests
+        .get("pageInfo")
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    (total, has_next_page)
 }
 
 fn parse_thread_counts(node: &Value) -> (u32, u32) {
@@ -5197,6 +5230,7 @@ mod tests {
             author: item.author.clone(),
             author_is_bot: item.author_is_bot,
             overview_viewer_involved: item.viewer_involved,
+            detail_loaded: true,
             state: item.state,
             created_at: item.created_at,
             updated_at: item.updated_at,
@@ -5220,6 +5254,8 @@ mod tests {
                 commit_sha: Some(item.head_sha.clone()),
             }],
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
             timeline: Vec::new(),
@@ -6981,6 +7017,7 @@ mod tests {
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: now,
             updated_at: now,
@@ -6995,6 +7032,8 @@ mod tests {
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: Vec::new(),
@@ -8535,6 +8574,7 @@ mod tests {
             terminal_prompt: None,
             stopped: false,
             launch_state: crate::store::SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(t0),
             state_changed_at: t0,
             created_at: t0,
@@ -8663,9 +8703,45 @@ mod tests {
             respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
             now: t0,
         };
+        assert!(snaps.iter().all(|s| !s.pr.detail_loaded));
         let prs: Vec<PullRequest> = snaps.into_iter().map(|s| s.pr).collect();
         let board = riposte_core::board::classify_board(&prs, &[], &ctx);
         let slugs: Vec<String> = board.items.into_iter().map(|i| i.key.slug()).collect();
         assert_eq!(slugs, vec!["acme/other-tool#7", "acme/other-tool#8"]);
+    }
+
+    #[test]
+    fn detail_parser_captures_review_request_completeness_metadata() {
+        let payload = serde_json::json!({
+            "number": 72,
+            "title": "KIT-90 Form labels",
+            "state": "OPEN",
+            "isDraft": false,
+            "createdAt": "2026-12-21T10:00:00Z",
+            "updatedAt": "2026-12-21T14:56:00Z",
+            "mergedAt": null,
+            "baseRefName": "main",
+            "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+            "mergeable": "MERGEABLE",
+            "author": { "__typename": "User", "login": "jonas" },
+            "commits": { "nodes": [] },
+            "reviews": { "nodes": [] },
+            "reviewRequests": {
+                "totalCount": 24,
+                "pageInfo": { "hasNextPage": true },
+                "nodes": [
+                    { "requestedReviewer": { "__typename": "User", "login": "Aiko" } },
+                    { "requestedReviewer": { "__typename": "Team", "slug": "WEB" } }
+                ]
+            },
+            "reviewThreads": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
+            "timelineItems": { "nodes": [] }
+        });
+        let key = PrKey::parse("acme/design-kit#72").expect("valid key");
+        let pr = parse_detail_pr_node(key, "main", &payload).expect("parsed detail");
+        assert!(pr.detail_loaded);
+        assert_eq!(pr.review_requests_total, Some(24));
+        assert!(pr.review_requests_truncated);
+        assert_eq!(pr.review_requests.len(), 2);
     }
 }

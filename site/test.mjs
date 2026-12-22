@@ -498,7 +498,9 @@ try {
 
   // 6. Dynamic release bump & mismatch failure test (never hardcodes current version)
   const currentVersion = readCurrentVersion();
-  const nextVersion = currentVersion === "0.5.0-rc.1" ? "0.6.0-rc.1" : "0.5.0-rc.1";
+  const [, curMajor, curMinor] = currentVersion.match(/^(\d+)\.(\d+)\./) || [];
+  assert.ok(curMajor !== undefined && curMinor !== undefined, `Unexpected version: ${currentVersion}`);
+  const nextVersion = `${curMajor}.${Number(curMinor) + 1}.0-rc.1`;
   const fakeRepo = path.join(tmpBase, "fake-repo");
   fs.mkdirSync(path.join(fakeRepo, "scripts"), { recursive: true });
   fs.cpSync(path.join(REPO_ROOT, "docs", "assets"), path.join(fakeRepo, "docs", "assets"), {

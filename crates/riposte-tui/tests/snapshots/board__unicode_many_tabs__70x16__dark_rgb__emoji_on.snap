@@ -9,16 +9,16 @@ rows:
 01 |╭─ All (3)  WEB (1)  API (1)  KIT (1)  OPS (0)  DATA (0)  AUTH (0) ──╮|
 02 |├────────────────────━━━━━━━─────────────────────────────────────────┤|
 03 |│ 🔔 Needs you  1 ────────────────────────────────────────────────── │|
-04 |│ ▸ API-408 Café 日本語タイトル multi-segment archi…  ██░░ 1/2   45m │|
-05 |│   Antigravity asks — Include archived 日本語        Mina  api #121 │|
-06 |│   records across billing exports?                                  │|
+04 |│ ▸ API-408 Café 日本語タイトル m…  1 open point  Mina  api#121  45m │|
+05 |│   Antigravity asks — Include archived 日本語 records across        │|
+06 |│   billing exports? · Checks pass · No approvals · 1 review pending │|
 07 |│                                                                    │|
 08 |├─ Details ────────────────────────────────────────────────── List ↓ ┤|
 09 |│ API-408 Café 日本語タイトル multi-segment…  acme/api#121 · 7a1d88f │|
 10 |│ Antigravity · reviewer · hold                                      │|
 11 |│                                                                    │|
-12 |│ ✓ Checks passing   ○ No approvals yet   ✓ Clean   ✗ 1/2 resolved   │|
-13 |│                                                                    │|
+12 |│ ✓ Checks passing   ○ No approvals yet   ✓ Clean                    │|
+13 |│ ✗ 1 of 2 points resolved · 1 open                                  │|
 14 |├────────────────────────────────────────────────────────────────────┤|
 15 |╰ ↑↓ Move  ←→ Team  Space Details  / Find  w Week  r Refresh  ? Help ╯|
 style_runs:
@@ -26,16 +26,16 @@ style_runs:
 01: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..7:fg=#B5BDCA bg=- mod=-] [7..10:fg=#FFD270 bg=- mod=-] [10..12:fg=#EBEDF2 bg=- mod=-] [12..16:fg=#B5BDCA bg=- mod=-] [16..19:fg=#FFD270 bg=- mod=-] [19..21:fg=#EBEDF2 bg=- mod=-] [21..25:fg=#EBEDF2 bg=- mod=B] [25..28:fg=#FFD270 bg=- mod=B] [28..30:fg=#EBEDF2 bg=- mod=-] [30..34:fg=#B5BDCA bg=- mod=-] [34..37:fg=#FFD270 bg=- mod=-] [37..39:fg=#EBEDF2 bg=- mod=-] [39..46:fg=#B5BDCA bg=- mod=-] [46..48:fg=#EBEDF2 bg=- mod=-] [48..56:fg=#B5BDCA bg=- mod=-] [56..58:fg=#EBEDF2 bg=- mod=-] [58..66:fg=#B5BDCA bg=- mod=-] [66..67:fg=#EBEDF2 bg=- mod=-] [67..70:fg=#A3ACBA bg=- mod=-]
 02: [0..21:fg=#A3ACBA bg=- mod=-] [21..28:fg=#EBEDF2 bg=- mod=B] [28..70:fg=#A3ACBA bg=- mod=-]
 03: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#FFD270 bg=- mod=B] [18..68:fg=#A3ACBA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
-04: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..52:fg=#EBEDF2 bg=#2E2F3E mod=B] [52..54:fg=- bg=#2E2F3E mod=-] [54..56:fg=#76D89B bg=#2E2F3E mod=-] [56..68:fg=#B5BDCA bg=#2E2F3E mod=-] [68..69:fg=- bg=#2E2F3E mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
-05: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..15:fg=#98BEFF bg=#2E2F3E mod=-] [15..46:fg=#B5BDCA bg=#2E2F3E mod=-] [46..54:fg=- bg=#2E2F3E mod=-] [54..58:fg=#FCA5DD bg=#2E2F3E mod=-] [58..68:fg=#B5BDCA bg=#2E2F3E mod=-] [68..69:fg=- bg=#2E2F3E mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
-06: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..35:fg=#B5BDCA bg=#2E2F3E mod=-] [35..69:fg=- bg=#2E2F3E mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+04: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..34:fg=#EBEDF2 bg=#2E2F3E mod=B] [34..36:fg=- bg=#2E2F3E mod=-] [36..48:fg=#FF928D bg=#2E2F3E mod=-] [48..50:fg=#B5BDCA bg=#2E2F3E mod=-] [50..54:fg=#FCA5DD bg=#2E2F3E mod=-] [54..68:fg=#B5BDCA bg=#2E2F3E mod=-] [68..69:fg=- bg=#2E2F3E mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+05: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..15:fg=#98BEFF bg=#2E2F3E mod=-] [15..61:fg=#EBEDF2 bg=#2E2F3E mod=-] [61..69:fg=- bg=#2E2F3E mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [1..20:fg=#EBEDF2 bg=#2E2F3E mod=-] [20..23:fg=#B5BDCA bg=#2E2F3E mod=-] [23..34:fg=#76D89B bg=#2E2F3E mod=-] [34..68:fg=#B5BDCA bg=#2E2F3E mod=-] [68..69:fg=- bg=#2E2F3E mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
 07: [0..1:fg=#A3ACBA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
 08: [0..2:fg=#A3ACBA bg=- mod=-] [2..11:fg=#EBEDF2 bg=- mod=-] [11..61:fg=#A3ACBA bg=- mod=-] [61..69:fg=#B5BDCA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
 09: [0..1:fg=#A3ACBA bg=- mod=-] [2..44:fg=#EBEDF2 bg=- mod=B] [44..46:fg=#EBEDF2 bg=- mod=-] [46..68:fg=#B5BDCA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [2..13:fg=#98BEFF bg=- mod=-] [13..31:fg=#B5BDCA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
 11: [0..1:fg=#A3ACBA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
-12: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..21:fg=#EBEDF2 bg=- mod=-] [21..39:fg=#B5BDCA bg=- mod=-] [39..42:fg=#EBEDF2 bg=- mod=-] [42..44:fg=#76D89B bg=- mod=-] [44..52:fg=#EBEDF2 bg=- mod=-] [52..66:fg=#FF928D bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
-13: [0..1:fg=#A3ACBA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..21:fg=#EBEDF2 bg=- mod=-] [21..39:fg=#B5BDCA bg=- mod=-] [39..42:fg=#EBEDF2 bg=- mod=-] [42..44:fg=#76D89B bg=- mod=-] [44..49:fg=#EBEDF2 bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
+13: [0..1:fg=#A3ACBA bg=- mod=-] [2..35:fg=#FF928D bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
 14: [0..70:fg=#A3ACBA bg=- mod=-]
 15: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#EBEDF2 bg=- mod=-] [4..11:fg=#B5BDCA bg=- mod=-] [11..13:fg=#EBEDF2 bg=- mod=-] [13..20:fg=#B5BDCA bg=- mod=-] [20..25:fg=#EBEDF2 bg=- mod=-] [25..35:fg=#B5BDCA bg=- mod=-] [35..36:fg=#EBEDF2 bg=- mod=-] [36..43:fg=#B5BDCA bg=- mod=-] [43..44:fg=#EBEDF2 bg=- mod=-] [44..51:fg=#B5BDCA bg=- mod=-] [51..52:fg=#EBEDF2 bg=- mod=-] [52..62:fg=#B5BDCA bg=- mod=-] [62..63:fg=#EBEDF2 bg=- mod=-] [63..68:fg=#B5BDCA bg=- mod=-] [69..70:fg=#A3ACBA bg=- mod=-]
 hit_rects:

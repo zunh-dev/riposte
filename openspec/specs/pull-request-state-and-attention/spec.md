@@ -6,9 +6,9 @@ Deterministically classifies pull requests and linked multi-agent sessions into 
 
 ## Requirements
 
-### Requirement: Canonical coding agent catalog and session priority
+### Requirement: Canonical coding agent catalog and truthful session liveness
 
-The system MUST recognize four coding agents in canonical picker order — Claude (`claude`), Antigravity (`agy`), Codex (`codex`), and Grok (`grok`) — and resolve a linked session's dashboard state strictly in priority order: terminal permission prompt, terminal sign-in prompt, open question, active hold with heartbeat younger than 90 seconds, active work, active watch with heartbeat younger than 90 seconds, and stopped or idle session.
+The system MUST recognize Claude, Antigravity, Codex, and Grok in canonical order and resolve linked sessions in priority order: confirmed unexpected exit, permission prompt, sign-in prompt, open question, fresh open hold (`< 90 s`), fresh active watch (`< 90 s`), active work (`< 15 m`), and unconfirmed activity (`{Agent} activity unknown`) falling back to ordinary pull request classification.
 
 #### Scenario: Terminal permission and open question take precedence over active work
 
@@ -16,10 +16,15 @@ The system MUST recognize four coding agents in canonical picker order — Claud
 - **THEN** the pull request is classified in "needs you" with status `Antigravity asks — <question>`
 - **AND** if a terminal permission prompt is also active, the permission prompt takes precedence with status `Antigravity asks for permission`
 
-#### Scenario: Stale hold or watch heartbeat transitions to stopped
+#### Scenario: Stale wait or silent inactivity becomes unconfirmed rather than falsely stopped
 
-- **WHEN** a linked Grok session has a watch or hold heartbeat that is 90 seconds old or older
-- **THEN** the pull request is classified in "needs you" with status `Grok stopped. Open agent to resume.`
+- **WHEN** a linked Grok session has a watch or hold heartbeat at least 90 seconds old without a confirmed exit, or has been silent without affirmative work evidence for 15 minutes
+- **THEN** the pull request falls back to ordinary pull request classification annotated with `Grok activity unknown` and is NOT flagged as stopped
+
+#### Scenario: Confirmed unexpected exit places pull request in needs you
+
+- **WHEN** a linked Claude session is confirmed to have exited unexpectedly
+- **THEN** the pull request is classified in "needs you" with list status `Claude stopped`
 
 ### Requirement: Versioned question and commit-pinned hold records
 
@@ -51,12 +56,17 @@ The system MUST allow "defend" only on pull requests authored by the user, "atta
 
 ### Requirement: Pull request blockers, readiness, and review progress
 
-The system MUST compute blockers and plain-English readiness items covering required checks, approvals, change requests, merge conflicts, unresolved review points, draft status, and non-default stacked base branches, and MUST omit review progress when total review points equal 0.
+The system MUST compute blockers, typed overview facts, deduplicated pending review summaries (`team <slug>`, `You` for viewer, completeness metadata when truncated), and readiness items covering checks, approvals, independent change requests, informational pending reviews, merge conflicts, labeled review points (`1 open point`, `2 of 3 points resolved · 1 open`, `2 points resolved`), draft, and stacked bases, omitting review progress when total threads equal 0.
 
 #### Scenario: Ready pull request reports passing readiness and resolved points
 
 - **WHEN** an open non-draft pull request targeting the default branch has passing required checks, an approval from Mina, no merge conflicts, and 3 of 3 review points resolved
-- **THEN** blockers are empty, readiness marks all four checks as passing, and review progress reports 3 of 3
+- **THEN** blockers are empty, readiness marks all required checks as passing with labeled `3 points resolved`, and review progress reports 3 of 3
+
+#### Scenario: Pending review assignments and coexisting verdicts render independently without blocking merge readiness
+
+- **WHEN** an approved pull request also has pending review requests for Aiko and team `WEB` (or coexisting approvals and change requests)
+- **THEN** pending reviews render as `Pending reviews (2)  Aiko, team WEB` without independently blocking `is_merge_ready`, and coexisting approvals and change requests both appear in readiness
 
 #### Scenario: Unreviewed pull request omits empty review progress
 

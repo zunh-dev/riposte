@@ -810,6 +810,15 @@ impl UiState {
                         continue;
                     }
 
+                    if !live_hold.is_heartbeat_fresh(snapshot.captured_at) {
+                        ga.frozen = Some(FrozenHoldInfo {
+                            sentence: "Hold expired. Nothing sent.".to_owned(),
+                            latest_sha: None,
+                        });
+                        self.dirty = true;
+                        continue;
+                    }
+
                     // If already verified and readiness evidence changed on the same hold -> freeze!
                     if ga.verification.can_confirm()
                         && live_hold.readiness_evidence != ga.hold.readiness_evidence
@@ -914,6 +923,12 @@ impl UiState {
                             _ => StaleReason::PlanChanged.sentence(),
                         };
                         ny.frozen_reason = Some(sentence.to_owned());
+                        self.dirty = true;
+                        continue;
+                    }
+
+                    if !live_hold.is_heartbeat_fresh(snapshot.captured_at) {
+                        ny.frozen_reason = Some("Hold expired. Nothing sent.".to_owned());
                         self.dirty = true;
                         continue;
                     }
@@ -2428,7 +2443,8 @@ impl UiState {
                 self.open_question_for_selected(snapshot, now);
                 return None;
             }
-            // 2. Terminal permission/sign-in prompt or stopped session -> attach session.
+            // 2. Terminal permission/sign-in prompt or stopped session -> attach session if
+            //    attachable, otherwise inspect recovery options (never silently spawn replacement).
             if let Some(sess) = &d.session
                 && matches!(
                     sess.signal,
@@ -2456,14 +2472,22 @@ impl UiState {
                 }
                 return None;
             }
-            // 4. Active work / watch -> attach session.
-            if let Some(sess) = &d.session
-                && sess.can_attach
-            {
-                return Some(PendingEffect::AttachSession(SessionTarget {
-                    session_id: sess.session.session_id.clone(),
-                    pr_key,
-                }));
+            // 4. Active / unconfirmed linked session -> attach if possible, else inspect Details
+            //    (never silently spawn a duplicate session while uncertain!).
+            if let Some(sess) = &d.session {
+                if sess.can_attach {
+                    return Some(PendingEffect::AttachSession(SessionTarget {
+                        session_id: sess.session.session_id.clone(),
+                        pr_key,
+                    }));
+                }
+                if self.last_breakpoint != LayoutBreakpoint::Narrow
+                    && self.focused_pane != FocusedPane::Details
+                {
+                    self.focused_pane = FocusedPane::Details;
+                    self.dirty = true;
+                }
+                return None;
             }
             // 5. Open PR without session -> launch applicable workflow with displayed effective finish!
             if item.group != AttentionGroup::DoneToday
@@ -2659,6 +2683,13 @@ impl UiState {
             return;
         };
 
+        let recovery_workflow = snapshot
+            .board
+            .items
+            .iter()
+            .find(|it| it.key == pr_key)
+            .and_then(|it| it.eligible_workflows.first().copied());
+
         // Check terminal permission / sign-in prompt first!
         if let Some(sess) = &detail.session {
             match sess.signal {
@@ -2670,6 +2701,8 @@ impl UiState {
                         question: None,
                         terminal_prompt: Some(TerminalPrompt::Permission),
                         session_stopped: false,
+                        can_attach: sess.can_attach,
+                        recovery_workflow,
                         frozen_reason: None,
                         editor: None,
                     }));
@@ -2683,6 +2716,8 @@ impl UiState {
                         question: None,
                         terminal_prompt: Some(TerminalPrompt::SignIn),
                         session_stopped: false,
+                        can_attach: sess.can_attach,
+                        recovery_workflow,
                         frozen_reason: None,
                         editor: None,
                     }));
@@ -2696,6 +2731,8 @@ impl UiState {
                         question: None,
                         terminal_prompt: None,
                         session_stopped: true,
+                        can_attach: sess.can_attach,
+                        recovery_workflow,
                         frozen_reason: None,
                         editor: None,
                     }));
@@ -2713,6 +2750,7 @@ impl UiState {
             .session
             .as_ref()
             .map_or(detail.next_launch.provider, |s| s.session.provider);
+        let can_attach = detail.session.as_ref().is_some_and(|s| s.can_attach);
         let frozen_reason =
             (!question.is_open()).then(|| "Already answered. Close to return.".to_owned());
         self.push_modal(ModalKind::Question(QuestionModalState {
@@ -2722,6 +2760,8 @@ impl UiState {
             question: Some(question),
             terminal_prompt: None,
             session_stopped: false,
+            can_attach,
+            recovery_workflow,
             frozen_reason,
             editor: None,
         }));
@@ -2751,7 +2791,12 @@ impl UiState {
             .unwrap_or_else(|| hold.verification.clone());
         let pr_sha = clean_single_line(&detail.pull_request.head_sha);
 
-        let frozen = if let HoldVerification::Superseded { reason } = &verification {
+        let frozen = if !hold.is_heartbeat_fresh(snapshot.captured_at) {
+            Some(FrozenHoldInfo {
+                sentence: "Hold expired. Nothing sent.".to_owned(),
+                latest_sha: None,
+            })
+        } else if let HoldVerification::Superseded { reason } = &verification {
             let latest_sha = match reason {
                 StaleReason::NewCommit { latest_head_sha } => latest_head_sha
                     .clone()
@@ -2817,6 +2862,8 @@ impl UiState {
 
         let frozen_reason = if !session_alive {
             Some(StaleReason::SessionEnded.sentence().to_owned())
+        } else if !hold.is_heartbeat_fresh(snapshot.captured_at) {
+            Some("Hold expired. Nothing sent.".to_owned())
         } else if let HoldVerification::Superseded { reason } = &verification {
             Some(reason.sentence().to_owned())
         } else if !pr_sha.is_empty() && pr_sha != hold.head_sha {
@@ -4037,7 +4084,8 @@ fn describe_session_stop_activity(sess: &riposte_app::backend::SessionSnapshot) 
         SessionSignal::Question { .. } => "waiting on this question".to_owned(),
         SessionSignal::PermissionRequired { .. } => "waiting for permission".to_owned(),
         SessionSignal::SignInRequired { .. } => "waiting for sign-in".to_owned(),
-        SessionSignal::Stopped { .. } => "working".to_owned(),
+        SessionSignal::Unconfirmed { .. } => "running with unconfirmed activity".to_owned(),
+        SessionSignal::Stopped { .. } => "stopped".to_owned(),
     }
 }
 
