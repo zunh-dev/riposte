@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Automated verification suite for site/build.mjs and generated Cloudflare Pages output.
+// Automated verification suite for site/build.mjs and generated Cloudflare Workers Static Assets output.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -17,7 +17,15 @@ const BUILD_SCRIPT = path.join(__dirname, "build.mjs");
 function runBuild(envExtra = {}) {
   return execFileSync(process.execPath, [BUILD_SCRIPT], {
     cwd: REPO_ROOT,
-    env: { ...process.env, CF_PAGES: "", CF_PAGES_BRANCH: "", SITE_PREVIEW: "", ...envExtra },
+    env: {
+      ...process.env,
+      WORKERS_CI: "",
+      WORKERS_CI_BRANCH: "",
+      CF_PAGES: "",
+      CF_PAGES_BRANCH: "",
+      SITE_PREVIEW: "",
+      ...envExtra,
+    },
     encoding: "utf8",
   });
 }
@@ -378,18 +386,43 @@ try {
   assert.ok(errHtml.includes('<meta name="robots" content="noindex">'), "404 must have noindex");
   assert.ok(!errHtml.includes('rel="canonical"'), "404 must omit canonical");
   assert.ok(!errHtml.includes("og:image"), "404 must omit OG card");
-  console.log("PASS 3: Cloudflare Pages headers, discovery files, and 404 policy");
+  const wrangler = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "wrangler.jsonc"), "utf8"));
+  assert.equal(wrangler.name, "riposte");
+  assert.equal(wrangler.main, undefined, "wrangler.jsonc must remain static-assets-only without a Worker script");
+  assert.match(wrangler.compatibility_date, /^\d{4}-\d{2}-\d{2}$/, "wrangler.jsonc must specify a YYYY-MM-DD compatibility_date");
+  assert.equal(wrangler.workers_dev, false, "wrangler.jsonc must disable production workers.dev");
+  assert.equal(wrangler.preview_urls, true, "wrangler.jsonc must enable preview URLs");
+  assert.deepEqual(wrangler.routes, [{ pattern: "riposte.zunh.dev", custom_domain: true }]);
+  assert.deepEqual(wrangler.assets, {
+    directory: "./site/dist",
+    html_handling: "auto-trailing-slash",
+    not_found_handling: "404-page",
+  });
+  assert.deepEqual(wrangler.previews, {}, "wrangler.jsonc must define previews block for npx wrangler preview");
+  console.log("PASS 3: Cloudflare Workers config (wrangler.jsonc), _headers, discovery files, and 404 policy");
 
-  // 4. Preview build adds noindex while keeping production canonicals
-  const outPreview = path.join(tmpBase, "dist-preview");
-  runBuild({ SITE_OUT_DIR: outPreview, CF_PAGES: "1", CF_PAGES_BRANCH: "feat/test" });
-  const previewHome = fs.readFileSync(path.join(outPreview, "index.html"), "utf8");
-  const previewDocs = fs.readFileSync(path.join(outPreview, "docs", "index.html"), "utf8");
-  assert.ok(previewHome.includes('<meta name="robots" content="noindex, nofollow">'));
-  assert.ok(previewDocs.includes('<meta name="robots" content="noindex, nofollow">'));
-  assert.ok(previewHome.includes('<link rel="canonical" href="https://riposte.zunh.dev/">'));
-  assert.ok(previewDocs.includes('<link rel="canonical" href="https://riposte.zunh.dev/docs/">'));
-  console.log("PASS 4: Preview branch adds noindex while preserving production canonicals");
+  // 4. Preview builds (Workers Builds & Pages fallback) add noindex while keeping production canonicals
+  const outWorkersPreview = path.join(tmpBase, "dist-workers-preview");
+  runBuild({ SITE_OUT_DIR: outWorkersPreview, WORKERS_CI: "1", WORKERS_CI_BRANCH: "feat/test" });
+  const workersPreviewHome = fs.readFileSync(path.join(outWorkersPreview, "index.html"), "utf8");
+  const workersPreviewDocs = fs.readFileSync(path.join(outWorkersPreview, "docs", "index.html"), "utf8");
+  assert.ok(workersPreviewHome.includes('<meta name="robots" content="noindex, nofollow">'));
+  assert.ok(workersPreviewDocs.includes('<meta name="robots" content="noindex, nofollow">'));
+  assert.ok(workersPreviewHome.includes('<link rel="canonical" href="https://riposte.zunh.dev/">'));
+  assert.ok(workersPreviewDocs.includes('<link rel="canonical" href="https://riposte.zunh.dev/docs/">'));
+
+  const outWorkersMain = path.join(tmpBase, "dist-workers-main");
+  runBuild({ SITE_OUT_DIR: outWorkersMain, WORKERS_CI: "1", WORKERS_CI_BRANCH: "main" });
+  const workersMainHome = fs.readFileSync(path.join(outWorkersMain, "index.html"), "utf8");
+  const workersMainDocs = fs.readFileSync(path.join(outWorkersMain, "docs", "index.html"), "utf8");
+  assert.ok(!workersMainHome.includes('name="robots"'), "Workers CI main home build must be indexable");
+  assert.ok(!workersMainDocs.includes('name="robots"'), "Workers CI main docs build must be indexable");
+
+  const outPagesPreview = path.join(tmpBase, "dist-pages-preview");
+  runBuild({ SITE_OUT_DIR: outPagesPreview, CF_PAGES: "1", CF_PAGES_BRANCH: "feat/test" });
+  const pagesPreviewHome = fs.readFileSync(path.join(outPagesPreview, "index.html"), "utf8");
+  assert.ok(pagesPreviewHome.includes('<meta name="robots" content="noindex, nofollow">'));
+  console.log("PASS 4: Preview builds (Workers CI & Pages fallback) add noindex while preserving production canonicals");
 
   // 5. Verify all 57 keymap names, all CLI anchors + static TOC links, OS/install coverage, and exact MP4 codec probe
   const keymapNames = [
