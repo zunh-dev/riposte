@@ -101,7 +101,7 @@ Every skill workflow command (`state`, `watch`, `hold`, `ask`, `history`, `done`
 
 ### Requirement: Backend hold revision verification state machine
 
-Hold verification MUST treat cached snapshots and pre-hold reads as lagging cache, discard out-of-order results, report offline or missing evidence on connectivity or completeness gaps, and verify matching post-hold evidence per action kind: `Approve` allows `Blocked`/`Behind` branches and pre-existing open threads or change requests while latching every review and thread count so subsequent changes supersede; `ApproveAndMerge` and `Merge` require clean reviews and mergeability.
+Hold verification MUST treat cached snapshots and pre-hold reads as lagging cache, discard out-of-order results, report offline or missing evidence on gaps, and enforce action-specific readiness: `Approve` allows `Blocked`/`Behind` branches and pre-existing open threads or change requests while latching every submitted review, aggregate decision, and `(thread_id, is_resolved)` state; `ApproveAndMerge` and `Merge` require clean reviews, zero open threads, and `Mergeability::Mergeable`.
 
 #### Scenario: Pre-hold reads stay in lagging cache and superseded revisions stay terminal
 
@@ -113,7 +113,7 @@ Hold verification MUST treat cached snapshots and pre-hold reads as lagging cach
 
 - **WHEN** an `Approve` hold registers on an open pull request whose protected branch reports `Blocked` or `Behind` with passing required checks and pre-existing open review threads
 - **THEN** fresh post-hold verification transitions the hold to `Verified` with latched readiness evidence and enables go-ahead confirmation
-- **AND** any subsequent review, thread count change, check failure, merge conflict, or new commit permanently supersedes the hold while `Merge` and `ApproveAndMerge` continue failing closed on open threads or unexplained blocks
+- **AND** any subsequent review (including author-submitted reviews), individual thread resolution change (even with unchanged totals, including across transient `Offline` or `MissingEvidence` reads), check failure, merge conflict, or new commit permanently supersedes the hold while `Merge` and `ApproveAndMerge` fail closed on open threads, aggregate `CHANGES_REQUESTED`, deficits exceeding one approval, and non-clean mergeability (`Blocked`/`Behind`)
 
 ### Requirement: Hold decision polling, final GitHub re-check, and cancellation
 

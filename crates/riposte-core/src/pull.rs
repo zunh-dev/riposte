@@ -395,9 +395,24 @@ impl Mergeability {
     }
 }
 
+/// Aggregate GitHub pull request review decision (`PullRequest.reviewDecision`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    /// Required approvals are satisfied with no blocking change requests (`APPROVED`).
+    Approved,
+    /// At least one blocking reviewer requested changes (`CHANGES_REQUESTED`).
+    ChangesRequested,
+    /// Additional approving reviews are required before merging (`REVIEW_REQUIRED`).
+    ReviewRequired,
+}
+
 /// Metadata for a single pull request review thread (zero comment bodies).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewThreadSummary {
+    /// Stable GitHub node ID of this review thread, when observed.
+    #[serde(default)]
+    pub id: Option<String>,
     /// Whether this review thread is resolved.
     pub is_resolved: bool,
     /// Sanitized GitHub login of the comment author who opened the thread, if known.
@@ -657,6 +672,9 @@ pub struct PullRequest {
     pub checks: Option<Vec<CheckStatus>>,
     /// Merge conflict state.
     pub mergeability: Mergeability,
+    /// Aggregate GitHub `reviewDecision`, when reported.
+    #[serde(default)]
+    pub review_decision: Option<ReviewDecision>,
     /// Required human approval count (commonly `1`).
     pub required_approvals: u32,
     /// Reviews submitted on this PR.
@@ -1959,7 +1977,9 @@ pub fn is_merge_ready(pr: &PullRequest) -> bool {
     }
     let reviews = summarize_reviews(pr);
     let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
-    reviews.changes_requested_by.is_empty() && approval_count >= pr.required_approvals
+    pr.review_decision != Some(ReviewDecision::ChangesRequested)
+        && reviews.changes_requested_by.is_empty()
+        && approval_count >= pr.required_approvals
 }
 
 /// Counts completed review rounds on `pr`.
@@ -2319,6 +2339,7 @@ mod tests {
             head_pushed_at: Some(ts(1_766_300_000)),
             checks: Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![],
             review_requests: vec![],

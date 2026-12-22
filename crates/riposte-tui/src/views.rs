@@ -2080,7 +2080,8 @@ pub(crate) fn apply_find_underline_to_runs(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RepoDisplayContext {
     colliding_repo_names: BTreeSet<String>,
-    distinct_slugs: Vec<(String, String)>,
+    /// Distinct `(repo_lower, owner, repo)` tuples for repositories shared across 2+ owners.
+    distinct_slugs: Vec<(String, String, String)>,
 }
 
 impl RepoDisplayContext {
@@ -2088,7 +2089,7 @@ impl RepoDisplayContext {
     /// repositories display as `owner/repo` while non-colliding repositories show `repo`.
     pub(crate) fn from_items(items: &[BoardItem]) -> Self {
         let mut owners_by_repo: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut slug_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut slug_pairs: BTreeSet<(String, String, String)> = BTreeSet::new();
         for item in items {
             let repo_lower = item.key.repo().to_ascii_lowercase();
             let owner_lower = item.key.owner().to_ascii_lowercase();
@@ -2096,7 +2097,11 @@ impl RepoDisplayContext {
                 .entry(repo_lower.clone())
                 .or_default()
                 .insert(owner_lower);
-            slug_pairs.insert((repo_lower, item.key.repo_slug()));
+            slug_pairs.insert((
+                repo_lower,
+                item.key.owner().to_owned(),
+                item.key.repo().to_owned(),
+            ));
         }
         let colliding_repo_names: BTreeSet<String> = owners_by_repo
             .into_iter()
@@ -2104,7 +2109,7 @@ impl RepoDisplayContext {
             .collect();
         let distinct_slugs = slug_pairs
             .into_iter()
-            .filter(|(repo_lower, _)| colliding_repo_names.contains(repo_lower))
+            .filter(|(repo_lower, _, _)| colliding_repo_names.contains(repo_lower))
             .collect();
         Self {
             colliding_repo_names,
@@ -2124,22 +2129,118 @@ impl RepoDisplayContext {
         }
     }
 
-    /// Returns `true` when middle-ellipsizing `key`'s `owner/repo` into `budget` collides with
-    /// another owner's abbreviated slug at the same budget.
-    pub(crate) fn abbreviated_collides(&self, key: &PrKey, budget: usize, theme: &Theme) -> bool {
+    /// Fits `key`'s repository name into `budget` cells.
+    ///
+    /// Returns `(fitted_text, needs_canonical_continuation)`:
+    /// - Non-colliding repositories middle-ellipsize `repo` with `needs_canonical_continuation = false`.
+    /// - Cross-owner colliding repositories try `middle_truncate_to_width("owner/repo", budget)`.
+    /// - If two owners collide after standard middle-truncation, tries a distinguishing owner
+    ///   abbreviation (`…<differentiating_owner_part>/<repo_part>`) and uses it whenever all
+    ///   colliding owners remain pairwise distinct within `budget`.
+    /// - If `budget` is too tight for any unambiguous inline abbreviation, sets
+    ///   `needs_canonical_continuation = true` so the surface renders a wrapped canonical
+    ///   `owner/repo` continuation line.
+    pub(crate) fn fit_repo(&self, key: &PrKey, budget: usize, theme: &Theme) -> (String, bool) {
         let repo_lower = key.repo().to_ascii_lowercase();
         if !self.colliding_repo_names.contains(&repo_lower) {
-            return false;
+            return (middle_truncate_to_width(key.repo(), budget, theme), false);
         }
+
         let my_slug = key.repo_slug();
-        let my_abbrev = middle_truncate_to_width(&my_slug, budget, theme);
-        self.distinct_slugs.iter().any(|(r, other_slug)| {
-            *r == repo_lower
-                && !other_slug.eq_ignore_ascii_case(&my_slug)
-                && middle_truncate_to_width(other_slug, budget, theme)
-                    .eq_ignore_ascii_case(&my_abbrev)
-        })
+        let default_abbrev = middle_truncate_to_width(&my_slug, budget, theme);
+        let peers: Vec<(&str, &str)> = self
+            .distinct_slugs
+            .iter()
+            .filter(|(r, _, _)| *r == repo_lower)
+            .map(|(_, o, repo)| (o.as_str(), repo.as_str()))
+            .collect();
+
+        let default_collides = peers.iter().any(|&(o, repo)| {
+            !o.eq_ignore_ascii_case(key.owner())
+                && middle_truncate_to_width(&format!("{o}/{repo}"), budget, theme)
+                    .eq_ignore_ascii_case(&default_abbrev)
+        });
+        if !default_collides {
+            return (default_abbrev, false);
+        }
+
+        if let Some(my_dist) =
+            distinguishing_cross_owner_slug(key.owner(), key.repo(), &peers, budget, theme)
+        {
+            let dist_collides = peers.iter().any(|&(o, repo)| {
+                !o.eq_ignore_ascii_case(key.owner())
+                    && distinguishing_cross_owner_slug(o, repo, &peers, budget, theme)
+                        .is_none_or(|other_dist| other_dist.eq_ignore_ascii_case(&my_dist))
+            });
+            if !dist_collides && theme.display_width(&my_dist) <= budget {
+                return (my_dist, false);
+            }
+        }
+
+        (default_abbrev, true)
     }
+}
+
+fn ascii_common_prefix_len(a: &str, b: &str) -> usize {
+    a.bytes()
+        .zip(b.bytes())
+        .take_while(|(x, y)| x.eq_ignore_ascii_case(y))
+        .count()
+}
+
+fn distinguishing_cross_owner_slug(
+    owner: &str,
+    repo: &str,
+    peers: &[(&str, &str)],
+    budget: usize,
+    theme: &Theme,
+) -> Option<String> {
+    let ell = theme.glyphs().ellipsis;
+    let ell_w = theme.display_width(ell);
+    // Need enough space for at least `…<1 owner char>/<2 repo chars>`.
+    if budget < ell_w + 4 {
+        return None;
+    }
+
+    let max_lcp = peers
+        .iter()
+        .filter(|&&(other_owner, _)| !other_owner.eq_ignore_ascii_case(owner))
+        .map(|&(other_owner, _)| ascii_common_prefix_len(owner, other_owner))
+        .max()
+        .unwrap_or(0);
+
+    let min_repo_budget = 2usize.min(theme.display_width(repo));
+    let initial_repo_budget = (budget / 3).clamp(min_repo_budget, theme.display_width(repo));
+    let owner_budget = budget.saturating_sub(initial_repo_budget + 1);
+    if owner_budget < ell_w + 1 {
+        return None;
+    }
+
+    let owner_part = if max_lcp == 0 {
+        truncate_to_width(owner, owner_budget, theme)
+    } else if max_lcp >= owner.len() {
+        // This owner is a strict prefix of a longer peer: show its trailing characters before `/`.
+        let tail_budget = owner_budget.saturating_sub(ell_w);
+        let tail_start = owner.len().saturating_sub(tail_budget);
+        format!("{ell}{}", &owner[tail_start..])
+    } else {
+        let diff_tail = &owner[max_lcp..];
+        let tail_budget = owner_budget.saturating_sub(ell_w);
+        if theme.display_width(diff_tail) <= tail_budget {
+            format!("{ell}{diff_tail}")
+        } else {
+            let trimmed = truncate_to_width(diff_tail, tail_budget, theme);
+            format!("{ell}{trimmed}")
+        }
+    };
+
+    let used_owner_w = theme.display_width(&owner_part);
+    let repo_budget = budget.saturating_sub(used_owner_w + 1);
+    if repo_budget == 0 {
+        return None;
+    }
+    let repo_part = middle_truncate_to_width(repo, repo_budget, theme);
+    Some(format!("{owner_part}/{repo_part}"))
 }
 
 /// Surface-derived fixed desktop repository column width `R` (`docs/design.md`).
@@ -2609,20 +2710,18 @@ pub(crate) fn layout_open_pr_lines_with_repos(
         (false, r_col, 0)
     };
 
-    let abbrev_collision =
-        id_fits_inline && repo_ctx.abbreviated_collides(&item.key, repo_budget, theme);
     let mut lines: Vec<RenderedRowLine> = Vec::with_capacity(3);
     let mut age_displaced = false;
+    let abbrev_collision;
 
     if !id_fits_inline || d_col < MIN_ROW_LEFT_WIDTH {
         // Rare oversized PR number or ultra-narrow desktop fallback: dedicated identity line.
+        let fallback_repo_budget = content_w.saturating_sub(num_w + 1).max(4);
+        let (fitted_repo, mut needs_cont) =
+            repo_ctx.fit_repo(&item.key, fallback_repo_budget, theme);
         let mut id_runs = vec![
             StyledRun {
-                text: middle_truncate_to_width(
-                    &repo_source,
-                    content_w.saturating_sub(num_w + 1).max(4),
-                    theme,
-                ),
+                text: fitted_repo,
                 style: repo_style,
             },
             StyledRun {
@@ -2639,7 +2738,9 @@ pub(crate) fn layout_open_pr_lines_with_repos(
                 text: format!("#{}", item.key.number()),
                 style: num_style,
             }];
+            needs_cont = true;
         }
+        abbrev_collision = needs_cont;
         let id_w_actual = runs_width(&id_runs, theme);
         let title_line_right = if id_w_actual + MIN_ROW_META_GAP + age_w <= content_w {
             vec![StyledRun {
@@ -2671,7 +2772,8 @@ pub(crate) fn layout_open_pr_lines_with_repos(
         });
     } else {
         // Canonical desktop line 1: [repo R] [#num 5]  [title ... age]
-        let fitted_repo = middle_truncate_to_width(&repo_source, repo_budget, theme);
+        let (fitted_repo, needs_cont) = repo_ctx.fit_repo(&item.key, repo_budget, theme);
+        abbrev_collision = needs_cont;
         let fitted_repo_w = theme.display_width(&fitted_repo);
         let mut left1 = vec![StyledRun {
             text: fitted_repo,
@@ -2715,21 +2817,23 @@ pub(crate) fn layout_open_pr_lines_with_repos(
         });
     }
 
-    // Disambiguating continuation when two cross-owner slugs abbreviate identically.
+    // Disambiguating wrapped canonical `owner/repo` when no inline abbreviation stays distinct.
     if abbrev_collision {
-        lines.push(RenderedRowLine {
-            has_cursor: false,
-            left: apply_find_underline_to_runs(
-                vec![StyledRun {
-                    text: truncate_to_width(&repo_source, content_w, theme),
-                    style: quiet,
-                }],
-                find_filter,
-                theme,
-            ),
-            right: Vec::new(),
-            selected,
-        });
+        for wrapped in wrap_styled_runs_to_width(
+            &[StyledRun {
+                text: repo_source,
+                style: quiet,
+            }],
+            content_w,
+            theme,
+        ) {
+            lines.push(RenderedRowLine {
+                has_cursor: false,
+                left: apply_find_underline_to_runs(wrapped, find_filter, theme),
+                right: Vec::new(),
+                selected,
+            });
+        }
     }
 
     // --- Line 2: [byline R+6]  [status ... activity] ---
@@ -3180,13 +3284,12 @@ pub(crate) fn layout_done_pr_lines_with_repos(
 
     if !id_fits_inline || title_budget < MIN_ROW_LEFT_WIDTH {
         // Fallback when terminal/panel is narrower than minimum desktop Done width.
+        let fallback_repo_budget = content_w.saturating_sub(num_w + merged_w + 3).max(4);
+        let (fitted_repo, repo_needs_cont) =
+            repo_ctx.fit_repo(&item.key, fallback_repo_budget, theme);
         let mut line1_left = vec![
             StyledRun {
-                text: middle_truncate_to_width(
-                    &repo_source,
-                    content_w.saturating_sub(num_w + merged_w + 3).max(4),
-                    theme,
-                ),
+                text: fitted_repo,
                 style: repo_style,
             },
             StyledRun {
@@ -3213,34 +3316,68 @@ pub(crate) fn layout_done_pr_lines_with_repos(
             let l2_w = runs_width(&l2, theme);
             pad_right_spaces(&mut l2, l2_w, t_budget + 2, quiet);
             l2.extend(byline);
-            return vec![
-                RenderedRowLine {
-                    has_cursor: selected,
-                    left: apply_find_underline_to_runs(line1_left, find_filter, theme),
-                    right: apply_find_underline_to_runs(line1_right, find_filter, theme),
-                    selected,
-                },
-                RenderedRowLine {
-                    has_cursor: false,
-                    left: apply_find_underline_to_runs(l2, find_filter, theme),
-                    right: Vec::new(),
-                    selected,
-                },
-            ];
+            let mut out = vec![RenderedRowLine {
+                has_cursor: selected,
+                left: apply_find_underline_to_runs(line1_left, find_filter, theme),
+                right: apply_find_underline_to_runs(line1_right, find_filter, theme),
+                selected,
+            }];
+            if repo_needs_cont {
+                for wrapped in wrap_styled_runs_to_width(
+                    &[StyledRun {
+                        text: repo_source,
+                        style: quiet,
+                    }],
+                    content_w,
+                    theme,
+                ) {
+                    out.push(RenderedRowLine {
+                        has_cursor: false,
+                        left: apply_find_underline_to_runs(wrapped, find_filter, theme),
+                        right: Vec::new(),
+                        selected,
+                    });
+                }
+            }
+            out.push(RenderedRowLine {
+                has_cursor: false,
+                left: apply_find_underline_to_runs(l2, find_filter, theme),
+                right: Vec::new(),
+                selected,
+            });
+            return out;
         }
         line1_left = vec![StyledRun {
             text: truncate_to_width(&clean_title, content_w, theme),
             style: title_style,
         }];
-        return vec![RenderedRowLine {
+        let mut out = vec![RenderedRowLine {
             has_cursor: selected,
             left: apply_find_underline_to_runs(line1_left, find_filter, theme),
             right: Vec::new(),
             selected,
         }];
+        if repo_source.contains('/') {
+            for wrapped in wrap_styled_runs_to_width(
+                &[StyledRun {
+                    text: repo_source,
+                    style: quiet,
+                }],
+                content_w,
+                theme,
+            ) {
+                out.push(RenderedRowLine {
+                    has_cursor: false,
+                    left: apply_find_underline_to_runs(wrapped, find_filter, theme),
+                    right: Vec::new(),
+                    selected,
+                });
+            }
+        }
+        return out;
     }
 
-    let fitted_repo = middle_truncate_to_width(&repo_source, repo_budget, theme);
+    let (fitted_repo, repo_needs_cont) = repo_ctx.fit_repo(&item.key, repo_budget, theme);
     let fitted_repo_w = theme.display_width(&fitted_repo);
     let mut left = vec![StyledRun {
         text: fitted_repo,
@@ -3275,12 +3412,30 @@ pub(crate) fn layout_done_pr_lines_with_repos(
         style: merged_style,
     }];
 
-    vec![RenderedRowLine {
+    let mut out = vec![RenderedRowLine {
         has_cursor: selected,
         left: apply_find_underline_to_runs(left, find_filter, theme),
         right: apply_find_underline_to_runs(right, find_filter, theme),
         selected,
-    }]
+    }];
+    if repo_needs_cont {
+        for wrapped in wrap_styled_runs_to_width(
+            &[StyledRun {
+                text: repo_source,
+                style: quiet,
+            }],
+            content_w,
+            theme,
+        ) {
+            out.push(RenderedRowLine {
+                has_cursor: false,
+                left: apply_find_underline_to_runs(wrapped, find_filter, theme),
+                right: Vec::new(),
+                selected,
+            });
+        }
+    }
+    out
 }
 
 /// Complete narrow/phone card layout carrying top-border identity, optional bottom-border agent
@@ -3369,6 +3524,7 @@ pub(crate) fn layout_phone_card_styled(
     // 5. Move full age onto a separate metadata line inside card
     let mut displaced_byline_to_title = false;
     let mut displaced_age_to_body = false;
+    let mut repo_needs_continuation = false;
 
     let build_top_id = |repo_txt: String, byline_opt: Option<Vec<StyledRun>>| -> Vec<StyledRun> {
         let mut r = vec![
@@ -3397,7 +3553,7 @@ pub(crate) fn layout_phone_card_styled(
         <= heading_budget
     {
         (
-            build_top_id(repo_source, Some(full_byline_border)),
+            build_top_id(repo_source.clone(), Some(full_byline_border)),
             vec![StyledRun {
                 text: right_text.clone(),
                 style: right_style,
@@ -3411,14 +3567,15 @@ pub(crate) fn layout_phone_card_styled(
         let byline_budget = heading_budget - full_repo_w - num_w - 1 - right_w;
         let short_bl = build_byline_runs(item, byline_budget, false, theme);
         (
-            build_top_id(repo_source, Some(short_bl)),
+            build_top_id(repo_source.clone(), Some(short_bl)),
             vec![StyledRun {
                 text: right_text.clone(),
                 style: right_style,
             }],
         )
     } else if 4 + num_w + 1 + full_byline_w.min(6) + right_w <= heading_budget {
-        // Step 3: Shorten byline if reviewer, then middle-ellipsize repo keeping >= 4 cells.
+        // Step 3: Shorten byline if reviewer, then fit repo keeping >= 4 cells (preserving
+        // cross-owner disambiguation when multiple owners share a repository name).
         let min_bl = if item.role == Role::Reviewer && !item.is_bot {
             5usize
         } else {
@@ -3430,7 +3587,8 @@ pub(crate) fn layout_phone_card_styled(
             .max(4);
         let bl_avail = heading_budget.saturating_sub(repo_avail + num_w + 1 + right_w);
         let short_bl = build_byline_runs(item, bl_avail, false, theme);
-        let short_repo = middle_truncate_to_width(&repo_source, repo_avail, theme);
+        let (short_repo, needs_cont) = repo_ctx.fit_repo(&item.key, repo_avail, theme);
+        repo_needs_continuation = needs_cont;
         (
             build_top_id(short_repo, Some(short_bl)),
             vec![StyledRun {
@@ -3445,7 +3603,8 @@ pub(crate) fn layout_phone_card_styled(
             .saturating_sub(num_w + right_w)
             .min(full_repo_w)
             .max(4);
-        let short_repo = middle_truncate_to_width(&repo_source, repo_avail, theme);
+        let (short_repo, needs_cont) = repo_ctx.fit_repo(&item.key, repo_avail, theme);
+        repo_needs_continuation = needs_cont;
         (
             build_top_id(short_repo, None),
             vec![StyledRun {
@@ -3457,7 +3616,8 @@ pub(crate) fn layout_phone_card_styled(
         // Step 5: Move age onto separate metadata line inside card.
         displaced_age_to_body = true;
         let repo_avail = heading_budget.saturating_sub(num_w).min(full_repo_w).max(4);
-        let short_repo = middle_truncate_to_width(&repo_source, repo_avail, theme);
+        let (short_repo, needs_cont) = repo_ctx.fit_repo(&item.key, repo_avail, theme);
+        repo_needs_continuation = needs_cont;
         let bl_space = heading_budget.saturating_sub(theme.display_width(&short_repo) + num_w + 1);
         let top_bl = if bl_space >= 6 {
             Some(build_byline_runs(item, bl_space, false, theme))
@@ -3540,6 +3700,24 @@ pub(crate) fn layout_phone_card_styled(
             right: Vec::new(),
             selected,
         });
+    }
+
+    if repo_needs_continuation {
+        for wrapped in wrap_styled_runs_to_width(
+            &[StyledRun {
+                text: repo_source,
+                style: style_for(ThemeRole::Quiet),
+            }],
+            content_w,
+            theme,
+        ) {
+            lines.push(RenderedRowLine {
+                has_cursor: false,
+                left: apply_find_underline_to_runs(wrapped, find_filter, theme),
+                right: Vec::new(),
+                selected,
+            });
+        }
     }
 
     if displaced_age_to_body || byline_in_body_meta {
@@ -9676,6 +9854,195 @@ mod tests {
             title_cols.len(),
             1,
             "all repos in team WEB must align titles at one fixed column: {title_cols:?}"
+        );
+
+        // 1b. Cross-owner long-prefix repo collisions remain distinguishable across Desktop Open,
+        //     Desktop Done, Phone Open, and Phone Done (and thus Find previews too), both via
+        //     distinguishing owner abbreviations and via wrapped canonical fallback at tiny budgets.
+        let mut east_open = mix_items[0].clone();
+        east_open.key = PrKey::new("acme-platform-east", "web-app", 101).expect("key");
+        let mut west_open = mix_items[0].clone();
+        west_open.key = PrKey::new("acme-platform-west", "web-app", 102).expect("key");
+        let mut east_done = base_snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.group == AttentionGroup::DoneToday)
+            .expect("done item")
+            .clone();
+        east_done.key = PrKey::new("acme-platform-east", "web-app", 103).expect("key");
+        let mut west_done = east_done.clone();
+        west_done.key = PrKey::new("acme-platform-west", "web-app", 104).expect("key");
+        let collide_ctx = RepoDisplayContext::from_items(&[
+            east_open.clone(),
+            west_open.clone(),
+            east_done.clone(),
+            west_done.clone(),
+        ]);
+
+        let flatten_lines = |rows: &[RenderedRowLine]| -> String {
+            rows.iter()
+                .map(|r| {
+                    let l: String = r.left.iter().map(|s| s.text.as_str()).collect();
+                    let rt: String = r.right.iter().map(|s| s.text.as_str()).collect();
+                    format!("{l} {rt}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Desktop open (narrow 64 cols -> R=10) and Desktop done (64 cols & 110 cols).
+        for inner_w in [64usize, 110] {
+            let e_open_txt = flatten_lines(&layout_open_pr_lines_with_repos(
+                &east_open,
+                inner_w,
+                false,
+                false,
+                None,
+                &collide_ctx,
+                &dark,
+            ));
+            let w_open_txt = flatten_lines(&layout_open_pr_lines_with_repos(
+                &west_open,
+                inner_w,
+                false,
+                false,
+                None,
+                &collide_ctx,
+                &dark,
+            ));
+            assert!(
+                e_open_txt.contains("east") && w_open_txt.contains("west"),
+                "desktop open ({inner_w} cols) must distinguish cross-owner slugs:\n{e_open_txt}\n---\n{w_open_txt}"
+            );
+
+            let e_done_txt = flatten_lines(&layout_done_pr_lines_with_repos(
+                &east_done,
+                inner_w,
+                false,
+                false,
+                None,
+                &collide_ctx,
+                &TimeZone::UTC,
+                &dark,
+            ));
+            let w_done_txt = flatten_lines(&layout_done_pr_lines_with_repos(
+                &west_done,
+                inner_w,
+                false,
+                false,
+                None,
+                &collide_ctx,
+                &TimeZone::UTC,
+                &dark,
+            ));
+            assert!(
+                e_done_txt.contains("east") && w_done_txt.contains("west"),
+                "desktop done ({inner_w} cols) must distinguish cross-owner slugs:\n{e_done_txt}\n---\n{w_done_txt}"
+            );
+        }
+
+        // Phone open & Phone done at 38 and 42 columns (including tiny-budget wrapped fallback).
+        for card_w in [38usize, 42] {
+            for (east_item, west_item, kind) in [
+                (&east_open, &west_open, "phone open"),
+                (&east_done, &west_done, "phone done"),
+            ] {
+                let e_card = layout_phone_card_styled(
+                    east_item,
+                    card_w,
+                    false,
+                    false,
+                    None,
+                    &collide_ctx,
+                    &TimeZone::UTC,
+                    &dark,
+                );
+                let w_card = layout_phone_card_styled(
+                    west_item,
+                    card_w,
+                    false,
+                    false,
+                    None,
+                    &collide_ctx,
+                    &TimeZone::UTC,
+                    &dark,
+                );
+                let east_repo_run = &e_card.top_left[0].text;
+                let west_repo_run = &w_card.top_left[0].text;
+                let e_all = format!(
+                    "{}\n{}",
+                    e_card
+                        .top_left
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<String>(),
+                    flatten_lines(&e_card.lines)
+                );
+                let w_all = format!(
+                    "{}\n{}",
+                    w_card
+                        .top_left
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<String>(),
+                    flatten_lines(&w_card.lines)
+                );
+                assert_ne!(
+                    east_repo_run.to_ascii_lowercase(),
+                    west_repo_run.to_ascii_lowercase(),
+                    "{kind} ({card_w} cols) top-border repo runs must stay distinct:\n{e_all}\n---\n{w_all}"
+                );
+                assert!(
+                    e_all.contains("ea") && w_all.contains("we"),
+                    "{kind} ({card_w} cols) must show distinguishing owner segment:\n{e_all}\n---\n{w_all}"
+                );
+            }
+        }
+
+        // Tiny budget (4 cells) forces wrapped canonical `owner/repo` fallback in Desktop Open,
+        // Desktop Done, and Phone cards cleanly.
+        let (_short_e, cont_e) = collide_ctx.fit_repo(&east_open.key, 4, &dark);
+        let (_short_w, cont_w) = collide_ctx.fit_repo(&west_open.key, 4, &dark);
+        assert!(cont_e && cont_w);
+
+        let mut tiny_east = east_open;
+        tiny_east.key =
+            PrKey::new("acme-platform-east", "web-app", 9_999_999_999_999_999_999).expect("key");
+        let mut tiny_west = west_open;
+        tiny_west.key =
+            PrKey::new("acme-platform-west", "web-app", 9_999_999_999_999_999_998).expect("key");
+        let tiny_ctx = RepoDisplayContext::from_items(&[tiny_east.clone(), tiny_west.clone()]);
+        let tiny_east_phone = flatten_lines(
+            &layout_phone_card_styled(
+                &tiny_east,
+                32,
+                false,
+                false,
+                None,
+                &tiny_ctx,
+                &TimeZone::UTC,
+                &dark,
+            )
+            .lines,
+        );
+        let tiny_west_phone = flatten_lines(
+            &layout_phone_card_styled(
+                &tiny_west,
+                32,
+                false,
+                false,
+                None,
+                &tiny_ctx,
+                &TimeZone::UTC,
+                &dark,
+            )
+            .lines,
+        );
+        assert!(
+            tiny_east_phone.contains("acme-platform-east/web-app")
+                && tiny_west_phone.contains("acme-platform-west/web-app"),
+            "tiny-budget phone card must show canonical owner/repo fallback:\n{tiny_east_phone}\n---\n{tiny_west_phone}"
         );
 
         // 2. Medium Details wraps long titles completely (no ellipsis) AND wraps overflowing

@@ -84,6 +84,7 @@ async fn binary_list_known_formats_merged_time_in_non_utc_tz() {
         head_pushed_at: Some(created_at),
         checks: None,
         mergeability: Mergeability::Mergeable,
+        review_decision: None,
         required_approvals: 1,
         reviews: Vec::new(),
         review_requests: Vec::new(),

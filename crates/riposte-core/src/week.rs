@@ -1832,6 +1832,7 @@ mod tests {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),

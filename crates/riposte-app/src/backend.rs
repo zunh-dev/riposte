@@ -4031,6 +4031,7 @@ mod tests {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "mina".to_owned(),
@@ -5572,6 +5573,7 @@ finish = "hold"
             head_pushed_at: Some(ts("2026-12-18T11:00:00Z")),
             checks: None,
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
@@ -6278,6 +6280,7 @@ finish = "hold"
                 approvers: vec!["mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
+                mergeability: Some(Mergeability::Mergeable),
             }),
             state: HoldState::Open,
             verification: HoldVerification::Verified,

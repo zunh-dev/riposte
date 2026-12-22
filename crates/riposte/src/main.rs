@@ -3800,6 +3800,7 @@ mod tests {
             head_pushed_at: Some(ts(now.as_second() - 1_200)),
             checks: Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "Mina".to_owned(),
@@ -6005,6 +6006,7 @@ summary = "Squash WEB-311 into main."
             head_pushed_at: Some(now),
             checks: None,
             mergeability: riposte_core::pull::Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),

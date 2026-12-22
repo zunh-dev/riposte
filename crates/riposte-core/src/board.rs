@@ -2718,6 +2718,7 @@ mod tests {
             head_pushed_at: Some(created_at),
             checks: Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![],
             review_requests: vec![],
@@ -4119,10 +4120,12 @@ mod tests {
         pr_fail_threads.resolved_threads = 0;
         pr_fail_threads.review_threads = vec![
             ReviewThreadSummary {
+                id: Some("t1".to_owned()),
                 is_resolved: false,
                 author: Some("Mina".to_owned()),
             },
             ReviewThreadSummary {
+                id: Some("t2".to_owned()),
                 is_resolved: false,
                 author: Some("Mina".to_owned()),
             },
@@ -4175,14 +4178,17 @@ mod tests {
         pr_recheck.resolved_threads = 2;
         pr_recheck.review_threads = vec![
             ReviewThreadSummary {
+                id: Some("t1".to_owned()),
                 is_resolved: true,
                 author: Some("jonas".to_owned()),
             },
             ReviewThreadSummary {
+                id: Some("t2".to_owned()),
                 is_resolved: true,
                 author: Some("jonas".to_owned()),
             },
             ReviewThreadSummary {
+                id: Some("t3".to_owned()),
                 is_resolved: false,
                 author: Some("Aiko".to_owned()),
             },
@@ -4210,10 +4216,12 @@ mod tests {
         pr_unknown_author.resolved_threads = 1;
         pr_unknown_author.review_threads = vec![
             ReviewThreadSummary {
+                id: Some("t1".to_owned()),
                 is_resolved: true,
                 author: None,
             },
             ReviewThreadSummary {
+                id: Some("t2".to_owned()),
                 is_resolved: false,
                 author: Some("Aiko".to_owned()),
             },

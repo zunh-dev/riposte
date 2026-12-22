@@ -998,6 +998,7 @@ fn build_initial_demo_state() -> DemoState {
                 CheckStatus::required("ci/lint", CheckConclusion::Passing),
             ]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "Mina".to_owned(),
@@ -1013,14 +1014,17 @@ fn build_initial_demo_state() -> DemoState {
             total_threads: 3,
             review_threads: vec![
                 ReviewThreadSummary {
+                    id: Some("demo-web95-t1".to_owned()),
                     is_resolved: true,
                     author: Some("mina".to_owned()),
                 },
                 ReviewThreadSummary {
+                    id: Some("demo-web95-t2".to_owned()),
                     is_resolved: true,
                     author: Some("mina".to_owned()),
                 },
                 ReviewThreadSummary {
+                    id: Some("demo-web95-t3".to_owned()),
                     is_resolved: true,
                     author: Some("mina".to_owned()),
                 },
@@ -1115,6 +1119,7 @@ fn build_initial_demo_state() -> DemoState {
                 approvers: vec!["Mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
+                mergeability: Some(Mergeability::Mergeable),
             }),
             state: HoldState::Open,
             verification: HoldVerification::Verified,
@@ -1149,6 +1154,7 @@ fn build_initial_demo_state() -> DemoState {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Blocked,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "jonas".to_owned(),
@@ -1167,10 +1173,12 @@ fn build_initial_demo_state() -> DemoState {
             total_threads: 2,
             review_threads: vec![
                 ReviewThreadSummary {
+                    id: Some("demo-api121-t1".to_owned()),
                     is_resolved: true,
                     author: Some("jonas".to_owned()),
                 },
                 ReviewThreadSummary {
+                    id: Some("demo-api121-t2".to_owned()),
                     is_resolved: false,
                     author: Some("jonas".to_owned()),
                 },
@@ -1288,6 +1296,7 @@ fn build_initial_demo_state() -> DemoState {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 0,
             reviews: Vec::new(),
             review_requests: Vec::new(),
@@ -1337,6 +1346,7 @@ fn build_initial_demo_state() -> DemoState {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Blocked,
+            review_decision: None,
             required_approvals: 1,
             reviews: vec![Review {
                 author: "jonas".to_owned(),
@@ -1352,18 +1362,22 @@ fn build_initial_demo_state() -> DemoState {
             total_threads: 4,
             review_threads: vec![
                 ReviewThreadSummary {
+                    id: Some("demo-api118-t1".to_owned()),
                     is_resolved: true,
                     author: Some("jonas".to_owned()),
                 },
                 ReviewThreadSummary {
+                    id: Some("demo-api118-t2".to_owned()),
                     is_resolved: true,
                     author: Some("jonas".to_owned()),
                 },
                 ReviewThreadSummary {
+                    id: Some("demo-api118-t3".to_owned()),
                     is_resolved: true,
                     author: Some("jonas".to_owned()),
                 },
                 ReviewThreadSummary {
+                    id: Some("demo-api118-t4".to_owned()),
                     is_resolved: false,
                     author: Some("jonas".to_owned()),
                 },
@@ -1439,6 +1453,7 @@ fn build_initial_demo_state() -> DemoState {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Blocked,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: vec![ReviewRequest::Direct {
@@ -1451,10 +1466,12 @@ fn build_initial_demo_state() -> DemoState {
             total_threads: 2,
             review_threads: vec![
                 ReviewThreadSummary {
+                    id: Some("demo-web98-t1".to_owned()),
                     is_resolved: true,
                     author: Some("mina".to_owned()),
                 },
                 ReviewThreadSummary {
+                    id: Some("demo-web98-t2".to_owned()),
                     is_resolved: true,
                     author: Some("mina".to_owned()),
                 },
@@ -1522,6 +1539,7 @@ fn build_initial_demo_state() -> DemoState {
                 CheckConclusion::Pending,
             )]),
             mergeability: Mergeability::Mergeable,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
@@ -1560,6 +1578,7 @@ fn build_initial_demo_state() -> DemoState {
                 CheckConclusion::Passing,
             )]),
             mergeability: Mergeability::Blocked,
+            review_decision: None,
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: vec![
@@ -1715,6 +1734,7 @@ fn build_initial_demo_state() -> DemoState {
                     CheckConclusion::Passing,
                 )]),
                 mergeability: Mergeability::Mergeable,
+                review_decision: None,
                 required_approvals: 1,
                 reviews: vec![Review {
                     author: reviewer.to_owned(),
@@ -2279,6 +2299,7 @@ pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
             CheckConclusion::Passing,
         )]),
         mergeability: Mergeability::Mergeable,
+        review_decision: None,
         required_approvals: 1,
         reviews: if reviewed_by_jonas {
             vec![Review {
