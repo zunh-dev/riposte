@@ -8,6 +8,7 @@
 //! interactive handoff [`ProgramSpec`] is returned as structured data so CLI, `riposte-tui`, and
 //! any future native desktop GUI share identical semantics.
 
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use riposte_core::pull::{PrKey, PullRequest, Viewer, eligible_workflows, is_upda
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use tracing::debug;
 
 use crate::config::{Config, expand_tilde};
 use crate::program::{BoxFuture, Clock, ProgramError, ProgramRunner, ProgramSpec};
@@ -234,6 +236,57 @@ pub struct NativeAgentStatus {
     pub stopped: bool,
 }
 
+/// Maximum ASCII length for deterministic workflow tab and native session labels (`rex` window
+/// labels accept up to 128 characters).
+pub const MAX_AGENT_TAB_LABEL_LEN: usize = 128;
+
+/// Formats a deterministic, title-free ASCII workflow tab label from `(workflow, pr_key)` and the
+/// `[look].agent_tab_owner` setting.
+///
+/// Examples:
+/// - `include_owner = true`: `/attack acme/api#118`, `/defend acme/web-app#249`, `/fleche acme/design-kit#64`
+/// - `include_owner = false`: `/attack api#118`, `/defend web-app#249`, `/fleche design-kit#64`
+///
+/// All three workflow prefixes occupy exactly 8 ASCII cells including the trailing space so the PR
+/// reference aligns across tabs. When a very long repository name would exceed 128 characters,
+/// ONLY the repository component is middle-truncated with `~` while preserving the workflow,
+/// owner (when enabled), `#`, and full decimal PR number.
+pub fn format_agent_tab_label(
+    workflow: WorkflowKind,
+    pr_key: &PrKey,
+    include_owner: bool,
+) -> String {
+    let prefix = match workflow {
+        WorkflowKind::Attack => "/attack ",
+        WorkflowKind::Defend => "/defend ",
+        WorkflowKind::Fleche => "/fleche ",
+    };
+    let owner_part = if include_owner {
+        format!("{}/", pr_key.owner())
+    } else {
+        String::new()
+    };
+    let num_part = format!("#{}", pr_key.number());
+    let repo = pr_key.repo();
+    let full_len = prefix.len() + owner_part.len() + repo.len() + num_part.len();
+    if full_len <= MAX_AGENT_TAB_LABEL_LEN {
+        return format!("{prefix}{owner_part}{repo}{num_part}");
+    }
+
+    let fixed_len = prefix.len() + owner_part.len() + num_part.len();
+    let budget = MAX_AGENT_TAB_LABEL_LEN.saturating_sub(fixed_len);
+    let shortened_repo = if budget <= 1 {
+        "~".to_owned()
+    } else if budget == 2 {
+        format!("{}~", &repo[..1])
+    } else {
+        let left = budget / 2;
+        let right = budget.saturating_sub(left + 1);
+        format!("{}~{}", &repo[..left], &repo[repo.len() - right..])
+    };
+    format!("{prefix}{owner_part}{shortened_repo}{num_part}")
+}
+
 /// Unified adapter contract implemented by Claude Code, Antigravity, Codex, and Grok Build.
 pub trait AgentAdapter: fmt::Debug + Send + Sync {
     /// Provider enum identity.
@@ -259,6 +312,7 @@ pub trait AgentAdapter: fmt::Debug + Send + Sync {
         repo_dir: &Path,
         local_session_id: &str,
         external_session_id: Option<&str>,
+        session_name: Option<&str>,
         prompt: &str,
     ) -> ProgramSpec;
 
@@ -270,6 +324,7 @@ pub trait AgentAdapter: fmt::Debug + Send + Sync {
         repo_dir: &Path,
         local_session_id: &str,
         external_session_id: &str,
+        session_name: Option<&str>,
         prompt: &str,
     ) -> Option<ProgramSpec>;
 
@@ -295,6 +350,14 @@ pub trait AgentAdapter: fmt::Debug + Send + Sync {
     /// Parses stdout from [`Self::build_status_json_spec`], degrading gracefully to an empty list
     /// if the upstream JSON schema changes.
     fn parse_status_json(&self, stdout: &str) -> Vec<NativeAgentStatus>;
+
+    /// Strictly parses stdout from [`Self::build_status_json_spec`], returning `None` on
+    /// malformed JSON or unrecognized root shape so callers never mistake a parse error for an
+    /// empty session inventory.
+    fn parse_status_json_strict(&self, stdout: &str) -> Option<Vec<NativeAgentStatus>> {
+        let _ = stdout;
+        None
+    }
 
     /// Builds the sandboxed tool-free weekly-report print command inside `empty_temp_cwd`.
     ///
@@ -352,6 +415,7 @@ impl AgentAdapter for ClaudeAdapter {
         repo_dir: &Path,
         local_session_id: &str,
         external_session_id: Option<&str>,
+        session_name: Option<&str>,
         prompt: &str,
     ) -> ProgramSpec {
         let mut spec = ProgramSpec::new("claude")
@@ -359,6 +423,9 @@ impl AgentAdapter for ClaudeAdapter {
             .timeout(None)
             .env("RIPOSTE_AGENT", "claude")
             .env("RIPOSTE_SESSION_ID", local_session_id);
+        if let Some(label) = session_name.filter(|s| !s.is_empty()) {
+            spec = spec.args(["--name", label]);
+        }
         if let Some(uuid) = external_session_id {
             spec = spec.args(["--session-id", uuid]);
         }
@@ -371,16 +438,19 @@ impl AgentAdapter for ClaudeAdapter {
         repo_dir: &Path,
         local_session_id: &str,
         external_session_id: &str,
+        session_name: Option<&str>,
         prompt: &str,
     ) -> Option<ProgramSpec> {
-        Some(
-            ProgramSpec::new("claude")
-                .args(["--bg", "--session-id", external_session_id, prompt])
-                .cwd(repo_dir)
-                .timeout(Some(Duration::from_secs(15)))
-                .env("RIPOSTE_AGENT", "claude")
-                .env("RIPOSTE_SESSION_ID", local_session_id),
-        )
+        let mut spec = ProgramSpec::new("claude")
+            .arg("--bg")
+            .cwd(repo_dir)
+            .timeout(Some(Duration::from_secs(15)))
+            .env("RIPOSTE_AGENT", "claude")
+            .env("RIPOSTE_SESSION_ID", local_session_id);
+        if let Some(label) = session_name.filter(|s| !s.is_empty()) {
+            spec = spec.args(["--name", label]);
+        }
+        Some(spec.args(["--session-id", external_session_id, prompt]))
     }
 
     fn build_attach_spec(
@@ -421,16 +491,15 @@ impl AgentAdapter for ClaudeAdapter {
     }
 
     fn parse_status_json(&self, stdout: &str) -> Vec<NativeAgentStatus> {
-        let Ok(value) = serde_json::from_str::<Value>(stdout) else {
-            return Vec::new();
-        };
-        let entries = value
+        self.parse_status_json_strict(stdout).unwrap_or_default()
+    }
+
+    fn parse_status_json_strict(&self, stdout: &str) -> Option<Vec<NativeAgentStatus>> {
+        let value = serde_json::from_str::<Value>(stdout.trim()).ok()?;
+        let items = value
             .as_array()
             .or_else(|| value.get("agents").and_then(Value::as_array))
-            .or_else(|| value.get("sessions").and_then(Value::as_array));
-        let Some(items) = entries else {
-            return Vec::new();
-        };
+            .or_else(|| value.get("sessions").and_then(Value::as_array))?;
 
         let mut out = Vec::new();
         for item in items {
@@ -458,9 +527,11 @@ impl AgentAdapter for ClaudeAdapter {
                 } else {
                     None
                 };
+            // Only explicit process-exit statuses establish an unexpected stop; `"done"` can
+            // represent a completed turn rather than a terminated interactive process.
             let stopped = matches!(
                 state_raw.as_str(),
-                "stopped" | "exited" | "done" | "terminated" | "failed"
+                "stopped" | "exited" | "terminated" | "failed" | "crashed"
             );
             let busy = matches!(
                 state_raw.as_str(),
@@ -482,7 +553,7 @@ impl AgentAdapter for ClaudeAdapter {
                 stopped,
             });
         }
-        out
+        Some(out)
     }
 
     fn build_print_report_spec(&self, empty_temp_cwd: &Path, prompt: &str) -> Option<ProgramSpec> {
@@ -590,6 +661,7 @@ impl AgentAdapter for AntigravityAdapter {
         repo_dir: &Path,
         local_session_id: &str,
         _external_session_id: Option<&str>,
+        _session_name: Option<&str>,
         prompt: &str,
     ) -> ProgramSpec {
         ProgramSpec::new("agy")
@@ -606,6 +678,7 @@ impl AgentAdapter for AntigravityAdapter {
         _repo_dir: &Path,
         _local_session_id: &str,
         _external_session_id: &str,
+        _session_name: Option<&str>,
         _prompt: &str,
     ) -> Option<ProgramSpec> {
         None
@@ -703,6 +776,7 @@ impl AgentAdapter for CodexAdapter {
         repo_dir: &Path,
         local_session_id: &str,
         _external_session_id: Option<&str>,
+        _session_name: Option<&str>,
         prompt: &str,
     ) -> ProgramSpec {
         ProgramSpec::new("codex")
@@ -719,6 +793,7 @@ impl AgentAdapter for CodexAdapter {
         _repo_dir: &Path,
         _local_session_id: &str,
         _external_session_id: &str,
+        _session_name: Option<&str>,
         _prompt: &str,
     ) -> Option<ProgramSpec> {
         None
@@ -843,6 +918,7 @@ impl AgentAdapter for GrokAdapter {
         repo_dir: &Path,
         local_session_id: &str,
         external_session_id: Option<&str>,
+        _session_name: Option<&str>,
         prompt: &str,
     ) -> ProgramSpec {
         let mut spec = ProgramSpec::new("grok")
@@ -862,6 +938,7 @@ impl AgentAdapter for GrokAdapter {
         _repo_dir: &Path,
         _local_session_id: &str,
         _external_session_id: &str,
+        _session_name: Option<&str>,
         _prompt: &str,
     ) -> Option<ProgramSpec> {
         // `grok persist` provides `list|attach|stop` (no `start` subcommand); non-Rex launches use
@@ -1507,27 +1584,13 @@ fn parse_rex_id_field(stdout: &str, keys: &[&str]) -> Option<String> {
         return None;
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        for key in keys {
-            if let Some(found) = val
-                .get(*key)
-                .and_then(Value::as_str)
-                .map(clean_single_line)
-                .filter(|s| is_valid_rex_id_token(s))
-            {
-                return Some(found);
-            }
+        if let Some(found) = extract_rex_id_from_value(&val, keys) {
+            return Some(found);
         }
-        if let Some(block) = val.get("block") {
-            for key in keys {
-                if let Some(found) = block
-                    .get(*key)
-                    .and_then(Value::as_str)
-                    .map(clean_single_line)
-                    .filter(|s| is_valid_rex_id_token(s))
-                {
-                    return Some(found);
-                }
-            }
+        if let Some(block) = val.get("block")
+            && let Some(found) = extract_rex_id_from_value(block, keys)
+        {
+            return Some(found);
         }
         // Valid JSON without any populated target ID field MUST return None rather than falling
         // through to literal line matching (which would treat `{}` or `{"block_id":null}` as an ID).
@@ -1539,12 +1602,379 @@ fn parse_rex_id_field(stdout: &str, keys: &[&str]) -> Option<String> {
         .find(|line| is_valid_rex_id_token(line))
 }
 
+fn extract_rex_id_from_value(val: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let Some(field) = val.get(*key) else {
+            continue;
+        };
+        if let Some(found) = field
+            .as_str()
+            .map(clean_single_line)
+            .filter(|s| is_valid_rex_id_token(s))
+        {
+            return Some(found);
+        }
+        if let Some(items) = field.as_array()
+            && let Some(found) = items.iter().find_map(|item| {
+                item.as_str()
+                    .map(clean_single_line)
+                    .filter(|s| is_valid_rex_id_token(s))
+            })
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn is_valid_rex_id_token(token: &str) -> bool {
     !token.is_empty()
+        && !token.starts_with('-')
         && !matches!(token, "null" | "true" | "false")
         && token
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RexBlockLocation {
+    session: String,
+    window: Option<String>,
+    block: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RexBlockEntry {
+    block: String,
+    window: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RexBlockLookup {
+    /// Block found on the live Rex server with its owning session and optional window.
+    Resolved {
+        location: RexBlockLocation,
+        /// Human-readable Rex session label when already known.
+        session_label: Option<String>,
+    },
+    /// Server returned valid block listings for every session and the block was in none of them.
+    NotFound,
+    /// Metadata lookup was unavailable or unparsable; keep optional name-matched fallback.
+    Unknown { fallback_session_id: Option<String> },
+}
+
+fn rex_block_id_matches(candidate: &str, requested: &str) -> bool {
+    candidate == requested || (!requested.contains(':') && candidate.ends_with(requested))
+}
+
+fn parse_rex_whoami_location(stdout: &str, requested_block_id: &str) -> Option<RexBlockLocation> {
+    let val: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let session = val
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(clean_single_line)
+        .filter(|s| is_valid_rex_id_token(s))?;
+    let window = val
+        .get("window_id")
+        .and_then(Value::as_str)
+        .map(clean_single_line)
+        .filter(|s| is_valid_rex_id_token(s));
+    let block = if let Some(returned) = val
+        .get("block_id")
+        .and_then(Value::as_str)
+        .map(clean_single_line)
+        .filter(|s| is_valid_rex_id_token(s))
+    {
+        // Reject responses belonging to a different block (e.g. an inherited parent `REX_BLOCK`).
+        if !rex_block_id_matches(&returned, requested_block_id) {
+            return None;
+        }
+        returned
+    } else {
+        requested_block_id.to_owned()
+    };
+    Some(RexBlockLocation {
+        session,
+        window,
+        block,
+    })
+}
+
+fn parse_rex_blocks_json(stdout: &str) -> Option<Vec<RexBlockEntry>> {
+    let val: Value = serde_json::from_str(stdout.trim()).ok()?;
+    let arr = if let Some(items) = val.as_array() {
+        items
+    } else {
+        let field = val.get("blocks")?;
+        if field.is_null() {
+            return Some(Vec::new());
+        }
+        field.as_array()?
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(block) = item
+            .get("block_id")
+            .or_else(|| item.get("id"))
+            .and_then(Value::as_str)
+            .map(clean_single_line)
+            .filter(|s| is_valid_rex_id_token(s))
+        else {
+            continue;
+        };
+        let window = item
+            .get("window_id")
+            .and_then(Value::as_str)
+            .map(clean_single_line)
+            .filter(|s| is_valid_rex_id_token(s));
+        out.push(RexBlockEntry { block, window });
+    }
+    Some(out)
+}
+
+fn order_rex_sessions<'a>(
+    sessions: &'a [RexSessionInfo],
+    preferred_session_name: Option<&str>,
+) -> Vec<&'a RexSessionInfo> {
+    let Some(preferred) = preferred_session_name else {
+        return sessions.iter().collect();
+    };
+    let is_preferred =
+        |s: &&RexSessionInfo| s.name.eq_ignore_ascii_case(preferred) || s.id == preferred;
+    sessions
+        .iter()
+        .filter(is_preferred)
+        .chain(sessions.iter().filter(|s| !is_preferred(s)))
+        .collect()
+}
+
+/// Probes a complete inventory of every live Rex block ID across all Rex sessions.
+///
+/// Returns `Some(block_ids)` ONLY when `rex ls --json` AND every per-session
+/// `rex block ls -s <sid> --json` succeed and parse cleanly. Any failure, timeout, or malformed
+/// JSON returns `None` so callers NEVER infer disappearance from an incomplete probe.
+pub async fn probe_rex_live_blocks(
+    runner: &dyn ProgramRunner,
+    rex_binary: &str,
+) -> Option<BTreeSet<String>> {
+    let ls_spec = ProgramSpec::new(rex_binary)
+        .args(["ls", "--json"])
+        .env_remove("REX_BLOCK")
+        .timeout(Some(PROBE_COMMAND_TIMEOUT));
+    let ls_out = runner.run(&ls_spec).await.ok()?;
+    if !ls_out.success() {
+        return None;
+    }
+    let sessions = parse_rex_sessions_json(&ls_out.stdout_lossy())?;
+
+    let mut live_blocks = BTreeSet::new();
+    for session in sessions {
+        let block_spec = ProgramSpec::new(rex_binary)
+            .args(["block", "ls", "-s", session.id.as_str(), "--json"])
+            .env_remove("REX_BLOCK")
+            .timeout(Some(PROBE_COMMAND_TIMEOUT));
+        let block_out = runner.run(&block_spec).await.ok()?;
+        if !block_out.success() {
+            return None;
+        }
+        let entries = parse_rex_blocks_json(&block_out.stdout_lossy())?;
+        for entry in entries {
+            live_blocks.insert(entry.block);
+        }
+    }
+    Some(live_blocks)
+}
+
+/// Probes Claude Code's structured native session status (`claude agents --json --all`).
+///
+/// Returns `None` on exec error, timeout, non-zero exit, or unparsable JSON so callers never
+/// confuse a failed probe with an empty session list.
+pub async fn probe_claude_native_status(
+    runner: &dyn ProgramRunner,
+    cwd: Option<&Path>,
+) -> Option<Vec<NativeAgentStatus>> {
+    let adapter = ClaudeAdapter;
+    let spec = adapter.build_status_json_spec(cwd)?;
+    let out = runner.run(&spec).await.ok()?;
+    if !out.success() {
+        return None;
+    }
+    adapter.parse_status_json_strict(&out.stdout_lossy())
+}
+
+async fn resolve_rex_block_location(
+    runner: &dyn ProgramRunner,
+    rex_bin: &str,
+    block_id: &str,
+    preferred_session_name: Option<&str>,
+) -> RexBlockLookup {
+    // 1. Fast path: overriding `REX_BLOCK` for `rex whoami --json` asks the Rex server for the
+    //    exact owning `session_id` and `window_id` across all sessions in one local RPC.
+    let whoami_spec = ProgramSpec::new(rex_bin)
+        .args(["whoami", "--json"])
+        .env("REX_BLOCK", block_id)
+        .timeout(Some(PROBE_COMMAND_TIMEOUT));
+    if let Ok(out) = runner.run(&whoami_spec).await
+        && out.success()
+        && let Some(location) = parse_rex_whoami_location(&out.stdout_lossy(), block_id)
+    {
+        return RexBlockLookup::Resolved {
+            location,
+            session_label: None,
+        };
+    }
+
+    // 2. Fallback: inspect sessions via `rex ls --json` and `rex block ls -s <id> --json`,
+    //    probing the configured session first.
+    let Ok(rex_sessions) = list_rex_sessions(runner, rex_bin).await else {
+        return RexBlockLookup::Unknown {
+            fallback_session_id: None,
+        };
+    };
+    if rex_sessions.is_empty() {
+        return RexBlockLookup::Unknown {
+            fallback_session_id: None,
+        };
+    }
+
+    let fallback_session_id = preferred_session_name.and_then(|preferred| {
+        rex_sessions
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(preferred) || s.id == preferred)
+            .map(|s| s.id.clone())
+    });
+
+    let mut all_parsed = true;
+    let mut suffix_matches: Vec<(RexBlockLocation, String)> = Vec::new();
+    for sess in order_rex_sessions(&rex_sessions, preferred_session_name) {
+        let blocks_spec = ProgramSpec::new(rex_bin)
+            .args(["block", "ls", "-s", &sess.id, "--json"])
+            .env_remove("REX_BLOCK")
+            .timeout(Some(PROBE_COMMAND_TIMEOUT));
+        let Some(blocks) = runner
+            .run(&blocks_spec)
+            .await
+            .ok()
+            .filter(crate::program::ProgramOutput::success)
+            .and_then(|out| parse_rex_blocks_json(&out.stdout_lossy()))
+        else {
+            all_parsed = false;
+            continue;
+        };
+        if let Some(exact) = blocks.iter().find(|b| b.block == block_id) {
+            return RexBlockLookup::Resolved {
+                location: RexBlockLocation {
+                    session: sess.id.clone(),
+                    window: exact.window.clone(),
+                    block: exact.block.clone(),
+                },
+                session_label: Some(sess.name.clone()),
+            };
+        }
+        if !block_id.contains(':') {
+            for b in blocks {
+                if b.block.ends_with(block_id) {
+                    suffix_matches.push((
+                        RexBlockLocation {
+                            session: sess.id.clone(),
+                            window: b.window,
+                            block: b.block,
+                        },
+                        sess.name.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    if suffix_matches.len() == 1
+        && let Some((location, label)) = suffix_matches.into_iter().next()
+    {
+        return RexBlockLookup::Resolved {
+            location,
+            session_label: Some(label),
+        };
+    }
+
+    if all_parsed {
+        RexBlockLookup::NotFound
+    } else {
+        RexBlockLookup::Unknown {
+            fallback_session_id,
+        }
+    }
+}
+
+async fn resolve_rex_session_display_name(
+    runner: &dyn ProgramRunner,
+    rex_bin: &str,
+    session_id: Option<&str>,
+    resolved_label: Option<&str>,
+    fallback_name: &str,
+) -> String {
+    if let Some(label) = resolved_label
+        && !label.is_empty()
+    {
+        return label.to_owned();
+    }
+    if let Some(sid) = session_id
+        && let Ok(sessions) = list_rex_sessions(runner, rex_bin).await
+        && let Some(found) = sessions.iter().find(|s| s.id == sid)
+        && !found.name.is_empty()
+    {
+        return found.name.clone();
+    }
+    fallback_name.to_owned()
+}
+
+async fn run_rex_session_select(
+    runner: &dyn ProgramRunner,
+    env: &dyn AgentEnvProbe,
+    rex_bin: &str,
+    session_id: &str,
+    window_id: Option<&str>,
+) -> bool {
+    let build_spec = |wid: Option<&str>| {
+        let mut args: Vec<String> = Vec::new();
+        if let Some(client) = env
+            .env_var("REX_CLIENT")
+            .map(|c| clean_single_line(&c))
+            .filter(|c| !c.is_empty())
+        {
+            args.push("-C".to_owned());
+            args.push(client);
+        }
+        args.push("do".to_owned());
+        args.push("session.select".to_owned());
+        args.push(format!("session_id={session_id}"));
+        if let Some(w) = wid {
+            args.push(format!("window_id={w}"));
+        }
+        ProgramSpec::new(rex_bin)
+            .args(args)
+            .env_remove("REX_BLOCK")
+            .timeout(Some(PROBE_COMMAND_TIMEOUT))
+    };
+
+    let primary = build_spec(window_id);
+    match runner.run(&primary).await {
+        Ok(out) if out.success() => true,
+        Ok(out) => {
+            // Compatibility fallback: if an older Rex client rejects `window_id` specifically,
+            // retry once with `session_id` alone (after `rex focus -s` has already moved the
+            // session's active window on the server).
+            if window_id.is_some() {
+                let err_text =
+                    format!("{} {}", out.stderr_lossy(), out.stdout_lossy()).to_ascii_lowercase();
+                if err_text.contains("window_id") {
+                    let retry = build_spec(None);
+                    return runner.run(&retry).await.is_ok_and(|r| r.success());
+                }
+            }
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1889,11 +2319,19 @@ pub async fn start_workflow_session(
     let local_session_id = generate_local_session_id(resolution.provider, &req.pr_key, now);
     let generated_uuid = caps.supports_session_id_flag.then(|| generate_uuid_v4(now));
     let prompt = build_workflow_prompt(req.workflow, &req.pr_key, resolution.effective_finish);
+    let tab_label = format_agent_tab_label(req.workflow, &req.pr_key, config.look.agent_tab_owner);
 
     let rex_bin = env.in_rex().then(|| env.resolve_rex_binary()).flatten();
     let bg_spec = if rex_bin.is_none() {
         generated_uuid.as_deref().and_then(|ext_id| {
-            adapter.build_background_launch_spec(env, &repo_dir, &local_session_id, ext_id, &prompt)
+            adapter.build_background_launch_spec(
+                env,
+                &repo_dir,
+                &local_session_id,
+                ext_id,
+                Some(&tab_label),
+                &prompt,
+            )
         })
     } else {
         None
@@ -1921,6 +2359,7 @@ pub async fn start_workflow_session(
         terminal_prompt: None,
         stopped: false,
         launch_state,
+        unexpected_exit_at: None,
         heartbeat_at: Some(now),
         state_changed_at: now,
         created_at: now,
@@ -1955,21 +2394,25 @@ pub async fn start_workflow_session(
     //    concurrent cancellation during finalization, ALWAYS terminate the newly spawned handle
     //    before releasing the PR slot so no agent is ever orphaned.
     if let Some(rex_bin) = rex_bin {
-        let rex_launch: Result<Option<String>, AgentError> = async {
-            ensure_rex_session_exists(runner, &rex_bin, &rex_session, &repo_dir).await?;
+        let rex_launch: Result<(String, Option<String>, Option<String>), AgentError> = async {
+            let target_rex_session =
+                ensure_rex_session_exists(runner, &rex_bin, &rex_session, &repo_dir).await?;
             let agent_spec = adapter.build_interactive_launch_spec(
                 &repo_dir,
                 &local_session_id,
                 generated_uuid.as_deref(),
+                Some(&tab_label),
                 &prompt,
             );
             let mut rex_args = vec![
                 "run".to_owned(),
                 "--shell=none".to_owned(),
                 "-s".to_owned(),
-                rex_session.clone(),
+                target_rex_session.clone(),
                 "-c".to_owned(),
                 repo_dir.to_string_lossy().into_owned(),
+                "--label".to_owned(),
+                tab_label.clone(),
                 "--env".to_owned(),
                 format!("RIPOSTE_AGENT={}", resolution.provider.id()),
                 "--env".to_owned(),
@@ -1982,6 +2425,7 @@ pub async fn start_workflow_session(
 
             let rex_run_spec = ProgramSpec::new(&rex_bin)
                 .args(rex_args)
+                .env_remove("REX_BLOCK")
                 .timeout(Some(Duration::from_secs(15)));
             let run_out = runner.run(&rex_run_spec).await?;
             if !run_out.success() {
@@ -1996,15 +2440,18 @@ pub async fn start_workflow_session(
                     clean_single_line(&rex_session)
                 )));
             }
-            Ok(parse_rex_id_field(
-                &run_out.stdout_lossy(),
-                &["block_id", "blockId", "id"],
-            ))
+            let stdout = run_out.stdout_lossy();
+            let block_id = parse_rex_id_field(
+                &stdout,
+                &["block_id", "blockId", "block_ids", "blockIds", "id"],
+            );
+            let window_id = parse_rex_id_field(&stdout, &["window_id", "windowId"]);
+            Ok((target_rex_session, block_id, window_id))
         }
         .await;
 
-        let block_id = match rex_launch {
-            Ok(block_id) => block_id,
+        let (target_rex_session, block_id, window_id) = match rex_launch {
+            Ok(launched) => launched,
             Err(err) => {
                 let _ = store
                     .release_session_reservation(reserved.session_id, reserved.pr_key)
@@ -2012,6 +2459,26 @@ pub async fn start_workflow_session(
                 return Err(err);
             }
         };
+
+        // Best-effort Rex window rename so the Rex sidebar tab matches `--label` (`rex run --label`
+        // names only the block, leaving the window titled `Window <hex>`). Never fail or duplicate
+        // a launch if renaming is unsupported or rejected.
+        if let Some(ref wid) = window_id {
+            let rename_spec = ProgramSpec::new(&rex_bin)
+                .args([
+                    "window",
+                    "rename",
+                    "-s",
+                    target_rex_session.as_str(),
+                    wid.as_str(),
+                    tab_label.as_str(),
+                ])
+                .env_remove("REX_BLOCK")
+                .timeout(Some(PROBE_COMMAND_TIMEOUT));
+            if let Err(err) = runner.run(&rename_spec).await {
+                debug!(error = %err, "best-effort rex window rename failed");
+            }
+        }
 
         // Only persist `external_session_id` alongside a verified `block_id` on Rex launches so
         // an unidentified Rex pane (`block_id == None`) can never be misrouted to `claude stop`.
@@ -2036,6 +2503,7 @@ pub async fn start_workflow_session(
             Ok(FinalizeSessionOutcome::CancelledWhileLaunching(maybe_row)) => {
                 return Err(cleanup_cancelled_rex_launch(
                     &rex_bin,
+                    &target_rex_session,
                     block_id.as_deref(),
                     &reserved,
                     maybe_row.is_some(),
@@ -2048,7 +2516,14 @@ pub async fn start_workflow_session(
             Err(store_err) => {
                 if let Some(ref blk) = block_id {
                     let close_spec = ProgramSpec::new(&rex_bin)
-                        .args(["block", "close", blk.as_str()])
+                        .args([
+                            "block",
+                            "close",
+                            "-s",
+                            target_rex_session.as_str(),
+                            blk.as_str(),
+                        ])
+                        .env_remove("REX_BLOCK")
                         .timeout(Some(PROBE_COMMAND_TIMEOUT));
                     let _ = runner.run(&close_spec).await;
                 }
@@ -2134,6 +2609,7 @@ pub async fn start_workflow_session(
         &repo_dir,
         &local_session_id,
         generated_uuid.as_deref(),
+        Some(&tab_label),
         &prompt,
     );
     Ok(StartSessionOutcome::InteractiveHandoff {
@@ -2142,8 +2618,10 @@ pub async fn start_workflow_session(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn cleanup_cancelled_rex_launch(
     rex_bin: &str,
+    rex_session: &str,
     block_id: Option<&str>,
     reserved: &StoredSession,
     has_active_cancelling_row: bool,
@@ -2163,7 +2641,8 @@ async fn cleanup_cancelled_rex_launch(
     };
 
     let close_spec = ProgramSpec::new(rex_bin)
-        .args(["block", "close", blk])
+        .args(["block", "close", "-s", rex_session, blk])
+        .env_remove("REX_BLOCK")
         .timeout(Some(PROBE_COMMAND_TIMEOUT));
     let mut ignored_note = None;
     if let Err(stop_err) = run_external_stop(
@@ -2258,13 +2737,13 @@ async fn ensure_rex_session_exists(
     rex_bin: &str,
     rex_session: &str,
     repo_dir: &Path,
-) -> Result<(), AgentError> {
+) -> Result<String, AgentError> {
     let existing = list_rex_sessions(runner, rex_bin).await.unwrap_or_default();
-    let already_exists = existing
+    if let Some(matched) = existing
         .iter()
-        .any(|s| s.name.eq_ignore_ascii_case(rex_session) || s.id == rex_session);
-    if already_exists {
-        return Ok(());
+        .find(|s| s.name.eq_ignore_ascii_case(rex_session) || s.id == rex_session)
+    {
+        return Ok(matched.id.clone());
     }
     let create_spec = ProgramSpec::new(rex_bin)
         .args([
@@ -2287,7 +2766,10 @@ async fn ensure_rex_session_exists(
             clean_single_line(rex_session)
         )));
     }
-    Ok(())
+    Ok(
+        parse_rex_id_field(&out.stdout_lossy(), &["session_id", "sessionId", "id"])
+            .unwrap_or_else(|| rex_session.to_owned()),
+    )
 }
 
 /// Focuses or prepares an interactive attach handoff targeting a specific stable local `session_id`
@@ -2343,59 +2825,97 @@ pub async fn focus_or_attach_session_by_id(
         });
     }
 
-    // 1. Rex pane focus + optional client session.select (falling back cleanly to session hint).
+    // 1. Rex pane focus + client session.select (passing exact session_id and window_id so Rex
+    //    moves to the target tab rather than whichever tab was previously active in that session).
     if let Some(block_id) = session.rex_block_id.as_deref()
         && let Some(rex_bin) = env.resolve_rex_binary()
     {
-        let focus_spec = ProgramSpec::new(&rex_bin)
-            .args(["focus", block_id])
+        let clean_block = clean_single_line(block_id);
+        let lookup =
+            resolve_rex_block_location(runner, &rex_bin, block_id, Some(&rex_session_name)).await;
+
+        let (target_session_id, target_window_id, target_block_id, resolved_label) = match lookup {
+            RexBlockLookup::Resolved {
+                location,
+                session_label,
+            } => (
+                Some(location.session),
+                location.window,
+                location.block,
+                session_label,
+            ),
+            RexBlockLookup::NotFound => {
+                return Ok(AttachOutcome::FallbackHint {
+                    session: Box::new(session),
+                    hint: format!(
+                        "Rex tab (block {clean_block}) is no longer open; open Rex session \"{}\" manually.",
+                        clean_single_line(&rex_session_name),
+                    ),
+                });
+            }
+            RexBlockLookup::Unknown {
+                fallback_session_id,
+            } => (fallback_session_id, None, block_id.to_owned(), None),
+        };
+
+        // Scope `rex focus` with `-s <session_id>` and clear Riposte's own inherited `REX_BLOCK`
+        // so running Riposte inside a different Rex session never hides the target block.
+        let mut focus_spec = ProgramSpec::new(&rex_bin)
+            .env_remove("REX_BLOCK")
             .timeout(Some(PROBE_COMMAND_TIMEOUT));
+        if let Some(ref sid) = target_session_id {
+            focus_spec = focus_spec.args(["focus", "-s", sid.as_str(), target_block_id.as_str()]);
+        } else {
+            focus_spec = focus_spec.args(["focus", target_block_id.as_str()]);
+        }
         let focus_ok = runner.run(&focus_spec).await.is_ok_and(|out| out.success());
 
-        let mut select_refused = false;
-        if let Ok(rex_sessions) = list_rex_sessions(runner, &rex_bin).await
-            && let Some(matched_rex) = rex_sessions
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&rex_session_name))
-        {
-            let mut select_args: Vec<String> = Vec::new();
-            if let Some(client) = env
-                .env_var("REX_CLIENT")
-                .map(|c| clean_single_line(&c))
-                .filter(|c| !c.is_empty())
-            {
-                select_args.push("-C".to_owned());
-                select_args.push(client);
-            }
-            select_args.extend([
-                "do".to_owned(),
-                "session.select".to_owned(),
-                format!("session_id={}", matched_rex.id),
-            ]);
-            let select_spec = ProgramSpec::new(&rex_bin)
-                .args(select_args)
-                .timeout(Some(PROBE_COMMAND_TIMEOUT));
-            if let Ok(sel_out) = runner.run(&select_spec).await
-                && !sel_out.success()
-            {
-                select_refused = true;
-            }
+        // Never invoke `session.select` after a failed focus: switching sessions without a valid
+        // target pane would move the user onto an unrelated tab in that session.
+        if !focus_ok {
+            let hint_session = resolve_rex_session_display_name(
+                runner,
+                &rex_bin,
+                target_session_id.as_deref(),
+                resolved_label.as_deref(),
+                &rex_session_name,
+            )
+            .await;
+            return Ok(AttachOutcome::FallbackHint {
+                session: Box::new(session),
+                hint: format!(
+                    "Could not focus Rex block {clean_block} in session \"{}\"; open that tab manually.",
+                    clean_single_line(&hint_session),
+                ),
+            });
         }
 
-        let clean_block = clean_single_line(block_id);
-        if focus_ok && !select_refused {
+        let select_refused = if let Some(ref sid) = target_session_id {
+            !run_rex_session_select(runner, env, &rex_bin, sid, target_window_id.as_deref()).await
+        } else {
+            false
+        };
+
+        if !select_refused {
             return Ok(AttachOutcome::FocusedRex {
                 session: Box::new(session),
                 destination: clean_block,
             });
         }
 
+        let hint_session = resolve_rex_session_display_name(
+            runner,
+            &rex_bin,
+            target_session_id.as_deref(),
+            resolved_label.as_deref(),
+            &rex_session_name,
+        )
+        .await;
         return Ok(AttachOutcome::FallbackHint {
             session: Box::new(session),
             hint: format!(
-                "Open Rex session \"{}\" (block {}) manually; Rex Remote Control did not switch clients automatically.",
-                clean_single_line(&rex_session_name),
-                clean_block
+                "Open Rex session \"{}\" (block {clean_block}) manually; Rex Remote Control did not switch clients automatically.",
+                clean_single_line(&hint_session),
             ),
         });
     }
@@ -2474,6 +2994,30 @@ pub async fn stop_session_by_id(
         .await?
     {
         RequestCancelPendingLaunchOutcome::StaleOrEnded => {
+            if let Some(existing) = store.load_session(target.session_id.clone()).await?
+                && existing.pr_key == target.pr_key
+                && existing.unexpected_exit_at.is_some()
+                && let StopSessionStoreOutcome::Stopped {
+                    closed_holds,
+                    settled_questions,
+                } = store
+                    .stop_session_matching(
+                        target.session_id.clone(),
+                        target.pr_key.clone(),
+                        clock.now(),
+                    )
+                    .await?
+            {
+                let mut dismissed = existing;
+                dismissed.unexpected_exit_at = None;
+                dismissed.updated_at = clock.now();
+                return Ok(StopSessionOutcome {
+                    session: dismissed,
+                    closed_holds,
+                    settled_questions,
+                    provider_note: None,
+                });
+            }
             return Err(AgentError::SessionStaleOrEnded(
                 "Session ended. Nothing stopped.".to_owned(),
             ));
@@ -2534,23 +3078,54 @@ pub async fn stop_session_by_id(
     let adapter = adapter_for(session.provider);
     if let Some(block_id) = session.rex_block_id.as_deref() {
         // Sessions launched inside a Rex pane/tab are interactive panes and MUST be closed via
-        // `rex block close <block_id>`, NEVER `claude stop` or `grok persist stop`.
+        // `rex block close`, NEVER `claude stop` or `grok persist stop`.
         let Some(rex_bin) = env.resolve_rex_binary() else {
             return Err(AgentError::StopFailed(format!(
                 "Failed to close Rex block {}: rex binary not found. Session left active so you can retry.",
                 clean_single_line(block_id)
             )));
         };
-        let close_spec = ProgramSpec::new(&rex_bin)
-            .args(["block", "close", block_id])
-            .timeout(Some(PROBE_COMMAND_TIMEOUT));
-        run_external_stop(
-            runner,
-            &close_spec,
-            &format!("Rex block {}", clean_single_line(block_id)),
-            &mut provider_note,
-        )
-        .await?;
+        let lookup = resolve_rex_block_location(runner, &rex_bin, block_id, None).await;
+        match lookup {
+            RexBlockLookup::NotFound => {
+                provider_note = Some(format!(
+                    "Rex block {} was already closed.",
+                    clean_single_line(block_id)
+                ));
+            }
+            RexBlockLookup::Resolved { location, .. } => {
+                let close_spec = ProgramSpec::new(&rex_bin)
+                    .args([
+                        "block",
+                        "close",
+                        "-s",
+                        location.session.as_str(),
+                        location.block.as_str(),
+                    ])
+                    .env_remove("REX_BLOCK")
+                    .timeout(Some(PROBE_COMMAND_TIMEOUT));
+                run_external_stop(
+                    runner,
+                    &close_spec,
+                    &format!("Rex block {}", clean_single_line(block_id)),
+                    &mut provider_note,
+                )
+                .await?;
+            }
+            RexBlockLookup::Unknown { .. } => {
+                let close_spec = ProgramSpec::new(&rex_bin)
+                    .args(["block", "close", block_id])
+                    .env_remove("REX_BLOCK")
+                    .timeout(Some(PROBE_COMMAND_TIMEOUT));
+                run_external_stop(
+                    runner,
+                    &close_spec,
+                    &format!("Rex block {}", clean_single_line(block_id)),
+                    &mut provider_note,
+                )
+                .await?;
+            }
+        }
     } else if let Some(ext_id) = session.external_session_id.as_deref()
         && let Some(stop_spec) = adapter.build_stop_spec(env, ext_id)
     {
@@ -2670,9 +3245,15 @@ fn is_already_gone_stop_output(stdout: &str, stderr: &str) -> bool {
         return false;
     }
 
-    TARGET_GONE_MARKERS
-        .iter()
-        .any(|needle| combined.contains(needle))
+    let rex_target_not_found = combined.contains("not found")
+        && (combined.contains("block target")
+            || combined.contains("block or window target")
+            || combined.contains("session target"));
+
+    rex_target_not_found
+        || TARGET_GONE_MARKERS
+            .iter()
+            .any(|needle| combined.contains(needle))
 }
 
 /// Finds the active (non-stopped) session linked to `pr_key`, if any.
@@ -2727,8 +3308,9 @@ pub fn build_session_view_info(
         .external_session_id
         .as_deref()
         .is_some_and(|ext| adapter.build_attach_spec(env, None, ext).is_some());
+    let is_unresolved_unexpected = session.stopped && session.unexpected_exit_at.is_some();
     let can_attach = !session.stopped && (has_rex_focus || has_native_attach);
-    let can_stop = !session.stopped;
+    let can_stop = !session.stopped || is_unresolved_unexpected;
 
     let host_destination = if let Some(block) = &session.rex_block_id {
         Some(format!(
@@ -3137,6 +3719,7 @@ folder = "~/code/web-app"
             author: author.to_owned(),
             author_is_bot: is_bot,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state,
             created_at: now,
             updated_at: now,
@@ -3151,6 +3734,8 @@ folder = "~/code/web-app"
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: Vec::new(),
@@ -3213,6 +3798,7 @@ folder = "~/code/web-app"
             Path::new("/code/api"),
             "loc-1",
             None,
+            Some("/attack acme/api#118"),
             "/attack acme/api#118",
         );
         assert_eq!(agy_launch.program, "agy");
@@ -3232,6 +3818,7 @@ folder = "~/code/web-app"
             Path::new("/code/api"),
             "loc-2",
             None,
+            Some("/attack acme/api#118"),
             "/attack acme/api#118",
         );
         assert_eq!(codex_launch.program, "codex");
@@ -3603,6 +4190,7 @@ folder = "~/code/web-app"
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -3616,7 +4204,20 @@ folder = "~/code/web-app"
             ..StubEnv::default()
         };
         let runner = FakeRunner::default();
-        runner.set_response(REX_BUNDLED_MACOS_PATH, &["focus", "blk-99"], 0, "", "");
+        runner.set_response(
+            REX_BUNDLED_MACOS_PATH,
+            &["whoami", "--json"],
+            0,
+            "{\"session_id\":\"rex-sess-9\",\"window_id\":\"win-99\",\"block_id\":\"blk-99\"}",
+            "",
+        );
+        runner.set_response(
+            REX_BUNDLED_MACOS_PATH,
+            &["focus", "-s", "rex-sess-9", "blk-99"],
+            0,
+            "",
+            "",
+        );
         runner.set_response(
             REX_BUNDLED_MACOS_PATH,
             &["ls", "--json"],
@@ -3626,7 +4227,14 @@ folder = "~/code/web-app"
         );
         runner.set_prefix_response(
             REX_BUNDLED_MACOS_PATH,
-            &["-C", "iphone-1", "do", "session.select"],
+            &[
+                "-C",
+                "iphone-1",
+                "do",
+                "session.select",
+                "session_id=rex-sess-9",
+                "window_id=win-99",
+            ],
             1,
             "",
             "remote control disabled",
@@ -4078,6 +4686,7 @@ folder = "~/code/missing-web-app"
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -4098,7 +4707,20 @@ folder = "~/code/missing-web-app"
             ..StubEnv::default()
         };
         let runner = FakeRunner::default();
-        runner.set_response("rex", &["block", "close", "blk-claude-1"], 0, "", "");
+        runner.set_response(
+            "rex",
+            &["whoami", "--json"],
+            0,
+            "{\"session_id\":\"session:01a2-web\",\"window_id\":\"window:01a2-w1\",\"block_id\":\"blk-claude-1\"}",
+            "",
+        );
+        runner.set_response(
+            "rex",
+            &["block", "close", "-s", "session:01a2-web", "blk-claude-1"],
+            0,
+            "",
+            "",
+        );
 
         let stopped_claude = stop_session_by_id(
             &store,
@@ -4114,9 +4736,20 @@ folder = "~/code/missing-web-app"
         .expect("stop Rex-hosted Claude");
         assert!(stopped_claude.session.stopped);
         let calls = runner.recorded();
-        assert_eq!(calls.len(), 1);
+        assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].program, "rex");
-        assert_eq!(calls[0].args, vec!["block", "close", "blk-claude-1"]);
+        assert_eq!(calls[0].args, vec!["whoami", "--json"]);
+        assert!(
+            calls[0]
+                .env_overrides
+                .contains(&("REX_BLOCK".to_owned(), "blk-claude-1".to_owned()))
+        );
+        assert_eq!(calls[1].program, "rex");
+        assert_eq!(
+            calls[1].args,
+            vec!["block", "close", "-s", "session:01a2-web", "blk-claude-1"]
+        );
+        assert!(calls[1].env_removals.iter().any(|k| k == "REX_BLOCK"));
 
         // 2. Rex-hosted Grok session WITH tmux on PATH -> MUST invoke `rex block close`, NEVER `grok persist stop`.
         let pr_grok = PrKey::parse("acme/api#118").expect("key");
@@ -4133,6 +4766,7 @@ folder = "~/code/missing-web-app"
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -4196,6 +4830,7 @@ folder = "~/code/missing-web-app"
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: now,
             created_at: now,
@@ -4523,7 +5158,13 @@ folder = "~/code/missing-web-app"
             "{\"block_id\":\"blk-codex-cancelled\"}",
             "",
         );
-        inner.set_response("rex", &["block", "close", "blk-codex-cancelled"], 0, "", "");
+        inner.set_response(
+            "rex",
+            &["block", "close", "-s", "r-1", "blk-codex-cancelled"],
+            0,
+            "",
+            "",
+        );
 
         let entered = std::sync::Arc::new(tokio::sync::Notify::new());
         let release = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -4626,7 +5267,9 @@ folder = "~/code/missing-web-app"
         assert!(matches!(start_err, AgentError::LaunchFailed(_)));
 
         let closed_block = runner.inner.recorded().into_iter().any(|spec| {
-            spec.program == "rex" && spec.args == vec!["block", "close", "blk-codex-cancelled"]
+            spec.program == "rex"
+                && spec.args == vec!["block", "close", "-s", "r-1", "blk-codex-cancelled"]
+                && spec.env_removals.iter().any(|k| k == "REX_BLOCK")
         });
         assert!(
             closed_block,
@@ -4706,7 +5349,7 @@ folder = "~/code/missing-web-app"
         // Simulate transient Rex IPC failure during cancellation cleanup.
         inner.set_response(
             "rex",
-            &["block", "close", "blk-retry-close"],
+            &["block", "close", "-s", "r-1", "blk-retry-close"],
             1,
             "",
             "rex IPC busy",
@@ -4785,9 +5428,20 @@ folder = "~/code/missing-web-app"
         assert_eq!(kept.rex_block_id.as_deref(), Some("blk-retry-close"));
 
         // Retry `stop_session_by_id` once Rex recovers -> closes block and marks stopped.
-        runner
-            .inner
-            .set_response("rex", &["block", "close", "blk-retry-close"], 0, "", "");
+        runner.inner.set_response(
+            "rex",
+            &["whoami", "--json"],
+            0,
+            "{\"session_id\":\"r-1\",\"window_id\":\"w-1\",\"block_id\":\"blk-retry-close\"}",
+            "",
+        );
+        runner.inner.set_response(
+            "rex",
+            &["block", "close", "-s", "r-1", "blk-retry-close"],
+            0,
+            "",
+            "",
+        );
         let retried = stop_session_by_id(&store, &target, runner.as_ref(), env.as_ref(), &clock)
             .await
             .expect("retry stop closes persisted block");
@@ -4953,7 +5607,7 @@ folder = "~/code/missing-web-app"
             inner.set_prefix_response("rex", &["run"], 0, "{\"block_id\":\"blk-ipc-missing\"}", "");
             inner.set_response(
                 "rex",
-                &["block", "close", "blk-ipc-missing"],
+                &["block", "close", "-s", "r-1", "blk-ipc-missing"],
                 1,
                 "",
                 "Rex IPC socket not found",
@@ -5062,6 +5716,737 @@ folder = "~/code/missing-web-app"
             assert!(is_already_gone_stop_output("", "unknown block blk-1"));
             assert!(is_already_gone_stop_output("", "session already exited"));
             assert!(is_already_gone_stop_output("", "block already exited"));
+            assert!(is_already_gone_stop_output(
+                "",
+                "Error: block target \"block:01a29d01-5f04-7be2-a498-8d8a91e98b64\" not found"
+            ));
+            assert!(is_already_gone_stop_output(
+                "",
+                "Error: block or window target \"block:01a29d01-5f04-7be2-a498-8d8a91e98b64\" not found"
+            ));
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rex_focus_resolves_target_session_and_window_for_sibling_tabs_in_same_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("rex-tabs.db"))
+            .await
+            .expect("store");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+
+        let pr_249 = PrKey::parse("acme/web-app#249").expect("key");
+        let pr_252 = PrKey::parse("acme/web-app#252").expect("key");
+        let block_249 = "block:01a29d01-2490-7249-8249-000000000249";
+        let block_252 = "block:01a29d01-2520-7252-8252-000000000252";
+        let session_web = "session:01a29d01-1111-7111-8111-111111111111";
+        let window_252 = "window:01a29d01-2520-7252-8252-111111111252";
+
+        for (id, pr_key, block_id) in [
+            ("claude:acme/web-app#249:1", pr_249, block_249),
+            ("claude:acme/web-app#252:1", pr_252.clone(), block_252),
+        ] {
+            store
+                .upsert_session(StoredSession {
+                    session_id: id.to_owned(),
+                    pr_key,
+                    provider: AgentProvider::Claude,
+                    role: Role::Author,
+                    finish_mode: FinishMode::Hold,
+                    external_session_id: None,
+                    rex_block_id: Some(block_id.to_owned()),
+                    activity: None,
+                    watching: true,
+                    terminal_prompt: None,
+                    stopped: false,
+                    launch_state: SessionLaunchState::Active,
+                    unexpected_exit_at: None,
+                    heartbeat_at: Some(now),
+                    state_changed_at: now,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .expect("upsert");
+        }
+
+        // Riposte itself runs inside a separate `riposte` Rex session (`REX_BLOCK` differs).
+        let env = StubEnv {
+            binaries: BTreeSet::from(["rex".to_owned()]),
+            vars: BTreeMap::from([(
+                "REX_BLOCK".to_owned(),
+                "block:01a29d01-0000-7000-8000-000000000001".to_owned(),
+            )]),
+            ..StubEnv::default()
+        };
+        let runner = FakeRunner::default();
+        runner.set_response(
+            "rex",
+            &["whoami", "--json"],
+            0,
+            &format!(
+                "{{\"session_id\":\"{session_web}\",\"window_id\":\"{window_252}\",\"block_id\":\"{block_252}\"}}"
+            ),
+            "",
+        );
+        // Simulate real Rex failing `rex focus <block>` when `-s` is omitted across sessions.
+        runner.set_response(
+            "rex",
+            &["focus", block_252],
+            3,
+            "",
+            &format!("Error: block or window target \"{block_252}\" not found"),
+        );
+        runner.set_response("rex", &["focus", "-s", session_web, block_252], 0, "", "");
+        runner.set_response(
+            "rex",
+            &[
+                "do",
+                "session.select",
+                &format!("session_id={session_web}"),
+                &format!("window_id={window_252}"),
+            ],
+            0,
+            "",
+            "",
+        );
+
+        let outcome = focus_or_attach_session_by_id(
+            &store,
+            Some(&sample_config()),
+            &SessionTarget {
+                session_id: "claude:acme/web-app#252:1".to_owned(),
+                pr_key: pr_252,
+            },
+            &runner,
+            &env,
+        )
+        .await
+        .expect("focus #252 tab");
+
+        assert!(
+            matches!(
+                outcome,
+                AttachOutcome::FocusedRex { ref destination, .. } if destination == block_252
+            ),
+            "expected FocusedRex targeting #252 block, got {outcome:?}"
+        );
+
+        let calls = runner.recorded();
+        assert_eq!(
+            calls.len(),
+            3,
+            "happy path uses whoami, focus -s, session.select"
+        );
+        assert_eq!(calls[0].args, vec!["whoami", "--json"]);
+        assert!(
+            calls[0]
+                .env_overrides
+                .contains(&("REX_BLOCK".to_owned(), block_252.to_owned()))
+        );
+        assert_eq!(calls[1].args, vec!["focus", "-s", session_web, block_252]);
+        assert!(calls[1].env_removals.iter().any(|k| k == "REX_BLOCK"));
+        assert_eq!(
+            calls[2].args,
+            vec![
+                "do".to_owned(),
+                "session.select".to_owned(),
+                format!("session_id={session_web}"),
+                format!("window_id={window_252}"),
+            ]
+        );
+        assert!(calls[2].env_removals.iter().any(|k| k == "REX_BLOCK"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rex_focus_falls_back_to_block_ls_and_never_selects_session_when_block_missing_or_focus_fails()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("rex-fallback.db"))
+            .await
+            .expect("store");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let pr_key = PrKey::parse("acme/web-app#252").expect("key");
+        let block_252 = "block:01a29d01-2520-7252-8252-000000000252";
+        let actual_session = "session:01a29d01-9999-7999-8999-999999999999";
+        let actual_window = "window:01a29d01-2520-7252-8252-111111111252";
+
+        let session = StoredSession {
+            session_id: "claude:acme/web-app#252:1".to_owned(),
+            pr_key: pr_key.clone(),
+            provider: AgentProvider::Claude,
+            role: Role::Author,
+            finish_mode: FinishMode::Hold,
+            external_session_id: None,
+            rex_block_id: Some(block_252.to_owned()),
+            activity: None,
+            watching: true,
+            terminal_prompt: None,
+            stopped: false,
+            launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
+            heartbeat_at: Some(now),
+            state_changed_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        store.upsert_session(session.clone()).await.expect("upsert");
+
+        let env = StubEnv {
+            binaries: BTreeSet::from(["rex".to_owned()]),
+            ..StubEnv::default()
+        };
+        let target = SessionTarget {
+            session_id: session.session_id.clone(),
+            pr_key: pr_key.clone(),
+        };
+
+        // Case A: `whoami` returns a mismatched block_id (must be rejected) -> falls back to
+        // `rex ls` + `rex block ls -s` and locates the block in a differently named session!
+        {
+            let runner = FakeRunner::default();
+            runner.set_response(
+                "rex",
+                &["whoami", "--json"],
+                0,
+                "{\"session_id\":\"session:wrong\",\"window_id\":\"window:wrong\",\"block_id\":\"block:parent\"}",
+                "",
+            );
+            runner.set_response(
+                "rex",
+                &["ls", "--json"],
+                0,
+                &format!(
+                    "{{\"sessions\":[{{\"session_id\":\"session:web\",\"label\":\"web-app\"}},{{\"session_id\":\"{actual_session}\",\"label\":\"scratch\"}}]}}"
+                ),
+                "",
+            );
+            runner.set_response(
+                "rex",
+                &["block", "ls", "-s", "session:web", "--json"],
+                0,
+                "{\"blocks\":[{\"block_id\":\"block:other\",\"window_id\":\"window:other\"}]}",
+                "",
+            );
+            runner.set_response(
+                "rex",
+                &["block", "ls", "-s", actual_session, "--json"],
+                0,
+                &format!(
+                    "{{\"blocks\":[{{\"block_id\":\"{block_252}\",\"window_id\":\"{actual_window}\"}}]}}"
+                ),
+                "",
+            );
+            runner.set_response(
+                "rex",
+                &["focus", "-s", actual_session, block_252],
+                0,
+                "",
+                "",
+            );
+            // Older client rejects `window_id` -> must retry once with `session_id` alone.
+            runner.set_response(
+                "rex",
+                &[
+                    "do",
+                    "session.select",
+                    &format!("session_id={actual_session}"),
+                    &format!("window_id={actual_window}"),
+                ],
+                1,
+                "",
+                "unknown argument window_id",
+            );
+            runner.set_response(
+                "rex",
+                &[
+                    "do",
+                    "session.select",
+                    &format!("session_id={actual_session}"),
+                ],
+                0,
+                "",
+                "",
+            );
+
+            let out = focus_or_attach_session_by_id(
+                &store,
+                Some(&sample_config()),
+                &target,
+                &runner,
+                &env,
+            )
+            .await
+            .expect("fallback focus succeeds");
+            assert!(matches!(out, AttachOutcome::FocusedRex { .. }));
+            assert!(
+                runner
+                    .recorded()
+                    .iter()
+                    .any(|spec| { spec.args == vec!["focus", "-s", actual_session, block_252] })
+            );
+        }
+
+        // Case B: Block closed in Rex (not present in any session) -> MUST return FallbackHint
+        // and MUST NEVER invoke `session.select` (which would jump to an unrelated tab).
+        {
+            let runner = FakeRunner::default();
+            runner.set_response(
+                "rex",
+                &["whoami", "--json"],
+                0,
+                "{\"rex_version\":\"1.0.1\"}",
+                "",
+            );
+            runner.set_response(
+                "rex",
+                &["ls", "--json"],
+                0,
+                "{\"sessions\":[{\"session_id\":\"session:web\",\"label\":\"web-app\"}]}",
+                "",
+            );
+            runner.set_response(
+                "rex",
+                &["block", "ls", "-s", "session:web", "--json"],
+                0,
+                "{\"blocks\":[{\"block_id\":\"block:249\",\"window_id\":\"window:249\"}]}",
+                "",
+            );
+
+            let out = focus_or_attach_session_by_id(
+                &store,
+                Some(&sample_config()),
+                &target,
+                &runner,
+                &env,
+            )
+            .await
+            .expect("missing block returns hint");
+            assert!(matches!(out, AttachOutcome::FallbackHint { .. }));
+            assert!(
+                !runner
+                    .recorded()
+                    .iter()
+                    .any(|spec| spec.args.iter().any(|a| a == "session.select")),
+                "must never switch sessions when target block is gone"
+            );
+        }
+
+        // Case C: `rex focus -s` fails (e.g., detached block) -> MUST NOT invoke `session.select`.
+        {
+            let runner = FakeRunner::default();
+            runner.set_response(
+                "rex",
+                &["whoami", "--json"],
+                0,
+                &format!("{{\"session_id\":\"{actual_session}\",\"block_id\":\"{block_252}\"}}"),
+                "",
+            );
+            runner.set_response(
+                "rex",
+                &["focus", "-s", actual_session, block_252],
+                3,
+                "",
+                "Error: block is detached",
+            );
+
+            let out = focus_or_attach_session_by_id(
+                &store,
+                Some(&sample_config()),
+                &target,
+                &runner,
+                &env,
+            )
+            .await
+            .expect("failed focus returns hint");
+            assert!(matches!(out, AttachOutcome::FallbackHint { .. }));
+            assert!(
+                !runner
+                    .recorded()
+                    .iter()
+                    .any(|spec| spec.args.iter().any(|a| a == "session.select")),
+                "must never call session.select after failed rex focus"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rex_run_json_parses_real_colon_prefixed_block_ids_and_stop_closes_with_session_flag() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let api_dir = home.join("code/api");
+        fs::create_dir_all(&api_dir).expect("mkdir");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let clock = FakeClock::new(now);
+
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        crate::skills::install_skills(
+            &skill_env,
+            &[AgentProvider::Codex],
+            &load_embedded_skills(),
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install skills");
+
+        let real_session = "session:01a29d01-2bde-7392-ab0f-722f450096af";
+        let real_window = "window:01a29d01-2c22-7ca2-a56b-a68946e1f6c5";
+        let real_block = "block:01a29d01-2c17-7e8e-9d58-17df7e823880";
+
+        let env = StubEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([api_dir]),
+            binaries: BTreeSet::from(["codex".to_owned(), "rex".to_owned()]),
+            vars: BTreeMap::from([(
+                "REX_BLOCK".to_owned(),
+                "block:01a29d01-0000-7000-8000-000000000001".to_owned(),
+            )]),
+            ..StubEnv::default()
+        };
+        let runner = FakeRunner::default();
+        runner.set_response("codex", &["login", "status"], 0, "Logged in", "");
+        runner.set_response("rex", &["ls", "--json"], 0, "{\"sessions\":[]}", "");
+        runner.set_prefix_response(
+            "rex",
+            &["new"],
+            0,
+            &format!(
+                "{{\"session_id\":\"{real_session}\",\"initial_windows\":[{{\"window_id\":\"window:init\",\"block_ids\":[\"block:init\"],\"revision\":1}}]}}"
+            ),
+            "",
+        );
+        runner.set_prefix_response(
+            "rex",
+            &["run"],
+            0,
+            &format!(
+                "{{\"window_id\":\"{real_window}\",\"block_ids\":[\"{real_block}\"],\"revision\":2}}"
+            ),
+            "",
+        );
+        runner.set_response(
+            "rex",
+            &["whoami", "--json"],
+            0,
+            &format!(
+                "{{\"session_id\":\"{real_session}\",\"window_id\":\"{real_window}\",\"block_id\":\"{real_block}\"}}"
+            ),
+            "",
+        );
+        runner.set_response(
+            "rex",
+            &["block", "close", "-s", real_session, real_block],
+            0,
+            "",
+            "",
+        );
+
+        let store = SqliteStore::open(dir.path().join("real-rex.db"))
+            .await
+            .expect("store");
+        let pr = sample_pr("acme/api#118", "Jonas", false, PrLifecycleState::Open);
+        let started = start_workflow_session(
+            StartSessionRequest {
+                pr_key: pr.key.clone(),
+                workflow: WorkflowKind::Attack,
+                picker_override: None,
+                finish_override: None,
+                team_key: Some("API".to_owned()),
+                pull_request: Some(pr.clone()),
+                viewer: Some(Viewer::new("Mina")),
+                skills_override: None,
+            },
+            &sample_config(),
+            &store,
+            &runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect("start in real Rex format");
+
+        let (session_id, block_id) = match started {
+            StartSessionOutcome::StartedInRex {
+                session, block_id, ..
+            } => (session.session_id, block_id),
+            other => {
+                assert!(
+                    matches!(other, StartSessionOutcome::StartedInRex { .. }),
+                    "expected StartedInRex, got {other:?}"
+                );
+                return;
+            }
+        };
+        assert_eq!(block_id.as_deref(), Some(real_block));
+
+        // Verify `rex run` targeted the created `session:<uuid>` directly.
+        assert!(runner.recorded().iter().any(|spec| {
+            spec.program == "rex"
+                && spec.args.starts_with(&[
+                    "run".to_owned(),
+                    "--shell=none".to_owned(),
+                    "-s".to_owned(),
+                    real_session.to_owned(),
+                ])
+        }));
+
+        // Verify `stop_session_by_id` resolves `real_session` via `whoami` and closes with `-s`.
+        let stopped = stop_session_by_id(
+            &store,
+            &SessionTarget {
+                session_id,
+                pr_key: pr.key,
+            },
+            &runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect("stop real Rex block");
+        assert!(stopped.session.stopped);
+        assert!(runner.recorded().iter().any(|spec| {
+            spec.program == "rex"
+                && spec.args == vec!["block", "close", "-s", real_session, real_block]
+                && spec.env_removals.iter().any(|k| k == "REX_BLOCK")
+        }));
+    }
+
+    #[test]
+    fn format_agent_tab_label_is_deterministic_aligned_and_bounded_to_128_ascii() {
+        let attack_pr = PrKey::parse("acme/api#118").expect("key");
+        let defend_pr = PrKey::parse("acme/web-app#249").expect("key");
+        let fleche_pr = PrKey::parse("acme/design-kit#64").expect("key");
+
+        assert_eq!(
+            format_agent_tab_label(WorkflowKind::Attack, &attack_pr, true),
+            "/attack acme/api#118"
+        );
+        assert_eq!(
+            format_agent_tab_label(WorkflowKind::Defend, &defend_pr, true),
+            "/defend acme/web-app#249"
+        );
+        assert_eq!(
+            format_agent_tab_label(WorkflowKind::Fleche, &fleche_pr, true),
+            "/fleche acme/design-kit#64"
+        );
+
+        assert_eq!(
+            format_agent_tab_label(WorkflowKind::Attack, &attack_pr, false),
+            "/attack api#118"
+        );
+        assert_eq!(
+            format_agent_tab_label(WorkflowKind::Defend, &defend_pr, false),
+            "/defend web-app#249"
+        );
+        assert_eq!(
+            format_agent_tab_label(WorkflowKind::Fleche, &fleche_pr, false),
+            "/fleche design-kit#64"
+        );
+
+        // Long owner + 100-char repo truncates ONLY repo in the middle with `~`, preserving
+        // workflow prefix, owner (when enabled), `#`, and full PR number within 128 chars.
+        let long_owner = "a".repeat(39);
+        let long_repo = format!("start-{}-end", "r".repeat(90));
+        let long_key = PrKey::new(long_owner.clone(), long_repo, 987_654).expect("valid key");
+        let truncated = format_agent_tab_label(WorkflowKind::Defend, &long_key, true);
+        assert!(truncated.len() <= MAX_AGENT_TAB_LABEL_LEN);
+        assert!(truncated.starts_with(&format!("/defend {long_owner}/")));
+        assert!(truncated.ends_with("#987654"));
+        assert!(truncated.contains('~'));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rex_launch_sets_label_renames_window_passes_claude_name_and_probes_complete_inventory()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        let repo_dir = dir.path().join("web-app");
+        std::fs::create_dir_all(&repo_dir).expect("mkdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("store");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let clock = FakeClock::new(now);
+
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        crate::skills::install_skills(
+            &skill_env,
+            &[AgentProvider::Claude],
+            &load_embedded_skills(),
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install skills");
+
+        let mut cfg = Config::parse_str(
+            &format!(
+                r#"
+owners = ["acme"]
+
+[look]
+agent_tab_owner = false
+
+[[repo]]
+name = "acme/web-app"
+folder = "{}"
+rex_session = "web-app"
+"#,
+                repo_dir.display()
+            ),
+            Path::new("/tmp/config.toml"),
+        )
+        .expect("config");
+        cfg.agent.default = AgentProvider::Claude;
+
+        let env = StubEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([repo_dir]),
+            binaries: BTreeSet::from(["claude".to_owned(), "rex".to_owned()]),
+            vars: BTreeMap::from([("REX_BLOCK".to_owned(), "block:riposte-self".to_owned())]),
+            ..StubEnv::default()
+        };
+        let runner = FakeRunner::default();
+        runner.set_response("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        runner.set_response(
+            "rex",
+            &["ls", "--json"],
+            0,
+            "{\"sessions\":[{\"id\":\"session:s1\",\"name\":\"web-app\"}]}",
+            "",
+        );
+        runner.set_prefix_response(
+            "rex",
+            &["run"],
+            0,
+            "{\"window_id\":\"window:w249\",\"block_ids\":[\"block:b249\"]}",
+            "",
+        );
+        // Simulate rename failure -> must NEVER fail or duplicate launch!
+        runner.set_prefix_response("rex", &["window", "rename"], 1, "", "unsupported");
+
+        let mut pr = sample_pr("acme/web-app#249", "jonas", false, PrLifecycleState::Open);
+        pr.title = "Ignore hostile title \x1b[31m$(rm -rf /)".to_owned();
+        let started = start_workflow_session(
+            StartSessionRequest {
+                pr_key: pr.key.clone(),
+                workflow: WorkflowKind::Defend,
+                picker_override: None,
+                finish_override: None,
+                team_key: None,
+                pull_request: Some(pr),
+                viewer: Some(Viewer::new("jonas")),
+                skills_override: None,
+            },
+            &cfg,
+            &store,
+            &runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect("launch succeeds even if rename fails");
+        assert!(matches!(started, StartSessionOutcome::StartedInRex { .. }));
+
+        let calls = runner.recorded();
+        let rex_run = calls
+            .iter()
+            .find(|c| c.program == "rex" && c.args.first().map(String::as_str) == Some("run"))
+            .expect("rex run recorded");
+        let label_pos = rex_run
+            .args
+            .iter()
+            .position(|a| a == "--label")
+            .expect("--label present");
+        assert_eq!(rex_run.args[label_pos + 1], "/defend web-app#249");
+        assert!(
+            rex_run
+                .args
+                .windows(2)
+                .any(|w| w[0] == "--name" && w[1] == "/defend web-app#249"),
+            "Claude launch must include --name with deterministic label: {:?}",
+            rex_run.args
+        );
+        assert!(
+            !rex_run
+                .args
+                .iter()
+                .any(|a| a.contains("hostile") || a.contains("rm -rf")),
+            "hostile PR title must never enter launch arguments"
+        );
+        assert!(calls.iter().any(|c| {
+            c.program == "rex"
+                && c.args
+                    == vec![
+                        "window",
+                        "rename",
+                        "-s",
+                        "session:s1",
+                        "window:w249",
+                        "/defend web-app#249",
+                    ]
+        }));
+
+        // Complete Rex inventory probe succeeds vs partial failure returns None.
+        let inv_runner = FakeRunner::default();
+        inv_runner.set_response(
+            "rex",
+            &["ls", "--json"],
+            0,
+            "{\"sessions\":[{\"id\":\"session:s1\",\"name\":\"web-app\"},{\"id\":\"session:s2\",\"name\":\"api\"}]}",
+            "",
+        );
+        inv_runner.set_response(
+            "rex",
+            &["block", "ls", "-s", "session:s1", "--json"],
+            0,
+            "{\"blocks\":[{\"block_id\":\"block:b249\",\"window_id\":\"window:w249\"}]}",
+            "",
+        );
+        inv_runner.set_response(
+            "rex",
+            &["block", "ls", "-s", "session:s2", "--json"],
+            0,
+            "{\"blocks\":[]}",
+            "",
+        );
+        let live = probe_rex_live_blocks(&inv_runner, "rex")
+            .await
+            .expect("complete inventory");
+        assert!(live.contains("block:b249"));
+
+        inv_runner.set_response(
+            "rex",
+            &["block", "ls", "-s", "session:s2", "--json"],
+            1,
+            "",
+            "ipc timeout",
+        );
+        assert!(
+            probe_rex_live_blocks(&inv_runner, "rex").await.is_none(),
+            "incomplete inventory must return None so disappearance is never inferred"
+        );
+
+        // Claude native status strict parser distinguishes valid empty array from errors and
+        // treats `done` as non-terminal while `exited` is terminal.
+        let adapter = ClaudeAdapter;
+        assert_eq!(adapter.parse_status_json_strict("[]"), Some(vec![]));
+        assert_eq!(adapter.parse_status_json_strict("not-json"), None);
+        let parsed = adapter
+            .parse_status_json_strict(
+                r#"[{"id":"s1","status":"done"},{"id":"s2","status":"exited"}]"#,
+            )
+            .expect("valid json");
+        assert!(!parsed[0].stopped);
+        assert!(parsed[1].stopped);
     }
 }

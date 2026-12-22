@@ -191,7 +191,7 @@
         </table>
       </div>
       <p>
-        Wait time exceeding <code>[me].respond_within</code> (default <code>8h</code> in working hours) adds an <span class="tone-bad">Overdue</span> label. Reviewed PRs show resolved over total threads (<code>3/3</code>) with an optional four-cell bar when width permits; unreviewed PRs omit empty progress chrome. Selection stays pinned to the PR identifier across reorders and refreshes. Press <kbd>Space</kbd> to focus details and scroll history, or <kbd>Enter</kbd> for the contextual main action.
+        Wait time exceeding <code>[me].respond_within</code> (default <code>8h</code> in working hours) adds an <span class="tone-bad">Overdue</span> label. Each open PR row shows a concise second-line status overview combining the lead state with readiness facts (checks, merge obstacles, approvals, open review points, and pending reviewers) using labeled point counts like <code>1 open point</code> or <code>2 points resolved</code> instead of progress bars or bare fractions; unreviewed PRs omit empty review-point chrome. Selection stays pinned to the PR identifier across reorders and refreshes. Press <kbd>Space</kbd> to focus details and scroll history, or <kbd>Enter</kbd> for the contextual main action.
       </p>
 
       <h3 id="find" class="docs-subhead">
@@ -646,6 +646,7 @@ quiet = "18:00-08:30"
 [look]
 emoji = true
 motion = true
+agent_tab_owner = true
 
 [keys]
 browser = "b"</code></pre>
@@ -905,6 +906,11 @@ finish = "auto"</code></pre>
               <th scope="row"><code>look.motion</code></th>
               <td>bool · <code>true</code></td>
               <td>Set <code>false</code> to disable the one-second highlight when a PR moves between groups.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>look.agent_tab_owner</code></th>
+              <td>bool · <code>true</code></td>
+              <td>Include the repository owner in launched agent tab titles (<code>/defend acme/web-app#249</code>). Set <code>false</code> to show the short name (<code>/defend web-app#249</code>).</td>
             </tr>
           </tbody>
         </table>

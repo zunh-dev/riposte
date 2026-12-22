@@ -1063,6 +1063,7 @@ async fn run_list_command(
     cfg.initial_viewer = deps.viewer.clone();
     cfg.initial_focused = true;
     cfg.auto_start_network_refresh = false;
+    cfg.liveness_polling_enabled = false;
     cfg.alerts_enabled = false;
     cfg.emit_terminal_escapes = false;
 
@@ -1923,11 +1924,16 @@ fn render_list_parts(
                 let _ = writeln!(stdout, "  {slug}  {title}  \u{2014}  {status}");
             } else {
                 let age = format_age_label(item.working_wait_secs, item.overdue);
-                let progress = item
-                    .review_progress
-                    .map_or_else(String::new, |p| format!("  {}/{}", p.resolved, p.total));
-                let _ = writeln!(stdout, "  {slug}  {title}{progress}  ({age})");
-                let _ = writeln!(stdout, "    {status}");
+                let _ = writeln!(stdout, "  {slug}  {title}  ({age})");
+                let mut overview = String::from(&status);
+                for fact in &item.overview_facts {
+                    let clean_fact = clean_single_line(&fact.text);
+                    if !clean_fact.is_empty() {
+                        overview.push_str(" \u{00B7} ");
+                        overview.push_str(&clean_fact);
+                    }
+                }
+                let _ = writeln!(stdout, "    {overview}");
             }
         }
     }
@@ -1936,6 +1942,23 @@ fn render_list_parts(
 }
 
 fn board_item_to_json(item: &BoardItem) -> serde_json::Value {
+    let overview_facts: Vec<serde_json::Value> = item
+        .overview_facts
+        .iter()
+        .map(|f| {
+            json!({
+                "kind": f.kind,
+                "tone": f.tone,
+                "text": clean_single_line(&f.text),
+            })
+        })
+        .collect();
+    let pending_reviews = json!({
+        "reviewers": item.pending_reviews.display_names(),
+        "total_count": item.pending_reviews.total_count(),
+        "shown_count": item.pending_reviews.shown_count(),
+        "completeness": item.pending_reviews.completeness,
+    });
     json!({
         "pr": item.key.slug(),
         "url": item.key.github_url(),
@@ -1948,11 +1971,16 @@ fn board_item_to_json(item: &BoardItem) -> serde_json::Value {
         "status": clean_single_line(&item.status_sentence),
         "age": format_age_label(item.working_wait_secs, item.overdue),
         "overdue": item.overdue,
+        "merge_ready": item.merge_ready,
         "review_progress": item.review_progress.map(|p| json!({
             "resolved": p.resolved,
             "total": p.total,
+            "label": p.list_label(),
         })),
+        "overview_facts": overview_facts,
+        "pending_reviews": pending_reviews,
         "provider": item.session_provider.map(AgentProvider::display_name),
+        "unconfirmed_agent": item.unconfirmed_agent.map(AgentProvider::display_name),
     })
 }
 
@@ -3678,6 +3706,7 @@ mod tests {
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: ts(now.as_second() - 3_600),
             updated_at: now,
@@ -3698,6 +3727,8 @@ mod tests {
                 commit_sha: Some(head_sha.to_owned()),
             }],
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
             timeline: vec![
@@ -5506,6 +5537,7 @@ summary = "Squash WEB-311 into main."
                 terminal_prompt: None,
                 stopped: false,
                 launch_state: riposte_app::store::SessionLaunchState::Active,
+                unexpected_exit_at: None,
                 heartbeat_at: Some(now),
                 state_changed_at: now,
                 created_at: now,
@@ -5845,6 +5877,7 @@ summary = "Squash WEB-311 into main."
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: riposte_core::pull::PrLifecycleState::Merged,
             created_at: now,
             updated_at: now,
@@ -5859,6 +5892,8 @@ summary = "Squash WEB-311 into main."
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: Vec::new(),

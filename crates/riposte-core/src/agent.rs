@@ -14,6 +14,10 @@ use crate::pull::PrKey;
 /// Heartbeat age (in seconds) at or above which a `watch` or `hold` heartbeat is considered stale.
 pub const HEARTBEAT_STALE_AFTER_SECS: i64 = 90;
 
+/// Inactivity age (in seconds) at or above which an active working session without fresh
+/// affirmative evidence transitions to [`SessionSignal::Unconfirmed`] (`15 minutes`).
+pub const ACTIVE_STALE_AFTER_SECS: i64 = 15 * 60;
+
 /// Returns `true` when `sha` is a full 40-character lowercase ASCII hexadecimal Git commit SHA.
 pub const fn is_valid_full_sha(sha: &str) -> bool {
     let bytes = sha.as_bytes();
@@ -516,6 +520,9 @@ pub enum HoldValidationError {
     /// Backend verification state does not permit confirmation.
     #[error("hold is not verified against fresh evidence")]
     NotVerified,
+    /// Hold heartbeat is missing or at least 90 seconds old (expired wait).
+    #[error("hold heartbeat expired")]
+    Expired,
     /// Hold identifier, session identifier, or revision is empty or zero.
     #[error("hold identity (id, session_id, revision) is incomplete")]
     IncompleteIdentity,
@@ -656,6 +663,36 @@ impl HoldRecord {
         Ok(())
     }
 
+    /// Returns `true` when this hold's heartbeat is fresh relative to `now` (`[0, 90 s)`).
+    pub fn is_heartbeat_fresh(&self, now: Timestamp) -> bool {
+        is_heartbeat_fresh(self.heartbeat_at, now)
+    }
+
+    /// Validates [`HoldRecord::validate_for_go`] AND requires a fresh hold heartbeat (`< 90 s`)
+    /// relative to `now`, failing closed on expired holds even if previously verified.
+    ///
+    /// # Errors
+    /// Returns [`HoldValidationError::Expired`] when the hold heartbeat is missing or stale, or
+    /// any error from [`HoldRecord::validate_for_go`].
+    pub fn validate_for_go_at(
+        &self,
+        expected_id: &str,
+        expected_revision: u64,
+        expected_session_id: &str,
+        expected_head_sha: &str,
+        now: Timestamp,
+    ) -> Result<(), HoldValidationError> {
+        if !self.is_heartbeat_fresh(now) {
+            return Err(HoldValidationError::Expired);
+        }
+        self.validate_for_go(
+            expected_id,
+            expected_revision,
+            expected_session_id,
+            expected_head_sha,
+        )
+    }
+
     /// Returns `true` only when [`HoldRecord::validate_for_go`] succeeds.
     pub fn can_accept_go(
         &self,
@@ -753,6 +790,9 @@ pub struct AgentSessionState {
     pub terminal_prompt: Option<TerminalPrompt>,
     /// Explicit flag indicating the session exited or was stopped.
     pub stopped: bool,
+    /// `true` ONLY when an unexpected exit was confirmed by live provider or Rex evidence.
+    #[serde(default)]
+    pub unexpectedly_stopped: bool,
     /// Open (or latest) question associated with this session.
     pub open_question: Option<QuestionRecord>,
     /// Open (or latest) commit-pinned hold associated with this session.
@@ -812,7 +852,14 @@ pub enum SessionSignal {
         /// Timestamp when watching began.
         since: Timestamp,
     },
-    /// Linked session stopped or went idle without a fresh watch/hold heartbeat.
+    /// Linked session has no fresh wait or work evidence, but no unexpected exit was confirmed.
+    Unconfirmed {
+        /// Provider whose activity is currently unconfirmed.
+        provider: AgentProvider,
+        /// Timestamp of the last observed activity or heartbeat.
+        since: Timestamp,
+    },
+    /// Linked session is confirmed to have exited unexpectedly.
     Stopped {
         /// Provider whose session stopped.
         provider: AgentProvider,
@@ -843,6 +890,7 @@ impl SessionSignal {
             | Self::Hold { since, .. }
             | Self::Active { since, .. }
             | Self::Watching { since, .. }
+            | Self::Unconfirmed { since, .. }
             | Self::Stopped { since, .. } => *since,
         }
     }
@@ -856,6 +904,7 @@ impl SessionSignal {
             | Self::Hold { provider, .. }
             | Self::Active { provider, .. }
             | Self::Watching { provider, .. }
+            | Self::Unconfirmed { provider, .. }
             | Self::Stopped { provider, .. } => *provider,
         }
     }
@@ -863,13 +912,14 @@ impl SessionSignal {
     /// Priority rank (lower number = higher precedence) used if multiple sessions link to one PR.
     pub const fn priority_rank(&self) -> u8 {
         match self {
-            Self::PermissionRequired { .. } => 0,
-            Self::SignInRequired { .. } => 1,
-            Self::Question { .. } => 2,
-            Self::Hold { .. } => 3,
-            Self::Active { .. } => 4,
+            Self::Stopped { .. } => 0,
+            Self::PermissionRequired { .. } => 1,
+            Self::SignInRequired { .. } => 2,
+            Self::Question { .. } => 3,
+            Self::Hold { .. } => 4,
             Self::Watching { .. } => 5,
-            Self::Stopped { .. } => 6,
+            Self::Active { .. } => 6,
+            Self::Unconfirmed { .. } => 7,
         }
     }
 
@@ -901,9 +951,10 @@ impl SessionSignal {
                 provider, activity, ..
             } => activity.status_sentence(*provider),
             Self::Watching { provider, .. } => format!("{} is watching", provider.display_name()),
-            Self::Stopped { provider, .. } => {
-                format!("{} stopped. Open agent to resume.", provider.display_name())
+            Self::Unconfirmed { provider, .. } => {
+                format!("{} activity unknown", provider.display_name())
             }
+            Self::Stopped { provider, .. } => format!("{} stopped", provider.display_name()),
         }
     }
 }
@@ -919,11 +970,28 @@ pub fn is_heartbeat_fresh(heartbeat_at: Option<Timestamp>, now: Timestamp) -> bo
         && elapsed < SignedDuration::from_secs(HEARTBEAT_STALE_AFTER_SECS)
 }
 
+/// Returns `true` if `evidence_at` is present and its precise elapsed duration relative to `now`
+/// falls within `[0, 15m)` (rejecting missing, future, and `>= 15m` silent activity).
+pub fn is_activity_fresh(evidence_at: Option<Timestamp>, now: Timestamp) -> bool {
+    let Some(beat) = evidence_at else {
+        return false;
+    };
+    let elapsed = now.duration_since(beat);
+    elapsed >= SignedDuration::ZERO && elapsed < SignedDuration::from_secs(ACTIVE_STALE_AFTER_SECS)
+}
+
 /// Resolves a linked [`AgentSessionState`] into a single [`SessionSignal`].
 ///
 /// Precedence follows `docs/architecture.md#agent-state-resolution-rules`:
-/// `permission > sign-in > ask > hold (fresh heartbeat) > active > watch (fresh heartbeat) > stopped`.
+/// `confirmed unexpected stop > permission > sign-in > ask > hold (fresh < 90s) > watch (fresh < 90s) > active (fresh < 15m) > unconfirmed`.
 pub fn resolve_session_signal(session: &AgentSessionState, now: Timestamp) -> SessionSignal {
+    if session.unexpectedly_stopped {
+        return SessionSignal::Stopped {
+            provider: session.provider,
+            since: session.heartbeat_at.unwrap_or(session.state_changed_at),
+        };
+    }
+
     if let Some(prompt) = session.terminal_prompt {
         return match prompt {
             TerminalPrompt::Permission => SessionSignal::PermissionRequired {
@@ -948,9 +1016,13 @@ pub fn resolve_session_signal(session: &AgentSessionState, now: Timestamp) -> Se
         };
     }
 
-    if let Some(hold) = &session.open_hold
-        && hold.is_open()
-        && hold.belongs_to(&session.session_id, &session.pr_key)
+    let has_open_hold = session
+        .open_hold
+        .as_ref()
+        .is_some_and(|h| h.is_open() && h.belongs_to(&session.session_id, &session.pr_key));
+
+    if has_open_hold
+        && let Some(hold) = &session.open_hold
         && !session.stopped
         && is_heartbeat_fresh(hold.heartbeat_at, now)
     {
@@ -961,22 +1033,6 @@ pub fn resolve_session_signal(session: &AgentSessionState, now: Timestamp) -> Se
         };
     }
 
-    if !session.stopped
-        && let Some(activity) = &session.activity
-    {
-        let sanitized_activity = match activity {
-            AgentActivity::Custom { text } => AgentActivity::Custom {
-                text: clean_single_line(text),
-            },
-            other => other.clone(),
-        };
-        return SessionSignal::Active {
-            provider: session.provider,
-            activity: sanitized_activity,
-            since: session.state_changed_at,
-        };
-    }
-
     if !session.stopped && session.watching && is_heartbeat_fresh(session.heartbeat_at, now) {
         return SessionSignal::Watching {
             provider: session.provider,
@@ -984,7 +1040,28 @@ pub fn resolve_session_signal(session: &AgentSessionState, now: Timestamp) -> Se
         };
     }
 
-    SessionSignal::Stopped {
+    if !session.stopped
+        && !has_open_hold
+        && !session.watching
+        && let Some(activity) = &session.activity
+    {
+        let evidence_ts = session.heartbeat_at.or(Some(session.state_changed_at));
+        if is_activity_fresh(evidence_ts, now) {
+            let sanitized_activity = match activity {
+                AgentActivity::Custom { text } => AgentActivity::Custom {
+                    text: clean_single_line(text),
+                },
+                other => other.clone(),
+            };
+            return SessionSignal::Active {
+                provider: session.provider,
+                activity: sanitized_activity,
+                since: session.state_changed_at,
+            };
+        }
+    }
+
+    SessionSignal::Unconfirmed {
         provider: session.provider,
         since: session.heartbeat_at.unwrap_or(session.state_changed_at),
     }
@@ -1014,6 +1091,7 @@ mod tests {
             watching: false,
             terminal_prompt: None,
             stopped: false,
+            unexpectedly_stopped: false,
             open_question: None,
             open_hold: None,
             state_changed_at: now,
@@ -1140,25 +1218,33 @@ mod tests {
             "Antigravity holds for merge"
         );
 
-        // 5. Active beats watch.
+        // 5. Fresh watch beats active work.
         session.open_hold = None;
-        let active = resolve_session_signal(&session, now);
-        assert_eq!(active.status_sentence(), "Antigravity is fixing 2 points");
-        assert!(!active.needs_user());
-
-        // 6. Fresh watch beats stopped.
-        session.activity = None;
         let watching = resolve_session_signal(&session, now);
         assert_eq!(watching.status_sentence(), "Antigravity is watching");
         assert!(!watching.needs_user());
 
-        // 7. Stopped or stale watch falls into stopped.
+        // 6. Active work beats unconfirmed.
         session.watching = false;
-        let stopped = resolve_session_signal(&session, now);
+        let active = resolve_session_signal(&session, now);
+        assert_eq!(active.status_sentence(), "Antigravity is fixing 2 points");
+        assert!(!active.needs_user());
+
+        // 7. Missing activity without confirmed exit becomes unconfirmed (NOT stopped).
+        session.activity = None;
+        let unconfirmed = resolve_session_signal(&session, now);
         assert_eq!(
-            stopped.status_sentence(),
-            "Antigravity stopped. Open agent to resume."
+            unconfirmed.status_sentence(),
+            "Antigravity activity unknown"
         );
+        assert!(!unconfirmed.needs_user());
+
+        // 8. Confirmed unexpected exit overrides even active prompts and holds.
+        session.terminal_prompt = Some(TerminalPrompt::Permission);
+        session.unexpectedly_stopped = true;
+        session.stopped = true;
+        let stopped = resolve_session_signal(&session, now);
+        assert_eq!(stopped.status_sentence(), "Antigravity stopped");
         assert!(stopped.needs_user());
     }
 
@@ -1176,21 +1262,46 @@ mod tests {
             "Grok is watching"
         );
 
-        // 90 seconds old -> stale, transitions to stopped.
+        // 90 seconds old -> expired wait becomes unconfirmed (never falsely stopped).
         session.heartbeat_at = Some(ts(now.as_second() - 90));
         assert_eq!(
             resolve_session_signal(&session, now).status_sentence(),
-            "Grok stopped. Open agent to resume."
+            "Grok activity unknown"
         );
+        assert!(!resolve_session_signal(&session, now).needs_user());
 
-        // Stale hold heartbeat also transitions to stopped.
+        // Stale hold heartbeat also expires into unconfirmed and fails closed in validate_for_go_at.
         session.watching = false;
         let mut hold = sample_hold(now, HoldActionKind::ApproveAndMerge);
         hold.heartbeat_at = Some(ts(now.as_second() - 90));
+        assert_eq!(
+            hold.validate_for_go_at(
+                "hold-1",
+                2,
+                "sess-1",
+                "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+                now
+            ),
+            Err(HoldValidationError::Expired)
+        );
         session.open_hold = Some(hold);
         assert_eq!(
             resolve_session_signal(&session, now).status_sentence(),
-            "Grok stopped. Open agent to resume."
+            "Grok activity unknown"
+        );
+
+        // Active work remains fresh for < 15m and turns unconfirmed at exactly 15m.
+        session.open_hold = None;
+        session.activity = Some(AgentActivity::Working);
+        session.heartbeat_at = Some(ts(now.as_second() - (ACTIVE_STALE_AFTER_SECS - 1)));
+        assert_eq!(
+            resolve_session_signal(&session, now).status_sentence(),
+            "Grok is working"
+        );
+        session.heartbeat_at = Some(ts(now.as_second() - ACTIVE_STALE_AFTER_SECS));
+        assert_eq!(
+            resolve_session_signal(&session, now).status_sentence(),
+            "Grok activity unknown"
         );
 
         // Hold without its own heartbeat must NOT inherit a fresh watch heartbeat.
@@ -1204,11 +1315,10 @@ mod tests {
             "Grok is watching"
         );
 
-        // Future heartbeats are rejected.
-        assert!(!is_heartbeat_fresh(
-            Some(Timestamp::new(now.as_second() + 1, 0).expect("valid ts")),
-            now
-        ));
+        // Future heartbeats and activity timestamps are rejected.
+        let future = Some(Timestamp::new(now.as_second() + 1, 0).expect("valid ts"));
+        assert!(!is_heartbeat_fresh(future, now));
+        assert!(!is_activity_fresh(future, now));
 
         // Sub-second precision: 89.5 seconds elapsed across a second boundary stays fresh;
         // exact 90.0 seconds is stale.

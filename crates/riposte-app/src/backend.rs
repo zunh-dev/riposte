@@ -42,11 +42,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::agent::{
-    AgentEnvProbe, AgentError, AttachOutcome, LaunchResolution, ProviderReadiness,
-    ProviderReadinessState, RepoFolderDiagnostic, SessionTarget, StartSessionOutcome,
-    StartSessionRequest, adapter_for, build_session_view_info, diagnose_repo_folder,
-    focus_or_attach_session_by_id, probe_all_providers, resolve_next_launch,
-    start_workflow_session, stop_session_by_id,
+    AgentEnvProbe, AgentError, AttachOutcome, LaunchResolution, NativeAgentStatus,
+    ProviderReadiness, ProviderReadinessState, RepoFolderDiagnostic, SessionTarget,
+    StartSessionOutcome, StartSessionRequest, adapter_for, build_session_view_info,
+    diagnose_repo_folder, focus_or_attach_session_by_id, probe_all_providers,
+    probe_claude_native_status, probe_rex_live_blocks, resolve_next_launch, start_workflow_session,
+    stop_session_by_id,
 };
 use crate::config::{
     AutoExposure, Config, ConfigDiagnostic, ConfigError, ConfigReloader,
@@ -76,6 +77,17 @@ use crate::store::{
 
 /// Default cross-process SQLite `PRAGMA data_version` polling interval (`500 ms`).
 pub const DEFAULT_DATA_VERSION_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Default periodic live session liveness polling interval (`30 s`).
+pub const DEFAULT_LIVENESS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Minimum elapsed seconds between two consecutive complete Rex inventories confirming a block
+/// disappearance (`30 s`).
+const REX_DISAPPEARANCE_CONFIRM_SECS: i64 = 30;
+
+const fn default_true() -> bool {
+    true
+}
 
 /// Maximum permitted `PRAGMA data_version` polling interval enforcing `<= 500 ms` responsiveness.
 pub const MAX_DATA_VERSION_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -154,6 +166,9 @@ pub struct ConfigSnapshot {
     pub emoji: bool,
     /// Whether group-transition highlights are enabled (`[look].motion`).
     pub motion: bool,
+    /// Whether repository owner is included in new agent tab names (`[look].agent_tab_owner`).
+    #[serde(default = "default_true")]
+    pub agent_tab_owner: bool,
     /// Overdue threshold in working seconds (`[me].respond_within`).
     pub respond_within_secs: u64,
     /// Personal working schedule (`[me]`).
@@ -177,6 +192,7 @@ impl ConfigSnapshot {
             keymap: config.keys.clone(),
             emoji: config.look.emoji,
             motion: config.look.motion,
+            agent_tab_owner: config.look.agent_tab_owner,
             respond_within_secs: config.me.respond_within_secs,
             working_schedule: config.me.working_schedule(),
             reload_error: reload_error.map(ConfigReloadErrorSnapshot::from),
@@ -811,6 +827,11 @@ pub struct LiveBackendConfig {
     pub data_version_poll_interval: Duration,
     /// `config.toml` reload polling interval.
     pub config_poll_interval: Duration,
+    /// Periodic live session liveness polling interval (defaults to `30 s`).
+    pub liveness_poll_interval: Duration,
+    /// Whether live session liveness polling runs at startup and periodically (`true` for
+    /// interactive dashboard sessions, `false` for one-shot CLI reads).
+    pub liveness_polling_enabled: bool,
     /// Whether to run periodic and initial background GitHub refreshes automatically.
     pub auto_start_network_refresh: bool,
     /// Whether this backend evaluates, claims, prunes, and dispatches alerts (`true` for
@@ -876,6 +897,8 @@ impl LiveBackendConfig {
             initial_focused: true,
             data_version_poll_interval: DEFAULT_DATA_VERSION_POLL_INTERVAL,
             config_poll_interval: DEFAULT_RELOAD_POLL_INTERVAL,
+            liveness_poll_interval: DEFAULT_LIVENESS_POLL_INTERVAL,
+            liveness_polling_enabled: true,
             auto_start_network_refresh: true,
             alerts_enabled: true,
             emit_terminal_escapes: true,
@@ -1022,6 +1045,11 @@ enum ActorEvent {
         iso_week: IsoWeek,
         result: Result<SavedReport, ReportError>,
     },
+    LivenessProbeResult {
+        rex_blocks: Option<BTreeSet<String>>,
+        claude_statuses: Option<Vec<NativeAgentStatus>>,
+        observed_at: Timestamp,
+    },
 }
 
 /// Newtype adapting `Arc<dyn GitHubReader>` to [`GitHubReader`] for [`RefreshEngine`].
@@ -1108,6 +1136,8 @@ impl LiveBackend {
         let config_poll = cfg
             .config_poll_interval
             .clamp(Duration::from_millis(50), Duration::from_secs(1));
+        let liveness_poll = cfg.liveness_poll_interval.max(Duration::from_millis(10));
+        let liveness_polling_enabled = cfg.liveness_polling_enabled;
         let shutdown_flush_timeout = cfg.shutdown_flush_timeout;
         let emit_terminal_escapes = cfg.emit_terminal_escapes;
         let host_handle = cfg.host.clone();
@@ -1226,6 +1256,9 @@ impl LiveBackend {
             alerts_enabled: cfg.alerts_enabled,
             emit_terminal_escapes,
             auto_start_network_refresh: cfg.auto_start_network_refresh,
+            liveness_polling_enabled,
+            liveness_probe_in_flight: false,
+            rex_missing_first_seen: BTreeMap::new(),
             next_scheduled_delay: crate::github::FOCUSED_CADENCE,
             scheduled_deadline: None,
         };
@@ -1244,6 +1277,7 @@ impl LiveBackend {
                     actor_cancel_clone,
                     data_poll,
                     config_poll,
+                    liveness_poll,
                 )
                 .await;
         });
@@ -1402,6 +1436,9 @@ struct LiveActor {
     alerts_enabled: bool,
     emit_terminal_escapes: bool,
     auto_start_network_refresh: bool,
+    liveness_polling_enabled: bool,
+    liveness_probe_in_flight: bool,
+    rex_missing_first_seen: BTreeMap<String, (Timestamp, Option<Timestamp>)>,
     next_scheduled_delay: Duration,
     scheduled_deadline: Option<tokio::time::Instant>,
 }
@@ -1449,6 +1486,229 @@ impl LiveActor {
         });
     }
 
+    async fn spawn_liveness_probe_bg(&mut self, bg_tx: &mpsc::Sender<ActorEvent>) {
+        if !self.liveness_polling_enabled
+            || self.liveness_probe_in_flight
+            || self.network_cancel.is_cancelled()
+        {
+            return;
+        }
+        let Ok(sessions) = self.store.load_sessions().await else {
+            return;
+        };
+        let active: Vec<StoredSession> = sessions
+            .into_iter()
+            .filter(|s| !s.stopped && s.launch_state == crate::store::SessionLaunchState::Active)
+            .collect();
+        if active.is_empty() {
+            self.rex_missing_first_seen.clear();
+            return;
+        }
+
+        let rex_bin = active
+            .iter()
+            .any(|s| s.rex_block_id.is_some())
+            .then(|| self.agent_env.resolve_rex_binary())
+            .flatten();
+        let probe_claude = active
+            .iter()
+            .any(|s| s.provider == AgentProvider::Claude && s.external_session_id.is_some())
+            && self.agent_env.has_binary_on_path("claude");
+
+        if rex_bin.is_none() && !probe_claude {
+            return;
+        }
+
+        self.liveness_probe_in_flight = true;
+        let runner = self.runner.clone();
+        let clock = self.clock.clone();
+        let cancel = self.network_cancel.child_token();
+        let tx = bg_tx.clone();
+
+        tokio::spawn(async move {
+            let rex_blocks = if let Some(ref bin) = rex_bin {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    res = probe_rex_live_blocks(runner.as_ref(), bin) => res,
+                }
+            } else {
+                None
+            };
+            let claude_statuses = if probe_claude {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    res = probe_claude_native_status(runner.as_ref(), None) => res,
+                }
+            } else {
+                None
+            };
+            let observed_at = clock.now();
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = tx.send(ActorEvent::LivenessProbeResult {
+                    rex_blocks,
+                    claude_statuses,
+                    observed_at,
+                }) => {}
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_liveness_probe_result(
+        &mut self,
+        rex_blocks: Option<BTreeSet<String>>,
+        claude_statuses: Option<Vec<NativeAgentStatus>>,
+        observed_at: Timestamp,
+        snapshot_tx: &watch::Sender<Arc<DashboardSnapshot>>,
+        bg_tx: &mpsc::Sender<ActorEvent>,
+    ) {
+        self.liveness_probe_in_flight = false;
+        let Ok(sessions) = self.store.load_sessions().await else {
+            return;
+        };
+        let active: Vec<StoredSession> = sessions
+            .into_iter()
+            .filter(|s| !s.stopped && s.launch_state == crate::store::SessionLaunchState::Active)
+            .collect();
+        let active_ids: BTreeSet<&str> = active.iter().map(|s| s.session_id.as_str()).collect();
+        self.rex_missing_first_seen
+            .retain(|sid, _| active_ids.contains(sid.as_str()));
+
+        let claude_by_id: BTreeMap<&str, &NativeAgentStatus> = claude_statuses
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|entry| (entry.external_session_id.as_str(), entry))
+            .collect();
+
+        let mut any_change = false;
+
+        for sess in active {
+            let native = (sess.provider == AgentProvider::Claude)
+                .then(|| {
+                    sess.external_session_id
+                        .as_deref()
+                        .and_then(|id| claude_by_id.get(id).copied())
+                })
+                .flatten();
+
+            let rex_alive = sess
+                .rex_block_id
+                .as_deref()
+                .and_then(|blk| rex_blocks.as_ref().map(|set| set.contains(blk)));
+
+            // 1. Live native Claude observation refreshes activity/prompt and vetoes Rex-only exit.
+            if let Some(status) = native
+                && (status.busy || status.terminal_prompt.is_some())
+            {
+                self.rex_missing_first_seen.remove(&sess.session_id);
+                let next_activity = status.activity.clone().or_else(|| {
+                    status
+                        .busy
+                        .then_some(riposte_core::agent::AgentActivity::Working)
+                });
+                let visible_changed = next_activity != sess.activity
+                    || status.terminal_prompt != sess.terminal_prompt;
+                if self
+                    .store
+                    .update_session_live_observation(
+                        sess.session_id.clone(),
+                        sess.pr_key.clone(),
+                        next_activity,
+                        status.terminal_prompt,
+                        observed_at,
+                    )
+                    .await
+                    .unwrap_or(false)
+                    && visible_changed
+                {
+                    any_change = true;
+                }
+                continue;
+            }
+
+            // 2. Explicit native terminal exit confirms unexpected stop when not contradicted by
+            //    a live Rex block.
+            if let Some(status) = native
+                && status.stopped
+                && rex_alive != Some(true)
+            {
+                self.rex_missing_first_seen.remove(&sess.session_id);
+                if self
+                    .store
+                    .mark_session_unexpectedly_stopped(
+                        sess.session_id.clone(),
+                        sess.pr_key.clone(),
+                        observed_at,
+                    )
+                    .await
+                    .unwrap_or(false)
+                {
+                    any_change = true;
+                }
+                continue;
+            }
+
+            // 3. Complete Rex block inventory: require two consecutive complete misses >= 30s
+            //    apart with no intervening positive heartbeat before confirming unexpected exit.
+            match rex_alive {
+                Some(true) | None => {
+                    self.rex_missing_first_seen.remove(&sess.session_id);
+                }
+                Some(false) => {
+                    let confirm_exit = if let Some(&(first_miss_at, prev_hb)) =
+                        self.rex_missing_first_seen.get(&sess.session_id)
+                    {
+                        let intervening_heartbeat = sess.heartbeat_at != prev_hb
+                            && sess.heartbeat_at.is_some_and(|hb| hb > first_miss_at);
+                        if intervening_heartbeat {
+                            self.rex_missing_first_seen
+                                .insert(sess.session_id.clone(), (observed_at, sess.heartbeat_at));
+                            false
+                        } else {
+                            observed_at
+                                .as_second()
+                                .saturating_sub(first_miss_at.as_second())
+                                >= REX_DISAPPEARANCE_CONFIRM_SECS
+                        }
+                    } else {
+                        self.rex_missing_first_seen
+                            .insert(sess.session_id.clone(), (observed_at, sess.heartbeat_at));
+                        false
+                    };
+                    if confirm_exit {
+                        self.rex_missing_first_seen.remove(&sess.session_id);
+                        if self
+                            .store
+                            .mark_session_unexpectedly_stopped(
+                                sess.session_id.clone(),
+                                sess.pr_key.clone(),
+                                observed_at,
+                            )
+                            .await
+                            .unwrap_or(false)
+                        {
+                            any_change = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_change {
+            if let Ok(ver) = self.store.data_version().await {
+                self.last_data_version = ver;
+            }
+            if let Ok(snap) = self.rebuild_and_evaluate_alerts(true, Some(bg_tx)).await {
+                let _ = snapshot_tx.send(Arc::new(snap));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn run(
         mut self,
@@ -1457,6 +1717,7 @@ impl LiveActor {
         cancel: CancellationToken,
         data_poll: Duration,
         config_poll: Duration,
+        liveness_poll: Duration,
     ) {
         let (bg_tx, mut bg_rx) = mpsc::channel::<ActorEvent>(BACKEND_COMMAND_CHANNEL_CAPACITY);
 
@@ -1468,6 +1729,10 @@ impl LiveActor {
         config_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         config_ticker.tick().await;
 
+        let mut liveness_ticker = tokio::time::interval(liveness_poll);
+        liveness_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        liveness_ticker.tick().await;
+
         self.scheduled_deadline = if self.auto_start_network_refresh {
             Some(tokio::time::Instant::now())
         } else {
@@ -1476,6 +1741,9 @@ impl LiveActor {
 
         // Run initial asynchronous provider readiness check without blocking cached startup.
         self.spawn_readiness_probe_bg(&bg_tx);
+
+        // Poll active session liveness at startup when enabled (no-op if no active sessions exist).
+        self.spawn_liveness_probe_bg(&bg_tx).await;
 
         // Scan any open CacheLag holds already present at startup on non-blocking child tasks
         // when background network refreshes are active.
@@ -1611,6 +1879,10 @@ impl LiveActor {
                             let _ = snapshot_tx.send(Arc::new(snap));
                         }
                     }
+                }
+
+                _ = liveness_ticker.tick(), if self.liveness_polling_enabled => {
+                    self.spawn_liveness_probe_bg(&bg_tx).await;
                 }
 
                 () = scheduled_fut => {
@@ -2164,6 +2436,20 @@ impl LiveActor {
                 if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await {
                     let _ = snapshot_tx.send(Arc::new(snap));
                 }
+            }
+            ActorEvent::LivenessProbeResult {
+                rex_blocks,
+                claude_statuses,
+                observed_at,
+            } => {
+                self.handle_liveness_probe_result(
+                    rex_blocks,
+                    claude_statuses,
+                    observed_at,
+                    snapshot_tx,
+                    bg_tx,
+                )
+                .await;
             }
             ActorEvent::Refresh {
                 engine,
@@ -3112,12 +3398,30 @@ impl LiveActor {
             open_question_by_pr.insert(question.pr_key.clone(), question);
         }
 
-        let active_sessions: Vec<StoredSession> =
-            stored_sessions.into_iter().filter(|s| !s.stopped).collect();
+        let mut active_pr_keys: BTreeSet<PrKey> = BTreeSet::new();
+        let mut visible_sessions: Vec<StoredSession> = Vec::new();
+        for sess in &stored_sessions {
+            if !sess.stopped {
+                active_pr_keys.insert(sess.pr_key.clone());
+                visible_sessions.push(sess.clone());
+            }
+        }
+        // Surface the latest unresolved unexpected exit per PR when no active replacement exists
+        // so confirmed stops remain visible until dismissed, replaced, completed, or PR closed.
+        let mut seen_unexpected_prs: BTreeSet<PrKey> = BTreeSet::new();
+        for sess in &stored_sessions {
+            if sess.stopped
+                && sess.unexpected_exit_at.is_some()
+                && !active_pr_keys.contains(&sess.pr_key)
+                && seen_unexpected_prs.insert(sess.pr_key.clone())
+            {
+                visible_sessions.push(sess.clone());
+            }
+        }
 
-        let mut agent_states: Vec<AgentSessionState> = Vec::with_capacity(active_sessions.len());
+        let mut agent_states: Vec<AgentSessionState> = Vec::with_capacity(visible_sessions.len());
         let mut session_by_pr: BTreeMap<PrKey, StoredSession> = BTreeMap::new();
-        for sess in &active_sessions {
+        for sess in &visible_sessions {
             let q = open_question_by_session.get(&sess.session_id).cloned();
             let h = open_hold_by_session.get(&sess.session_id).cloned();
             agent_states.push(sess.clone().into_agent_state(q, h));
@@ -3538,6 +3842,9 @@ fn classify_hold_rejection(
         ) => ActionOutcome::Stale {
             message: StaleReason::PlanChanged.sentence().to_owned(),
         },
+        HoldDecisionRejection::Validation(HoldValidationError::Expired) => ActionOutcome::Stale {
+            message: "Hold expired. Nothing sent.".to_owned(),
+        },
         HoldDecisionRejection::Validation(HoldValidationError::HeadShaMismatch) => {
             ActionOutcome::Stale {
                 message: StaleReason::NewCommit {
@@ -3709,6 +4016,7 @@ mod tests {
             author: author.to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: Timestamp::from_second(now.as_second() - 7_200).expect("ts"),
             updated_at: Timestamp::from_second(now.as_second() - 1_800).expect("ts"),
@@ -3732,6 +4040,8 @@ mod tests {
                 commit_sha: Some("3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned()),
             }],
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
             timeline: vec![
@@ -3879,6 +4189,7 @@ finish = "hold"
                 terminal_prompt: None,
                 stopped: false,
                 launch_state: SessionLaunchState::Active,
+                unexpected_exit_at: None,
                 heartbeat_at: Some(now),
                 state_changed_at: now,
                 created_at: now,
@@ -4483,6 +4794,7 @@ finish = "hold"
                 terminal_prompt: None,
                 stopped: false,
                 launch_state: SessionLaunchState::Active,
+                unexpected_exit_at: None,
                 heartbeat_at: Some(now),
                 state_changed_at: now,
                 created_at: now,
@@ -5245,6 +5557,7 @@ finish = "hold"
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Merged,
             created_at: ts("2026-12-18T09:00:00Z"),
             updated_at: ts("2026-12-18T12:00:00Z"),
@@ -5259,6 +5572,8 @@ finish = "hold"
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: Vec::new(),
@@ -5760,5 +6075,318 @@ key = "WEB"
             crate::skills::sha256_hex(&on_disk),
             "on-disk report bytes and SQLite digest MUST match after shutdown drain"
         );
+    }
+
+    #[derive(Debug)]
+    struct LivenessFakeRunner {
+        rex_blocks_json: std::sync::Mutex<Result<String, ()>>,
+        claude_status_json: std::sync::Mutex<Result<String, ()>>,
+    }
+
+    impl Default for LivenessFakeRunner {
+        fn default() -> Self {
+            Self {
+                rex_blocks_json: std::sync::Mutex::new(Ok("{\"blocks\":[]}".to_owned())),
+                claude_status_json: std::sync::Mutex::new(Ok("[]".to_owned())),
+            }
+        }
+    }
+
+    impl LivenessFakeRunner {
+        fn set_rex_blocks(&self, blocks: &[&str]) {
+            let entries: Vec<serde_json::Value> = blocks
+                .iter()
+                .map(|b| serde_json::json!({ "block_id": b, "window_id": "window:w1" }))
+                .collect();
+            *self.rex_blocks_json.lock().expect("lock") =
+                Ok(serde_json::json!({ "blocks": entries }).to_string());
+        }
+
+        fn fail_rex(&self) {
+            *self.rex_blocks_json.lock().expect("lock") = Err(());
+        }
+
+        fn set_claude_status(&self, body: &str) {
+            *self.claude_status_json.lock().expect("lock") = Ok(body.to_owned());
+        }
+    }
+
+    impl ProgramRunner for LivenessFakeRunner {
+        fn run<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<crate::program::ProgramOutput, crate::program::ProgramError>>
+        {
+            Box::pin(async move {
+                if spec.program == "rex" {
+                    let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+                    if args == ["ls", "--json"] {
+                        let res = self.rex_blocks_json.lock().expect("lock").is_ok();
+                        if !res {
+                            return Ok(crate::program::ProgramOutput {
+                                status_code: 1,
+                                stdout: Vec::new(),
+                                stderr: b"ipc error".to_vec(),
+                            });
+                        }
+                        return Ok(crate::program::ProgramOutput {
+                            status_code: 0,
+                            stdout: br#"{"sessions":[{"id":"session:s1","name":"web-app"}]}"#
+                                .to_vec(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    if args.starts_with(&["block", "ls"]) {
+                        let guard = self.rex_blocks_json.lock().expect("lock").clone();
+                        return match guard {
+                            Ok(body) => Ok(crate::program::ProgramOutput {
+                                status_code: 0,
+                                stdout: body.into_bytes(),
+                                stderr: Vec::new(),
+                            }),
+                            Err(()) => Ok(crate::program::ProgramOutput {
+                                status_code: 1,
+                                stdout: Vec::new(),
+                                stderr: b"timeout".to_vec(),
+                            }),
+                        };
+                    }
+                }
+                if spec.program == "claude"
+                    && spec.args.first().map(String::as_str) == Some("agents")
+                {
+                    let guard = self.claude_status_json.lock().expect("lock").clone();
+                    return match guard {
+                        Ok(body) => Ok(crate::program::ProgramOutput {
+                            status_code: 0,
+                            stdout: body.into_bytes(),
+                            stderr: Vec::new(),
+                        }),
+                        Err(()) => Ok(crate::program::ProgramOutput {
+                            status_code: 1,
+                            stdout: Vec::new(),
+                            stderr: b"error".to_vec(),
+                        }),
+                    };
+                }
+                Ok(crate::program::ProgramOutput {
+                    status_code: 1,
+                    stdout: Vec::new(),
+                    stderr: b"unsupported".to_vec(),
+                })
+            })
+        }
+
+        fn run_cancellable<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.run(spec)
+        }
+
+        fn spawn_stream(&self, spec: &ProgramSpec) -> Result<ProgramStream, ProgramError> {
+            Err(ProgramError::BinaryNotFound {
+                program: spec.program.clone(),
+            })
+        }
+
+        fn run_interactive_handoff<'a>(
+            &'a self,
+            _spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<i32, ProgramError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn liveness_polling_requires_two_consecutive_rex_misses_and_expired_hold_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(
+            dir.path(),
+            r#"
+owners = ["acme"]
+
+[[team]]
+key = "WEB"
+repos = ["acme/web-app"]
+finish = "hold"
+"#,
+        );
+        let db_path = dir.path().join("liveness.db");
+        let store = SqliteStore::open(&db_path).await.expect("open store");
+        let t0 = ts("2026-03-18T14:30:00Z");
+
+        let pr = sample_pr("acme/web-app#95", "WEB-311 Mark months held", "jonas", t0);
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: pr.clone(),
+                overview_fingerprint: "fp-1".to_owned(),
+                updated_at: t0,
+                detail_refreshed_at: Some(t0),
+            })
+            .await
+            .expect("seed snapshot");
+
+        let sess = StoredSession {
+            session_id: "sess-live-95".to_owned(),
+            pr_key: pr.key.clone(),
+            provider: AgentProvider::Claude,
+            role: Role::Author,
+            finish_mode: FinishMode::Hold,
+            external_session_id: Some("ext-95".to_owned()),
+            rex_block_id: Some("block:b95".to_owned()),
+            activity: Some(riposte_core::agent::AgentActivity::Working),
+            watching: false,
+            terminal_prompt: None,
+            stopped: false,
+            launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
+            heartbeat_at: Some(t0),
+            state_changed_at: t0,
+            created_at: t0,
+            updated_at: t0,
+        };
+        store.upsert_session(sess).await.expect("seed session");
+
+        // Also seed a verified hold whose heartbeat is already 90s old -> must fail closed!
+        let expired_hold = HoldRecord {
+            id: "hold-exp-95".to_owned(),
+            revision: 1,
+            session_id: "sess-live-95".to_owned(),
+            pr_key: pr.key.clone(),
+            head_sha: pr.head_sha.clone(),
+            action_kind: HoldActionKind::Merge,
+            review_lines: Vec::new(),
+            merge_plan: Some(MergePlan {
+                method: MergeMethod::Squash,
+                base_branch: "main".to_owned(),
+                summary: Some("Squash".to_owned()),
+            }),
+            impact: None,
+            readiness_evidence: Some(riposte_core::agent::HoldReadinessEvidence {
+                head_sha: pr.head_sha.clone(),
+                checks_summary: "Required checks passing".to_owned(),
+                checks_passing: true,
+                approvers: vec!["mina".to_owned()],
+                unresolved_points: 0,
+                mergeable_clean: true,
+            }),
+            state: HoldState::Open,
+            verification: HoldVerification::Verified,
+            created_at: Timestamp::from_second(t0.as_second() - 120).expect("ts"),
+            heartbeat_at: Some(Timestamp::from_second(t0.as_second() - 90).expect("ts")),
+        };
+        store
+            .upsert_hold_replacing_open(expired_hold, t0)
+            .await
+            .expect("upsert expired hold");
+
+        let runner = Arc::new(LivenessFakeRunner::default());
+        // First observation: block absent from Rex, Claude returns empty array (not stopped).
+        runner.set_rex_blocks(&[]);
+        runner.set_claude_status("[]");
+
+        let clock = Arc::new(FakeClock::new(t0));
+        let host = Arc::new(RecordingHost::new(HostCapabilities {
+            platform: HostPlatform::MacOs,
+            ..HostCapabilities::default()
+        }));
+        let mut cfg = LiveBackendConfig::new(
+            store.clone(),
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(FixtureReader::new(Viewer::new("jonas"))),
+            runner.clone(),
+            Arc::new(StubAgentEnv {
+                home: Some(dir.path().to_path_buf()),
+                binaries: vec!["claude".to_owned(), "rex".to_owned()],
+                dirs: Vec::new(),
+            }),
+            host,
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.initial_focused = false;
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_poll_interval = Duration::from_millis(25);
+        cfg.data_version_poll_interval = Duration::from_millis(25);
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+
+        // Expired verified hold fails closed with exact copy.
+        let dec = backend
+            .dispatch(UserAction::DecideHold {
+                request: HoldDecisionRequest {
+                    hold_id: "hold-exp-95".to_owned(),
+                    revision: 1,
+                    session_id: "sess-live-95".to_owned(),
+                    pr_key: pr.key.clone(),
+                    head_sha: pr.head_sha.clone(),
+                    decision: HoldDecision::Go,
+                },
+            })
+            .await
+            .expect("dispatch decide");
+        assert!(
+            matches!(dec, ActionOutcome::Stale { ref message } if message == "Hold expired. Nothing sent."),
+            "expected expired hold rejection, got {dec:?}"
+        );
+
+        // Wait for first startup probe + another tick at t0 (< 30s elapsed): must NOT mark stopped.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let still_alive = store
+            .load_session("sess-live-95".to_owned())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert!(
+            !still_alive.stopped && still_alive.unexpected_exit_at.is_none(),
+            "single Rex miss or <30s interval must NOT confirm unexpected stop"
+        );
+
+        // Failed probe in between must not confirm exit either.
+        runner.fail_rex();
+        clock.advance(Duration::from_secs(35));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let after_fail = store
+            .load_session("sess-live-95".to_owned())
+            .await
+            .expect("load")
+            .expect("exists");
+        assert!(
+            !after_fail.stopped,
+            "failed Rex probe must reset consecutive miss confirmation"
+        );
+
+        // Now two consecutive complete misses >= 30s apart confirm unexpected exit!
+        runner.set_rex_blocks(&[]);
+        tokio::time::sleep(Duration::from_millis(60)).await; // miss 1 at t0+35
+        clock.advance(Duration::from_secs(30)); // now t0+65
+        let snap = wait_for_snapshot(&mut rx, |s| {
+            s.board
+                .items
+                .iter()
+                .any(|i| i.key == pr.key && i.status_sentence == "Claude stopped")
+        })
+        .await;
+        let item = snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.key == pr.key)
+            .expect("pr present");
+        assert_eq!(item.group, AttentionGroup::NeedsYou);
+        assert_eq!(item.status_sentence, "Claude stopped");
+
+        let detail = snap.pr_details.get(&pr.key).expect("detail present");
+        let sess_snap = detail.session.as_ref().expect("unexpected exit visible");
+        assert!(sess_snap.session.unexpected_exit_at.is_some());
+        assert!(!sess_snap.can_attach);
+        assert!(sess_snap.can_stop);
+
+        backend.shutdown().await;
     }
 }

@@ -18,16 +18,16 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use riposte_core::agent::{
-    AgentProvider, FinishMode, HoldActionKind, HoldReadinessEvidence, HoldRecord, HoldState,
-    HoldVerification, MergeMethod, MergePlan, QuestionAnswer, QuestionOption, QuestionRecord,
-    QuestionState, Role, StaleReason, is_valid_full_sha,
+    AgentActivity, AgentProvider, FinishMode, HoldActionKind, HoldReadinessEvidence, HoldRecord,
+    HoldState, HoldVerification, MergeMethod, MergePlan, QuestionAnswer, QuestionOption,
+    QuestionRecord, QuestionState, Role, StaleReason, is_valid_full_sha,
 };
 use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{
     Blocker, CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey,
     PrLifecycleState, PrNews, PullRequest, ReadinessItem, ReadinessState, ReviewProgress,
     ReviewTarget, ReviewVerdict, SeenMarker, Viewer, blockers, count_rounds, detect_news,
-    is_stacked_base, readiness_items, review_progress,
+    is_stacked_base, readiness_items, review_progress, summarize_pending_reviews,
 };
 use riposte_core::week::{WorkingCalendar, format_duration_words};
 use thiserror::Error;
@@ -320,7 +320,11 @@ pub async fn link_or_update_session(
     let activity = if watching {
         None
     } else {
-        matched.and_then(|prev| prev.activity.clone())
+        Some(
+            matched
+                .and_then(|prev| prev.activity.clone())
+                .unwrap_or(AgentActivity::Working),
+        )
     };
     let terminal_prompt = matched.and_then(|prev| prev.terminal_prompt);
 
@@ -339,6 +343,7 @@ pub async fn link_or_update_session(
         launch_state: matched.map_or(crate::store::SessionLaunchState::Active, |prev| {
             prev.launch_state
         }),
+        unexpected_exit_at: None,
         heartbeat_at: Some(now),
         state_changed_at,
         created_at,
@@ -917,6 +922,15 @@ pub fn format_state_report(report: &StateReport) -> String {
             };
             let _ = writeln!(out, "  {glyph} {}", clean_single_line(&item.label));
         }
+        let pending = summarize_pending_reviews(&report.pr, None);
+        if let Some(label) = pending.details_label() {
+            let names = pending.display_names();
+            if names.is_empty() {
+                let _ = writeln!(out, "  \u{25CB} {label}");
+            } else {
+                let _ = writeln!(out, "  \u{25CB} {label}  {}", names.join(", "));
+            }
+        }
     }
 
     if !report.blockers.is_empty() {
@@ -1072,10 +1086,22 @@ pub async fn run_watch(
     )
     .await;
 
-    // Always clear `watching` on exit so dashboards never mistake an exited command for a live waiter.
-    let _ = store
-        .update_session_heartbeat(session.session_id.clone(), Some(false), clock.now())
-        .await;
+    // On normal wakeup (news, answer, checks complete, timeout), atomically resume active Working
+    // state so the dashboard never flashes a false stopped status while the agent acts on the
+    // wakeup. On interruption/error, clear `watching` without claiming fresh work or stopped.
+    if result.is_ok() {
+        let _ = store
+            .resume_session_working(
+                session.session_id.clone(),
+                request.pr_key.clone(),
+                clock.now(),
+            )
+            .await;
+    } else {
+        let _ = store
+            .update_session_heartbeat(session.session_id.clone(), Some(false), clock.now())
+            .await;
+    }
 
     result
 }
@@ -3914,10 +3940,47 @@ pub async fn run_hold(
         tracker.sync_hold_registration(&saved.id, saved.revision, meta.registration_seq);
     }
 
+    let outcome = run_hold_loop(
+        reader,
+        store,
+        clock,
+        cancel,
+        &saved,
+        &tracker,
+        &session.session_id,
+    )
+    .await;
+
+    if matches!(
+        outcome,
+        Ok(HoldOutcome::Go { .. } | HoldOutcome::NotYet { .. } | HoldOutcome::Stale { .. })
+    ) {
+        let _ = store
+            .resume_session_working(
+                session.session_id.clone(),
+                request.pr_key.clone(),
+                clock.now(),
+            )
+            .await;
+    }
+
+    outcome
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_hold_loop(
+    reader: &dyn GitHubReader,
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    cancel: &CancellationToken,
+    saved: &HoldRecord,
+    tracker: &HoldVerificationTracker,
+    session_id: &str,
+) -> Result<HoldOutcome, FlowError> {
     // Launch the immediate prioritized post-hold verification read inside the select! loop so
     // 30 s hold heartbeats, 2 s SQLite decision polling, and SIGINT never block on slow GitHub reads.
     let mut in_flight: Option<InFlightHoldVerify<'_>> = Some(Box::pin(
-        fetch_and_verify_hold_revision(reader, store, clock, &saved, &tracker),
+        fetch_and_verify_hold_revision(reader, store, clock, saved, tracker),
     ));
 
     let start_tokio = TokioInstant::now();
@@ -3951,7 +4014,7 @@ pub async fn run_hold(
                     .update_hold_heartbeat(saved.id.clone(), saved.revision, beat_now)
                     .await?;
                 let _ = store
-                    .update_session_heartbeat(session.session_id.clone(), None, beat_now)
+                    .update_session_heartbeat(session_id.to_owned(), None, beat_now)
                     .await?;
             }
 
@@ -4015,9 +4078,9 @@ pub async fn run_hold(
                             store,
                             clock,
                             cancel,
-                            &saved,
-                            &tracker,
-                            &session.session_id,
+                            saved,
+                            tracker,
+                            session_id,
                         )
                         .await;
                     }
@@ -4073,7 +4136,7 @@ pub async fn run_hold(
                 next_github = TokioInstant::now() + WATCH_POLL_INTERVAL;
                 if in_flight.is_none() {
                     in_flight = Some(Box::pin(fetch_and_verify_hold_revision(
-                        reader, store, clock, &saved, &tracker,
+                        reader, store, clock, saved, tracker,
                     )));
                 }
             }

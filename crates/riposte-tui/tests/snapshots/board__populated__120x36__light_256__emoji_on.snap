@@ -8,36 +8,36 @@ rows:
 00 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────────────────────────────────────────────── Up to date ╮|
 01 |├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  3 ────────────────────────────────────────────── │ WEB-311 Mark months held                            │|
-03 |│ ▸ WEB-311 Mark months held             ████ 3/3   Overdue · 9h │ acme/web-app#95 · 3f9c2ab                           │|
-04 |│   Claude holds for approval and merge              web-app #95 │ Claude · author · hold                              │|
-05 |│                                                                │                                                     │|
-06 |│   API-408 Export history                        ██░░ 1/2   45m │ Ready to merge ──────────────────────────────────── │|
-07 |│   Antigravity asks — Include archives?          Mina  api #121 │ ✓ Required checks passing                           │|
-08 |│                                                                │ ✓ Approved by mina                                  │|
-09 |│   Update tokens to 4.2.1                                   18m │ ✓ No merge conflicts                                │|
-10 |│   Package update ready                          design-kit #64 │ ✓ 3/3 points resolved                               │|
-11 |│                                                                │                                                     │|
-12 |│ 🤖 With agent  2 ───────────────────────────────────────────── │ Claude holds for approval and merge ─────────────── │|
-13 |│   API-402 Retry webhook                         ███░ 3/4   15m │ Squash into main                                    │|
-14 |│   Codex is checking fixes                       Aiko  api #118 │ Deploys web-app after merge                         │|
-15 |│                                                                │                                                     │|
-16 |│   WEB-319 Date picker                           ████ 2/2   10m │ [ g Go ahead ]   [ n Not yet ]                      │|
-17 |│   Grok is watching                                 web-app #98 │                                                     │|
-18 |│                                                                │ History ─────────────────────────────────────────── │|
-19 |│ ⏳ Waiting  2 ──────────────────────────────────────────────── │ 14:10   ✅ Approved by Mina                         │|
-20 |│   WEB-324 Sidebar width                                     5m │ 13:35   🔧 You pushed 3f9c2ab                       │|
-21 |│   Checks running                                   web-app #99 │ 12:55   ❌ Mina requested changes (3)               │|
-22 |│                                                                │ 11:30   🔧 You pushed 3f9c2ab                       │|
-23 |│   KIT-90 Form labels                                        4m │                                                     │|
-24 |│   Waiting for Aiko to review                    design-kit #72 │ t Open agent     o Open browser                     │|
-25 |│                                                                │ x Stop session                                      │|
-26 |│ 🎉 Done today  6 ───────────────────────────────────────────── │                                                     │|
-27 |│   KIT-88 Focus rings                      Aiko  design-kit #61 │                                                     │|
-28 |│   API-399 Parse dates                                 api #115 │                                                     │|
-29 |│   WEB-307 Save filters                             web-app #94 │                                                     │|
-30 |│   API-396 Stream CSV rows                       Mina  api #114 │                                                     │|
-31 |│   WEB-304 Keyboard focus trap                      web-app #92 │                                                     │|
-32 |│   m Show 1 more merged                                         │                                                     │|
+03 |│ ▸ WEB-311 Mark months held            web-app#95  Overdue · 9h │ acme/web-app#95 · 3f9c2ab                           │|
+04 |│   Claude holds for approval and merge · Checks pass            │ Claude · author · hold                              │|
+05 |│   1 approval · 3 points resolved                               │                                                     │|
+06 |│   API-408 Export history      1 open point  Mina  api#121  45m │ Ready to merge ──────────────────────────────────── │|
+07 |│   Antigravity asks — Include archives? · Checks pass           │ ✓ Required checks passing                           │|
+08 |│   No approvals · 1 review pending                              │ ✓ Approved by mina                                  │|
+09 |│   Update tokens to 4.2.1                    design-kit#64  18m │ ✓ No merge conflicts                                │|
+10 |│   Package update ready · Checks pass · No approvals            │ ✓ 3 points resolved                                 │|
+11 |│ 🤖 With agent  2 ───────────────────────────────────────────── │                                                     │|
+12 |│   API-402 Retry webhook       1 open point  Aiko  api#118  15m │ Claude holds for approval and merge ─────────────── │|
+13 |│   Codex is checking fixes · Checks pass · Changes requested    │ Squash into main                                    │|
+14 |│   No approvals                                                 │ Deploys web-app after merge                         │|
+15 |│   WEB-319 Date picker       2 points resolved  web-app#98  10m │                                                     │|
+16 |│   Grok is watching · Checks pass · No approvals                │ [ g Go ahead ]   [ n Not yet ]                      │|
+17 |│   1 review pending                                             │                                                     │|
+18 |│ ⏳ Waiting  2 ──────────────────────────────────────────────── │ History ─────────────────────────────────────────── │|
+19 |│   WEB-324 Sidebar width                         web-app#99  5m │ 14:10   ✅ Approved by Mina                         │|
+20 |│   Checks running · No approvals                                │ 13:35   🔧 You pushed 3f9c2ab                       │|
+21 |│   KIT-90 Form labels                         design-kit#72  4m │ 12:55   ❌ Mina requested changes (3)               │|
+22 |│   Waiting for 2 reviews · Checks pass · No approvals           │ 11:30   🔧 You pushed 3f9c2ab                       │|
+23 |│ 🎉 Done today  6 ───────────────────────────────────────────── │                                                     │|
+24 |│   KIT-88 Focus rings         Aiko  design-kit#61  Merged 13:50 │ t Open agent     o Open browser                     │|
+25 |│   API-399 Parse dates                    api#115  Merged 13:10 │ x Stop session                                      │|
+26 |│   WEB-307 Save filters                web-app#94  Merged 12:20 │                                                     │|
+27 |│   API-396 Stream CSV rows          Mina  api#114  Merged 11:45 │                                                     │|
+28 |│   WEB-304 Keyboard focus trap         web-app#92  Merged 10:30 │                                                     │|
+29 |│   m Show 1 more merged                                         │                                                     │|
+30 |│                                                                │                                                     │|
+31 |│                                                                │                                                     │|
+32 |│                                                                │                                                     │|
 33 |│                                                                │                                                     │|
 34 |├────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────┤|
 35 |╰ ↑↓ Move    ←→ Team    Space Details    g Go ahead    n Not yet    / Find    w Week    r Refresh    ? Help    q Quit  ╯|
@@ -45,36 +45,36 @@ style_runs:
 00: [0..2:fg=i241 bg=- mod=-] [2..3:fg=i235 bg=- mod=-] [3..13:fg=i235 bg=- mod=B] [13..17:fg=i235 bg=- mod=-] [17..21:fg=i235 bg=- mod=B] [21..24:fg=i94 bg=- mod=B] [24..28:fg=i235 bg=- mod=-] [28..32:fg=i240 bg=- mod=-] [32..35:fg=i94 bg=- mod=-] [35..39:fg=i235 bg=- mod=-] [39..43:fg=i240 bg=- mod=-] [43..46:fg=i94 bg=- mod=-] [46..50:fg=i235 bg=- mod=-] [50..54:fg=i240 bg=- mod=-] [54..57:fg=i94 bg=- mod=-] [57..58:fg=i235 bg=- mod=-] [58..107:fg=i241 bg=- mod=-] [107..119:fg=i240 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
 01: [0..17:fg=i241 bg=- mod=-] [17..24:fg=i235 bg=- mod=B] [24..120:fg=i241 bg=- mod=-]
 02: [0..1:fg=i241 bg=- mod=-] [1..18:fg=i94 bg=- mod=B] [18..64:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..91:fg=i235 bg=- mod=B] [119..120:fg=i241 bg=- mod=-]
-03: [0..1:fg=i241 bg=- mod=-] [1..2:fg=i235 bg=- mod=-] [2..3:fg=i235 bg=- mod=R] [3..4:fg=i235 bg=- mod=-] [4..28:fg=i235 bg=- mod=B] [41..45:fg=i22 bg=- mod=-] [45..52:fg=i240 bg=- mod=-] [52..64:fg=i124 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..82:fg=i23 bg=- mod=-] [82..92:fg=i240 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-04: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..10:fg=i25 bg=- mod=-] [10..39:fg=i240 bg=- mod=-] [53..61:fg=i240 bg=- mod=-] [61..64:fg=i23 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..73:fg=i25 bg=- mod=-] [73..89:fg=i240 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-05: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-06: [0..1:fg=i241 bg=- mod=-] [1..26:fg=i235 bg=- mod=-] [50..52:fg=i22 bg=- mod=-] [52..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..82:fg=i235 bg=- mod=-] [82..118:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-07: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..15:fg=i25 bg=- mod=-] [15..40:fg=i240 bg=- mod=-] [50..54:fg=i125 bg=- mod=-] [54..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..69:fg=i22 bg=- mod=-] [69..92:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-08: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..69:fg=i22 bg=- mod=-] [69..85:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-09: [0..1:fg=i241 bg=- mod=-] [1..26:fg=i235 bg=- mod=-] [61..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..69:fg=i22 bg=- mod=-] [69..87:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-10: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..24:fg=i240 bg=- mod=-] [50..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..69:fg=i22 bg=- mod=-] [69..88:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-11: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-12: [0..1:fg=i241 bg=- mod=-] [1..19:fg=i25 bg=- mod=-] [19..64:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..103:fg=i235 bg=- mod=-] [103..118:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-13: [0..1:fg=i241 bg=- mod=-] [1..25:fg=i235 bg=- mod=-] [50..53:fg=i22 bg=- mod=-] [53..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..83:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-14: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..9:fg=i25 bg=- mod=-] [9..27:fg=i240 bg=- mod=-] [50..54:fg=i125 bg=- mod=-] [54..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..94:fg=i240 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-15: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-16: [0..1:fg=i241 bg=- mod=-] [1..23:fg=i235 bg=- mod=-] [50..54:fg=i22 bg=- mod=-] [54..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..81:fg=i22 bg=- mod=B] [81..97:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-17: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..8:fg=i25 bg=- mod=-] [8..20:fg=i240 bg=- mod=-] [53..61:fg=i240 bg=- mod=-] [61..64:fg=i23 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-18: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i235 bg=- mod=-] [75..118:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-19: [0..1:fg=i241 bg=- mod=-] [1..16:fg=i240 bg=- mod=-] [16..64:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i240 bg=- mod=-] [75..94:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-20: [0..1:fg=i241 bg=- mod=-] [1..25:fg=i235 bg=- mod=-] [62..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i240 bg=- mod=-] [75..96:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-21: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..18:fg=i240 bg=- mod=-] [53..61:fg=i240 bg=- mod=-] [61..64:fg=i23 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i240 bg=- mod=-] [75..104:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-22: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i240 bg=- mod=-] [75..96:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-23: [0..1:fg=i241 bg=- mod=-] [1..22:fg=i235 bg=- mod=-] [62..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-24: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..30:fg=i240 bg=- mod=-] [50..61:fg=i240 bg=- mod=-] [61..64:fg=i23 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..98:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-25: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..81:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-26: [0..1:fg=i241 bg=- mod=-] [1..19:fg=i22 bg=- mod=-] [19..64:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-27: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..22:fg=i240 bg=- mod=-] [44..48:fg=i125 bg=- mod=-] [48..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-28: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..23:fg=i240 bg=- mod=-] [56..60:fg=i240 bg=- mod=-] [60..64:fg=i23 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-29: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..24:fg=i240 bg=- mod=-] [53..61:fg=i240 bg=- mod=-] [61..64:fg=i23 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-30: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..27:fg=i240 bg=- mod=-] [50..54:fg=i125 bg=- mod=-] [54..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-31: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..31:fg=i240 bg=- mod=-] [53..61:fg=i240 bg=- mod=-] [61..64:fg=i23 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
-32: [0..1:fg=i241 bg=- mod=-] [4..24:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+03: [0..1:fg=i241 bg=- mod=-] [1..2:fg=i235 bg=- mod=-] [2..3:fg=i235 bg=- mod=R] [3..4:fg=i235 bg=- mod=-] [4..28:fg=i235 bg=- mod=B] [40..47:fg=i240 bg=- mod=-] [47..50:fg=i23 bg=- mod=-] [50..52:fg=i240 bg=- mod=-] [52..64:fg=i124 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..82:fg=i23 bg=- mod=-] [82..92:fg=i240 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+04: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..10:fg=i25 bg=- mod=-] [10..39:fg=i235 bg=- mod=-] [39..42:fg=i240 bg=- mod=-] [42..53:fg=i22 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..73:fg=i25 bg=- mod=-] [73..89:fg=i240 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+05: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..14:fg=i22 bg=- mod=-] [14..34:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+06: [0..1:fg=i241 bg=- mod=-] [1..26:fg=i235 bg=- mod=-] [32..44:fg=i124 bg=- mod=-] [44..46:fg=i240 bg=- mod=-] [46..50:fg=i125 bg=- mod=-] [50..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..82:fg=i235 bg=- mod=-] [82..118:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+07: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..15:fg=i25 bg=- mod=-] [15..40:fg=i235 bg=- mod=-] [40..43:fg=i240 bg=- mod=-] [43..54:fg=i22 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..69:fg=i22 bg=- mod=-] [69..92:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+08: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..35:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..69:fg=i22 bg=- mod=-] [69..85:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+09: [0..1:fg=i241 bg=- mod=-] [1..26:fg=i235 bg=- mod=-] [46..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..69:fg=i22 bg=- mod=-] [69..87:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+10: [0..1:fg=i241 bg=- mod=-] [1..24:fg=i235 bg=- mod=-] [24..27:fg=i240 bg=- mod=-] [27..38:fg=i22 bg=- mod=-] [38..53:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..69:fg=i22 bg=- mod=-] [69..86:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+11: [0..1:fg=i241 bg=- mod=-] [1..19:fg=i25 bg=- mod=-] [19..64:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+12: [0..1:fg=i241 bg=- mod=-] [1..25:fg=i235 bg=- mod=-] [32..44:fg=i124 bg=- mod=-] [44..46:fg=i240 bg=- mod=-] [46..50:fg=i125 bg=- mod=-] [50..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..103:fg=i235 bg=- mod=-] [103..118:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+13: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..9:fg=i25 bg=- mod=-] [9..30:fg=i240 bg=- mod=-] [30..41:fg=i22 bg=- mod=-] [41..44:fg=i240 bg=- mod=-] [44..61:fg=i124 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..83:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+14: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..16:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..94:fg=i240 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+15: [0..1:fg=i241 bg=- mod=-] [1..23:fg=i235 bg=- mod=-] [30..56:fg=i240 bg=- mod=-] [56..59:fg=i23 bg=- mod=-] [59..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+16: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..8:fg=i25 bg=- mod=-] [8..23:fg=i240 bg=- mod=-] [23..34:fg=i22 bg=- mod=-] [34..49:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..81:fg=i22 bg=- mod=B] [81..97:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+17: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..20:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+18: [0..1:fg=i241 bg=- mod=-] [1..16:fg=i240 bg=- mod=-] [16..64:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i235 bg=- mod=-] [75..118:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+19: [0..1:fg=i241 bg=- mod=-] [1..25:fg=i235 bg=- mod=-] [50..57:fg=i240 bg=- mod=-] [57..60:fg=i23 bg=- mod=-] [60..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i240 bg=- mod=-] [75..94:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+20: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..33:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i240 bg=- mod=-] [75..96:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+21: [0..1:fg=i241 bg=- mod=-] [1..22:fg=i235 bg=- mod=-] [47..57:fg=i240 bg=- mod=-] [57..60:fg=i23 bg=- mod=-] [60..64:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i240 bg=- mod=-] [75..104:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+22: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..28:fg=i240 bg=- mod=-] [28..39:fg=i22 bg=- mod=-] [39..54:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..75:fg=i240 bg=- mod=-] [75..96:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+23: [0..1:fg=i241 bg=- mod=-] [1..19:fg=i22 bg=- mod=-] [19..64:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+24: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..22:fg=i240 bg=- mod=-] [31..35:fg=i125 bg=- mod=-] [35..52:fg=i240 bg=- mod=-] [52..64:fg=i22 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..98:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+25: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..23:fg=i240 bg=- mod=-] [43..46:fg=i240 bg=- mod=-] [46..50:fg=i23 bg=- mod=-] [50..52:fg=i240 bg=- mod=-] [52..64:fg=i22 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [67..81:fg=i235 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+26: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..24:fg=i240 bg=- mod=-] [40..47:fg=i240 bg=- mod=-] [47..50:fg=i23 bg=- mod=-] [50..52:fg=i240 bg=- mod=-] [52..64:fg=i22 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+27: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..27:fg=i240 bg=- mod=-] [37..41:fg=i125 bg=- mod=-] [41..52:fg=i240 bg=- mod=-] [52..64:fg=i22 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+28: [0..1:fg=i241 bg=- mod=-] [1..4:fg=i235 bg=- mod=-] [4..31:fg=i240 bg=- mod=-] [40..47:fg=i240 bg=- mod=-] [47..50:fg=i23 bg=- mod=-] [50..52:fg=i240 bg=- mod=-] [52..64:fg=i22 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+29: [0..1:fg=i241 bg=- mod=-] [4..24:fg=i240 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+30: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+31: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
+32: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
 33: [0..1:fg=i241 bg=- mod=-] [65..66:fg=i241 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
 34: [0..120:fg=i241 bg=- mod=-]
 35: [0..1:fg=i241 bg=- mod=-] [2..4:fg=i235 bg=- mod=-] [4..13:fg=i240 bg=- mod=-] [13..15:fg=i235 bg=- mod=-] [15..24:fg=i240 bg=- mod=-] [24..29:fg=i235 bg=- mod=-] [29..41:fg=i240 bg=- mod=-] [41..42:fg=i235 bg=- mod=-] [42..55:fg=i240 bg=- mod=-] [55..56:fg=i235 bg=- mod=-] [56..68:fg=i240 bg=- mod=-] [68..69:fg=i235 bg=- mod=-] [69..78:fg=i240 bg=- mod=-] [78..79:fg=i235 bg=- mod=-] [79..88:fg=i240 bg=- mod=-] [88..89:fg=i235 bg=- mod=-] [89..101:fg=i240 bg=- mod=-] [101..102:fg=i235 bg=- mod=-] [102..111:fg=i240 bg=- mod=-] [111..112:fg=i235 bg=- mod=-] [112..117:fg=i240 bg=- mod=-] [119..120:fg=i241 bg=- mod=-]
@@ -83,19 +83,19 @@ hit_rects:
 [27, 36) x [0, 1) Board -> TeamTab { index: 1 }
 [38, 47) x [0, 1) Board -> TeamTab { index: 2 }
 [49, 58) x [0, 1) Board -> TeamTab { index: 3 }
-[1, 65) x [3, 5) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[1, 65) x [6, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 65) x [3, 6) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 65) x [6, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
 [1, 65) x [9, 11) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
-[1, 65) x [13, 15) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
-[1, 65) x [16, 18) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
-[1, 65) x [20, 22) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 99 } }
-[1, 65) x [23, 25) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 72 } }
-[1, 65) x [27, 28) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 61 } }
-[1, 65) x [28, 29) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
-[1, 65) x [29, 30) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 94 } }
-[1, 65) x [30, 31) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
-[1, 65) x [31, 32) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 92 } }
-[4, 64) x [32, 33) Board -> ToggleDoneToday
+[1, 65) x [12, 15) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 65) x [15, 18) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[1, 65) x [19, 21) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 99 } }
+[1, 65) x [21, 23) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 72 } }
+[1, 65) x [24, 25) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 61 } }
+[1, 65) x [25, 26) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 115 } }
+[1, 65) x [26, 27) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 94 } }
+[1, 65) x [27, 28) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 114 } }
+[1, 65) x [28, 29) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 92 } }
+[4, 64) x [29, 30) Board -> ToggleDoneToday
 [67, 81) x [16, 17) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: GoAhead { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
 [84, 97) x [16, 17) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: NotYet { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
 [67, 79) x [24, 25) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: OpenAgent { session_id: "demo-sess-claude" } }

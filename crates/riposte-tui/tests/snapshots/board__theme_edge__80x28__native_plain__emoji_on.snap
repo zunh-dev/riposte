@@ -8,22 +8,22 @@ rows:
 00 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────── Up to date ╮|
 01 |├────────────────━━━━━━━───────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  3 ──────────────────────────────────────────────────────────── │|
-03 |│ ▸ WEB-311 Mark months held                           ████ 3/3   Overdue · 9h │|
-04 |│   Claude holds for approval and merge                            web-app #95 │|
-05 |│   API-408 Export history                                      ██░░ 1/2   45m │|
-06 |│   Antigravity asks — Include archives?                        Mina  api #121 │|
-07 |│   Update tokens to 4.2.1                                                 18m │|
-08 |│   Package update ready                                        design-kit #64 │|
-09 |│ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │|
-10 |│   API-402 Retry webhook                                       ███░ 3/4   15m │|
-11 |│   Codex is checking fixes                                     Aiko  api #118 │|
-12 |│   WEB-319 Date picker                                         ████ 2/2   10m │|
-13 |│   Grok is watching                                               web-app #98 │|
+03 |│ ▸ WEB-311 Mark months held       3 points resolved  web-app#95  Overdue · 9h │|
+04 |│   Claude holds for approval and merge · Checks pass · 1 approval             │|
+05 |│   API-408 Export history                    1 open point  Mina  api#121  45m │|
+06 |│   Antigravity asks — Include archives? · Checks pass · No approvals          │|
+07 |│   1 review pending                                                           │|
+08 |│   Update tokens to 4.2.1                                  design-kit#64  18m │|
+09 |│   Package update ready · Checks pass · No approvals                          │|
+10 |│ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │|
+11 |│   API-402 Retry webhook                     1 open point  Aiko  api#118  15m │|
+12 |│   Codex is checking fixes · Checks pass · Changes requested · No approvals   │|
+13 |│   WEB-319 Date picker                     2 points resolved  web-app#98  10m │|
 14 |├─ Details ──────────────────────────────────────────────────────────── List ↓ ┤|
 15 |│ WEB-311 Mark months held                           acme/web-app#95 · 3f9c2ab │|
 16 |│ Claude · author · hold                                                       │|
 17 |│                                                                              │|
-18 |│ ✓ Checks passing   ✓ Approved by mina   ✓ Clean   ✓ 3/3 resolved             │|
+18 |│ ✓ Checks passing   ✓ Approved by mina   ✓ Clean   ✓ 3 points resolved        │|
 19 |│                                                                              │|
 20 |│ Claude holds for approval and merge · Squash into main · Deploys web-app af… │|
 21 |│ 14:10  ✅ Approved by Mina            13:35  🔧 You pushed 3f9c2ab           │|
@@ -37,17 +37,17 @@ style_runs:
 00: [0..2:fg=- bg=- mod=D] [3..13:fg=- bg=- mod=B] [17..24:fg=- bg=- mod=B] [32..35:fg=- bg=- mod=B] [43..46:fg=- bg=- mod=B] [54..57:fg=- bg=- mod=B] [58..67:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
 01: [0..17:fg=- bg=- mod=D] [17..24:fg=- bg=- mod=B] [24..80:fg=- bg=- mod=D]
 02: [0..1:fg=- bg=- mod=D] [1..18:fg=- bg=- mod=B] [18..78:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
-03: [0..1:fg=- bg=- mod=D] [2..3:fg=- bg=- mod=R] [4..28:fg=- bg=- mod=B] [55..59:fg=- bg=- mod=B] [66..78:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
-04: [0..1:fg=- bg=- mod=D] [4..10:fg=- bg=- mod=B] [75..78:fg=- bg=- mod=U] [79..80:fg=- bg=- mod=D]
-05: [0..1:fg=- bg=- mod=D] [64..66:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
-06: [0..1:fg=- bg=- mod=D] [4..15:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+03: [0..1:fg=- bg=- mod=D] [2..3:fg=- bg=- mod=R] [4..28:fg=- bg=- mod=B] [61..64:fg=- bg=- mod=U] [66..78:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+04: [0..1:fg=- bg=- mod=D] [4..10:fg=- bg=- mod=B] [42..53:fg=- bg=- mod=B] [56..66:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+05: [0..1:fg=- bg=- mod=D] [46..58:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+06: [0..1:fg=- bg=- mod=D] [4..15:fg=- bg=- mod=B] [43..54:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
 07: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
 08: [0..1:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
-09: [0..1:fg=- bg=- mod=D] [1..19:fg=- bg=- mod=B] [19..78:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
-10: [0..1:fg=- bg=- mod=D] [64..67:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
-11: [0..1:fg=- bg=- mod=D] [4..9:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
-12: [0..1:fg=- bg=- mod=D] [64..68:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
-13: [0..1:fg=- bg=- mod=D] [4..8:fg=- bg=- mod=B] [75..78:fg=- bg=- mod=U] [79..80:fg=- bg=- mod=D]
+09: [0..1:fg=- bg=- mod=D] [27..38:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+10: [0..1:fg=- bg=- mod=D] [1..19:fg=- bg=- mod=B] [19..78:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+11: [0..1:fg=- bg=- mod=D] [46..58:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+12: [0..1:fg=- bg=- mod=D] [4..9:fg=- bg=- mod=B] [30..41:fg=- bg=- mod=B] [44..61:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+13: [0..1:fg=- bg=- mod=D] [70..73:fg=- bg=- mod=U] [79..80:fg=- bg=- mod=D]
 14: [0..2:fg=- bg=- mod=D] [11..71:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
 15: [0..1:fg=- bg=- mod=D] [2..26:fg=- bg=- mod=B] [53..78:fg=- bg=- mod=U] [79..80:fg=- bg=- mod=D]
 16: [0..1:fg=- bg=- mod=D] [2..8:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
@@ -68,10 +68,10 @@ hit_rects:
 [38, 47) x [0, 1) Board -> TeamTab { index: 2 }
 [49, 58) x [0, 1) Board -> TeamTab { index: 3 }
 [1, 79) x [3, 5) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[1, 79) x [5, 7) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
-[1, 79) x [7, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
-[1, 79) x [10, 12) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
-[1, 79) x [12, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
+[1, 79) x [5, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 79) x [8, 10) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "design-kit", number: 64 } }
+[1, 79) x [11, 13) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 118 } }
+[1, 79) x [13, 14) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 98 } }
 [2, 11) x [14, 15) Board -> FocusDetails
 [2, 16) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: GoAhead { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }
 [19, 32) x [23, 24) Board -> DetailsAction { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 }, action: NotYet { hold_id: "demo-hold-95", revision: 1, session_id: "demo-sess-claude" } }

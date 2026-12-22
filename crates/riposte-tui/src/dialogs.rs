@@ -26,7 +26,7 @@ use crate::views::{
     RenderedRowLine, StyledRun, ViewContext, active_team_key, draw_box, draw_group_heading,
     draw_horizontal_border, draw_row_line, format_all_keys, format_key_cap,
     format_key_cap_with_glyphs, format_local_hhmm, format_primary_key, hold_verification_notice,
-    layout_done_pr_line_styled, layout_open_pr_lines_styled, put_str_clipped,
+    layout_done_pr_lines_styled, layout_open_pr_lines_styled, put_str_clipped,
     render_phone_header_with_feedback, render_phone_header_zones_on_layer,
     resolve_phone_detail_pages, truncate_to_width, visible_board_items_filtered,
     wrap_text_to_width,
@@ -1322,9 +1322,19 @@ fn render_desktop_question(
             Some(TerminalPrompt::SignIn) => {
                 format!("{} needs sign-in", q.provider.display_name())
             }
-            None => format!(
+            None if q.can_attach => format!(
                 "{} stopped. Open agent to resume.",
                 q.provider.display_name()
+            ),
+            None => q.recovery_workflow.map_or_else(
+                || format!("{} stopped.", q.provider.display_name()),
+                |wf| {
+                    format!(
+                        "{} stopped. Start {} again to continue.",
+                        q.provider.display_name(),
+                        wf.display_name()
+                    )
+                },
             ),
         };
         push_wrapped_multiline(
@@ -1337,22 +1347,39 @@ fn render_desktop_question(
             theme,
         );
         rows.push(PanelRow::Blank);
-        let agent_key = format_primary_key(keymap, KeyAction::Agent);
-        let open_btn = format!("[ {agent_key} Open agent ]");
         let close_btn = format!("[ {back_key} Close ]");
-        rows.push(build_two_action_row(
-            open_btn,
-            theme.bold(ThemeRole::Agent),
-            Some(HitTarget::ModalOpenAgent {
-                session_id: q.session_id.clone(),
-                pr_key: q.pr_key.clone(),
-            }),
-            close_btn,
-            theme.underlined(ThemeRole::Text),
-            Some(HitTarget::ModalBack),
-            inner_w,
-            theme,
-        ));
+        if q.can_attach {
+            let agent_key = format_primary_key(keymap, KeyAction::Agent);
+            let open_btn = format!("[ {agent_key} Open agent ]");
+            rows.push(build_two_action_row(
+                open_btn,
+                theme.bold(ThemeRole::Agent),
+                Some(HitTarget::ModalOpenAgent {
+                    session_id: q.session_id.clone(),
+                    pr_key: q.pr_key.clone(),
+                }),
+                close_btn,
+                theme.underlined(ThemeRole::Text),
+                Some(HitTarget::ModalBack),
+                inner_w,
+                theme,
+            ));
+        } else {
+            let close_w = theme.display_width(&close_btn);
+            rows.push(PanelRow::Runs {
+                runs: vec![StyledRun {
+                    text: close_btn,
+                    style: theme.underlined(ThemeRole::Text),
+                }],
+                hits: vec![PanelHitSpan {
+                    start_col: 0,
+                    width: close_w,
+                    target: HitTarget::ModalBack,
+                }],
+                row_target: None,
+                caret_col: None,
+            });
+        }
         return render_desktop_panel(
             buf,
             frame_area,
@@ -1703,9 +1730,19 @@ fn render_phone_question(
                 format!("{} asks for permission", q.provider.display_name())
             }
             Some(TerminalPrompt::SignIn) => format!("{} needs sign-in", q.provider.display_name()),
-            None => format!(
+            None if q.can_attach => format!(
                 "{} stopped. Open agent to resume.",
                 q.provider.display_name()
+            ),
+            None => q.recovery_workflow.map_or_else(
+                || format!("{} stopped.", q.provider.display_name()),
+                |wf| {
+                    format!(
+                        "{} stopped. Start {} again to continue.",
+                        q.provider.display_name(),
+                        wf.display_name()
+                    )
+                },
             ),
         };
         push_phone_wrapped_multiline(
@@ -1717,8 +1754,9 @@ fn render_phone_question(
             false,
             theme,
         );
-        let bottom = vec![
-            PhoneSheetBlock::Button {
+        let mut bottom = Vec::new();
+        if q.can_attach {
+            bottom.push(PhoneSheetBlock::Button {
                 label: "Open agent".to_owned(),
                 role: ThemeRole::Agent,
                 bold: true,
@@ -1726,14 +1764,14 @@ fn render_phone_question(
                     session_id: q.session_id.clone(),
                     pr_key: q.pr_key.clone(),
                 }),
-            },
-            PhoneSheetBlock::Button {
-                label: "Close".to_owned(),
-                role: ThemeRole::Text,
-                bold: false,
-                target: Some(HitTarget::ModalBack),
-            },
-        ];
+            });
+        }
+        bottom.push(PhoneSheetBlock::Button {
+            label: "Close".to_owned(),
+            role: ThemeRole::Text,
+            bold: false,
+            target: Some(HitTarget::ModalBack),
+        });
         return render_phone_sheet(
             buf,
             area,
@@ -3376,18 +3414,20 @@ fn render_desktop_search(
             let selected = sr.preview_selected_pr.as_ref() == Some(&item.key);
             let item_start = rows.len();
             if item.group == AttentionGroup::DoneToday {
-                let line = layout_done_pr_line_styled(
+                for line in layout_done_pr_lines_styled(
                     item,
                     row_inner_w,
                     selected,
                     false,
                     Some(&filter),
+                    ctx.time_zone,
                     theme,
-                );
-                rows.push(PanelRow::PrPreview {
-                    pr_key: item.key.clone(),
-                    line,
-                });
+                ) {
+                    rows.push(PanelRow::PrPreview {
+                        pr_key: item.key.clone(),
+                        line,
+                    });
+                }
             } else {
                 for line in layout_open_pr_lines_styled(
                     item,
@@ -3589,14 +3629,15 @@ fn render_phone_search(
         for item in &matches {
             let selected = sr.preview_selected_pr.as_ref() == Some(&item.key);
             let lines = if item.group == AttentionGroup::DoneToday {
-                vec![layout_done_pr_line_styled(
+                layout_done_pr_lines_styled(
                     item,
                     card_inner_w,
                     selected,
                     false,
                     Some(&filter),
+                    ctx.time_zone,
                     theme,
-                )]
+                )
             } else {
                 layout_open_pr_lines_styled(
                     item,

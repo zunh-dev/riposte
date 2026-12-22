@@ -496,6 +496,7 @@ impl DemoState {
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(self.now),
             state_changed_at: self.now,
             created_at: self.now,
@@ -641,12 +642,18 @@ impl DemoState {
 
         match request.decision {
             HoldDecision::Go => {
-                if let Err(err) = hold.validate_for_go(
+                if let Err(err) = hold.validate_for_go_at(
                     &request.hold_id,
                     request.revision,
                     &request.session_id,
                     &request.head_sha,
+                    self.now,
                 ) {
+                    if matches!(err, riposte_core::agent::HoldValidationError::Expired) {
+                        return ActionOutcome::Stale {
+                            message: "Hold expired. Nothing sent.".to_owned(),
+                        };
+                    }
                     return ActionOutcome::Stale {
                         message: clean_single_line(&err.to_string()),
                     };
@@ -814,6 +821,7 @@ impl DemoState {
                 keymap: self.config.keys.clone(),
                 emoji: self.config.look.emoji,
                 motion: self.config.look.motion,
+                agent_tab_owner: self.config.look.agent_tab_owner,
                 respond_within_secs: self.config.me.respond_within_secs,
                 working_schedule: self.config.me.working_schedule(),
                 reload_error: None,
@@ -975,6 +983,7 @@ fn build_initial_demo_state() -> DemoState {
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-28 * 3_600),
             updated_at: demo_ts(-10 * 60),
@@ -998,6 +1007,8 @@ fn build_initial_demo_state() -> DemoState {
                 commit_sha: Some(DEMO_HOLD_SHA.to_owned()),
             }],
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 3,
             total_threads: 3,
             timeline: vec![
@@ -1055,6 +1066,7 @@ fn build_initial_demo_state() -> DemoState {
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: hold_created_at,
             created_at: demo_ts(-26 * 3_600),
@@ -1106,6 +1118,7 @@ fn build_initial_demo_state() -> DemoState {
             author: "mina".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-3 * 3_600),
             updated_at: demo_ts(-45 * 60),
@@ -1132,6 +1145,8 @@ fn build_initial_demo_state() -> DemoState {
                 login: "jonas".to_owned(),
                 requested_at: Some(demo_ts(-2 * 3_600)),
             }],
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 1,
             total_threads: 2,
             timeline: vec![
@@ -1171,6 +1186,7 @@ fn build_initial_demo_state() -> DemoState {
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: q_created_at,
             created_at: demo_ts(-2 * 3_600),
@@ -1229,6 +1245,7 @@ fn build_initial_demo_state() -> DemoState {
             author: "renovate[bot]".to_owned(),
             author_is_bot: true,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-2 * 3_600),
             updated_at: demo_ts(-18 * 60),
@@ -1246,6 +1263,8 @@ fn build_initial_demo_state() -> DemoState {
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: vec![PrEvent {
@@ -1272,6 +1291,7 @@ fn build_initial_demo_state() -> DemoState {
             author: "aiko".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-4 * 3_600),
             updated_at: demo_ts(-15 * 60),
@@ -1295,6 +1315,8 @@ fn build_initial_demo_state() -> DemoState {
                 commit_sha: None,
             }],
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 3,
             total_threads: 4,
             timeline: vec![
@@ -1334,6 +1356,7 @@ fn build_initial_demo_state() -> DemoState {
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: demo_ts(-15 * 60),
             created_at: demo_ts(-2 * 3_600),
@@ -1350,6 +1373,7 @@ fn build_initial_demo_state() -> DemoState {
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-2 * 3_600),
             updated_at: demo_ts(-10 * 60),
@@ -1370,6 +1394,8 @@ fn build_initial_demo_state() -> DemoState {
                 login: "mina".to_owned(),
                 requested_at: Some(demo_ts(-10 * 60)),
             }],
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 2,
             total_threads: 2,
             timeline: vec![PrEvent {
@@ -1397,6 +1423,7 @@ fn build_initial_demo_state() -> DemoState {
             terminal_prompt: None,
             stopped: false,
             launch_state: SessionLaunchState::Active,
+            unexpected_exit_at: None,
             heartbeat_at: Some(now),
             state_changed_at: demo_ts(-10 * 60),
             created_at: demo_ts(-30 * 60),
@@ -1417,6 +1444,7 @@ fn build_initial_demo_state() -> DemoState {
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-30 * 60),
             updated_at: demo_ts(-5 * 60),
@@ -1434,6 +1462,8 @@ fn build_initial_demo_state() -> DemoState {
             required_approvals: 1,
             reviews: Vec::new(),
             review_requests: Vec::new(),
+            review_requests_total: None,
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
             timeline: Vec::new(),
@@ -1449,6 +1479,7 @@ fn build_initial_demo_state() -> DemoState {
             author: "jonas".to_owned(),
             author_is_bot: false,
             overview_viewer_involved: false,
+            detail_loaded: true,
             state: PrLifecycleState::Open,
             created_at: demo_ts(-25 * 60),
             updated_at: demo_ts(-4 * 60),
@@ -1465,13 +1496,49 @@ fn build_initial_demo_state() -> DemoState {
             mergeability: Mergeability::Mergeable,
             required_approvals: 1,
             reviews: Vec::new(),
-            review_requests: vec![ReviewRequest::Direct {
-                login: "Aiko".to_owned(),
-                requested_at: Some(demo_ts(-4 * 60)),
-            }],
+            review_requests: vec![
+                ReviewRequest::Direct {
+                    login: "Aiko".to_owned(),
+                    requested_at: Some(demo_ts(-4 * 60)),
+                },
+                ReviewRequest::Team {
+                    team_slug: "WEB".to_owned(),
+                    requested_at: Some(demo_ts(-4 * 60)),
+                },
+            ],
+            review_requests_total: Some(2),
+            review_requests_truncated: false,
             resolved_threads: 0,
             total_threads: 0,
-            timeline: Vec::new(),
+            timeline: vec![
+                PrEvent {
+                    id: "kit72-1".to_owned(),
+                    at: demo_ts(-20 * 60),
+                    kind: PrEventKind::ReviewDismissed {
+                        reviewer: Some("Mina".to_owned()),
+                        dismissed_by: Some("Jonas".to_owned()),
+                        previous_verdict: Some(ReviewVerdict::Approved),
+                    },
+                },
+                PrEvent {
+                    id: "kit72-2".to_owned(),
+                    at: demo_ts(-5 * 60),
+                    kind: PrEventKind::ReviewRequested {
+                        target: riposte_core::pull::ReviewTarget::Team {
+                            team_slug: "WEB".to_owned(),
+                        },
+                    },
+                },
+                PrEvent {
+                    id: "kit72-3".to_owned(),
+                    at: demo_ts(-4 * 60),
+                    kind: PrEventKind::ReviewRequested {
+                        target: riposte_core::pull::ReviewTarget::User {
+                            login: "Aiko".to_owned(),
+                        },
+                    },
+                },
+            ],
         },
     );
 
@@ -1564,6 +1631,7 @@ fn build_initial_demo_state() -> DemoState {
                 author: author.to_owned(),
                 author_is_bot: false,
                 overview_viewer_involved: false,
+                detail_loaded: true,
                 state: PrLifecycleState::Merged,
                 created_at: ready_at,
                 updated_at: merged_at,
@@ -1587,6 +1655,8 @@ fn build_initial_demo_state() -> DemoState {
                     commit_sha: None,
                 }],
                 review_requests: Vec::new(),
+                review_requests_total: None,
+                review_requests_truncated: false,
                 resolved_threads: 1,
                 total_threads: 1,
                 timeline,
@@ -2122,6 +2192,7 @@ pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
         author: author.to_owned(),
         author_is_bot: false,
         overview_viewer_involved: false,
+        detail_loaded: true,
         state,
         created_at: week_mid,
         updated_at: week_mid,
@@ -2149,6 +2220,8 @@ pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
             Vec::new()
         },
         review_requests: Vec::new(),
+        review_requests_total: None,
+        review_requests_truncated: false,
         resolved_threads: 1,
         total_threads: 1,
         timeline: Vec::new(),

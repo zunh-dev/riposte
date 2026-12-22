@@ -522,6 +522,10 @@ impl Default for AlertsConfig {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// `[look]` appearance flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookConfig {
@@ -529,6 +533,10 @@ pub struct LookConfig {
     pub emoji: bool,
     /// Highlight PRs briefly when they move between groups.
     pub motion: bool,
+    /// Include repository owner in new agent tab names (`true`: `/defend acme/web-app#249`,
+    /// `false`: `/defend web-app#249`).
+    #[serde(default = "default_true")]
+    pub agent_tab_owner: bool,
 }
 
 impl Default for LookConfig {
@@ -536,6 +544,7 @@ impl Default for LookConfig {
         Self {
             emoji: true,
             motion: true,
+            agent_tab_owner: true,
         }
     }
 }
@@ -1729,7 +1738,7 @@ const ME_KEYS: [&str; 4] = ["work_days", "work_hours", "respond_within", "days_o
 const TEAM_KEYS: [&str; 4] = ["key", "repos", "finish", "agent"];
 const REPO_KEYS: [&str; 4] = ["name", "folder", "rex_session", "agent"];
 const ALERTS_KEYS: [&str; 4] = ["notify", "sound", "phone", "quiet"];
-const LOOK_KEYS: [&str; 2] = ["emoji", "motion"];
+const LOOK_KEYS: [&str; 3] = ["emoji", "motion", "agent_tab_owner"];
 
 fn line_number_at_offset(raw: &str, byte_offset: usize) -> usize {
     let clamped = byte_offset.min(raw.len());
@@ -2660,6 +2669,9 @@ fn parse_look_section(
     if let Some(item) = table.get("motion") {
         cfg.motion = parse_bool_item(raw, file, "look.motion", item)?;
     }
+    if let Some(item) = table.get("agent_tab_owner") {
+        cfg.agent_tab_owner = parse_bool_item(raw, file, "look.agent_tab_owner", item)?;
+    }
     Ok(cfg)
 }
 
@@ -3322,5 +3334,27 @@ folder = "~/dev/cli-helper"
         let minimal = Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml"))
             .expect("minimal config");
         assert_eq!(minimal.configured_repos(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn look_agent_tab_owner_defaults_true_parses_false_and_rejects_non_bool() {
+        let default_cfg =
+            Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml")).expect("default");
+        assert!(default_cfg.look.agent_tab_owner);
+
+        let hidden = Config::parse_str(
+            "owners = [\"acme\"]\n\n[look]\nagent_tab_owner = false\n",
+            Path::new("config.toml"),
+        )
+        .expect("valid false");
+        assert!(!hidden.look.agent_tab_owner);
+
+        let invalid = Config::parse_str(
+            "owners = [\"acme\"]\n\n[look]\nagent_tab_owner = \"no\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("non-boolean must be rejected");
+        let diag = invalid.diagnostic().expect("diagnostic");
+        assert_eq!(diag.line, 4);
     }
 }

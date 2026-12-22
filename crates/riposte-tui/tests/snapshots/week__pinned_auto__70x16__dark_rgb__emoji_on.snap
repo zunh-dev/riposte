@@ -44,8 +44,8 @@ hit_rects:
 [23, 32) x [1, 2) Board -> TeamTab { index: 1 }
 [32, 41) x [1, 2) Board -> TeamTab { index: 2 }
 [41, 50) x [1, 2) Board -> TeamTab { index: 3 }
-[1, 69) x [4, 6) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
-[1, 69) x [6, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
+[1, 69) x [4, 7) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[1, 69) x [7, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "api", number: 121 } }
 [2, 11) x [8, 9) Board -> FocusDetails
 [2, 9) x [15, 16) Board -> FooterAction { action: Down }
 [11, 18) x [15, 16) Board -> FooterAction { action: NextTeam }
