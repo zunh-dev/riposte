@@ -139,7 +139,7 @@ In a narrow terminal, each PR gets a card. In [Rex](https://www.superlogical.com
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/phone-list-dark.png">
-    <img src="docs/assets/phone-list-light.png" width="368" alt="A 42-column board with three cards under Needs you, team counts, Find, and Menu.">
+    <img src="docs/assets/phone-list-light.png" width="368" alt="A 42-column board under Needs you (3) showing cards for web-app#95 and api#121 with readiness summaries, team counts, Find, Menu, and more controls.">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/phone-details-dark.png">
