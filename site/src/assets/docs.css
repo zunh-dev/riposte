@@ -216,9 +216,6 @@ html {
   background: radial-gradient(var(--dot) 0.8px, transparent 1px) 50%/9px 9px;
   mask-image: radial-gradient(ellipse at center, #000 22%, transparent 71%);
 }
-.try-board img {
-  position: relative;
-}
 .mobile-tools {
   display: none;
 }
