@@ -213,6 +213,24 @@ const DOCS_TOC_GROUPS = [
   },
 ];
 
+const HOME_STYLES = ["board.css", "workflows.css"];
+const DOCS_STYLES = ["docs.css"];
+const HOME_SCRIPTS = ["site.js", "board.js", "workflows.js"];
+const DOCS_SCRIPTS = ["search.js", "docs.js"];
+const SHARED_SCRIPTS = ["theme.js", "shell.js"];
+const DESIGN_ASSETS = {
+  "geist.woff2": 32,
+  "geist-mono.woff2": 26,
+  "jetbrains-mono-Regular.woff2": 95,
+  "jetbrains-mono-Bold.woff2": 95,
+  "geist-LICENSE.txt": 5,
+  "geist-mono-LICENSE.txt": 5,
+  "jetbrains-mono-OFL.txt": 5,
+  "fencer-384.webp": 35,
+  "fencer-768.webp": 85,
+  "fencer-1536.webp": 210,
+};
+
 const REUSED_DOCS_ASSETS = [
   { file: "board-dark.png", capKiB: 285 },
   { file: "board-light.png", capKiB: 285 },
@@ -426,6 +444,16 @@ function verifyHtmlDocument(routeName, html, allPageIds, outDir) {
     const attr = match[1];
     const value = match[2];
 
+    if (attr === "srcset" && value.includes(",")) {
+      for (const candidate of value.split(",")) {
+        const [file, width] = candidate.trim().split(/\s+/);
+        if (!/^\/assets\/[\w.-]+$/.test(file) || !/^\d+w$/.test(width) || !fs.existsSync(path.join(outDir, file))) {
+          fail(`Invalid responsive image candidate: ${candidate}`);
+        }
+      }
+      continue;
+    }
+
     if (value.startsWith("https://")) {
       let parsed;
       try {
@@ -550,6 +578,12 @@ function build() {
   const { version, tag, rustVersion } = release;
 
   const commonVars = {
+    INSTALL_COMMAND: `curl -fsSL ${RAW_BASE}/${tag}/scripts/install.sh | sh`,
+    MISE_COMMAND: `mise use -g github:zunh-dev/riposte@${version}`,
+    CARGO_COMMAND: `cargo install --git ${REPO_URL} --tag ${tag} --locked riposte`,
+    MAC_CHECK: "shasum -a 256 -c --ignore-missing checksums.txt",
+    LINUX_CHECK: "sha256sum -c --ignore-missing checksums.txt",
+    EXTRACT_COMMAND: "tar -xzf riposte-*.tar.gz\nmkdir -p \"$HOME/.local/bin\"\ninstall -m 755 riposte \"$HOME/.local/bin/riposte\"",
     VERSION: version,
     TAG: tag,
     RUST_VERSION: rustVersion,
@@ -605,17 +639,17 @@ function build() {
       BRAND_CURRENT: cfg.brandCurrent ? 'aria-current="page"' : "",
       DOCS_CURRENT: cfg.docsCurrent ? 'aria-current="page"' : "",
       INSTALL_HREF: cfg.installHref,
-      EXTRA_SCRIPTS: cfg.extraScripts || "",
+      EXTRA_STYLES: (cfg.styles || []).map((file) => `<link rel="stylesheet" href="/assets/${file}">`).join("\n  "),
+      EXTRA_SCRIPTS: (cfg.scripts || []).map((file) => `<script defer src="/assets/${file}"></script>`).join("\n"),
       DOCS_TOC_HTML: docsTocHtml,
     };
 
-    const expandedInstall = substitute(installTpl, pageVars);
     const expandedLive = substitute(livePrereqTpl, pageVars);
+    const expandedInstall = substitute(installTpl, { ...pageVars, PARTIAL_LIVE_PREREQ: expandedLive });
     const expandedPhone = substitute(phoneStepsTpl, pageVars);
     const bodyWithPartials = substitute(cfg.body, {
       ...pageVars,
       PARTIAL_INSTALL: expandedInstall,
-      PARTIAL_LIVE_PREREQ: expandedLive,
       PARTIAL_PHONE_STEPS: expandedPhone,
     });
 
@@ -637,6 +671,8 @@ function build() {
     brandCurrent: true,
     docsCurrent: false,
     installHref: "#install",
+    styles: HOME_STYLES,
+    scripts: HOME_SCRIPTS,
     body: homeBody,
   });
 
@@ -645,13 +681,14 @@ function build() {
     description:
       "Complete Riposte manual for macOS and Linux: install and verify binaries, run multi-agent PR workflows, customize config.toml and keybindings, and use the CLI.",
     canonical: `${ORIGIN}/docs/`,
-    bodyClass: "page-docs",
+    bodyClass: "page-docs manual",
     pageId: "docs",
     brandCurrent: false,
     docsCurrent: true,
     installHref: "#install",
-    extraSkipLink: '<a class="skip-link" href="#cli">Skip to reference</a>',
-    extraScripts: '<script defer src="/assets/docs.js"></script>',
+    extraSkipLink: '<a class="skip" href="#cli">Skip to reference</a>',
+    styles: DOCS_STYLES,
+    scripts: DOCS_SCRIPTS,
     body: docsBody,
   });
 
@@ -673,10 +710,14 @@ function build() {
   writeFileEnsureDir(path.join(OUT_DIR, "404.html"), errorHtml);
 
   // Copy static assets (CSS + JS)
-  for (const assetFile of ["site.css", "theme.js", "site.js", "docs.js"]) {
+  for (const assetFile of ["site.css", ...HOME_STYLES, ...DOCS_STYLES, ...SHARED_SCRIPTS, ...HOME_SCRIPTS, ...DOCS_SCRIPTS]) {
     const src = path.join(SITE_SRC, "assets", assetFile);
     const content = readUtf8(src);
     writeFileEnsureDir(path.join(OUT_DIR, "assets", assetFile), content);
+  }
+
+  for (const [file, cap] of Object.entries(DESIGN_ASSETS)) {
+    copyBinaryChecked(path.join(SITE_SRC, "assets", file), path.join(OUT_DIR, "assets", file), cap);
   }
 
   // Copy _headers verbatim
@@ -737,27 +778,18 @@ function build() {
   verifyHtmlDocument("/404.html", errorHtml, allPageIds, OUT_DIR);
 
   // Verify compressed transfer budgets from docs/site-design.md Section 7
+  const bundleSize = (...files) => files.reduce(
+    (total, file) => total + gzipSize(path.join(OUT_DIR, "assets", file)), 0
+  );
   const budgets = [
     { label: "Home HTML", bytes: gzipSize(path.join(OUT_DIR, "index.html")), maxKiB: 14 },
     { label: "Docs HTML", bytes: gzipSize(path.join(OUT_DIR, "docs", "index.html")), maxKiB: 50 },
     { label: "404 HTML", bytes: gzipSize(path.join(OUT_DIR, "404.html")), maxKiB: 5 },
-    { label: "Shared CSS", bytes: gzipSize(path.join(OUT_DIR, "assets", "site.css")), maxKiB: 14 },
-    { label: "Early theme.js", bytes: gzipSize(path.join(OUT_DIR, "assets", "theme.js")), maxKiB: 1 },
-    {
-      label: "Home JS total",
-      bytes:
-        gzipSize(path.join(OUT_DIR, "assets", "theme.js")) +
-        gzipSize(path.join(OUT_DIR, "assets", "site.js")),
-      maxKiB: 9,
-    },
-    {
-      label: "Docs JS total",
-      bytes:
-        gzipSize(path.join(OUT_DIR, "assets", "theme.js")) +
-        gzipSize(path.join(OUT_DIR, "assets", "site.js")) +
-        gzipSize(path.join(OUT_DIR, "assets", "docs.js")),
-      maxKiB: 14,
-    },
+    { label: "Home CSS", bytes: bundleSize("site.css", ...HOME_STYLES), maxKiB: 14 },
+    { label: "Docs CSS", bytes: bundleSize("site.css", ...DOCS_STYLES), maxKiB: 14 },
+    { label: "Early theme.js", bytes: bundleSize("theme.js"), maxKiB: 1 },
+    { label: "Home JS total", bytes: bundleSize(...SHARED_SCRIPTS, ...HOME_SCRIPTS), maxKiB: 16 },
+    { label: "Docs JS total", bytes: bundleSize(...SHARED_SCRIPTS, ...DOCS_SCRIPTS), maxKiB: 14 },
   ];
   for (const b of budgets) {
     if (b.bytes > b.maxKiB * 1024) {

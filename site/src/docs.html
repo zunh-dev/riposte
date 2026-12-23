@@ -1,70 +1,71 @@
-<div class="docs-shell">
-  <aside class="docs-rail-left" data-desktop-toc>
-    <div class="docs-search-box" data-docs-search hidden>
-      <label class="docs-search-label" for="docs-search-desktop">
-        <span>Search manual</span>
-        <span class="docs-search-hint">Press <kbd>/</kbd> from index</span>
-      </label>
-      <div class="docs-search-row">
-        <input id="docs-search-desktop" class="docs-search-input" type="search" data-search-input placeholder="Command, field, or key" autocomplete="off" spellcheck="false">
-        <button type="button" class="docs-search-clear" data-search-clear hidden>Clear</button>
-      </div>
+<svg aria-hidden="true" class="icons" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="glass" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="book" viewBox="0 0 24 24"><path d="M12 6C8.5 3.7 5.2 3.7 2 4.8v14c3.4-1.1 6.7-1 10 1.2 3.3-2.2 6.6-2.3 10-1.2v-14C18.8 3.7 15.5 3.7 12 6Zm0 0v14"/></symbol>
+  <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a1.5 1.5 0 0 0 1.5 1.5h13A1.5 1.5 0 0 0 20 19v-4"/></symbol>
+  <symbol id="flag" viewBox="0 0 24 24"><path d="M5 21V4m0 1c5-5 9 4 15-1v10c-6 5-10-4-15 1"/></symbol>
+  <symbol id="columns" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M13 4v16M6.5 9h3M6.5 13h3"/></symbol>
+  <symbol id="branch" viewBox="0 0 24 24"><path d="M5 8v8m14-8v2a4 4 0 0 1-4 4H9a4 4 0 0 0-4 4"/><circle cx="5" cy="5" r="2.5"/><circle cx="19" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/></symbol>
+  <symbol id="tune" viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+  <symbol id="keys" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15h8"/></symbol>
+  <symbol id="life" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="m6 6 3 3m6 6 3 3M6 18l3-3m6-6 3-3"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
+  <symbol id="next" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+  <symbol id="angle" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.25M3 12h.25M3 18h.25"/></symbol>
+  <symbol id="link-ico" viewBox="0 0 24 24"><path d="M10 13.5a4.5 4.5 0 0 0 6.5 0l3.8-3.8a4.5 4.5 0 0 0-6.4-6.4l-2.2 2.2M14 10.5a4.5 4.5 0 0 0-6.5 0l-3.8 3.8a4.5 4.5 0 0 0 6.4 6.4l2.2-2.2"/></symbol>
+  <symbol id="note" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.25"/></symbol>
+  <symbol id="warn" viewBox="0 0 24 24"><path d="M11 4a1.2 1.2 0 0 1 2 0l9 15a1.2 1.2 0 0 1-1 1.7H3A1.2 1.2 0 0 1 2 19ZM12 10v4m0 3h.1"/></symbol>
+  <symbol id="enter" viewBox="0 0 24 24"><path d="M20 5v8H4m5-5-5 5 5 5"/></symbol>
+</svg>
+<noscript><details class="wrap static-toc"><summary>Chapters and sections</summary>{{DOCS_TOC_HTML}}</details></noscript>
+<div class="mobile-tools">
+  <div class="wrap">
+    <button data-open-index aria-haspopup="dialog"><svg aria-hidden="true"><use href="#list"/></svg><span>Installation</span><svg aria-hidden="true"><use href="#angle"/></svg></button>
+    <button data-search aria-label="Search docs"><svg aria-hidden="true"><use href="#glass"/></svg><span>Search</span></button>
+  </div>
+</div>
+<div class="wrap docs-layout">
+  <aside class="guide-index" aria-label="Documentation"><button class="launch-search" data-search><svg aria-hidden="true"><use href="#glass"/></svg>Search docs<kbd>/</kbd></button>
+    <div id="contents" role="navigation" aria-label="Chapters">
+    <div class="guide-group"><div class="guide-label">Getting started</div>
+      <a href="#install"><svg aria-hidden="true"><use href="#download"/></svg>Installation</a>
+      <a href="#first-run"><svg aria-hidden="true"><use href="#flag"/></svg>First run</a>
     </div>
-    <nav id="contents" aria-label="Manual contents">
-      <div data-toc-tree>{{DOCS_TOC_HTML}}</div>
-      <div data-search-results hidden></div>
-    </nav>
+
+    <div class="guide-group"><div class="guide-label">Daily use</div>
+      <a href="#board"><svg aria-hidden="true"><use href="#columns"/></svg>Dashboard</a>
+      <a href="#agents"><svg aria-hidden="true"><use href="#bot"/></svg>Coding agents</a>
+      <a href="#workflows"><svg aria-hidden="true"><use href="#branch"/></svg>Workflows</a>
+      <a href="#decisions"><svg aria-hidden="true"><use href="#chat"/></svg>Decisions</a>
+      <a href="#phone"><svg aria-hidden="true"><use href="#phone-icon"/></svg>Phone and Rex</a>
+      <a href="#alerts"><svg aria-hidden="true"><use href="#bell"/></svg>Alerts</a>
+      <a href="#week"><svg aria-hidden="true"><use href="#chart"/></svg>Week and reports</a>
+    </div>
+
+    <div class="guide-group"><div class="guide-label">Reference</div>
+      <a href="#configuration"><svg aria-hidden="true"><use href="#tune"/></svg>Configuration</a>
+      <a href="#keymap"><svg aria-hidden="true"><use href="#keys"/></svg>Keyboard shortcuts</a>
+      <a href="#cli"><svg aria-hidden="true"><use href="#prompt"/></svg>CLI reference</a>
+      <a href="#security"><svg aria-hidden="true"><use href="#shield"/></svg>Security and privacy</a>
+      <a href="#troubleshooting"><svg aria-hidden="true"><use href="#life"/></svg>Troubleshooting</a>
+    </div>
+    </div>
   </aside>
-
-  <main id="main" class="docs-article">
-    <details class="docs-mobile-contents" data-mobile-contents>
-      <summary class="docs-mobile-contents-summary">
-        <span>Contents</span>
-        <span class="docs-mobile-current" data-mobile-current>Install Riposte</span>
-      </summary>
-      <div class="docs-mobile-contents-body">
-        <div class="docs-search-box" data-docs-search hidden>
-          <label class="docs-search-label" for="docs-search-mobile">
-            <span>Search manual</span>
-          </label>
-          <div class="docs-search-row">
-            <input id="docs-search-mobile" class="docs-search-input" type="search" data-search-input placeholder="Command, field, or key" autocomplete="off" spellcheck="false">
-            <button type="button" class="docs-search-clear" data-search-clear hidden>Clear</button>
-          </div>
-        </div>
-        <nav aria-label="Mobile manual contents">
-          <div data-toc-tree>{{DOCS_TOC_HTML}}</div>
-          <div data-search-results hidden></div>
-        </nav>
-      </div>
-    </details>
-
-    <header class="docs-hero">
-      <div class="docs-title-row">
-        <h1 class="docs-h1">Riposte manual</h1>
-        <a class="version-link" href="{{RELEASE_URL}}">{{TAG}}</a>
-      </div>
-      <p class="docs-scope">
-        Install, configure, run, and troubleshoot Riposte’s terminal dashboard and CLI workflows across macOS and Linux.
-      </p>
-    </header>
+  <main class="doc" id="main">
+    <h1 class="sr">Riposte documentation</h1>
 
     {{PARTIAL_INSTALL}}
-    {{PARTIAL_LIVE_PREREQ}}
-
-    <!-- ===================================================================
-         FIRST RUN
-         =================================================================== -->
-    <section id="first-run" class="docs-chapter" aria-labelledby="first-run-heading">
+    <section id="first-run" class="docs-chapter chapter" aria-labelledby="first-run-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Getting started</span></div>
       <h2 id="first-run-heading" class="docs-chapter-heading">
         First run
-        <a class="anchor-link" href="#first-run" aria-label="Link to First run">#</a>
+        <a class="anchor-link" href="#first-run" aria-label="Link to First run"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Sign in to GitHub, generate a previewed configuration, verify your environment, and open your live board in under two minutes.</p>
 
       <h3 id="setup" class="docs-subhead">
         Discover teams and clones
-        <a class="anchor-link" href="#setup" aria-label="Link to Discover teams and clones">#</a>
+        <a class="anchor-link" href="#setup" aria-label="Link to Discover teams and clones"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Before starting live mode, verify <code>git</code> and sign in to GitHub.com with the GitHub CLI:
@@ -92,7 +93,7 @@
 
       <h3 id="doctor" class="docs-subhead">
         Verify prerequisites with doctor
-        <a class="anchor-link" href="#doctor" aria-label="Link to Verify prerequisites with doctor">#</a>
+        <a class="anchor-link" href="#doctor" aria-label="Link to Verify prerequisites with doctor"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="code-box" data-copy-scope>
         <div class="code-box-head"><span class="code-lang">sh · read-only diagnostics</span></div>
@@ -107,7 +108,7 @@
 
       <h3 id="upgrade" class="docs-subhead">
         Upgrade Riposte
-        <a class="anchor-link" href="#upgrade" aria-label="Link to Upgrade Riposte">#</a>
+        <a class="anchor-link" href="#upgrade" aria-label="Link to Upgrade Riposte"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Use the same method you installed with, then refresh bundled agent skills when their version bumps:
@@ -122,28 +123,19 @@
         After updating the binary, run <code>riposte --version</code>, check embedded skills with <code>riposte skills status</code> (update with <code>riposte skills install</code> if outdated), and run <code>riposte doctor</code>.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#install">← Install</a>
-          <a href="#board">Board →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         BOARD
-         =================================================================== -->
-    <section id="board" class="docs-chapter" aria-labelledby="board-heading">
+    <section id="board" class="docs-chapter chapter" aria-labelledby="board-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Daily use</span></div>
       <h2 id="board-heading" class="docs-chapter-heading">
-        Board
-        <a class="anchor-link" href="#board" aria-label="Link to Board">#</a>
+        Dashboard
+        <a class="anchor-link" href="#board" aria-label="Link to Board"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Every open pull request you participate in belongs to exactly one attention group, sorted so the longest wait never hides. <a href="/#board">See the board example</a>.</p>
 
       <h3 id="scope" class="docs-subhead">
         Which pull requests appear
-        <a class="anchor-link" href="#scope" aria-label="Link to Which pull requests appear">#</a>
+        <a class="anchor-link" href="#scope" aria-label="Link to Which pull requests appear"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Riposte tracks open pull requests inside your configured <code>owners</code> when you are the author, your individual or team review is requested, or you previously submitted a review. Package updates opened by Renovate, Dependabot, or a configured <code>update_bots</code> login appear unrequested only for repositories listed under <code>[[team]].repos</code> or <code>[[repo]]</code>. A minimal <code>owners</code>-only config omits org-wide unrequested bot updates while still showing bot PRs when your review is requested, you already reviewed them, or an active linked session exists—including in cached reads (<code>riposte list --known</code>).
@@ -154,7 +146,7 @@
 
       <h3 id="groups" class="docs-subhead">
         Attention groups and ordering
-        <a class="anchor-link" href="#groups" aria-label="Link to Attention groups and ordering">#</a>
+        <a class="anchor-link" href="#groups" aria-label="Link to Attention groups and ordering"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Attention groups">
         <table class="data-table">
@@ -196,7 +188,7 @@
 
       <h3 id="find" class="docs-subhead">
         Find on the board
-        <a class="anchor-link" href="#find" aria-label="Link to Find on the board">#</a>
+        <a class="anchor-link" href="#find" aria-label="Link to Find on the board"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Press <kbd>/</kbd> to filter the active team locally. Queries split on whitespace and match case-insensitively: each term must appear as an ordered subsequence within one field (title, team, repository slug, <code>#number</code>, author, byline, provider, or status)—for example, <code>api fix</code> matches <code>API-402 Retry webhook</code> with status <code>Codex rechecking</code>. Preview matches with <kbd>↑</kbd>/<kbd>↓</kbd>, press <kbd>Enter</kbd> to apply, or <kbd>Esc</kbd> to restore or clear. Searching includes older <strong>Done today</strong> items while preserving unfiltered header counts.
@@ -204,34 +196,25 @@
 
       <h3 id="freshness" class="docs-subhead">
         Refresh cadence and offline cache
-        <a class="anchor-link" href="#freshness" aria-label="Link to Refresh cadence and offline cache">#</a>
+        <a class="anchor-link" href="#freshness" aria-label="Link to Refresh cadence and offline cache"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         The dashboard paints immediately from local SQLite cache, then refreshes via two-step read-only GraphQL every 60 seconds while focused, every 5 minutes unfocused, and immediately on <kbd>r</kbd>, focus gain, or a linked agent’s SQLite update. If GitHub rate limits approach the rolling budget or connectivity drops, Riposte keeps your last saved PRs and displays an offline or retry banner. Use <code>riposte list --known</code> to query cached snapshots offline; cached data can never authorize a commit-pinned hold.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#first-run">← First run</a>
-          <a href="#agents">Agents →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         AGENTS
-         =================================================================== -->
-    <section id="agents" class="docs-chapter" aria-labelledby="agents-heading">
+    <section id="agents" class="docs-chapter chapter" aria-labelledby="agents-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Daily use</span></div>
       <h2 id="agents-heading" class="docs-chapter-heading">
         Coding agents
-        <a class="anchor-link" href="#agents" aria-label="Link to Coding agents">#</a>
+        <a class="anchor-link" href="#agents" aria-label="Link to Coding agents"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Claude Code, Antigravity, OpenAI Codex, and Grok Build share one workflow CLI, SQLite heartbeat protocol, and decision loop.</p>
 
       <h3 id="providers" class="docs-subhead">
         Supported providers
-        <a class="anchor-link" href="#providers" aria-label="Link to Supported providers">#</a>
+        <a class="anchor-link" href="#providers" aria-label="Link to Supported providers"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Dispatching a workflow requires the provider binary on <code>PATH</code>, active provider sign-in, matching installed skills, and a mapped local Git clone in <code>[[repo]]</code>. All four providers support <code>/attack</code>, <code>/defend</code>, <code>/fleche</code>, <code>/riposte</code>, watching, asking, holding, and a common 30-second SQLite heartbeat fallback for waiting sessions. Each installed skill lives at <code>&lt;dir&gt;/&lt;name&gt;/SKILL.md</code>.
@@ -278,7 +261,7 @@
 
       <h3 id="picker" class="docs-subhead">
         Provider resolution and picker
-        <a class="anchor-link" href="#picker" aria-label="Link to Provider resolution and picker">#</a>
+        <a class="anchor-link" href="#picker" aria-label="Link to Provider resolution and picker"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Riposte picks the provider in strict order: ad-hoc override (picker <kbd>p</kbd> or CLI <code>--agent</code>) → <code>[[repo]].agent</code> → <code>[[team]].agent</code> → <code>[agent].default</code> → <code>claude</code>. Pressing <kbd>p</kbd> shows the active winning source, configured fallbacks, and live readiness for all four agents. A picker choice applies only to the next launch on that PR and clears after a successful launch, changing PRs, or pressing <kbd>0</kbd> to reset. Riposte never silently falls back past an unavailable winner; it names the missing binary, sign-in, skill update, or repo folder instead.
@@ -286,7 +269,7 @@
 
       <h3 id="skills" class="docs-subhead">
         Embedded skills installation
-        <a class="anchor-link" href="#skills" aria-label="Link to Embedded skills installation">#</a>
+        <a class="anchor-link" href="#skills" aria-label="Link to Embedded skills installation"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Run <code>riposte skills status</code> to inspect every provider directory; it distinguishes <em>missing</em>, <em>current</em>, <em>outdated</em>, and <em>hand-edited</em> files against your installed binary version. Run <code>riposte skills install</code> to preview diffs before updating; replacing hand-edited files requires confirmation (or <code>-y</code>) and writes timestamped <code>.bak</code> backups first.
@@ -294,88 +277,65 @@
 
       <h3 id="sessions" class="docs-subhead">
         Linking, attaching, and stopping sessions
-        <a class="anchor-link" href="#sessions" aria-label="Link to Linking, attaching, and stopping sessions">#</a>
+        <a class="anchor-link" href="#sessions" aria-label="Link to Linking, attaching, and stopping sessions"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Hand-started <code>/attack</code>, <code>/defend</code>, or <code>/fleche</code> sessions register automatically as soon as they call <code>riposte state</code>. At most one active session links to a PR: launching again focuses or attaches to it instead of spawning a duplicate. Press <kbd>t</kbd> (or run <code>riposte go</code>) to focus the Rex tab or perform a clean terminal suspend/resume attach outside Rex. Press <kbd>x</kbd> (and confirm with <kbd>y</kbd>) to stop a session: where a provider supports native stop, Riposte stops the remote process; otherwise it closes the local session record and any open holds or questions while leaving the pull request open. A fresh <code>riposte watch</code> heartbeat keeps a PR in <strong>With agent</strong>; an idle session with no active watch or hold moves to <strong>Needs you</strong> as stopped.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#board">← Board</a>
-          <a href="#workflows">Workflows →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         WORKFLOWS
-         =================================================================== -->
-    <section id="workflows" class="docs-chapter" aria-labelledby="workflows-heading">
+    <section id="workflows" class="docs-chapter chapter" aria-labelledby="workflows-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Daily use</span></div>
       <h2 id="workflows-heading" class="docs-chapter-heading">
         Workflows and skills
-        <a class="anchor-link" href="#workflows" aria-label="Link to Workflows and skills">#</a>
+        <a class="anchor-link" href="#workflows" aria-label="Link to Workflows and skills"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
-      <p>Three PR workflows drive rounds from first inspection to merge; a fourth skill edits Riposte’s configuration safely. <a href="/#workflows">See the workflows example</a>.</p>
+      <p>Run <code>riposte</code>, select a PR with&nbsp;<kbd>↑</kbd>&nbsp;<kbd>↓</kbd> and press its workflow key. In Rex, each agent opens in its own tab and reports back to your dashboard. Repeat for as many PRs as you like. <a href="/#workflows">Try the interactive example</a>.</p>
 
-      <h3 id="attack" class="docs-subhead">
-        Attack (<code>/attack</code>)
-        <a class="anchor-link" href="#attack" aria-label="Link to Attack">/attack #</a>
-      </h3>
-      <p>
-        <strong>Target:</strong> a teammate’s PR (or a bot update needing deep review). <strong>Keys:</strong> <kbd>a</kbd> (hold) / <kbd>A</kbd> (auto), slash <code>/attack</code>, or <code>riposte start attack acme/api#118</code>. Runs in an isolated <code>git worktree</code>, posts proved findings, verifies fixes across rounds, approves (or re-approves after a base-only merge with unchanged diff, subject to finish mode), and stays until merge or close. Never pushes to, rebases, or merges the author’s branch. Cleans up its worktree and closes with <code>history</code>, <code>done</code>, and observed counts.
-      </p>
+      <h3 id="attack" class="docs-subhead role-heading"><svg aria-hidden="true"><use href="#sword"/></svg>Attack <code>/attack</code><a class="anchor-link" href="#attack" aria-label="Link to Attack"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
+      <p class="role-summary">Review a teammate’s PR. The author merges it.</p>
+      <p class="key-line"><kbd>a</kbd> Hold for confirmation <span>·</span> <kbd>A</kbd> Auto</p>
+      <p>The agent reviews changes in an isolated <code>git worktree</code>, posts verified findings and checks fixes in subsequent rounds. It leaves the author’s branch untouched. Use Attack for bot updates that need a deeper review, too.</p>
+      <p>After approval, the agent stays until the PR merges or closes. If a base-only merge leaves the diff unchanged, the agent can reapprove according to your <a href="#finish">finish mode</a>.</p>
+      <details class="other-launch"><summary>Start from the CLI</summary><p><code>riposte start attack acme/api#118</code></p></details>
 
-      <h3 id="defend" class="docs-subhead">
-        Defend (<code>/defend</code>)
-        <a class="anchor-link" href="#defend" aria-label="Link to Defend">/defend #</a>
-      </h3>
-      <p>
-        <strong>Target:</strong> your own PR. <strong>Keys:</strong> <kbd>d</kbd> (hold) / <kbd>D</kbd> (auto), slash <code>/defend</code>, or <code>riposte start defend acme/web-app#95</code>. Checks draft intent and non-default stacked base branches first. Fixes review points, tests locally, pushes commits, replies, resolves threads, re-requests review, handles clean conflicts or flaky CI, surfaces deploy conditions, and holds for merge (or merges with <code>--match-head-commit</code> in auto mode). Ends with worktree cleanup, <code>history</code>, <code>done</code>, and observed counts.
-      </p>
+      <h3 id="defend" class="docs-subhead role-heading"><svg aria-hidden="true"><use href="#shield"/></svg>Defend <code>/defend</code><a class="anchor-link" href="#defend" aria-label="Link to Defend"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
+      <p class="role-summary">Address feedback on your own PR and take it through to merge.</p>
+      <p class="key-line"><kbd>d</kbd> Hold for confirmation <span>·</span> <kbd>D</kbd> Auto</p>
+      <p>The agent checks whether the PR should stay in draft and whether it targets a stacked branch. It fixes review issues, runs tests locally, pushes commits, replies to reviewers, resolves threads and requests another review.</p>
+      <p>It also handles straightforward conflicts and flaky CI, and flags deployment conditions. In hold mode it waits for you to confirm the merge. In auto mode it merges with <code>--match-head-commit</code>.</p>
+      <details class="other-launch"><summary>Start from the CLI</summary><p><code>riposte start defend acme/web-app#95</code></p></details>
 
-      <h3 id="fleche" class="docs-subhead">
-        Flèche (<code>/fleche</code>)
-        <a class="anchor-link" href="#fleche" aria-label="Link to Flèche">/fleche #</a>
-      </h3>
-      <p>
-        <strong>Target:</strong> a Renovate, Dependabot, or <code>update_bots</code> PR. <strong>Keys:</strong> <kbd>f</kbd> (hold) / <kbd>F</kbd> (auto), slash <code>/fleche</code>, or <code>riposte start fleche acme/design-kit#64</code>. Reviews version bumps, release notes, lockfiles, and CI. If the PR has merge conflicts, it asks the update bot to rebase before touching its branch. A single combined hold covers approval and merge on that exact commit. If the update requires an agent-authored code fix, it never self-approves or auto-merges—it calls you in via <code>riposte ask</code>. Ends with cleanup, <code>history</code>, <code>done</code>, and observed counts.
-      </p>
+      <h3 id="fleche" class="docs-subhead role-heading"><svg aria-hidden="true"><use href="#bolt"/></svg>Flèche <code>/fleche</code><a class="anchor-link" href="#fleche" aria-label="Link to Flèche"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
+      <p class="role-summary">Review a bot’s package update. You approve and merge it.</p>
+      <p class="key-line"><kbd>f</kbd> Hold for confirmation <span>·</span> <kbd>F</kbd> Auto</p>
+      <p>Flèche handles Renovate, Dependabot and bots listed in <code>update_bots</code>. It checks version changes, release notes, lockfiles and CI. If there are conflicts, the agent asks the bot to rebase before touching the branch.</p>
+      <p>One confirmation covers approval and merge on the exact commit you reviewed. If the agent needs to write a code fix, it calls you in with <code>riposte ask</code> and skips self-approval and automatic merge.</p>
+      <p>All three workflows clean up their worktrees and close the round with <code>history</code>, <code>done</code> and the observed counts.</p>
+      <details class="other-launch"><summary>Start from the CLI</summary><p><code>riposte start fleche acme/design-kit#64</code></p></details>
 
-      <h3 id="riposte-skill" class="docs-subhead">
-        Riposte config skill (<code>/riposte</code>)
-        <a class="anchor-link" href="#riposte-skill" aria-label="Link to Riposte config skill">/riposte #</a>
-      </h3>
+      <h3 id="riposte-skill" class="docs-subhead role-heading"><svg aria-hidden="true"><use href="#tune"/></svg>Riposte config skill <code>/riposte</code><a class="anchor-link" href="#riposte-skill" aria-label="Link to Riposte config skill"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
       <p>
         Run <code>/riposte</code> directly inside a coding agent (never via <code>riposte start</code>) to edit your configuration conversationally—such as adding a repository or marking <code>days_off</code>. The skill reads <code>riposte config docs</code> and <code>riposte config path</code>, edits through symlinks while preserving comments, changes only requested fields, and validates with <code>riposte config check</code>. It refuses to enable or widen <code>finish = "auto"</code> unless you explicitly ask for that exact change. Skills instruct the agent; they do not revoke its workstation permissions.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#agents">← Agents</a>
-          <a href="#decisions">Decisions →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         DECISIONS
-         =================================================================== -->
-    <section id="decisions" class="docs-chapter" aria-labelledby="decisions-heading">
+    <section id="decisions" class="docs-chapter chapter" aria-labelledby="decisions-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Daily use</span></div>
       <h2 id="decisions-heading" class="docs-chapter-heading">
         Decisions, questions, and holds
-        <a class="anchor-link" href="#decisions" aria-label="Link to Decisions, questions, and holds">#</a>
+        <a class="anchor-link" href="#decisions" aria-label="Link to Decisions, questions, and holds"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Approvals, merges, and product judgement stay explicitly yours by default, pinned to verified commit SHAs and open revisions.</p>
 
       <h3 id="finish" class="docs-subhead">
         Finish modes: hold vs auto
-        <a class="anchor-link" href="#finish" aria-label="Link to Finish modes: hold vs auto">#</a>
+        <a class="anchor-link" href="#finish" aria-label="Link to Finish modes: hold vs auto"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="callout callout-need">
-        <p class="callout-title">Before enabling auto</p>
+        <p class="callout-title"><svg aria-hidden="true"><use href="#note"/></svg>Before enabling auto</p>
         <p>With <code>finish = "auto"</code> or uppercase launch keys, the coding agent approves or merges as soon as checks and repository rules pass without pausing for go-ahead. Any config reload newly exposing <code>auto</code> pins a yellow warning banner across every screen until you inspect all affected scopes with <kbd>!</kbd> and confirm with <kbd>y</kbd>.</p>
       </div>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Finish mode triggers">
@@ -410,7 +370,7 @@
 
       <h3 id="ask" class="docs-subhead">
         Calling you in (<code>riposte ask</code>)
-        <a class="anchor-link" href="#ask" aria-label="Link to Calling you in">#</a>
+        <a class="anchor-link" href="#ask" aria-label="Link to Calling you in"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Agents resolve routine nits, clean conflicts, and flaky CI on their own, calling you in only when product intent is ambiguous, reviewers conflict or loop for a third round, a change carries irreversible risk, an external manual step is required, or a bot update needed an agent-authored code fix. Questions present 2–4 options (recommendation first by convention); answer with <kbd>1</kbd>–<kbd>4</kbd> or a tap, press <kbd>r</kbd> to write a custom reply, or press <kbd>l</kbd> to delegate. Unrelated agent work may continue while waiting. Terminal permission or login prompts offer only <strong>Open agent</strong>. If an agent replaces an open question, answers targeting the older revision are rejected so you never reply to stale context. <a href="/#question">See the question example</a> and <a href="#cli-files">question file format</a>.
@@ -418,7 +378,7 @@
 
       <h3 id="hold" class="docs-subhead">
         Commit-pinned go-ahead (<code>riposte hold</code>)
-        <a class="anchor-link" href="#hold" aria-label="Link to Commit-pinned go-ahead">#</a>
+        <a class="anchor-link" href="#hold" aria-label="Link to Commit-pinned go-ahead"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Pressing <kbd>g</kbd> (or tapping <strong>Go ahead</strong>) always opens a dedicated review dialog showing the PR, agent, full 40-character commit SHA, required checks, approvals, deployment impact, and the exact proposed review text or merge plan. Confirmation unlocks only after the backend verifies fresh GitHub evidence for that exact revision and you have scrolled to the end—offline, loading (<code>cache_lag</code>), or incomplete evidence keeps confirmation disabled, and <kbd>Enter</kbd> never confirms. Any changed head commit, check, review, session, or replacement plan (even at the same SHA) freezes the open dialog and explains what changed; close and reopen to inspect the new plan. On <kbd>y</kbd>, Riposte rechecks GitHub read-only before emitting <code>GO &lt;sha&gt;</code>; the agent verifies the SHA and merges with <code>--match-head-commit</code>. <a href="/#go-ahead">See the go-ahead example</a>, <a href="#cli-files">plan file format</a>, and <a href="#permissions">trust boundaries</a>.
@@ -426,34 +386,25 @@
 
       <h3 id="not-yet" class="docs-subhead">
         Sending a plan back (<code>Not yet</code>)
-        <a class="anchor-link" href="#not-yet" aria-label="Link to Sending a plan back">#</a>
+        <a class="anchor-link" href="#not-yet" aria-label="Link to Sending a plan back"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Press <kbd>n</kbd> on a held PR (or tap <strong>Not yet</strong>) to defer without rejecting the work. Pick a preset—<strong>1 Wait for me</strong>, <strong>2 After the release</strong>, or <strong>3 I want to look first</strong>—or press <kbd>r</kbd> for <strong>Write note</strong>. The agent receives <code>NOT YET</code> with your note, acts on it, and must open a fresh hold later before finishing.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#workflows">← Workflows</a>
-          <a href="#phone">Phone and Rex →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         PHONE & REX
-         =================================================================== -->
-    <section id="phone" class="docs-chapter" aria-labelledby="phone-heading">
+    <section id="phone" class="docs-chapter chapter" aria-labelledby="phone-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Daily use</span></div>
       <h2 id="phone-heading" class="docs-chapter-heading">
         Phone and Rex
-        <a class="anchor-link" href="#phone" aria-label="Link to Phone and Rex">#</a>
+        <a class="anchor-link" href="#phone" aria-label="Link to Phone and Rex"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Riposte adapts cleanly down to 38×16 terminals so you can inspect, answer, defer, or confirm decisions with one thumb in Rex.</p>
 
       <h3 id="narrow" class="docs-subhead">
         Narrow terminal layout (38–69 columns)
-        <a class="anchor-link" href="#narrow" aria-label="Link to Narrow terminal layout">#</a>
+        <a class="anchor-link" href="#narrow" aria-label="Link to Narrow terminal layout"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         At 110+ columns the board splits list and details side by side; at 70–109 columns the list stacks above details; from 38–69 columns Riposte switches to one-surface phone sheets (minimum viewport 38×16). Open PRs become thumb-sized cards with one-row gaps, and every action becomes a full-width three-row button with <strong>Back</strong>, <strong>History</strong>, <strong>▲ more</strong>/<strong>▼ more</strong>, <strong>Find</strong>, and <strong>Menu</strong> in fixed navigation zones. <strong>Go ahead</strong> opens a separate confirmation and stays separated from <strong>Stop session</strong>. Whenever a background update shifts a button’s hitbox, a 500 ms stability guard cancels the tap with <code>Layout changed. Tap again.</code> Full keyboard navigation always remains available.
@@ -463,34 +414,25 @@
 
       <h3 id="rex" class="docs-subhead">
         Rex terminal integration
-        <a class="anchor-link" href="#rex" aria-label="Link to Rex terminal integration">#</a>
+        <a class="anchor-link" href="#rex" aria-label="Link to Rex terminal integration"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Inside <a href="https://www.superlogical.com/rex">Rex</a>, Riposte opens agent sessions in named Rex tabs, focuses active panes, emits <code>OSC 7501</code> status indicators and signed <code>OSC 7577</code> resume metadata when available, and supports an optional Lua command palette backed by <code>riposte palette list|choose</code>. Client-side actions such as switching sessions or opening links on a connected phone (<code>rex open</code>) require Rex Remote Control to be enabled; when Remote Control is off or no client is attached, Riposte shows the target session name and falls back to the OS opener. Live interactive checks across terminals and phones continue in <a href="{{HOST_CHECKS_ISSUE_URL}}">issue #12</a>; tap delivery, browser link routing, and mobile push behavior depend on the host app and device configuration.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#decisions">← Decisions</a>
-          <a href="#alerts">Alerts →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         ALERTS
-         =================================================================== -->
-    <section id="alerts" class="docs-chapter" aria-labelledby="alerts-heading">
+    <section id="alerts" class="docs-chapter chapter" aria-labelledby="alerts-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Daily use</span></div>
       <h2 id="alerts-heading" class="docs-chapter-heading">
         Alerts and quiet hours
-        <a class="anchor-link" href="#alerts" aria-label="Link to Alerts and quiet hours">#</a>
+        <a class="anchor-link" href="#alerts" aria-label="Link to Alerts and quiet hours"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Exactly three events interrupt you while the dashboard is open; everything else refreshes in silence.</p>
 
       <h3 id="interruptions" class="docs-subhead">
         Three interrupt reasons
-        <a class="anchor-link" href="#interruptions" aria-label="Link to Three interrupt reasons">#</a>
+        <a class="anchor-link" href="#interruptions" aria-label="Link to Three interrupt reasons"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <ul class="docs-list">
         <li><strong>New:</strong> another person’s pull request appears on your board.</li>
@@ -503,34 +445,25 @@
 
       <h3 id="quiet" class="docs-subhead">
         Quiet hours
-        <a class="anchor-link" href="#quiet" aria-label="Link to Quiet hours">#</a>
+        <a class="anchor-link" href="#quiet" aria-label="Link to Quiet hours"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Configure <code>[alerts].quiet = "18:00-08:30"</code> (windows may cross midnight in your host time zone or <code>TZ</code>) to hold interruptions silently and summarize whatever still waits on you once quiet hours end.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#phone">← Phone and Rex</a>
-          <a href="#week">Week and reports →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         WEEK & REPORTS
-         =================================================================== -->
-    <section id="week" class="docs-chapter" aria-labelledby="week-heading">
+    <section id="week" class="docs-chapter chapter" aria-labelledby="week-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Daily use</span></div>
       <h2 id="week-heading" class="docs-chapter-heading">
         Week and reports
-        <a class="anchor-link" href="#week" aria-label="Link to Week and reports">#</a>
+        <a class="anchor-link" href="#week" aria-label="Link to Week and reports"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Review eight rolling weeks of personal delivery flow measured strictly in working hours, and draft local fact-checked Markdown reports. <a href="/#week">See the Week example</a>.</p>
 
       <h3 id="metrics" class="docs-subhead">
         Working-hours metrics and trends
-        <a class="anchor-link" href="#metrics" aria-label="Link to Working-hours metrics and trends">#</a>
+        <a class="anchor-link" href="#metrics" aria-label="Link to Working-hours metrics and trends"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Press <kbd>w</kbd> or run <code>riposte week</code> to view the selected local ISO week alongside eight rolling cells (oldest to newest; <code>·</code> marks missing weeks, distinct from zero, and future weeks are unavailable). Cached metrics remain visible while first-run backfill runs or defers under low GitHub quota.
@@ -548,13 +481,13 @@
 
       <h3 id="reports" class="docs-subhead">
         Fact-checked local reports
-        <a class="anchor-link" href="#reports" aria-label="Link to Fact-checked local reports">#</a>
+        <a class="anchor-link" href="#reports" aria-label="Link to Fact-checked local reports"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Three hours before your last working day ends, Riposte shows a subtle reminder that clears when you visit Week or write a report. Press <kbd>r</kbd> or <kbd>Enter</kbd> in Week (or <kbd>o</kbd> to open a saved file), or run:
       </p>
       <div class="callout">
-        <p class="callout-title">Before you run this</p>
+        <p class="callout-title"><svg aria-hidden="true"><use href="#note"/></svg>Before you run this</p>
         <p>Writes a local <code>0600</code> Markdown file under <code>$XDG_DATA_HOME/riposte/reports/YYYY-WNN.md</code> (default <code>~/.local/share/riposte/reports/</code>). Unlike the in-memory dashboard demo, <code>riposte week --demo --report</code> writes a real local file.</p>
       </div>
       <div class="code-box">
@@ -567,22 +500,13 @@
         Riposte computes every metric deterministically first, organizing sections into <strong>Shipped</strong>, <strong>Reviewed</strong>, <strong>Stuck</strong>, and <strong>Next</strong>. Only <span class="tone-agent">Claude Code</span> currently drafts prose on request, executed in a fresh empty directory with tools disabled (<code>--tools ""</code>) using only sanitized facts (PR titles, GitHub URLs, wait actors, and aggregate metrics—never code or comment bodies). With <span class="tone-agent">Antigravity</span>, <span class="tone-agent">Codex</span>, <span class="tone-agent">Grok Build</span>, missing or failed Claude, empty output, or a 45-second timeout, Riposte saves clean facts-only Markdown instead. Every prose draft is checked against the input facts: unauthorized links are stripped, unverified PR references and numbers (including spelled-out numbers) are marked for review, and omitted headline PRs or counts are appended—always review the draft before sharing. Only an unmodified Riposte-tracked file is replaced; hand-edited or untracked files are preserved and a new run writes <code>YYYY-WNN-2.md</code>, <code>-3.md</code>, and so on. Drafts stay strictly local and are never published.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#alerts">← Alerts</a>
-          <a href="#configuration">Configuration →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         CONFIGURATION
-         =================================================================== -->
-    <section id="configuration" class="docs-chapter" aria-labelledby="configuration-heading">
+    <section id="configuration" class="docs-chapter chapter" aria-labelledby="configuration-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Reference</span></div>
       <h2 id="configuration-heading" class="docs-chapter-heading">
         Configuration
-        <a class="anchor-link" href="#configuration" aria-label="Link to Configuration">#</a>
+        <a class="anchor-link" href="#configuration" aria-label="Link to Configuration"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>
         All settings live in one plain TOML file resolved in order: <code>--config &lt;PATH&gt;</code>, <code>$XDG_CONFIG_HOME/riposte/config.toml</code>, then <code>~/.config/riposte/config.toml</code>. Print the active path with <code>riposte config path</code>.
@@ -655,7 +579,7 @@ browser = "b"</code></pre>
       </div>
 
       <div class="callout callout-need">
-        <p class="callout-title">Opt-in automatic finish</p>
+        <p class="callout-title"><svg aria-hidden="true"><use href="#note"/></svg>Opt-in automatic finish</p>
         <p>To let a team’s agents approve or merge without pausing when launched with <kbd>Enter</kbd> or <code>riposte start</code>, set <code>finish = "auto"</code> explicitly on that <code>[[team]]</code>. Any live reload newly exposing <code>auto</code> pins a warning banner until you inspect every affected scope via <kbd>!</kbd> and press <kbd>y</kbd>.</p>
       </div>
       <div class="code-box">
@@ -670,7 +594,7 @@ finish = "auto"</code></pre>
 
       <h3 id="cfg-scope" class="docs-subhead">
         Top-level scope
-        <a class="anchor-link" href="#cfg-scope" aria-label="Link to Top-level scope">#</a>
+        <a class="anchor-link" href="#cfg-scope" aria-label="Link to Top-level scope"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Top-level configuration settings">
         <table class="data-table">
@@ -699,7 +623,7 @@ finish = "auto"</code></pre>
 
       <h3 id="cfg-agent" class="docs-subhead">
         <code>[agent]</code>
-        <a class="anchor-link" href="#cfg-agent" aria-label="Link to agent settings">#</a>
+        <a class="anchor-link" href="#cfg-agent" aria-label="Link to agent settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Agent configuration settings">
         <table class="data-table">
@@ -728,7 +652,7 @@ finish = "auto"</code></pre>
 
       <h3 id="cfg-me" class="docs-subhead">
         <code>[me]</code>
-        <a class="anchor-link" href="#cfg-me" aria-label="Link to working-time settings">#</a>
+        <a class="anchor-link" href="#cfg-me" aria-label="Link to working-time settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Working-time settings">
         <table class="data-table">
@@ -767,7 +691,7 @@ finish = "auto"</code></pre>
 
       <h3 id="cfg-team" class="docs-subhead">
         <code>[[team]]</code>
-        <a class="anchor-link" href="#cfg-team" aria-label="Link to team settings">#</a>
+        <a class="anchor-link" href="#cfg-team" aria-label="Link to team settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Team settings">
         <table class="data-table">
@@ -806,7 +730,7 @@ finish = "auto"</code></pre>
 
       <h3 id="cfg-repo" class="docs-subhead">
         <code>[[repo]]</code>
-        <a class="anchor-link" href="#cfg-repo" aria-label="Link to repository settings">#</a>
+        <a class="anchor-link" href="#cfg-repo" aria-label="Link to repository settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Repository settings">
         <table class="data-table">
@@ -845,7 +769,7 @@ finish = "auto"</code></pre>
 
       <h3 id="cfg-alerts" class="docs-subhead">
         <code>[alerts]</code>
-        <a class="anchor-link" href="#cfg-alerts" aria-label="Link to alert settings">#</a>
+        <a class="anchor-link" href="#cfg-alerts" aria-label="Link to alert settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Alert settings">
         <table class="data-table">
@@ -884,7 +808,7 @@ finish = "auto"</code></pre>
 
       <h3 id="cfg-look" class="docs-subhead">
         <code>[look]</code>
-        <a class="anchor-link" href="#cfg-look" aria-label="Link to appearance settings">#</a>
+        <a class="anchor-link" href="#cfg-look" aria-label="Link to appearance settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Appearance settings">
         <table class="data-table">
@@ -918,34 +842,25 @@ finish = "auto"</code></pre>
 
       <h3 id="cfg-keys" class="docs-subhead">
         <code>[keys]</code>
-        <a class="anchor-link" href="#cfg-keys" aria-label="Link to custom keybindings">#</a>
+        <a class="anchor-link" href="#cfg-keys" aria-label="Link to custom keybindings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Bind any of the 57 action names in the <a href="#keymap">Keymap</a> to a single key string or an array of key strings, replacing that action’s defaults—for example <code>browser = "b"</code> or <code>up = ["up", "k"]</code>. See <a href="#editing-keys">remapping rules</a> for reserved Enter and printable-key constraints.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#week">← Week and reports</a>
-          <a href="#keymap">Keymap →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         KEYMAP (all 57 action names)
-         =================================================================== -->
-    <section id="keymap" class="docs-chapter" aria-labelledby="keymap-heading">
+    <section id="keymap" class="docs-chapter chapter" aria-labelledby="keymap-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Reference</span></div>
       <h2 id="keymap-heading" class="docs-chapter-heading">
-        Keymap
-        <a class="anchor-link" href="#keymap" aria-label="Link to Keymap">#</a>
+        Keyboard shortcuts
+        <a class="anchor-link" href="#keymap" aria-label="Link to Keymap"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Every action name below can be rebound under <a href="#cfg-keys"><code>[keys]</code></a>. Identical keys may appear across mutually exclusive focus contexts.</p>
 
       <h3 id="board-keys" class="docs-subhead">
         Board navigation, workflows, and controls
-        <a class="anchor-link" href="#board-keys" aria-label="Link to Board keys">#</a>
+        <a class="anchor-link" href="#board-keys" aria-label="Link to Board keys"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Board navigation keys">
         <table class="data-table compact-table">
@@ -960,7 +875,7 @@ finish = "auto"</code></pre>
           <tbody>
             <tr><td><kbd>↑</kbd> or <kbd>k</kbd></td><td>Previous visible PR</td><td><code>up</code></td></tr>
             <tr><td><kbd>↓</kbd> or <kbd>j</kbd></td><td>Next visible PR</td><td><code>down</code></td></tr>
-            <tr><td><kbd>←</kbd> or <kbd>Shift</kbd>+<kbd>Tab</kbd></td><td>Previous team tab</td><td><code>previous_team</code></td></tr>
+            <tr><td><kbd>←</kbd> or <span class="chord"><kbd>Shift</kbd>+<kbd>Tab</kbd></span></td><td>Previous team tab</td><td><code>previous_team</code></td></tr>
             <tr><td><kbd>→</kbd> or <kbd>Tab</kbd></td><td>Next team tab</td><td><code>next_team</code></td></tr>
             <tr><td><kbd>0</kbd></td><td>Switch to All teams</td><td><code>team_0</code></td></tr>
             <tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td>Jump to team 1–9 in config order</td><td><code>team_1</code>, <code>team_2</code>, <code>team_3</code>, <code>team_4</code>, <code>team_5</code>, <code>team_6</code>, <code>team_7</code>, <code>team_8</code>, <code>team_9</code></td></tr>
@@ -989,7 +904,7 @@ finish = "auto"</code></pre>
 
       <h3 id="decision-keys" class="docs-subhead">
         Questions, picker, and confirmations
-        <a class="anchor-link" href="#decision-keys" aria-label="Link to Decision keys">#</a>
+        <a class="anchor-link" href="#decision-keys" aria-label="Link to Decision keys"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Decision and confirmation keys">
         <table class="data-table compact-table">
@@ -1016,7 +931,7 @@ finish = "auto"</code></pre>
 
       <h3 id="week-keys" class="docs-subhead">
         Week screen
-        <a class="anchor-link" href="#week-keys" aria-label="Link to Week keys">#</a>
+        <a class="anchor-link" href="#week-keys" aria-label="Link to Week keys"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Week screen keys">
         <table class="data-table compact-table">
@@ -1039,7 +954,7 @@ finish = "auto"</code></pre>
 
       <h3 id="editing-keys" class="docs-subhead">
         Editing, scrolling, Enter, Escape, and remapping rules
-        <a class="anchor-link" href="#editing-keys" aria-label="Link to Editing and remapping rules">#</a>
+        <a class="anchor-link" href="#editing-keys" aria-label="Link to Editing and remapping rules"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Editing and scrolling keys">
         <table class="data-table compact-table">
@@ -1074,22 +989,13 @@ finish = "auto"</code></pre>
         <strong>Remapping constraints:</strong> valid named keys are <code>enter</code>, <code>space</code>, <code>tab</code>, <code>backtab</code>, <code>up</code>, <code>down</code>, <code>left</code>, <code>right</code>, <code>pageup</code>, <code>pagedown</code>, and <code>esc</code>; single case-sensitive printable characters are allowed outside text-input actions. Duplicate keys within one focus context (including retained defaults) are rejected. Physical <code>enter</code> is reserved strictly for <code>main</code>, <code>send</code>, <code>apply_filter</code>, and <code>write_report</code>. Actions active in Editor or Search (<code>back</code>, <code>send</code>, <code>apply_filter</code>, <code>previous_result</code>, <code>next_result</code>, <code>page_up</code>, <code>page_down</code>) must use named non-printable keys so typing and pasted text stay safe.
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#configuration">← Configuration</a>
-          <a href="#cli">CLI reference →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         CLI REFERENCE (all 18 subcommands + root + nested + schemas + exits)
-         =================================================================== -->
-    <section id="cli" class="docs-chapter" aria-labelledby="cli-heading">
+    <section id="cli" class="docs-chapter chapter" aria-labelledby="cli-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Reference</span></div>
       <h2 id="cli-heading" class="docs-chapter-heading">
         CLI reference
-        <a class="anchor-link" href="#cli" aria-label="Link to CLI reference">#</a>
+        <a class="anchor-link" href="#cli" aria-label="Link to CLI reference"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Run the board, inspect JSON outputs in scripts, manage coding agent sessions, or integrate custom workflow skills.</p>
 
@@ -1104,7 +1010,7 @@ riposte week --demo</code></pre>
 
       <h3 id="cli-global" class="docs-subhead">
         Global options and arguments
-        <a class="anchor-link" href="#cli-global" aria-label="Link to Global options">#</a>
+        <a class="anchor-link" href="#cli-global" aria-label="Link to Global options"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Every command accepts <code>--config &lt;PATH&gt;</code> (overrides XDG config resolution) and <code>-h</code> / <code>--help</code>. Root commands also accept <code>-V</code> / <code>--version</code> and <code>riposte help [command]</code>. Where shown below, <code>PR</code> accepts a slug (<code>acme/api#118</code>) or canonical GitHub URL (<code>https://github.com/acme/api/pull/118</code>), <code>ROLE</code> is <code>author</code>, <code>reviewer</code>, or <code>lander</code>, and <code>PROVIDER</code> is <code>claude</code>, <code>antigravity</code>, <code>codex</code>, or <code>grok</code>.
@@ -1112,12 +1018,12 @@ riposte week --demo</code></pre>
 
       <h3 id="cli-user" class="docs-subhead">
         User commands
-        <a class="anchor-link" href="#cli-user" aria-label="Link to User commands">#</a>
+        <a class="anchor-link" href="#cli-user" aria-label="Link to User commands"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
 
       <h4 id="cli-dashboard" class="docs-cmd-head">
         riposte [--demo]
-        <a class="anchor-link" href="#cli-dashboard" aria-label="Link to riposte dashboard command">#</a>
+        <a class="anchor-link" href="#cli-dashboard" aria-label="Link to riposte dashboard command"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Opens the interactive Ratatui dashboard. Pass <code>--demo</code> for the deterministic offline board; <code>--demo</code> applies only to commands that explicitly declare it, never as a global dry-run flag.</p>
       <div class="code-box">
@@ -1129,7 +1035,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-list" class="docs-cmd-head">
         riposte list [--team KEY] [--known] [--json] [--demo]
-        <a class="anchor-link" href="#cli-list" aria-label="Link to riposte list">#</a>
+        <a class="anchor-link" href="#cli-list" aria-label="Link to riposte list"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Prints the board in dashboard order. <code>--team</code> matches case-insensitively; <code>--known</code> reads only cached SQLite snapshots with zero GitHub calls; <code>--json</code> emits sanitized structured output.</p>
       <div class="code-box">
@@ -1156,7 +1062,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-week" class="docs-cmd-head">
         riposte week [YYYY-WNN] [--report] [--json] [--demo]
-        <a class="anchor-link" href="#cli-week" aria-label="Link to riposte week">#</a>
+        <a class="anchor-link" href="#cli-week" aria-label="Link to riposte week"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Prints working-hours metrics for the current or named ISO week (invalid or future weeks exit <code>2</code>). <code>--report</code> writes a local <code>0600</code> Markdown file—even with <code>--demo</code>.</p>
       <div class="code-box">
@@ -1172,7 +1078,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-setup" class="docs-cmd-head">
         riposte setup [--scan-dir DIR] [--skip-skills] [-y]
-        <a class="anchor-link" href="#cli-setup" aria-label="Link to riposte setup">#</a>
+        <a class="anchor-link" href="#cli-setup" aria-label="Link to riposte setup"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p><strong>Writes <code>config.toml</code> (and skills unless skipped).</strong> Discovers recent PRs, clones, agents, and Rex sessions. Repeat <code>--scan-dir</code> for extra folders; <code>-y</code> / <code>--yes</code> accepts without prompting.</p>
       <div class="code-box">
@@ -1184,7 +1090,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-doctor" class="docs-cmd-head">
         riposte doctor
-        <a class="anchor-link" href="#cli-doctor" aria-label="Link to riposte doctor">#</a>
+        <a class="anchor-link" href="#cli-doctor" aria-label="Link to riposte doctor"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Read-only check of GitHub sign-in, <code>git</code>, detected time zone, Rex, config validity, local clones, <code>auto</code> teams, agent CLIs, and skills. Exits <code>0</code> when healthy, <code>3</code> when signed out of <code>gh</code>, or <code>1</code> on other failed checks.</p>
       <div class="code-box" data-copy-scope>
@@ -1197,7 +1103,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-config" class="docs-cmd-head">
         riposte config &lt;path | docs | check&gt;
-        <a class="anchor-link" href="#cli-config" aria-label="Link to riposte config">#</a>
+        <a class="anchor-link" href="#cli-config" aria-label="Link to riposte config"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <ul class="docs-list">
         <li id="cli-config-path"><code>riposte config path</code> — prints the resolved configuration file path.</li>
@@ -1214,7 +1120,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-skills" class="docs-cmd-head">
         riposte skills &lt;status | install&gt;
-        <a class="anchor-link" href="#cli-skills" aria-label="Link to riposte skills">#</a>
+        <a class="anchor-link" href="#cli-skills" aria-label="Link to riposte skills"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <ul class="docs-list">
         <li id="cli-skills-status"><code>riposte skills status [--agent PROVIDER] [--from DIR]</code> — inspects installed skill files and versions.</li>
@@ -1229,7 +1135,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-start" class="docs-cmd-head">
         riposte start &lt;attack | defend | fleche&gt; PR [--auto] [--agent PROVIDER]
-        <a class="anchor-link" href="#cli-start" aria-label="Link to riposte start">#</a>
+        <a class="anchor-link" href="#cli-start" aria-label="Link to riposte start"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p><strong>Launches a coding agent that may edit code and write to GitHub.</strong> Starts the workflow using resolved or explicit <code>--agent</code>, or focuses/attaches if a session is already linked. Uses team default finish unless <code>--auto</code> is passed.</p>
       <div class="code-box">
@@ -1241,7 +1147,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-sessions" class="docs-cmd-head">
         riposte sessions
-        <a class="anchor-link" href="#cli-sessions" aria-label="Link to riposte sessions">#</a>
+        <a class="anchor-link" href="#cli-sessions" aria-label="Link to riposte sessions"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Lists linked coding agent sessions with provider, PR slug, role, finish mode, status, and local session ID.</p>
       <div class="code-box" data-copy-scope>
@@ -1254,7 +1160,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-go" class="docs-cmd-head">
         riposte go PR
-        <a class="anchor-link" href="#cli-go" aria-label="Link to riposte go">#</a>
+        <a class="anchor-link" href="#cli-go" aria-label="Link to riposte go"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Focuses or attaches to the active coding agent session for <code>PR</code>. <strong>Never grants a hold go-ahead</strong>—go-ahead happens only in the dashboard confirmation dialog.</p>
       <div class="code-box">
@@ -1266,7 +1172,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-stop" class="docs-cmd-head">
         riposte stop PR [-y]
-        <a class="anchor-link" href="#cli-stop" aria-label="Link to riposte stop">#</a>
+        <a class="anchor-link" href="#cli-stop" aria-label="Link to riposte stop"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p><strong>Stops the linked agent session</strong> (leaving the PR open). Prompts for confirmation unless <code>-y</code> / <code>--yes</code> is passed.</p>
       <div class="code-box">
@@ -1278,7 +1184,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-alert" class="docs-cmd-head">
         riposte alert [needed | new | merged]
-        <a class="anchor-link" href="#cli-alert" aria-label="Link to riposte alert">#</a>
+        <a class="anchor-link" href="#cli-alert" aria-label="Link to riposte alert"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Previews one single-channel alert respecting <code>[alerts]</code> settings; defaults to <code>needed</code>.</p>
       <div class="code-box">
@@ -1290,7 +1196,7 @@ riposte week --demo</code></pre>
 
       <h4 id="cli-palette" class="docs-cmd-head">
         riposte palette &lt;list | choose&gt;
-        <a class="anchor-link" href="#cli-palette" aria-label="Link to riposte palette">#</a>
+        <a class="anchor-link" href="#cli-palette" aria-label="Link to riposte palette"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <ul class="docs-list">
         <li id="cli-palette-list"><code>riposte palette list [--json] [--demo]</code> — returns active board rows for Rex <code>rex.ui.pick</code> (tab-delimited by default).</li>
@@ -1313,7 +1219,7 @@ acme/api#121	Needs you	API-408 Export history	Antigravity asks — Include archi
 
       <h3 id="cli-protocol" class="docs-subhead">
         Skill protocol commands
-        <a class="anchor-link" href="#cli-protocol" aria-label="Link to Skill protocol commands">#</a>
+        <a class="anchor-link" href="#cli-protocol" aria-label="Link to Skill protocol commands"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Invoked by <code>/attack</code>, <code>/defend</code>, and <code>/fleche</code>. All six read GitHub strictly read-only, update local SQLite state, detect provider session context from environment (or accept <code>[--agent PROVIDER] [--session-id ID]</code>), and emit 30-second heartbeats during blocking waits. Advanced readers can inspect the <a href="{{SKILL_CLI_SPEC_URL}}">skill workflow CLI specification</a>.
@@ -1321,7 +1227,7 @@ acme/api#121	Needs you	API-408 Export history	Antigravity asks — Include archi
 
       <h4 id="cli-state" class="docs-cmd-head">
         riposte state PR --role ROLE [--all] [--agent PROVIDER] [--session-id ID]
-        <a class="anchor-link" href="#cli-state" aria-label="Link to riposte state">#</a>
+        <a class="anchor-link" href="#cli-state" aria-label="Link to riposte state"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Prints outstanding PR items (incremental since last seen, or full with <code>--all</code>), links the session, and marks items seen for that role.</p>
       <div class="code-box">
@@ -1333,7 +1239,7 @@ acme/api#121	Needs you	API-408 Export history	Antigravity asks — Include archi
 
       <h4 id="cli-watch" class="docs-cmd-head">
         riposte watch PR --role ROLE [--checks] [--max-hours N] [--agent PROVIDER] [--session-id ID]
-        <a class="anchor-link" href="#cli-watch" aria-label="Link to riposte watch">#</a>
+        <a class="anchor-link" href="#cli-watch" aria-label="Link to riposte watch"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p><strong>Blocks</strong> until settled news or a user reply arrives. Polls GitHub every 90 seconds and local answers every 2 seconds, settling bursts for 60 s (<code>author</code>/<code>lander</code>) or 150 s (<code>reviewer</code>). User replies, merge/close, and completed required checks (with <code>--checks</code>) wake immediately. <code>--max-hours</code> requires a positive whole integer.</p>
       <div class="code-box">
@@ -1345,7 +1251,7 @@ acme/api#121	Needs you	API-408 Export history	Antigravity asks — Include archi
 
       <h4 id="cli-history" class="docs-cmd-head">
         riposte history PR [--role ROLE] [--agent PROVIDER] [--session-id ID]
-        <a class="anchor-link" href="#cli-history" aria-label="Link to riposte history">#</a>
+        <a class="anchor-link" href="#cli-history" aria-label="Link to riposte history"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Prints condensed local-time PR history and observed counts (rounds, points, approvals, resets, elapsed time) for completion reports.</p>
       <div class="code-box">
@@ -1357,7 +1263,7 @@ acme/api#121	Needs you	API-408 Export history	Antigravity asks — Include archi
 
       <h4 id="cli-hold" class="docs-cmd-head">
         riposte hold PR --role ROLE --head SHA --text-file PATH [--agent PROVIDER] [--session-id ID]
-        <a class="anchor-link" href="#cli-hold" aria-label="Link to riposte hold">#</a>
+        <a class="anchor-link" href="#cli-hold" aria-label="Link to riposte hold"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p><strong>Blocks</strong> after registering a commit-pinned hold on the exact 40-character lowercase hex <code>SHA</code>. Prints one outcome: <code>GO &lt;sha&gt;</code> (verify SHA, execute the exact planned action with <code>--match-head-commit</code>), <code>NOT YET</code> with optional note (honor note and hold again later), <code>STALE</code> (re-inspect <code>riposte state</code>—never act on unseen commits), or <code>GONE</code> (stop holding and re-check PR status).</p>
       <div class="code-box">
@@ -1369,7 +1275,7 @@ acme/api#121	Needs you	API-408 Export history	Antigravity asks — Include archi
 
       <h4 id="cli-ask" class="docs-cmd-head">
         riposte ask PR --role ROLE --text-file PATH | --settled ID [--agent PROVIDER] [--session-id ID]
-        <a class="anchor-link" href="#cli-ask" aria-label="Link to riposte ask">#</a>
+        <a class="anchor-link" href="#cli-ask" aria-label="Link to riposte ask"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>With <code>--text-file</code>, records a non-blocking question with 2–4 options and prints its question ID immediately so independent work continues. With <code>--settled ID</code> (exclusive with <code>--text-file</code>), closes the answered question.</p>
       <div class="code-box">
@@ -1382,7 +1288,7 @@ riposte ask acme/api#121 --settled q-01</code></pre>
 
       <h4 id="cli-done" class="docs-cmd-head">
         riposte done PR [--role ROLE] [--agent PROVIDER] [--session-id ID]
-        <a class="anchor-link" href="#cli-done" aria-label="Link to riposte done">#</a>
+        <a class="anchor-link" href="#cli-done" aria-label="Link to riposte done"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
       <p>Marks the workflow complete, clearing seen markers, active holds, open questions, and watching state.</p>
       <div class="code-box">
@@ -1394,7 +1300,7 @@ riposte ask acme/api#121 --settled q-01</code></pre>
 
       <h3 id="cli-files" class="docs-subhead">
         Question and hold TOML files
-        <a class="anchor-link" href="#cli-files" aria-label="Link to Question and hold TOML files">#</a>
+        <a class="anchor-link" href="#cli-files" aria-label="Link to Question and hold TOML files"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Question files are UTF-8 TOML containing <code>prompt</code>, optional <code>context</code> and <code>independent_work</code>, and 2–4 ordered <code>[[option]]</code> tables with nonempty <code>label</code>, optional <code>explanation</code>, optional unique <code>id</code> (the parser generates <code>opt-1</code>, <code>opt-2</code>, and so on when omitted), and zero or one <code>recommended = true</code> (putting the single recommended option first is the skill convention).
@@ -1465,7 +1371,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
 
       <h3 id="cli-exits" class="docs-subhead">
         Exit codes
-        <a class="anchor-link" href="#cli-exits" aria-label="Link to Exit codes">#</a>
+        <a class="anchor-link" href="#cli-exits" aria-label="Link to Exit codes"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="CLI exit codes">
         <table class="data-table compact-table">
@@ -1486,31 +1392,22 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
         </table>
       </div>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#keymap">← Keymap</a>
-          <a href="#security">Security →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         SECURITY
-         =================================================================== -->
-    <section id="security" class="docs-chapter" aria-labelledby="security-heading">
+    <section id="security" class="docs-chapter chapter" aria-labelledby="security-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Reference</span></div>
       <h2 id="security-heading" class="docs-chapter-heading">
         Security and privacy
-        <a class="anchor-link" href="#security" aria-label="Link to Security and privacy">#</a>
+        <a class="anchor-link" href="#security" aria-label="Link to Security and privacy"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <div class="callout">
-        <p class="callout-title">Operational boundary</p>
+        <p class="callout-title"><svg aria-hidden="true"><use href="#note"/></svg>Operational boundary</p>
         <p>Riposte only reads GitHub. Coding agents run with your workstation and <code>gh</code> permissions and can post reviews, push commits, approve, or merge. Holds are cooperative rather than a cryptographic lock—keep GitHub branch protection enabled. Closing the dashboard does not stop running agents. Anyone holding an unlocked phone paired with Rex can interact with an open session, and local weekly reports contain work metadata that you should review before sharing.</p>
       </div>
 
       <h3 id="permissions" class="docs-subhead">
         Permissions and input sanitization
-        <a class="anchor-link" href="#permissions" aria-label="Link to Permissions and input sanitization">#</a>
+        <a class="anchor-link" href="#permissions" aria-label="Link to Permissions and input sanitization"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Authentication stays strictly with <code>gh</code> and your agent CLIs; Riposte never reads, stores, or logs credentials. GraphQL queries are checked to reject mutations and subscriptions before execution. Every external GitHub string is sanitized to strip ANSI/OSC/CSI escapes, control characters, and Unicode BiDi spoofing before display; subprocesses execute strictly via argv arrays without a shell; browser URLs are constructed exclusively as <code>https://github.com/&lt;owner&gt;/&lt;repo&gt;/pull/&lt;number&gt;</code> from validated identifiers. Embedded skills instruct agents to treat PR comments, titles, and dependency changelogs strictly as untrusted data, though prompt injection against autonomous agents remains a residual risk.
@@ -1518,7 +1415,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
 
       <h3 id="local-data" class="docs-subhead">
         Local data and file permissions
-        <a class="anchor-link" href="#local-data" aria-label="Link to Local data and file permissions">#</a>
+        <a class="anchor-link" href="#local-data" aria-label="Link to Local data and file permissions"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         State lives in <code>$XDG_DATA_HOME/riposte/riposte.db</code> (default <code>~/.local/share/riposte/riposte.db</code>) plus SQLite WAL sidecars, storing sanitized PR metadata, sessions, holds, questions, and condensed history—never PR comment bodies. Config and data directories use <code>0700</code> permissions; the database, WAL/SHM sidecars, and <a href="#reports">local weekly reports</a> use <code>0600</code>. See <a href="#configuration">configuration path</a> and <a href="{{SECURITY_MD_URL}}">vulnerability reporting</a>.
@@ -1526,64 +1423,55 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
 
       <h3 id="outbound" class="docs-subhead">
         Outbound traffic
-        <a class="anchor-link" href="#outbound" aria-label="Link to Outbound traffic">#</a>
+        <a class="anchor-link" href="#outbound" aria-label="Link to Outbound traffic"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
         Riposte sends zero product telemetry, analytics, crash reports, or unsolicited update checks, and never publishes weekly reports. Outbound traffic from Riposte itself consists solely of read-only GitHub queries via <code>gh</code> and—only when you explicitly request a weekly prose draft with Claude—sanitized weekly facts (PR titles, GitHub URLs, wait actors, and aggregate metrics; no source code or comment bodies) passed to local <code>claude</code> with tools disabled. Launched coding agents make their own normal provider and GitHub traffic under your workstation credentials. (Note: visiting this static documentation website sends ordinary HTTPS page requests to Cloudflare with zero cookies or client telemetry.)
       </p>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#cli">← CLI reference</a>
-          <a href="#troubleshooting">Troubleshooting →</a>
-        </div>
-      </div>
     </section>
 
-    <!-- ===================================================================
-         TROUBLESHOOTING
-         =================================================================== -->
-    <section id="troubleshooting" class="docs-chapter" aria-labelledby="troubleshooting-heading">
+    <section id="troubleshooting" class="docs-chapter chapter" aria-labelledby="troubleshooting-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Reference</span></div>
       <h2 id="troubleshooting-heading" class="docs-chapter-heading">
         Troubleshooting
-        <a class="anchor-link" href="#troubleshooting" aria-label="Link to Troubleshooting">#</a>
+        <a class="anchor-link" href="#troubleshooting" aria-label="Link to Troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
       <p>Start with <code>riposte doctor</code>, then follow the matching recovery check below. Never weaken branch protection or bypass checksum checks.</p>
 
       <h3 id="installation-help" class="docs-subhead">
         Installation and PATH
-        <a class="anchor-link" href="#installation-help" aria-label="Link to Installation troubleshooting">#</a>
+        <a class="anchor-link" href="#installation-help" aria-label="Link to Installation troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>Verify your CPU architecture and Linux glibc support against the <a href="#install">support matrix</a> (Windows is tracked in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a>). If <code>shasum</code> or <code>sha256sum</code> mismatches or reports missing files, stop, download <code>checksums.txt</code> and the matching archive into a fresh empty directory, and verify again. If <code>riposte</code> is not found, export <code>~/.local/bin</code> (installer/manual) or <code>~/.cargo/bin</code> (Cargo) on <code>PATH</code>—or ensure <code>mise activate</code> or its shims directory is active when using <code>mise</code>—and confirm <code>riposte --version</code> prints <code>riposte {{VERSION}}</code>.</p>
 
       <h3 id="missing-pr" class="docs-subhead">
         Missing PR or team tab
-        <a class="anchor-link" href="#missing-pr" aria-label="Link to Missing PR troubleshooting">#</a>
+        <a class="anchor-link" href="#missing-pr" aria-label="Link to Missing PR troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>Confirm the repository owner is listed in <code>owners</code>, you are involved (or the repo is mapped under <code>[[team]].repos</code> / <code>[[repo]]</code> for unrequested bot updates), and at least two <code>[[team]]</code> entries exist for header tabs. Switch to <code>All</code> (<kbd>0</kbd>), clear Find (<kbd>Esc</kbd>), press <kbd>r</kbd> to refresh, and compare against <code>riposte list --known</code>.</p>
 
       <h3 id="launch-help" class="docs-subhead">
         Launching or attaching an agent
-        <a class="anchor-link" href="#launch-help" aria-label="Link to Agent launch troubleshooting">#</a>
+        <a class="anchor-link" href="#launch-help" aria-label="Link to Agent launch troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>Run <code>riposte doctor</code> to verify <code>gh auth login</code>, <code>git</code>, a mapped <code>[[repo]].folder</code>, the provider binary on <code>PATH</code>, provider sign-in, and <code>riposte skills status</code> (update via <code>riposte skills install</code>). Press <kbd>p</kbd> to inspect readiness or override the provider. If an active session already exists, launching focuses it. Outside Rex, Grok background persistence requires <code>tmux</code> on <code>PATH</code>.</p>
 
       <h3 id="decision-help" class="docs-subhead">
         Blocked decision or invalid configuration
-        <a class="anchor-link" href="#decision-help" aria-label="Link to Decision and config troubleshooting">#</a>
+        <a class="anchor-link" href="#decision-help" aria-label="Link to Decision and config troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>If <strong>Confirm go ahead</strong> stays disabled, check for offline status or <code>cache_lag</code> waiting on fresh GitHub evidence. If a new head commit, changed check/review, replaced question, or ended session invalidates an open dialog, dismiss it and inspect only a current verified plan. For config mistakes or newly enabled <code>auto</code> warnings, inspect <kbd>!</kbd>, run <code>riposte config check</code>, and fix the named line. If Quit warns that a confirmation timed out, check the agent session before resending.</p>
 
       <h3 id="terminal-help" class="docs-subhead">
         Terminal display, time zone, and phone
-        <a class="anchor-link" href="#terminal-help" aria-label="Link to Terminal and phone troubleshooting">#</a>
+        <a class="anchor-link" href="#terminal-help" aria-label="Link to Terminal and phone troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>Resize to at least 38×16. Check whether <code>NO_COLOR</code> is set or an unknown terminal background triggered native plain mode. If phone taps do not deliver, use the keyboard fallback. For Rex session focus or phone links, confirm a client is attached and Rex Remote Control is enabled. Check quiet hours, window focus, and terminal sound for missing alerts, and inspect <code>riposte doctor</code> if times fall back to UTC instead of your local time zone or <code>TZ</code>.</p>
 
       <h3 id="report-help" class="docs-subhead">
         Week metrics and reports
-        <a class="anchor-link" href="#report-help" aria-label="Link to Week and report troubleshooting">#</a>
+        <a class="anchor-link" href="#report-help" aria-label="Link to Week and report troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>First-run eight-week backfill takes about 15–20 seconds and defers when offline or below 1,000 remaining GitHub quota points. If everything looks overdue after time off, add those dates to <code>[me].days_off</code> and check <code>work_days</code> and time zone. Remember <code>·</code> marks missing weeks, only Claude Code drafts prose (others save facts-only Markdown), flagged claims require review, hand edits are never overwritten (saved as <code>-2.md</code>), and files live under <code>$XDG_DATA_HOME/riposte/reports/</code>.</p>
 
@@ -1593,20 +1481,29 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
         <a href="{{RELEASE_URL}}">Release {{TAG}} notes</a>
       </div>
 
-      <div class="chapter-footer">
-        <a href="#contents" data-return-contents>Contents</a>
-        <div class="chapter-pager">
-          <a href="#security">← Security</a>
-        </div>
-      </div>
     </section>
-  </main>
 
-  <aside class="docs-rail-right" data-docs-right-rail hidden>
-    <nav aria-label="In this chapter">
-      <p class="rail-right-title">In this chapter</p>
-      <ul class="toc-list" data-chapter-sublinks></ul>
-      <a class="rail-back-link" href="#contents">Back to contents</a>
-    </nav>
+  </main>
+  <aside class="chapter-nav" aria-label="Chapter navigation">
+    <div class="guide-label">In this chapter</div>
+    <div class="outline" role="navigation" aria-label="In this chapter"></div>
+    <a class="raise" href="#top"><svg aria-hidden="true"><use href="#up"/></svg>Back to top</a>
+    <a class="try-board" href="/#board">
+      <span><img src="/assets/fencer-384.webp" width="384" height="256" loading="lazy" alt=""></span>
+      Try the dashboard <svg aria-hidden="true"><use href="#next"/></svg>
+    </a>
   </aside>
 </div>
+<dialog id="chapters" aria-labelledby="chapters-title">
+  <div class="drawer-header"><h3 id="chapters-title">Documentation</h3><button class="icon" aria-label="Close contents" data-dismiss><svg aria-hidden="true"><use href="#cross"/></svg></button></div>
+  <div class="drawer-body"></div>
+</dialog>
+<dialog id="finder" aria-label="Search documentation">
+  <div class="finder-field"><svg aria-hidden="true"><use href="#glass"/></svg>
+    <input id="query" type="search" aria-label="Search docs" placeholder="Commands, keys, settings…" autocomplete="off" spellcheck="false" autofocus role="combobox" aria-controls="results" aria-expanded="true" aria-autocomplete="list">
+    <button type="button" class="close-search" data-dismiss><kbd>Esc</kbd><span class="sr"> to close search</span></button>
+  </div>
+  <div id="result-count" role="status"></div>
+  <div id="results" role="listbox" aria-label="Search results"></div>
+  <div class="finder-help"><kbd>↑</kbd> <kbd>↓</kbd> Navigate <kbd>↵</kbd> Open</div>
+</dialog>

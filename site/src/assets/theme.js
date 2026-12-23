@@ -27,13 +27,13 @@
     }
     root.setAttribute("data-resolved-theme", effective);
     var metas = document.querySelectorAll('meta[name="theme-color"]');
-    var color = effective === "dark" ? "#0D1117" : "#FFFFFF";
+    var color = effective === "dark" ? "#0e1016" : "#fdfdfe";
     for (var i = 0; i < metas.length; i++) {
       if (choice === "dark" || choice === "light") {
         metas[i].setAttribute("content", color);
       } else {
         var m = metas[i].getAttribute("media") || "";
-        metas[i].setAttribute("content", m.indexOf("dark") !== -1 ? "#0D1117" : "#FFFFFF");
+        metas[i].setAttribute("content", m.indexOf("dark") !== -1 ? "#0e1016" : "#fdfdfe");
       }
     }
     return effective;

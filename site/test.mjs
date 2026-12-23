@@ -284,40 +284,10 @@ function parseMiniDom(html) {
 
 function runDocs(docsHtml, docsJs) {
   const document = parseMiniDom(docsHtml);
-  let onScroll;
-  const windowObj = {
-    document,
-    innerWidth: 1280,
-    innerHeight: 800,
-    scrollY: 0,
-    location: { hash: "" },
-    addEventListener(type, handler) {
-      if (type === "scroll") onScroll = handler;
-    },
-    requestAnimationFrame(handler) {
-      handler();
-    },
-    setTimeout() {
-      return 1;
-    },
-    clearTimeout() {},
-  };
-  const headings = document.querySelectorAll("#install, #demo, section.docs-chapter[id], h3[id], h4[id]");
-  headings.forEach((heading, index) => {
-    heading.getBoundingClientRect = () => ({ top: index * 200 - windowObj.scrollY });
-  });
-  document.documentElement.scrollHeight = headings.length * 200;
-  vm.runInNewContext(docsJs, { window: windowObj, document });
-  assert.ok(windowObj.__riposteDocsSearch, "docs.js must expose __riposteDocsSearch");
-  return {
-    document,
-    search: windowObj.__riposteDocsSearch,
-    scrollTo(id) {
-      const target = document.getElementById(id);
-      windowObj.scrollY += target.getBoundingClientRect().top;
-      onScroll();
-    },
-  };
+  const window = {};
+  vm.runInNewContext(docsJs, { window, document });
+  assert.ok(window.__riposteDocsSearch, "The manual index must be available to the finder");
+  return { document, search: window.__riposteDocsSearch };
 }
 
 const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "riposte-site-test-"));
@@ -380,7 +350,7 @@ try {
   const headers = fs.readFileSync(path.join(outA, "_headers"), "utf8");
   assert.match(
     headers,
-    /Content-Security-Policy: default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'none'; font-src 'none'; worker-src 'none'/
+    /Content-Security-Policy: default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'none'; font-src 'self'; worker-src 'none'/
   );
   assert.match(headers, /Referrer-Policy: no-referrer/);
   assert.match(headers, /X-Content-Type-Options: nosniff/);
@@ -478,10 +448,25 @@ try {
   }
 
   const installModule = (html) => html.match(/<section id="install"[^>]*>[\s\S]*?<\/section>/)?.[0];
-  const install = installModule(homeHtml);
-  assert.ok(install, "Home must include the install module");
-  assert.equal(installModule(docsHtml), install, "Home and Docs must share identical installation markup");
-  const steps = parseMiniDom(install).querySelectorAll("ol.manual-steps li");
+  const install = installModule(docsHtml);
+  const quickStart = installModule(homeHtml);
+  assert.ok(install && quickStart, "Both pages must include installation");
+  const quickDom = parseMiniDom(quickStart);
+  const manualDom = parseMiniDom(install);
+  for (const id of ["installer", "mise", "manual", "cargo", "demo"]) {
+    const commands = (dom) => dom.getElementById(id).querySelectorAll("pre code").map(el => el.textContent);
+    const quick = commands(quickDom);
+    assert.ok(quick.length, `No quick start commands in #${id}`);
+    assert.deepEqual(quick, commands(manualDom).filter(code => !code.startsWith("mise upgrade ")), `Mismatched commands in #${id}`);
+  }
+  for (const dom of [quickDom, manualDom]) {
+    const manual = dom.getElementById("manual").textContent;
+    assert.match(manual, /checksums\.txt[\s\S]*shasum [\s\S]*sha256sum [\s\S]*OK[\s\S]*tar -xzf /);
+    for (const id of ["installer", "mise", "manual", "cargo"]) {
+      assert.ok(dom.querySelector(`[aria-controls="${id}"]`) || dom.querySelector(`[data-tab-for="${id}"]`));
+    }
+  }
+  const steps = manualDom.querySelectorAll("ol.manual-steps li");
   assert.equal(steps.length, 3);
   assert.equal(steps[0].firstElementChild.tagName, "P");
   assert.equal(steps[0].firstElementChild.querySelector("a code")?.textContent, "checksums.txt");
@@ -493,7 +478,7 @@ try {
     for (const phrase of [
       "Apple Silicon (ARM64)",
       "x86_64 and ARM64, glibc",
-      "Not yet supported",
+
       "issues/36",
       "shasum -a 256 -c --ignore-missing checksums.txt",
       "sha256sum -c --ignore-missing checksums.txt",
@@ -509,6 +494,8 @@ try {
       assert.ok(html.includes(phrase), `${label} missing required install/OS text: ${phrase}`);
     }
   }
+  assert.match(install, /Windows[\s\S]*Not yet supported/);
+  assert.ok(quickStart.includes("Windows isn’t supported yet"));
   assert.ok(docsHtml.includes('id="upgrade"'), "Docs missing #upgrade section");
 
   assert.ok(
@@ -567,33 +554,51 @@ try {
   runBuild({ SITE_REPO_ROOT: fakeRepo, SITE_OUT_DIR: outBump });
   const bumpedHome = fs.readFileSync(path.join(outBump, "index.html"), "utf8");
   const bumpedDocs = fs.readFileSync(path.join(outBump, "docs", "index.html"), "utf8");
+  for (const html of [bumpedHome, bumpedDocs]) {
+    assert.ok(html.includes(`https://raw.githubusercontent.com/zunh-dev/riposte/v${nextVersion}/scripts/install.sh`));
+    assert.ok(html.includes(`https://github.com/zunh-dev/riposte/releases/download/v${nextVersion}/checksums.txt`));
+    assert.ok(html.includes(`mise use -g github:zunh-dev/riposte@${nextVersion}`));
+    assert.ok(html.includes(`cargo install --git https://github.com/zunh-dev/riposte --tag v${nextVersion} --locked riposte`));
+  }
   assert.ok(bumpedHome.includes(`v${nextVersion}`));
   assert.ok(bumpedHome.includes(`riposte ${nextVersion}`));
   assert.ok(!bumpedHome.includes(currentVersion), `No stale ${currentVersion} should remain in bumped Home`);
   assert.ok(!bumpedDocs.includes(currentVersion), `No stale ${currentVersion} should remain in bumped Docs`);
   console.log(`PASS 6: Dynamic release sync (${currentVersion} -> ${nextVersion}) and mismatch failure verified`);
 
-  // 7. Critical budgets
-  const boardDark = fs.statSync(path.join(outA, "assets", "board-dark.png")).size;
-  const phoneDark = fs.statSync(path.join(outA, "assets", "phone-list-dark.png")).size;
-  const cssGz = gzipSync(fs.readFileSync(path.join(outA, "assets", "site.css")), { level: 9 }).length;
-  const homeGz = gzipSync(fs.readFileSync(path.join(outA, "index.html")), { level: 9 }).length;
-  const homeJsGz =
-    gzipSync(fs.readFileSync(path.join(outA, "assets", "theme.js")), { level: 9 }).length +
-    gzipSync(fs.readFileSync(path.join(outA, "assets", "site.js")), { level: 9 }).length;
-  const wideCritical = homeGz + cssGz + homeJsGz + boardDark;
-  const narrowCritical = homeGz + cssGz + homeJsGz + phoneDark;
-  assert.ok(wideCritical <= 330 * 1024, `Home wide critical ${(wideCritical / 1024).toFixed(1)} KiB > 330 KiB`);
-  assert.ok(narrowCritical <= 120 * 1024, `Home narrow critical ${(narrowCritical / 1024).toFixed(1)} KiB > 120 KiB`);
-  console.log(
-    `PASS 7: Critical budgets (wide ${(wideCritical / 1024).toFixed(1)} KiB <= 330 KiB, narrow ${(
-      narrowCritical / 1024
-    ).toFixed(1)} KiB <= 120 KiB)`
-  );
+  // 7. Count every linked stylesheet and script, including page-specific interactions.
+  function initialBytes(html, fonts, illustration) {
+    const scripts = [...html.matchAll(/<script[^>]+src="([^"]+)"/g)];
+    const styles = [...html.matchAll(/<link rel="stylesheet" href="([^"]+)"/g)];
+    const codeBytes = [...scripts, ...styles].reduce((bytes, [, file]) => {
+      const content = fs.readFileSync(path.join(outA, file));
+      if (file.endsWith(".js")) new vm.Script(content.toString(), { filename: file });
+      return bytes + gzipSync(content, { level: 9 }).length;
+    }, gzipSync(html, { level: 9 }).length);
+    return [...fonts, illustration].reduce(
+      (bytes, file) => bytes + fs.statSync(path.join(outA, "assets", file)).size, codeBytes
+    );
+  }
+  const fonts = ["geist.woff2", "geist-mono.woff2", "jetbrains-mono-Regular.woff2"];
+  const homeFonts = [...fonts, "jetbrains-mono-Bold.woff2"];
+  const wide = initialBytes(homeHtml, homeFonts, "fencer-1536.webp");
+  const narrow = initialBytes(homeHtml, homeFonts, "fencer-768.webp");
+  const docs = initialBytes(docsHtml, fonts, "fencer-384.webp");
+  assert.ok(wide <= 490 * 1024, `Home wide ${wide} bytes`);
+  assert.ok(narrow <= 370 * 1024, `Home narrow ${narrow} bytes`);
+  assert.ok(docs <= 245 * 1024, `Docs ${docs} bytes`);
+  assert.doesNotMatch(homeHtml, /<article[^>]+role="tabpanel"/, "tab panels must use a supported role");
+  assert.doesNotMatch(homeHtml, /<video\b|<link[^>]+\.mp4/);
+  assert.ok(homeHtml.includes('id="demo-board"') && homeHtml.includes('id="workflows"'));
+  const boardJs = fs.readFileSync(path.join(outA, "assets", "board.js"), "utf8");
+  assert.doesNotMatch(boardJs, /Approve as you|holds for approval and merge/);
+  assert.ok(homeHtml.includes("Flèche") && homeHtml.includes("You approve and merge it."));
+  assert.ok(!docsHtml.includes("/assets/board.js") && !homeHtml.includes("/assets/docs.js"));
+  console.log(`PASS 7: Critical bundles including local fonts and art (${wide}, ${narrow}, ${docs} bytes)`);
 
-  // 8. Docs search ranking regression checks against the generated docs/index.html & docs.js
-  const docsJs = fs.readFileSync(path.join(outA, "assets", "docs.js"), "utf8");
-  const { search: docsSearch, document, scrollTo } = runDocs(docsHtml, docsJs);
+  // 8. Exercise the same search index used by the manual on the generated HTML.
+  const docsJs = fs.readFileSync(path.join(outA, "assets", "search.js"), "utf8");
+  const { search: docsSearch, document } = runDocs(docsHtml, docsJs);
   const topIds = (q, n = 3) => docsSearch.rank(q).slice(0, n).map((hit) => hit.entry.id);
 
   assert.equal(topIds("update")[0], "upgrade", `Expected 'update' -> #upgrade first, got ${topIds("update")}`);
@@ -618,31 +623,36 @@ try {
   assert.equal(topIds("fleche")[1], "fleche", `Expected 'fleche' -> #fleche second, got ${topIds("fleche")}`);
   console.log("PASS 8: Docs search ranking regressions verified (12 queries including update/upgrade/mise)");
 
-  // 9. Desktop and mobile contents each identify exactly one reading location.
-  const trees = document.querySelectorAll("[data-toc-tree]");
-  assert.equal(trees.length, 2);
-  function checkLocation(tree, current, ancestor) {
-    const links = (selector) => tree.querySelectorAll(selector).map((a) => a.getAttribute("href"));
-    assert.deepEqual(links('[aria-current="location"]'), [current]);
-    assert.deepEqual(links('[data-toc-ancestor="true"]'), ancestor ? [ancestor] : []);
+  // 9. The chapter rail, mobile label and outline must follow the same reading position.
+  const chapters = document.querySelectorAll("section.chapter");
+  const links = document.querySelectorAll("#contents a");
+  assert.equal(chapters.length, 14);
+  assert.deepEqual(links.map(a => a.getAttribute("href")), chapters.map(ch => "#" + ch.id));
+  assert.ok(document.querySelector("[data-open-index]"));
+  assert.ok(document.querySelector("#chapters .drawer-body"));
+  assert.ok(document.querySelector(".chapter-nav .outline"));
+  let y = 0;
+  let scroll = 0;
+  const sections = chapters.map(chapter => {
+    return [chapter, ...chapter.querySelectorAll("h3[id], h4[id], #demo")].map(target => {
+      const top = y;
+      y += 200;
+      target.getBoundingClientRect = () => ({ top: top - scroll });
+      return {target};
+    });
+  });
+  for (const [heading, current] of [
+    ["install", "install"], ["setup", "first-run"], ["doctor", "first-run"],
+    ["first-run", "first-run"], ["demo", "install"], ["cli-hold", "cli"], ["fleche", "workflows"],
+  ]) {
+    scroll += document.getElementById(heading).getBoundingClientRect().top;
+    const {index, id} = docsSearch.readingPosition(chapters, sections, 90, false);
+    assert.equal(id, heading);
+    assert.equal(links[index].getAttribute("href"), "#" + current);
   }
-  for (const tree of trees) checkLocation(tree, "#install");
-  scrollTo("setup");
-  for (const tree of trees) checkLocation(tree, "#setup", "#first-run");
-  assert.equal(document.querySelector("[data-mobile-current]").textContent, "First run");
-  assert.equal(document.querySelector('[data-chapter-sublinks] [aria-current="location"]').href, "#setup");
-
-  trees[1].querySelector('a[href="#doctor"]').removeAttribute("href");
-  scrollTo("doctor");
-  checkLocation(trees[0], "#doctor", "#first-run");
-  checkLocation(trees[1], "#first-run");
-  scrollTo("first-run");
-  for (const tree of trees) checkLocation(tree, "#first-run");
-  scrollTo("demo");
-  for (const tree of trees) checkLocation(tree, "#demo");
-  assert.equal(document.querySelector("[data-mobile-current]").textContent, "Offline demo");
-  assert.equal(document.querySelector("[data-chapter-sublinks]").children.length, 0);
-  console.log("PASS 9: Current heading, chapter fallback, mobile label and chapter rail verified");
+  const bottom = docsSearch.readingPosition(chapters, sections, 90, true);
+  assert.equal(bottom.id, sections.at(-1).at(-1).target.id);
+  console.log("PASS 9: Chapter links, current heading and reading position verified");
 } finally {
   fs.rmSync(tmpBase, { recursive: true, force: true });
 }
