@@ -121,6 +121,12 @@ Hold verification MUST treat cached snapshots and pre-hold reads as lagging cach
 - **THEN** fresh post-hold verification transitions the hold to `Verified` with latched readiness evidence and enables go-ahead confirmation
 - **AND** any subsequent review (including author-submitted reviews), individual thread resolution change (even with unchanged totals, including across transient `Offline` or `MissingEvidence` reads), check failure, merge conflict, or new commit permanently supersedes the hold while `Merge` and `ApproveAndMerge` fail closed on open threads, aggregate `CHANGES_REQUESTED`, deficits exceeding one approval, and non-clean mergeability (`Blocked`/`Behind`)
 
+#### Scenario: Approval holds verify on repositories with no CI checks while catching later checks
+
+- **WHEN** an `Approve` hold registers on an open pull request whose head commit returns a null check rollup with no required status checks configured and a protected `Blocked` branch awaiting approval
+- **THEN** fresh post-hold verification transitions the hold to `Verified` with `No required checks` readiness evidence and enables dashboard go-ahead confirmation
+- **AND** if any check later appears or fails before confirmation or during the final pre-`GO` re-check, the hold permanently supersedes as checks changed
+
 ### Requirement: Hold decision polling, final GitHub re-check, and cancellation
 
 `riposte hold` MUST emit 30-second hold heartbeats, poll local decisions every 2 seconds, print `NOT YET` with any cleaned note on deferral, `STALE` with reason and updated state on invalidation, and `GONE` if ended, and on `SIGINT` or `SIGTERM` mark the hold gone and exit 130. Before printing `GO <40-char-sha>`, it MUST run a fresh prioritized read-only GitHub re-check and print `STALE` instead if the pull request changed.
