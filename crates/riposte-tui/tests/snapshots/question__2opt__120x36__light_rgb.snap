@@ -5,14 +5,14 @@ expression: content
 meta: size=120x36 breakpoint=Wide mode=TrueColorLight selected_bg=#DEE0E5 cursor_reversed=false emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────────────────────────────────────────────── Up to date ╮|
+00 |╭─ 🤺 Riposte    All 🔔3    WEB (1)    API (1)    KIT (1) ───────────────────────────────────────────────── Up to date ╮|
 01 |├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  3 ────────────────────────────────────────────── │ API-408 Export history                              │|
 03 |│   web-app    #95    WEB-311 Mark months held      Overdue · 9h │ acme/api#121 · 7a1d88f · by @Mina                   │|
 04 |│   by you            Claude holds for approval and merge        │ Antigravity · reviewer · hold                       │|
 05 |│                                                                │                                                     │|
-06 |│ ▸ api        #121   API-408 Export history                 45m │ Readiness ───────────────────────────────────────── │|
-07 |│   by @Mina          Antigravity asks — Include archives?       │ ✓ Required checks passing                           │|
+06 |│▏▸ api        #121   API-408 Export history                 45m │ Readiness ───────────────────────────────────────── │|
+07 |│▏  by @Mina          Antigravity asks — Include archives?       │ ✓ Required checks passing                           │|
 08 |│                                                                │ ○ No approvals yet                                  │|
 09 |│   design-kit #64    Update tokens to 4.2.1                 18m │ ○ Pending reviews (1)  You                          │|
 10 |│   by bot            Packag╭─ 🙋 Antigravity asks · acme/api#121 ─────────────────────────╮ · 1 open                  │|

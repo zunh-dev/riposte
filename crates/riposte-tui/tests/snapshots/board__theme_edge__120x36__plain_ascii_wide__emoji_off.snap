@@ -8,8 +8,8 @@ rows:
 00 |+- Riposte    All (3)    WEB (1)    API (1)    KIT (1) ---------------------------------------------------- Up to date +|
 01 |+-------------=======--------------------------------------------+-----------------------------------------------------+|
 02 || Needs you  3 ------------------------------------------------- | WEB-311 Mark months held                            ||
-03 || > web-app    #95    WEB-311 Mark months held      Overdue . 9h | acme/web-app#95 . 3f9c2ab . by you                  ||
-04 ||   by you            Claude holds for approval and merge        | Claude . author . hold                              ||
+03 |||> web-app    #95    WEB-311 Mark months held      Overdue . 9h | acme/web-app#95 . 3f9c2ab . by you                  ||
+04 |||  by you            Claude holds for approval and merge        | Claude . author . hold                              ||
 05 ||                                                                |                                                     ||
 06 ||   api        #121   API-408 Export history                 45m | Ready to merge ------------------------------------ ||
 07 ||   by @Mina          Antigravity asks - Include archives?       | + Required checks passing                           ||

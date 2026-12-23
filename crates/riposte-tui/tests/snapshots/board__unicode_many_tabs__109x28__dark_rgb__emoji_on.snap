@@ -6,11 +6,11 @@ meta: size=109x28 breakpoint=Medium mode=TrueColorDark selected_bg=#2E2F3E curso
 cursor: none
 rows:
 00 | Needs you · Auto enabled for API, KIT. Agents can finish without asking.                                    |
-01 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1)    OPS (0)    DATA (0)    AUTH (0) ─── Up to date ╮|
+01 |╭─ 🤺 Riposte    All (3)    WEB (1)    API 🔔1    KIT (1)    OPS (0)    DATA (0)    AUTH (0) ─── Up to date ╮|
 02 |├──────────────────────────────────────━━━━━━━──────────────────────────────────────────────────────────────┤|
 03 |│ 🔔 Needs you  1 ───────────────────────────────────────────────────────────────────────────────────────── │|
-04 |│ ▸ api                  #121   API-408 Café 日本語タイトル multi-segment archive export review         45m │|
-05 |│   by @Mina                    Antigravity asks — Include archives?                                        │|
+04 |│▏▸ api                  #121   API-408 Café 日本語タイトル multi-segment archive export review         45m │|
+05 |│▏  by @Mina                    Antigravity asks — Include archives?                                        │|
 06 |│                                                                                                           │|
 07 |│ 🤖 With agent  1 ──────────────────────────────────────────────────────────────────────────────────────── │|
 08 |│   api                  #118   API-402 Retry webhook                                                   15m │|

@@ -6,11 +6,11 @@ meta: size=42x24 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 |╭─ 🤺 Riposte ─────────────── Up to date ╮|
-01 |│ All (0)  WEB (0)  API (0)  KIT (0)     │|
+01 |│ All 🔔0  WEB (0)  API (0)  KIT (0)     │|
 02 |├─━━━━━━━────────────────────────────────┤|
 03 |│ 🎉 Done today  6 ───────────────────── │|
 04 |╭─ design-kit#61 by @Aiko ─ Merged 13:50 ╮|
-05 |│ ▸ KIT-88 Focus rings                   │|
+05 |│▏▸ KIT-88 Focus rings                   │|
 06 |╰────────────────────────────────────────╯|
 07 |│                                        │|
 08 |╭─ api#115 by you ───────── Merged 13:10 ╮|

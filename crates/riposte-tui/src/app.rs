@@ -5848,7 +5848,7 @@ back = "left"
                 .lines()
                 .skip(6)
                 .take(7)
-                .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+                .map(|line| line.trim_matches(['│', '▏', ' ']))
                 .collect();
             if body_compact.contains("final-suffix-marker") && body_compact.contains("(stacked)") {
                 seen_suffix = true;

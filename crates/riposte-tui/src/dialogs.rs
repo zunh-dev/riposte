@@ -3781,6 +3781,8 @@ fn format_unavailable_action_key(keymap: &Keymap, action: KeyAction, label: &str
     format_primary_key(keymap, action)
 }
 
+const TAB_COUNT_HELP: &str = "Tab counts show Needs you before filtering.";
+
 #[allow(clippy::too_many_lines)]
 fn help_binding_lines(
     snapshot: &DashboardSnapshot,
@@ -3997,7 +3999,10 @@ fn render_desktop_help(
     for chunk in entries[..10].chunks(2) {
         rows.push(format_pair(&chunk[0], chunk.get(1)));
     }
-    rows.push(PanelRow::Rule);
+    rows.push(PanelRow::single(
+        TAB_COUNT_HELP.to_owned(),
+        theme.style(ThemeRole::Quiet),
+    ));
     for chunk in entries[10..14].chunks(2) {
         rows.push(format_pair(&chunk[0], chunk.get(1)));
     }
@@ -4078,6 +4083,15 @@ fn render_phone_help(
     let title = format!("Help {} {}", g.mid_dot, clean_single_line(&hp.origin_label));
 
     let mut blocks = Vec::new();
+    push_phone_wrapped_multiline(
+        &mut blocks,
+        TAB_COUNT_HELP,
+        prose_w,
+        theme.style(ThemeRole::Quiet),
+        false,
+        false,
+        theme,
+    );
     for (keys, desc) in help_binding_lines(snapshot, ctx) {
         let line = format!("{keys}  {desc}");
         push_phone_wrapped_multiline(

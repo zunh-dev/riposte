@@ -7,11 +7,11 @@ cursor: none
 rows:
 00 | Needs you · Auto enabled for 20 scopes. Press ! to review.                                                             |
 01 | Line 14 in config.toml. Use claude, antigravity, codex, or grok. (+2)                                                  |
-02 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ──────────────────────────────────────────────────── Offline ╮|
+02 |╭─ 🤺 Riposte    All 🔔3    WEB (1)    API (1)    KIT (1) ──────────────────────────────────────────────────── Offline ╮|
 03 |├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 04 |│ 🔔 Needs you  3 ────────────────────────────────────────────── │ WEB-311 Mark months held                            │|
-05 |│ ▸ web-app    #95    WEB-311 Mark months held      Overdue · 9h │ acme/web-app#95 · 3f9c2ab · by you                  │|
-06 |│   by you            Claude holds for approval and merge        │ Claude · author · hold                              │|
+05 |│▏▸ web-app    #95    WEB-311 Mark months held      Overdue · 9h │ acme/web-app#95 · 3f9c2ab · by you                  │|
+06 |│▏  by you            Claude holds for approval and merge        │ Claude · author · hold                              │|
 07 |│   api        #121   API-408 Export history                 45m │                                                     │|
 08 |│   by @Mina          Antigravity asks — Include archives?       │ Ready to merge ──────────────────────────────────── │|
 09 |│   design-kit #64    Update╭─ Confirm approval and merge · acme/web-app#95 ───────────────╮                           │|

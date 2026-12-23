@@ -6,11 +6,11 @@ meta: size=80x28 breakpoint=Medium mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 | Signed out. Run gh auth login, then refresh.                                   |
-01 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────── Signed out ╮|
+01 |╭─ 🤺 Riposte    All 🔔3    WEB (1)    API (1)    KIT (1) ───────── Signed out ╮|
 02 |├────────────────━━━━━━━───────────────────────────────────────────────────────┤|
 03 |│ 🔔 Needs you  3 ──────────────────────────────────────────────────────────── │|
-04 |│ ▸ web-app      #95    WEB-311 Mark months held                  Overdue · 9h │|
-05 |│   by you              Claude holds for approval and merge                    │|
+04 |│▏▸ web-app      #95    WEB-311 Mark months held                  Overdue · 9h │|
+05 |│▏  by you              Claude holds for approval and merge                    │|
 06 |│   api          #121   API-408 Export history                             45m │|
 07 |│   by @Mina            Antigravity asks — Include archives?                   │|
 08 |│   design-kit   #64    Update tokens to 4.2.1                             18m │|

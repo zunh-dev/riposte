@@ -6,12 +6,12 @@ meta: size=42x24 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 |╭─ 🤺 Riposte ─────────────── Up to date ╮|
-01 |│ All (0)  WEB (0)  API (0)  KIT (0)     │|
+01 |│ All 🔔0  WEB (0)  API (0)  KIT (0)     │|
 02 |├─━━━━━━━────────────────────────────────┤|
 03 |│ 🤖 With agent  2 ───────────────────── │|
 04 |╭─ api#118 by @Aiko ──────────────── 15m ╮|
-05 |│ ▸ API-402 Retry webhook                │|
-06 |│   Review changes · 1 of yours open     │|
+05 |│▏▸ API-402 Retry webhook                │|
+06 |│▏  Review changes · 1 of yours open     │|
 07 |╰──────────────────── Codex rechecking ──╯|
 08 |│                                        │|
 09 |╭─ web-app#98 by you ─────────────── 10m ╮|

@@ -5,11 +5,11 @@ expression: content
 meta: size=120x36 breakpoint=Wide mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
 cursor: (35, 9)
 rows:
-00 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────────────────────────────────────────────── Up to date ╮|
+00 |╭─ 🤺 Riposte    All 🔔3    WEB (1)    API (1)    KIT (1) ───────────────────────────────────────────────── Up to date ╮|
 01 |├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  3 ────────────────────────────────────────────── │ WEB-311 Mark months held                            │|
-03 |│ ▸ web-app    #95    WEB-311 Mark months held      Overdue · 9h │ acme/web-app#95 · 3f9c2ab · by you                  │|
-04 |│   by you            Claude holds for approval and merge        │ Claude · author · hold                              │|
+03 |│▏▸ web-app    #95    WEB-311 Mark months held      Overdue · 9h │ acme/web-app#95 · 3f9c2ab · by you                  │|
+04 |│▏  by you            Claude holds for approval and merge        │ Claude · author · hold                              │|
 05 |│                                                                │                                                     │|
 06 |│   api        #121   API-408 Export history                 45m │ Ready to merge ──────────────────────────────────── │|
 07 |│   by @Mina          Antigravity asks — Include archives?       │ ✓ Required checks passing                           │|
@@ -17,8 +17,8 @@ rows:
 09 |│   design-kit #64    Update│ / web▏                                             6 matches │                           │|
 10 |│   by bot            Packag├──────────────────────────────────────────────────────────────┤                           │|
 11 |│                           │ 🔔 Needs you  1 ──────────────────────────────────────────── │                           │|
-12 |│ 🤖 With agent  2 ─────────│ ▸ web-app    #95    WEB-311 Mark months held    Overdue · 9h │ and merge ─────────────── │|
-13 |│   api        #118   API-40│   by you            Claude holds for approval and merge      │                           │|
+12 |│ 🤖 With agent  2 ─────────│▏▸ web-app    #95    WEB-311 Mark months held    Overdue · 9h │ and merge ─────────────── │|
+13 |│   api        #118   API-40│▏  by you            Claude holds for approval and merge      │                           │|
 14 |│   by @Aiko  Review changes│ 🤖 With agent  2 ─────────────────────────────────────────── │ge                         │|
 15 |│                           │   api        #118   API-402 Retry webhook                15m │                           │|
 16 |│   web-app    #98    WEB-31│   by @Aiko          Review changes          Codex rechecking │yet ]                      │|
