@@ -1,86 +1,49 @@
-<div id="top" class="skip-links">
-  <a class="skip-link" href="#main">Skip to content</a>
-  {{EXTRA_SKIP_LINK}}
-</div>
-<header class="site-header">
-  <div class="site-header-inner">
-    <div class="brand-group">
-      <a class="brand-link" href="/" {{BRAND_CURRENT}}>
-        <svg class="brand-mark" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false">
-          <line x1="3" y1="19" x2="20" y2="2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-          <line x1="4" y1="12" x2="11" y2="19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-          <circle cx="3" cy="19" r="2" fill="currentColor"/>
-        </svg>
-        <span class="brand-name">Riposte</span>
-      </a>
-      <a class="version-link" href="{{RELEASE_URL}}">{{TAG}}</a>
-    </div>
-
-    <nav class="site-nav-desktop" aria-label="Primary">
-      <a class="nav-link" href="{{INSTALL_HREF}}">Install</a>
-      <a class="nav-link" href="/#board">Walkthrough</a>
-      <a class="nav-link" href="/docs/" {{DOCS_CURRENT}}>Docs</a>
-      <a class="nav-link" href="{{REPO_URL}}">GitHub</a>
-      <div class="theme-control theme-control-desktop" hidden>
-        <span class="theme-select-wrap">
-          <svg class="theme-icon" data-theme-icon="system" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
-            <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
-            <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor"/>
-          </svg>
-          <svg class="theme-icon" data-theme-icon="dark" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
-            <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
-          </svg>
-          <svg class="theme-icon" data-theme-icon="light" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
-            <circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
-            <path d="M8 1.5v1.7M8 12.8v1.7M1.5 8h1.7M12.8 8h1.7M3.4 3.4l1.2 1.2M11.4 11.4l1.2 1.2M12.6 3.4l-1.2 1.2M4.6 11.4l-1.2 1.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-          </svg>
-          <select class="theme-select" data-theme-select aria-label="Theme">
-            <option value="system">System</option>
-            <option value="dark">Dark</option>
-            <option value="light">Light</option>
-          </select>
-          <svg class="theme-chevron" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false">
-            <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </span>
-      </div>
+<svg aria-hidden="true" class="icons" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="sword" viewBox="0 0 32 32"><path fill="currentColor" stroke="none" d="M25 2h5v5h-2v3h-3v3h-3v3h-3v3h-3v3h2v3h-4v-2h-3v-2H9v3H7v2h1v3H3v-5h3v-3h2v-3H6v-3H4v-3h4v2h2v2h2v-2h2v-2h2V9h3V6h3V4h3z"/><path d="M24.5 7.5 14 18" stroke="var(--gleam,#fff)" stroke-width="1.5" stroke-linecap="square" opacity=".8"/></symbol>
+  <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .7a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.23c-3.21.7-3.89-1.36-3.89-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.35.95.1-.74.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.16 1.18a10.94 10.94 0 0 1 5.76 0c2.19-1.49 3.15-1.18 3.15-1.18.64 1.59.24 2.77.12 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.7 5.4-5.26 5.69.42.36.78 1.06.78 2.14v3.23c0 .31.21.67.79.56A11.5 11.5 0 0 0 12 .7Z"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.25"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M21 13A9 9 0 0 1 11 3a9 9 0 1 0 10 10Z"/></symbol>
+  <symbol id="monitor" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M12 18v3m-4 0h8"/></symbol>
+  <symbol id="bars" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></symbol>
+  <symbol id="cross" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M5 4.5a1.6 1.6 0 0 1 2.4-1.38l13 7.5a1.6 1.6 0 0 1 0 2.76l-13 7.5A1.6 1.6 0 0 1 5 19.5Z"/></symbol>
+  <symbol id="prompt" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9-1h8" stroke-width="2.3"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></symbol>
+  <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+  <symbol id="zoom" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15.5 15.5 5.5 5.5M7 10h6m-3-3v6"/></symbol>
+  <symbol id="pr" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="19" r="2"/><path d="M6 7v10M18 17V9a4 4 0 0 0-4-4h-2m3-3-3 3 3 3"/></symbol>
+  <symbol id="bell" viewBox="0 0 24 24"><path d="M18 9a6 6 0 1 0-12 0c0 4-2 6-3 8h18c-1-2-3-4-3-8Zm-8 11q2 3 4 0"/></symbol>
+  <symbol id="bot" viewBox="0 0 24 24"><rect x="4" y="7" width="16" height="13" rx="3"/><path d="M12 7V3H9m-7 9v3m20-3v3M9 12v3m6-3v3"/></symbol>
+  <symbol id="shield" viewBox="0 0 24 24"><path d="M12 2 4 5v6q0 7 8 11 8-4 8-11V5Z"/><path d="m8 12 3 3 5-6"/></symbol>
+  <symbol id="bolt" viewBox="0 0 24 24"><path d="M14 2 4 14h7l-1 8 10-12h-7Z"/></symbol>
+  <symbol id="chat" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 1-13 8l-5 1 1-5a9 9 0 1 1 17-4Z"/><path d="M9 10a3 3 0 1 1 5 2l-2 1m0 3h.01"/></symbol>
+  <symbol id="phone-icon" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="2.5"/><path d="M11 18h2"/></symbol>
+  <symbol id="chart" viewBox="0 0 24 24"><path d="M4 3v17h17M9 16v-4m5 4V5m5 11V9"/></symbol>
+  <symbol id="retry" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 1 7M3 4v6h6"/></symbol>
+</svg>
+<a class="skip" href="#main">Skip to content</a>
+{{EXTRA_SKIP_LINK}}
+<header class="masthead">
+  <div class="wrap header-inner">
+    <a class="brand" href="/" {{BRAND_CURRENT}}><svg aria-hidden="true"><use href="#sword"/></svg>Riposte</a>
+    <a class="version" href="{{RELEASE_URL}}">{{TAG}}</a>
+    <nav id="nav" aria-label="Main">
+      <a href="/#board">Walkthrough</a>
+      <a href="{{INSTALL_HREF}}">Install</a>
+      <a href="/docs/" {{DOCS_CURRENT}}>Docs</a>
+      <a href="{{REPO_URL}}" class="gh"><svg aria-hidden="true"><use href="#github"/></svg>GitHub</a>
     </nav>
-
-    <div class="site-nav-mobile-bar">
-      <a class="nav-link" href="{{INSTALL_HREF}}">Install</a>
-      <a class="nav-link" href="/docs/" {{DOCS_CURRENT}}>Docs</a>
-      <details class="mobile-menu" data-mobile-menu>
-        <summary class="menu-trigger">Menu</summary>
-        <div class="mobile-menu-panel">
-          <a class="mobile-menu-link" href="/#board">Walkthrough</a>
-          <a class="mobile-menu-link" href="{{REPO_URL}}">GitHub</a>
-          <a class="mobile-menu-link" href="{{RELEASE_URL}}">Release {{TAG}}</a>
-          <label class="theme-control mobile-theme-control" hidden>
-            <span class="theme-label">Theme</span>
-            <span class="theme-select-wrap">
-              <svg class="theme-icon" data-theme-icon="system" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
-                <circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
-                <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor"/>
-              </svg>
-              <svg class="theme-icon" data-theme-icon="dark" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
-                <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
-              </svg>
-              <svg class="theme-icon" data-theme-icon="light" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false">
-                <circle cx="8" cy="8" r="3" fill="none" stroke="currentColor" stroke-width="1.5"/>
-                <path d="M8 1.5v1.7M8 12.8v1.7M1.5 8h1.7M12.8 8h1.7M3.4 3.4l1.2 1.2M11.4 11.4l1.2 1.2M12.6 3.4l-1.2 1.2M4.6 11.4l-1.2 1.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-              </svg>
-              <select class="theme-select" data-theme-select aria-label="Theme">
-                <option value="system">System</option>
-                <option value="dark">Dark</option>
-                <option value="light">Light</option>
-              </select>
-              <svg class="theme-chevron" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true" focusable="false">
-                <path d="M3 4.5 6 7.5 9 4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-              </svg>
-            </span>
-          </label>
-        </div>
-      </details>
+    <div class="appearance">
+      <button id="theme-button" class="icon" type="button" aria-label="Choose appearance" aria-expanded="false" aria-controls="theme-options" title="Choose appearance">
+        <svg aria-hidden="true"><use href="#sun"/></svg>
+      </button>
+      <div id="theme-options" role="group" aria-label="Page appearance" hidden>
+        <button data-mode="light"><svg><use href="#sun"/></svg>Light</button>
+        <button data-mode="dark"><svg><use href="#moon"/></svg>Dark</button>
+        <button data-mode="system"><svg><use href="#monitor"/></svg>System</button>
+      </div>
     </div>
+    <button class="icon hamburger" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg><use href="#bars"/></svg></button>
   </div>
 </header>

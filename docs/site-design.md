@@ -1,14 +1,12 @@
 # Riposte on the web
 
-Design for [issue #38](https://github.com/zunh-dev/riposte/issues/38) · [riposte.zunh.dev](https://riposte.zunh.dev/) · [v0.4.2](releases/v0.4.2.md) · terminal dashboard and CLI.
-
-The first useful thing a visitor sees is a decision waiting on a real terminal board. The first useful thing they can do is try that decision offline. A returning reader can land directly on a command, a key or the rule that stopped a merge.
+[Riposte](https://riposte.zunh.dev/) is a free, open-source terminal dashboard and CLI. The homepage lets a visitor try a decision and see how agent sessions return work to the dashboard. The manual helps a returning reader land directly on a command, key or rule that stopped a merge.
 
 Use the [shipped specifications](../openspec/specs/), [release README](../README.md) and [command parser](../crates/riposte/src/main.rs) as the release baseline. [Product](product.md) owns behavior, [terminal design](design.md) owns the interface, [configuration](configuration.md) owns settings, [architecture](architecture.md) owns integration limits and [security](security.md) owns the trust model. The instructions below define how to present them. Keep future clients and roadmap promises off both pages.
 
 ## 1. Information architecture and routing decision
 
-**Publish two documents.** Use `/` for the working example and installation, and `/docs/` for one complete, searchable manual. Give both the identical install component. Someone landing on the manual from a search result can get started without visiting the homepage.
+**Publish two documents.** Use `/` for the working example and installation, and `/docs/` for one complete, searchable manual. Derive both sets of installation commands from the same release inputs. Someone landing on the manual from a search result can get started without visiting the homepage.
 
 | Approach | What works | Cost for this release |
 |---|---|---|
@@ -22,7 +20,7 @@ Use root-relative internal links with trailing directory slashes. The fragment o
 
 | Location | Contents and destinations |
 |---|---|
-| `/` | Intro, `#install`, `#demo`, `#board`, `#workflows`, `#question`, `#go-ahead`, `#phone`, `#week`, `#how-it-works`, `#next` |
+| `/` | Intro, `#board`, `#workflows`, `#walkthrough` with `#question`, `#go-ahead`, `#phone` and `#week`, then `#install`, `#demo`, `#how-it-works` and `#next` |
 | `/docs/` | Title, `#contents`, `#install`, `#demo`, `#first-run`, `#board`, `#agents`, `#workflows`, `#decisions`, `#phone`, `#alerts`, `#week`, `#configuration`, `#keymap`, `#cli`, `#security`, `#troubleshooting`. Section 4 assigns the subordinate anchors. |
 | Both install modules | `#installer`, `#mise`, `#manual`, `#cargo` select and reveal that method. Empty fragment or `#install` selects Installer; unrelated fragments retain the current selection. `#demo` is always outside the method panels. |
 | Unknown path | Root `404.html` with real 404 status, Home, Install and Docs links. Never rewrite missing paths to the homepage. |
@@ -30,217 +28,45 @@ Use root-relative internal links with trailing directory slashes. The fragment o
 
 ### Shared chrome
 
-- First focusable link **Skip to content** → `#main`. On Docs add **Skip to reference** → `#cli`. Then a 64 px masthead with a bottom hairline, brand left, **Install** (local `#install`, or `/#install` from an error), **Walkthrough** (`/#board`), **Docs** (`/docs/`), **GitHub** ([repository](https://github.com/zunh-dev/riposte)) and **Theme** right. Brand → `/`. Underline the current page with a 2 px rule and set `aria-current="page"` on its link. The release tag beside the brand links to the tagged release.
-- At 768–1023 px use 56 px height and 16 px link gaps. Below 768 use one 56 px row with brand, Install, Docs and **Menu**. Put Walkthrough, GitHub, release and Theme inside a native disclosure below Menu. Allow a second line at larger text settings. Keep the header in normal flow on Home. On Docs make it sticky from 1024 px when viewport height is at least 640 px. Never cover focus or the destination heading.
-- Footer in document flow, separated by a rule. Brand, version, **First run** → `/docs/#first-run`, **CLI** → `/docs/#cli`, **Security** → `/docs/#security`, [GitHub](https://github.com/zunh-dev/riposte), [MIT](../LICENSE-MIT) or [Apache-2.0](../LICENSE-APACHE), **Back to top** → `#top`. Use the tagged repository blob URLs for licenses on the site. Wrap into two logical groups on mobile. External links open in the same tab, with no tracking parameters.
-- Home captions link to the relevant manual section. Manual links back to a pictured example use “See the … example” and a Home fragment. Only add these where the picture helps. Never make a visitor leave the manual to finish a task.
+The first link skips to the main content. Docs adds a shortcut to the CLI reference. Both pages use the same sword mark, current release link, navigation, appearance controls and license footer. On small screens the menu keeps navigation within reach.
 
-### Files and ownership
-
-Build once with Node 24 built-ins from the repository root. Keep source and output separate, with the entire public tree under `site/`.
-
-```text
-site/
-  .gitignore       excludes /dist/
-  build.mjs
-  src/
-    home.html  docs.html  404.html
-    shared/       head, header, footer, install, demo, trust, picture templates
-    assets/       site.css, theme.js, site.js, docs.js
-    media/        new paired captures and film, favicon.svg, og.png
-    _headers
-  dist/           generated, ignored, sole static publish directory
-    index.html
-    docs/index.html
-    404.html  _headers  robots.txt  sitemap.xml  favicon.svg  og.png
-    assets/       styles, scripts and all published media
-```
-
-Copy the named originals from [the screenshot directory](assets/) during build. Keep each binary source in one place. Expand shared templates, links, release variables, contents and metadata at build time. Assemble the index from the same heading and ID records as the chapters. No package install, browser template fetch, external fonts, client routing, hydration, server-side Worker scripts or runtime GitHub requests.
+[The builder](../site/build.mjs) assembles HTML partials, validates links and copies fonts, licenses, media and scripts into `site/dist`. Run `mise run site` to build and `mise run site-test` to rebuild and exercise release and layout invariants. [The site README](../site/README.md) covers hosting.
 
 ## 2. Visual system and design tokens
 
-Use the cadence of a fencing exchange. A short question, space, then a precise response. Align the name, headlines, figure rails and chapter numbers to one left edge. A thin horizontal rule with a short, heavier segment under the current label echoes the board's team tabs. A small `▸` locates the current step. Let the terminal carry the density and color.
+[Shared styles](../site/src/assets/site.css) define the palette, typography, spacing and responsive breakpoints. Use Geist for prose, Geist Mono for small labels and JetBrains Mono for terminal rows and code. Use blue for actions and location, amber for attention, and green for successful outcomes. Pair state colors with descriptive text or symbols. Maintain a visible keyboard focus ring in both themes.
 
-### Color
-
-Use the [terminal RGB roles](design.md#theme-and-contrast) unchanged. The page matches the actual outer pixels of the screenshots. Use opaque fills throughout. The only muted border is decorative.
-
-| CSS custom property | Dark | Light | Use |
-|---|---|---|---|
-| `--page` | `#0D1117` | `#FFFFFF` | Canvas, outside of captures, text on inverse buttons |
-| `--surface` | `#171C25` | `#F5F7FA` | Code samples, menu and return links on hover |
-| `--well` | `#1E1E2E` | `#EFF1F5` | Terminal interior, bounded reference headers |
-| `--selected` | `#2E2F3E` | `#DEE0E5` | Active step, selected TOC hit, selected text background |
-| `--rule` | `#343C49` | `#D5DAE1` | Nonessential section and row separators only |
-| `--ink` | `#EBEDF2` | `#1C2028` | Titles, text, primary action fill |
-| `--quiet` | `#B5BDCA` | `#515A67` | Captions, metadata, secondary text |
-| `--line` | `#A3ACBA` | `#59606C` | Control outlines, required separators, graphical marks |
-| `--need` | `#FFD270` | `#785000` | Needs you name/count and a warning that auto has become active |
-| `--agent` | `#98BEFF` | `#234F9F` | All four provider names |
-| `--yours` | `#68DBDE` | `#005E67` | Your PR reference |
-| `--others` | `#FCA5DD` | `#90205F` | Teammate name when relevant |
-| `--good` | `#76D89B` | `#136339` | Passing checks, positive trend or copied text, with words |
-| `--bad` | `#FF928D` | `#AD221D` | Overdue, failure or blocked operation, with reason |
-
-Set `--link: var(--yours)`, `--focus: var(--yours)`, `--action-bg: var(--ink)`, `--action-fg: var(--page)`. Underline prose links at 0.18 em offset, 1 px thick, 2 px on hover. Use ink on selected and hovered navigation. The primary action uses inverse ink and page only, with an underline on hover. Reserve yellow strictly for the two attention cues above. Never assign providers brand colors. Keep text at full opacity in every state.
-
-### Contrast record
-
-Measured from the hex values above using [WCAG relative luminance](https://www.w3.org/TR/WCAG22/#dfn-relative-luminance). Each pair is dark / light against the specified background, floored to two decimals, in units of contrast to one. The selected tint uses the terminal's rounded 92% well and 8% ink per sRGB channel.
-
-| Foreground | Page | Surface | Well | Selected |
-|---|---|---|---|---|
-| Ink | 16.15 / 16.32 | 14.58 / 15.20 | 14.00 / 14.43 | 11.25 / 12.35 |
-| Quiet | 9.99 / 6.98 | 9.02 / 6.50 | 8.66 / 6.17 | 6.96 / 5.28 |
-| Line | 8.26 / 6.33 | 7.45 / 5.90 | 7.15 / 5.60 | 5.75 / 4.79 |
-| Need | 13.25 / 7.12 | 11.96 / 6.64 | 11.48 / 6.30 | 9.23 / 5.39 |
-| Agent | 10.04 / 7.80 | 9.06 / 7.27 | 8.70 / 6.90 | 6.99 / 5.90 |
-| Yours, link, focus | 11.51 / 7.50 | 10.39 / 6.99 | 9.97 / 6.63 | 8.02 / 5.68 |
-| Others | 10.42 / 8.21 | 9.40 / 7.65 | 9.03 / 7.26 | 7.26 / 6.21 |
-| Good | 10.87 / 7.31 | 9.81 / 6.81 | 9.42 / 6.46 | 7.57 / 5.53 |
-| Bad | 8.78 / 6.94 | 7.93 / 6.47 | 7.61 / 6.14 | 6.12 / 5.25 |
-
-Gate unrounded ratios at 5:1 for regular text, 4.5:1 for selected text and 3:1 for required graphical cues against adjacent fills. Actual selected text bottoms out at 5.25:1. Line is for geometry. Inverse buttons retain 16.15 / 16.32. Use a 3 px focus outline with a 3 px page-colored gap on inverse buttons. In forced colors let the browser supply system colors, preserve marks, outlines and underlines, and give selected items an explicit border.
-
-### Type, geometry and rhythm
-
-- `--sans` = `system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`. `--mono` = `ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace`. Use sans for the question and explanation, mono for the wordmark, short labels, keys, code, PRs, counts and times. Use tabular numerals for comparisons. Disable code ligatures. No font downloads.
-- Wordmark “Riposte” in mono 20/24, 700. Precede it with a custom 24 px mark in ink. On a 24×24 grid draw a 2 px stroke from (3,19) to (20,2), a short guard from (4,12) to (11,19) and a 2 px radius pommel at (3,19). Round caps. Keep the mark decorative beside text. Use the same silhouette on a fixed dark square in the favicon with a light stroke. Keep the fencer emoji inside real terminal captures.
-- Use the following type scale. Numbers are CSS px at a 16 px root, size / line height. Implement in rem with unitless leading. Honor browser text preferences. Left align and balance short headings. No forced line breaks in prose.
-
-| Token | ≥1280 | 1024–1279 | 768–1023 | <768 | Weight and tracking |
-|---|---|---|---|---|---|
-| `--display` | 56/58 | 48/52 | 46/50 | 36/40 | 700, −0.04 em |
-| `--chapter` | 36/42 | 32/38 | 30/36 | 28/34 | 650, −0.025 em |
-| `--subhead` | 22/29 | 22/29 | 21/28 | 20/26 | 650, −0.01 em |
-| `--lead` | 20/30 | 19/29 | 18/28 | 18/27 | 400, normal |
-| `--body` | 17/27 | 17/27 | 16/26 | 16/25 | 400, normal |
-| `--code` | 14/22 | 14/22 | 14/22 | 14/22 | 450, normal |
-| `--label` | 14/20 | 14/20 | 14/20 | 14/20 | 550, normal |
-
-Use `--space-1` through `--space-10` = 4, 8, 12, 16, 24, 32, 48, 64, 80, 112 px. Leave 112/80/64/48 px between Home sections in descending breakpoint order. Within a section use 12 px from label to heading, 16 to copy, 24 to its action, 32 to the figure, 12 to its caption. Max prose 66ch, lead 45ch. `--hairline` = 1 px, `--active` = 2 px, `--radius-key` = 4 px, `--radius-control` = 6 px, `--radius-code` = 8 px. Controls at least 44×44 px, inline prose links excepted. No shadows, gradient fills, nested panels, device mockups, decorative statistics or floating badges.
-
-Use `--feedback-time` = 120 ms with `--ease` = `ease-out` on control background or underline only. `--copy-time` = 2000 ms until the original label returns. Switch theme, images and sections immediately. No scroll animation, typing effect, pulsing or idle playback. Under `prefers-reduced-motion: reduce` set feedback duration to zero, retain readable status time and follow the static media rules in section 5.
+Keep the fencer illustration in the opening spread. Serve responsive WebP files at 384, 768 and 1536 pixels wide, preserving the 3∶2 ratio. The manual uses the smallest image for its return link. Ship each font license alongside its local files.
 
 ## 3. Promo page blueprint
 
-### Composition
+### The dashboard
 
-Center a maximum 1128 px Home column. Use 12 equal tracks with 24 px gutters at ≥1024 and at least 48 px outer margins, 8 tracks with 20 px gutters and 32 px margins at 768–1023, and one track with 20 px margins below 768 (16 px at ≤359). At 1280 the side margins are 76 px and each six-track half is 552 px. Keep all grid children shrinkable. Use 24 px gaps between split columns. From 1024–1279 follow desktop composition with the smaller type scale. Keep room for a third headline line.
+Lead with GitHub pull requests in your terminal, a direct install link and an optional 12-second demo. Label the keyboard and pointer example as an interactive preview. Keep the queue, selected PR, readiness, history and shortcuts in one terminal. The preview has its own theme and expand controls. It uses fictional examples, makes no requests to GitHub and resets locally. Show the transcript inside the viewer and keep the area below the board clear.
 
-```text
-Desktop                                  Tablet                     Mobile
-brand   version      navigation          brand   navigation         brand Install Docs Menu
-───────────────────────────────          ───────────────────        ───────────────────────
-what / why    │ Install + OS             what / why                 what / why
-next action   │ method + command         OS / method / command      OS / method / command
-trust + live  │ demo                     demo + live setup          demo + live setup
-01  Needs you 3 ──────── Demo            01  Needs you 3            01  Needs you 3
-full board · optional film               full board                 narrow list + wide link
-triage caption + controls                caption + controls         caption + transcript
-02  workflows │ three rows               three rows                 workflow rows
-03  reply     │ question                 reply then question        reply then question
-04  verify    │ full plan                verify then plan           verify then plan
-05  Rex       │ card / details / note    Rex │ phone frames         Rex then phone frames
-06  Week clock + full Week               clock + full Week          clock + narrow Week
-07  how it works / safeguards            how it works               how it works
-next steps + footer                      next steps + footer        next steps + footer
-```
+### Agent workflows
 
-At the top use 48 px desktop, 32 px tablet or 24 px mobile after the header. Start the board 32 px below the opening block, overriding the normal section gap. At 1280×800 with the default method enhanced, default text size, aim to show the board header and the entire first selected row without scrolling. At 390×844 show the platform list, installer and demo command before the board. No viewport-height hero or sticky bottom bar. On phones link to the narrow board from the intro. Wide and narrow views each need native-size image links. Honor content growth over first-screen targets at large type sizes, in expanded methods or without JS.
+Open `riposte` once and choose a PR with the arrows. Show three distinct outcomes.
 
-### Opening copy
+- **Attack** (`a`) reviews a teammate’s PR. After approval, the author merges it.
+- **Defend** (`d`) addresses feedback on your own PR and brings it to merge.
+- **Flèche** (`f`) reviews a bot’s package update. The reviewer can approve and merge it.
 
-Use one H1, 4–8 words, anchored on who needs a response. Working line “Which pull requests need you?” Follow with 22–32 words naming Riposte as a personal GitHub terminal dashboard and CLI, teams, agent handoff and a decision tied to a commit. Put **See the board** → `#board` and **First run** → `/docs/#first-run` on a single text line that can wrap. Add a 16–24 word trust line naming the reader (Riposte), the writer (the agent with your permissions) and branch protection. Give the primary visual action to the installer copy button. No second download button or separate hero illustration.
+Each handoff opens its own agent tab in Rex. Visitors can start several rounds, inspect the agent tabs and follow each outcome on the dashboard. Use the guide for details about finish modes and optional command-line shortcuts.
 
-### Installation on both pages
+### Product tour and installation
 
-On Home at 1024 px and above, place `#install` in the right six columns for Installer, mise and Cargo. When Manual is visible, including without JS, use the full width below a two-column introduction. Put download and verification side by side, followed by the checksum warning and extraction command on the next row. Keep the live setup note directly beneath the trust line even when disclosures open. On smaller screens and Docs, stack the steps in order and place the live note after the demo, as in the source.
+Group questions, merge checks, the phone layout and weekly reports into directly linkable tabs. Preserve full-size access to the demo captures. The illustrated combined plan comes from the offline demo. In the interactive author example, show a hold for merge only.
 
-Use subhead size for the install heading, label size for the support list and helper text, and 8 px gaps inside the module. At desktop put the short demo command and its label on one row. On Docs start the module immediately under the H1 and one-line scope. Label it **Install Riposte** with the release link. Use a definition list with three permanently visible rows. Method and architecture choices never hide the support matrix. Do not infer platform or CPU from the browser.
-
-| Row | Required visible information |
-|---|---|
-| Prebuilt | **macOS** Apple Silicon (ARM64) · **Linux** x86_64 and ARM64, glibc. Break between systems as needed. |
-| Source | **Intel macOS / other Unix** · try Cargo with Rust 1.100.0+ and a C compiler for bundled SQLite. No prebuilt or tested-platform promise for these targets. |
-| Windows | **Not yet supported** · link [#36](https://github.com/zunh-dev/riposte/issues/36). |
-
-After 16 px, place a tab row **Installer · mise · Manual · Cargo** above one inset code surface. Left-align the labels. Mark the active label with the heavy underline. Give active panels their natural height. The default method needs one 14 px command, an adjacent **Copy** button and one sentence of no more than 24 words. Keep the demo visible below any selected method and the live prerequisites outside the panels.
-
-1. **Installer** (`#installer`). Use this literal one-line command. Allow visual wrapping anywhere in the URL. Link **Read installer** to [the pinned script](https://github.com/zunh-dev/riposte/blob/v0.4.2/scripts/install.sh). State that the script verifies the **archive** against the release SHA-256 checksum, checks the binary version and atomically replaces `~/.local/bin/riposte`. The downloaded shell script itself runs on trust. Avoid implying signature verification.
-2. **mise** (`#mise`). Show `mise use -g github:zunh-dev/riposte@0.4.2` and `mise upgrade github:zunh-dev/riposte --bump`. Note that [mise](https://mise.jdx.dev) fetches the prebuilt GitHub release archive for macOS ARM64 or Linux and verifies `checksums.txt`, and that pinning installs immediately whereas `@latest` respects `minimum_release_age`.
-3. **Manual** (`#manual`). Give numbered steps and a platform/file table. Download [checksums.txt](https://github.com/zunh-dev/riposte/releases/download/v0.4.2/checksums.txt) and **one archive** into a new empty directory. Resolve file links against the same release download directory. Show the OS-specific check first, then a separate instruction to continue only if the selected filename says `OK`, followed by the extraction and install block. A mismatch or missing result means stop. No combined copy across the verification boundary.
-4. **Cargo** (`#cargo`). Restate the toolchain prerequisite and pin the Git tag with `--locked`. The default executable path here is `~/.cargo/bin/riposte`. Mention the Cargo bin directory in PATH guidance.
-
-#### Installer command
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.4.2/scripts/install.sh | sh
-```
-
-#### Manual downloads
-
-| System | Archive filename |
-|---|---|
-| macOS ARM64 | `riposte-darwin-arm64.tar.gz` |
-| Linux x86_64 glibc | `riposte-linux-amd64.tar.gz` |
-| Linux ARM64 glibc | `riposte-linux-arm64.tar.gz` |
-
-Keep both check commands as individually labelled blocks. On macOS use `shasum -a 256 -c --ignore-missing checksums.txt`. On Linux use `sha256sum -c --ignore-missing checksums.txt`. In that same directory, after a match, show the following commands together.
-
-```sh
-tar -xzf riposte-*.tar.gz
-mkdir -p "$HOME/.local/bin"
-install -m 755 riposte "$HOME/.local/bin/riposte"
-```
-
-#### Cargo command
-
-```sh
-cargo install --git https://github.com/zunh-dev/riposte --tag v0.4.2 --locked riposte
-```
-
-**After any method** offer `riposte --version` (expect `riposte 0.4.2`), a small **Command not found?** disclosure (`~/.local/bin`, `~/.cargo/bin`, and `mise activate` / shims), and a concise **Updating Riposte** disclosure linking to `/docs/#upgrade` (covering `mise upgrade`, re-running the latest `install.sh`, manual/Cargo upgrades, and checking `riposte skills status` / `riposte skills install`). Keep the demo out of these disclosures.
-
-**Try it offline in 10 seconds** (`#demo`) gets a separate, short, copyable `riposte --demo` line. The timer refers to exploring after install. No sign-in, config, network or agent required. In a wide terminal press `g` to inspect the first plan, `Esc` to return, `?` for help and `q` on the board to quit. In a narrow terminal open the top card, choose **Go ahead** to inspect and **Back** to return. Reserve 25–40 words for live mode on both pages. Require `git` and GitHub CLI `gh` signed in to GitHub.com with `gh auth login`. Offer `claude`, `agy`, `codex` or `grok` and Rex as optional. Link **Set up my board** → `/docs/#first-run`.
-
-### Walkthrough and copy contract
-
-Each numbered stop starts with a quiet two-digit mono number, a human heading (≤8 words) and a trailing fine rule. Use the same baseline for number and heading. Make the headings meaningful without the sequence numbers. Captions describe what changed, with a specific key or observed result, in 10–22 words. Keep commands, captions, labels and link text outside the paragraph budgets below. Prefer verbs, actual wait reasons and local times from [Words and symbols](design.md#words-and-symbols). Distinguish fictitious demo facts from product guarantees.
-
-| Stop and layout | Story and required content | Manual links |
-|---|---|---|
-| 01 · `#board`, all tracks | Start with **Needs you · 3** and a quiet **Offline demo** label. Give the figure the full width. Below it place a 40–55 word caption and explanation. Lead with the 9 working hours of waiting on web-app #95, then the export question and package update. Explain longest wait first, team counts, `Tab`, `↓`, `Space` and `/`. Name With agent, Waiting and Done today in order. Offer the film and transcript here. | `/docs/#board`, `/docs/#keymap` |
-| 02 · `#workflows`, 4 + 8 | Left, 30–42 words about choosing a signed-in agent with `p`, with Claude Code, Antigravity, OpenAI Codex and Grok Build in that order. Right, three ruled rows with key, skill, target and outcome. Give each 16–25 words and one command. Close with the finish rules in 30–45 words. Include the separate `/riposte` configuration skill in one short line. | `/docs/#workflows`, `/docs/#agents`, `/docs/#riposte-skill` |
-| 03 · `#question`, 5 + 7 | In 45–60 words, select Export history, press `Enter`, read “Include archives?”. Antigravity tests the export while you weigh two existing integrations. Press `1` for the recommendation, `r` for a custom reply or `l` to delegate. Explain that `ask` returns immediately and `watch` delivers the answer. Show Q. | `/docs/#ask` |
-| 04 · `#go-ahead`, 5 + 7 | In 65–85 words show `g` on the held PR, compare the full SHA, checks, approvals, impact, exact review and merge target. Read to the end. `y` confirms only a verified plan, `Esc` cancels, Enter never confirms. From the board `n` sends the plan back with a note. Changed head, checks or reviews block the old plan. Show H and the trust line at this decision. | `/docs/#hold`, `/docs/#security` |
-| 05 · `#phone`, 6 + 6 | In 40–55 words introduce [Rex](https://www.superlogical.com/rex) as a way to use the running terminal from a phone. Choose the top card, inspect Details, then open Not yet for “After the release”. Go ahead opens a separate confirmation. Give a keyboard fallback for unavailable tap delivery. Show P1–P3. | `/docs/#phone`, `/docs/#alerts` |
-| 06 · `#week`, all tracks | Two halves above the image. Left, 35–45 words with `w`, eight weeks, six merges, nine reviews and 4.2 working hours median ready to merged in the example. Right, a typeset calculation “Fri 16:00 → Mon 10:00 = 2 working hours” with Mon–Fri 09:00–17:00 stated. Show W or WN. Below, 55–75 words on `r` in Week, `riposte week --report`, local Markdown, checked PRs, links and numbers, and preservation of edits. Name Claude-only tool-free prose and the three facts-only alternatives. | `/docs/#week`, `/docs/#reports` |
-| 07 · `#how-it-works`, 4 + 8 | Left, a 25–35 word explanation of three interruptions (new PR by someone else, agent needs you, your or reviewed PR merged) and quiet updates. Right, the four labelled lines below. Link to configuration, alerts and the trust model. | `/docs/#configuration`, `/docs/#alerts`, `/docs/#security` |
-| `#next` | One unnumbered row with **Install Riposte** → `#install`, **Read the manual** → `/docs/`, and **CLI reference** → `/docs/#cli`. No signup or duplicate installer. | Footer follows. |
-
-In 02 use `a` · `/attack` for a teammate's review and recheck, `d` · `/defend` for fixes on your own PR, and `f` · **Flèche** · `/fleche` for a bot update. Show these as separate illustrative launches on eligible, unlinked PRs. The pictured #118 and #95 already have sessions. A second start returns to the session. Lowercase always holds before approval or merge. Uppercase `A D F` or `--auto` allows finishing after checks and repository rules. When Enter launches or `start` omits `--auto`, the team default applies, initially `hold`. Agent work before the hold can include GitHub writes.
-
-```text
-riposte start attack acme/api#118 --agent codex
-riposte start defend acme/web-app#95 --agent claude
-riposte start fleche acme/design-kit#64 --agent grok
-```
-
-In 07 use one ruled definition list, 12–24 words per entry. **Read** · Riposte uses signed-in `gh` strictly for GitHub reads. **Remember** · one Rust binary shares local SQLite in WAL mode between dashboard and CLI, without a daemon or telemetry. **Ask or hold** · a question permits independent work, a hold waits on a specific plan and commit. **Act** · after a final read Riposte signals the agent, which can write using your permissions. Holds are cooperative. Keep GitHub branch protection. Keep this legible as text with every image disabled.
-
-From 768–1023 stack each split row in reading order except 05, which uses 4 + 4. Center Q and H at up to 608 px, phone frames at up to 408 px. Below 768 stack everything, use the narrow captures for the board and Week and expose the wide originals by text link. Keep workflow keys beside their skill and put shell examples beneath their meaning. No page-wide horizontal scroll at 320 px.
+Keep the homepage setup short. Offer Installer, mise, Manual and Cargo on both pages. Share each pinned command, archive URL and checksum command through the builder. Require a successful checksum before extraction. Include platform support and a credential-free `riposte --demo`. Put installation troubleshooting and upgrade guidance in the manual, with direct links from the homepage. Finish with common questions about GitHub access, alerts, storage and setup.
 
 ## 4. Documentation experience blueprint
 
 ### Reading and navigation
 
-- Use the H1 **Riposte manual**, a version link, and one 15–24 word scope sentence. Start with the shared install and demo blocks. Ignore Home's sales narrative here. Readers should be able to install, configure, run, understand and troubleshoot Riposte entirely on this page.
-- At ≥1280 use a centered 1184 px grid with 248 px contents, 48 px gap, 680 px article and 32 px gap to a 176 px **In this chapter** rail. At 1024–1279 use 48 px outer margins, give the contents 224 px, a 32 px gutter and the remainder to an article capped at 720 px, with nested links in contents replacing the right rail. Prose caps at 66ch. Align contents, H1 and right rail by their first baselines. Both rails stick 16 px below the header, fit the remaining viewport minus 24 px and scroll independently if needed. Use normal document flow for the article.
-- At 768–1023 use a single centered column up to 720 px with 32 px outer margins or more. Below 768 use Home margins. Put a native **Contents** disclosure with search and the same grouped links before the H1. On small screens keep only its closed 48 px summary sticky while reading, with the current chapter name. Open in flow with a maximum height of 65dvh and internal scrolling. If height is under 640 px disable all sticky positioning. No overlay covering the reading area.
-- Group contents into **Start** (Install, Demo, First run), **Daily use** (Board through Week), **Reference** (Configuration, Keymap, CLI) and **Help** (Security, Troubleshooting). Use one `nav` per visible rail with distinct accessible names. Right rail shows the active chapter's subordinate links and **Back to contents**. Include searchable subheadings as static nested index links even without JS. Place a **Contents** return link after every chapter. Add compact previous and next links to adjacent chapters in document order, omitting unavailable neighbors. Keep these links outside the shared modules.
-- Use one H2 for each primary fragment in the address book except the navigation landmark `#contents`, H3 for the subordinate IDs below, H4 for individual CLI commands. Place IDs on visible targets, with self-links named “Link to [heading]”. Preserve native deep links, text selection, browser history and Find. Give each destination an offset equal to the visible sticky stack plus 16 px. Hash changes must expose any containing panel before positioning.
+The desktop manual has a grouped chapter index, a central reading column and a short outline for the active chapter. At intermediate widths nest the outline beside the current chapter. At phone widths use a sticky chapter button and search shortcut. Keep deep links stable and clear of the header. Reflow wide reference tables with their column labels and keep long code samples horizontally scrollable and keyboard accessible.
+
+Each command has a stable target. Copy controls use the exact underlying code, independent of wrapping and highlighting. Use the same release, support and verification requirements as the homepage, with more detailed instructions.
 
 ### Chapter inventory and copy slots
 
@@ -248,7 +74,7 @@ Use one action-led summary (≤24 words), task steps or a table, then an observe
 
 | Chapter and anchors | Required coverage |
 |---|---|
-| `#install`, `#demo` | Exact shared module from section 3, including Manual verification and Cargo, with desktop and narrow demo instructions. Add a link to [the release](https://github.com/zunh-dev/riposte/releases/tag/v0.4.2). |
+| `#install`, `#demo` | Full installation reference from section 3, including Manual verification and Cargo, with desktop and narrow demo instructions. Link to the current release using the workspace version. |
 | `#first-run` · `#setup`, `#doctor` · 110–160 words | Ordered blocks for `gh auth login`, `riposte setup`, `riposte doctor`, `riposte`. Explain 90 days of recent PRs, clone, agent and Rex discovery, preview before save, optional skills and additive reruns through symlinks. Show how to decline, specify another scan directory, inspect skills, check installed versions, or run with no agent. End with `?`, `Esc`, `q` and link to troubleshooting. |
 | `#board` · `#scope`, `#groups`, `#find`, `#freshness` · 170–240 words | Owners plus involvement (author, direct or team review request, previously reviewed). Renovate, Dependabot and configured update bots appear unrequested only for mapped repos in team repos or repo entries. Explain requested, reviewed and active linked-session exceptions, including cached reads. Show four mutually exclusive groups with action, status and example each. Longest wait leads Needs you. Explain working-time overdue threshold, resolved/total, merged since local midnight, five shown and `m`. Team title key wins over repository fallback, unmatched stays under All. Tabs from two teams, counts unaffected by selection or Find. Explain selection, details/history, main action, search below and offline/retry. |
 | `#agents` · `#providers`, `#picker`, `#skills`, `#sessions` · 140–210 words | Matrix below. Require signed-in binary on PATH, installed matching skills and mapped local Git clone for dispatch. Show picker readiness, source, reset, override order and how to fix an unavailable winner. Explain hand-started skills, one active session per PR, return/attach, terminal handoff and confirmed stop, leaving the PR open. Distinguish stale status from an active watcher. |
@@ -435,46 +261,22 @@ Encode both variants with AVFoundation, H.264 High, SDR Rec. 709, 4:2:0, no audi
 
 Render the reply outcome at the cut. Assert #121 leaves Needs you in the refreshed snapshot. If the renderer and desired narrative disagree, keep the genuine state, investigate and reconcile the caption before release. Never patch words or counts into a frame.
 
-When motion and JS are available provide **Watch a reply · 12 s** next to B. Always provide a native **Read walkthrough** disclosure. The transcript names the four states, exact keys, the decision to exclude archives to keep both integrations working and where #121 goes. It must stand alone without sound or playback. Link Q for a larger still. Below 768 prioritize P1 and the transcript, with **Open wide board** and a separate **Watch wide view · 12 s** link to the asset when motion is allowed. No inline shrunken player there.
-
-With JS at ≥768 insert a native `video` only on request, in B's exact bounds. Use the resolved B poster, `controls`, `muted`, `playsinline`, `preload="none"`, accessible name and transcript association. No autoplay, automatic loop, background preload or second codec. Play directly from the gesture, retain controls if play is denied. End on the final frame with replay and **Show board** available. Stop on dismissal, hidden tab, breakpoint or theme change. Restore the matching still and require another gesture. On load/decode failure keep B and the walkthrough with a plain status message. On a change to reduced motion during playback, stop and restore the still immediately. With reduced motion, show only B or P1, transcript and Q link. Never assign a video source or run a timer in that state.
+Play the paired recording in a dialog only after the visitor chooses the demo. Offer the text walkthrough and a full-size board in the same viewer. Use a transcript immediately with reduced motion, unsupported video or media failure. Stop playback on dismissal, loss of page visibility, a theme change or a new request to reduce motion.
 
 ### Phone steps, theme and social card
 
-P1 → P2 → P3 is one user-paced figure on both pages. Align **List**, **Details**, **Not yet** selectors along a 44 px rule below the frame, followed by a short caption naming the corresponding tap and result. Select List initially. Keep each frame until a new explicit choice, with a zero-duration swap. The caption for Not yet ends before sending. Keep all still steps accessible under reduced motion. Without JS show the figures and captions in order.
-
-Use one native `picture` per placement with width/height on each art-directed source and fallback image. Use matching CSS aspect ratios across the 768 px change. Supply narrow dark, narrow light, wide dark and wide light choices where needed. In System use `prefers-color-scheme` and a light fallback. For a manual choice update the source candidates and full-size links together for the selected polarity while retaining width conditions. A stored choice must apply on both pages. Never recolor screenshots, video or OG with CSS. One visible image per placement, lazy below the opening board. On failure expose the alt text and keep the caption. The initial board description must work for either width.
+List, Details and Not yet are user-paced and default to List. Use the matching light or dark captures, descriptions and full-size links. The narrow Week screenshot has a separate aspect ratio. Preserve the original pixels for all terminal media.
 
 **Social card.** Render OG locally in sRGB. Fill with `--page` dark. Keep significant elements at least 64 px inside the canvas boundary. Place the 40 px light mark and 44 px mono wordmark at (72,64). Below at x=72, y=156 use a 56/62 bold sans heading “Which pull requests need you?” across up to two lines. At y=320 place a 1 px horizontal rule from x=72 to x=1128, then a 1060×118 detail from B starting at (70,368). Use the source rectangle x=64, y=164, w=1152, h=128, scaled proportionally to fit, left aligned. It shows Needs you, the selected row and its wait. Preserve complete words. Place `riposte.zunh.dev` in 20 px quiet mono at x=72 with baseline y=561. End the capture above the domain text. No version burned into the image. Alt text “Riposte’s terminal board shows three pull requests waiting on you, with Claude holding the oldest.”
 
 ## 6. Progressive enhancement and interaction matrix
 
-Build usable documents first. Only install controls after their handlers are ready. If enhancement fails halfway, leave the original links, images and complete text available. Keep each component independent. Use semantic buttons for actions and anchors for navigation. Preserve default browser zoom and text selection.
-
-| Surface | Static HTML and CSS | Enhanced behavior |
-|---|---|---|
-| Shared navigation | Real links and native Menu disclosure. Everything reachable in source order. | Escape closes the open menu and restores focus to its summary. Activating a destination closes the disclosure and reveals the target. No focus trap. |
-| Theme | CSS follows the system, light when no preference is known. No inert picker. | A visibly labelled native select with **System**, **Dark**, **Light**. Store only an explicit choice under `riposte.theme`. System removes it. Apply a valid stored value before paint with a tiny same-origin head script. Set root color scheme and theme, update images and site color metadata. In System listen for OS changes. On denied storage keep the selection in memory. |
-| Commands | Plain selectable text with line breaks only where needed for execution. | On HTTPS expose **Copy** where clipboard writing is available, limited to install, demo, setup, safe read commands and complete file examples. Mark local writes on install and setup commands. Copy the exact code text only on direct user activation. Announce **Copied** for 2 s in a polite status region. Keep width and focus fixed. On rejection select the code and say “Copy unavailable. Select and copy the command.” Never execute code, read the clipboard or request broad permissions. |
-| Install methods | Show all four in order with a short anchor index and visible method headings. Keep OS support and the default command first. | Enhance the link list to tabs. Preserve deep links on load, history traversal and fragment change. Empty fragment or `#install` selects Installer, `#installer`/`#mise`/`#manual`/`#cargo` select their respective panels, and unrelated fragments retain the current selection. Deliberate activation pushes a history entry without scrolling away from the tab row. History restoration reveals the matching panel before positioning without creating new entries. Switching method leaves the support and demo blocks unchanged. |
-| Board film | Poster, full-size still link, transcript and Q link. No video download. | User starts playback as specified in section 5. Show and focus native controls, with a separate **Show board** button. Return focus to the trigger on dismissal. Under reduced motion or unsupported format, keep transcript and stills. |
-| Phone steps | Three ordered figures with text. | Use the same tab behavior as install for the three equal-size frames. No URL changes here. Selection changes the visible panel and caption together. Retain the step across theme changes. No gesture or hover required. |
-| Contents | Anchor links for all chapters and subheads. Browser Find and print reach every reference entry. | Filter locally and follow the current heading as specified below. Follow deep links without requiring the index to be open. |
-| Search | No input or shortcut hint. All headings and text available. | Label **Search manual** above a search input with Clear. Never send queries, alter the URL or persist text. Use an ordinary list of result links. |
-| Captures and errors | Meaningful alt text, captions and links. Unavailable media cannot remove a required fact. | After a theme or width change use the current source for **Open full size**. On a media error leave the written steps and restore accessible controls. |
-
-### Focus and keyboard
-
-Follow the [manual tab activation pattern](https://www.w3.org/WAI/ARIA/apg/patterns/tabs/). One tab stop per tablist, Left/Right wrap focus, Home/End reach first/last, Enter/Space activate. Set selected state, roving tabindex, labelled panel and control relationships. Tab continues into the active panel. Restore all panels in print. Keep a strong visible focus ring outside rounded corners without clipping. A native disclosure is controlled by its summary. Use Enter/Space to toggle, Escape to return. Preserve the normal tab sequence, with no keyboard handlers inside code samples or video controls.
-
-Scope the `/` search shortcut to a focused Docs contents link or its summary. Open the disclosure and focus search. Make the shortcut discoverable there only when available. Elsewhere leave printable characters, browser shortcuts and Riposte commands alone. Ignore modified events, key repeats, composition and editable targets. No global interception of Find, Back or page scrolling.
-
-### Search and current location
-
-1. Index separate sections from the rendered headings, command syntax, field names, key names, copy and short explicit aliases. Include “agy”, “antigravity”, “sha”, “checksum”, “Windows”, “overdue”, “auto”, “Not yet” and “doctor”. Fold case and diacritics (Flèche matches fleche), preserve punctuation in flags and fields, split trimmed queries on whitespace and match all tokens within one entry. Use text content and known anchor IDs. Never interpret a query as markup or a regular expression.
-2. On input, replace only the index list with results. Rank exact commands/fields before heading matches, then body matches, breaking ties in document order. Show chapter plus heading and one relevant line per result. Announce result count politely after 150 ms of quiet. Empty query restores contents. A miss shows “No matching section” and **Clear search**. Never filter the article itself.
-3. Enter in search follows the first match if present. Tab reaches ordinary result links. Escape clears a nonempty search first. With an empty query Escape restores the initiating control and closes mobile contents. On activation clear the filter, close mobile contents, use a real fragment, reveal the destination and focus its heading with temporary `tabindex="-1"`. Return links restore an open index on mobile. No unexpected focus moves while typing or scrolling.
-4. Use IntersectionObserver or a single frame-throttled scroll handler. Select the last heading above the sticky offset plus 24 px, using the first at the top and the last at document end. In each contents tree, mark only the most specific matching link with `aria-current="location"`, a leading `▸` and a selected background. Emphasize its parent chapter with ink and weight alone. When the current heading has no matching child link, select the chapter. Suppress changes while filtering. Scrolling never changes history, focus or the address bar. With no observer or script, deep links still work.
+- Without scripts, provide ordinary chapter links, all installation methods, a static dashboard, a text walkthrough and selectable examples. Keep print styles independent of the selected tab.
+- Read the stored `riposte.theme` choice early. System follows the OS. Persist only an explicit selection. Use the same choice on the homepage, manual and error page.
+- Arrows, Home and End focus tabs. Enter or Space activates the selection. Restore the selected installation method from the URL on history navigation. Keep unrelated fragments independent.
+- Enable copying only for eligible examples in a secure context. On clipboard denial select the source and explain how to copy it.
+- Use `/` or the search button to open the manual finder. Search locally across fields, commands, shortcuts, headings and aliases. Fold accents and rank exact identifiers first. Escape restores the prior context. Choosing a result closes the dialog and focuses the destination.
+- Determine chapter and outline selection from scroll position without writing history on scroll. Keep selected links in view and avoid obscuring targets beneath sticky navigation.
 
 ## 7. Cloudflare Workers Static Assets, security, SEO and performance
 
@@ -482,7 +284,7 @@ Scope the `/` search shortcut to a focused Docs contents link or its summary. Op
 
 Use [Cloudflare Workers Static Assets](https://developers.cloudflare.com/workers/static-assets/) and [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) configured via root `wrangler.jsonc` (`name: "riposte"`, `assets.directory: "./site/dist"`, `html_handling: "auto-trailing-slash"`, `not_found_handling: "404-page"`, `workers_dev: false`, `preview_urls: true`, `previews: {}`, and `routes` binding `riposte.zunh.dev` as a custom domain). Set production branch `main`, repository root working directory, build command `node site/build.mjs`, deploy command `npx -y wrangler@4 deploy`, preview command `npx -y wrangler@4 preview`, and `NODE_VERSION` to the repository's pinned Node 24 version (keeping preview builds enabled). No platform-specific media generation during deploy. Produce media locally and check in the new source assets. Use build inputs from `site/`, `docs/assets/`, the workspace manifest, installer and any other referenced source. Never upload the repository root or the source templates. Serve HTTPS on `riposte.zunh.dev` and use its canonical origin everywhere.
 
-- Read exactly one `version` from `[workspace.package]` in [Cargo.toml](../Cargo.toml). For this build that gives `0.4.2`, with `tag = v0.4.2` derived once. Read `rust-version` for the Cargo prerequisite. Validate the release or release-candidate format accepted by [bump-version.sh](../scripts/bump-version.sh). Fail the build on missing, duplicate or invalid input or a mismatch with the default `RIPOSTE_VERSION` in [install.sh](../scripts/install.sh).
+- Read exactly one `version` from `[workspace.package]` in [Cargo.toml](../Cargo.toml). Derive the release tag once from the version. Read `rust-version` for the Cargo prerequisite. Validate the release or release-candidate format accepted by [bump-version.sh](../scripts/bump-version.sh). Fail the build on missing, duplicate or invalid input or a mismatch with the default `RIPOSTE_VERSION` in [install.sh](../scripts/install.sh).
 - The existing bump script already updates both sources. Use this as the sync hook. Generate version labels, binary output, release and source URLs, download and checksum paths, raw installer, Cargo tag and metadata from those two derived values. No copied version constant in templates, JS, images or environment. Future release review still checks targets, features and dependencies. Keep the previous published site live until the release workflow finishes delivering the tag, three archives, `checksums.txt`, and pinned installer; only then trigger production deployment of the reviewed commit and verify the live URLs.
 - Clean only the generated directory, emit deterministic UTF-8 output and verify the site with the network disabled. Reject unresolved variables, duplicate IDs, missing local targets, unmatched media pairs or unapproved hosts. Do not fetch a “latest” version or render external text at runtime. Use [Workers Static Assets routing](https://developers.cloudflare.com/workers/static-assets/routing/) (`auto-trailing-slash` and `404-page`) with top-level `404.html`. Check `/docs/index.html` resolves to `/docs/`. Use root-relative assets even on nested error URLs. Keep default revalidation for unversioned assets and HTML. No long-lived immutable cache on changing filenames.
 
@@ -492,7 +294,7 @@ Emit this literal [Workers Static Assets headers file](https://developers.cloudf
 
 ```text
 /*
-  Content-Security-Policy: default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'none'; font-src 'none'; worker-src 'none'
+  Content-Security-Policy: default-src 'none'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self'; connect-src 'none'; font-src 'self'; worker-src 'none'
   Referrer-Policy: no-referrer
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
@@ -527,12 +329,13 @@ Measure compressed transfer with a cold cache, one theme, no extensions and no p
 | Item | Maximum or target |
 |---|---|
 | HTML, compressed | Home 14 KiB, Docs 50 KiB, error 5 KiB |
-| CSS and JS, compressed | Shared CSS 14 KiB. All scripts combined 14 KiB on Docs, 9 KiB on Home, early theme script within 1 KiB. |
-| Initial critical resources | Home wide ≤330 KiB, narrow ≤120 KiB. Docs ≤85 KiB. Include the first board image on Home. Exclude below-fold lazy candidates and user-requested media. |
-| Complete scroll | Home ≤900 KiB, Docs ≤300 KiB per system theme before playback. No duplicate variant downloads on the default path. No video bytes until requested. |
+| CSS and JS, compressed | Total CSS 14 KiB per route. Total scripts 14 KiB on Docs and 16 KiB on Home. Early theme script within 1 KiB. |
+| Initial resources | Home wide ≤490 KiB, narrow at 2× ≤370 KiB, Docs ≤245 KiB. Count HTML, page styles, scripts, fonts and the illustration. Exclude lazy images and explicitly requested media. |
+| Complete scroll | Load only the selected screenshot variants. Request zero video bytes before playback. |
+
 | Experience | Median of three cold mobile lab runs at 1.6 Mbps, 150 ms RTT and 4× CPU slowdown. LCP ≤2.5 s, CLS ≤0.1 and main-thread blocking ≤150 ms. Local interactions and search rendering within 100 ms before the optional announcement delay. |
 
-Discover the opening board directly in HTML, eager with high fetch priority. Do not preload both theme variants. Lazy-load lower figures with async decode. Defer all scripts except the theme choice. Avoid JS layout reconstruction and measure at ordinary text size and 200% zoom. Do not collect field telemetry to measure these budgets.
+Discover the opening illustration in HTML. Defer scripts other than the early theme preference. Keep dashboard simulation code on the homepage and search code on the manual. The static dashboard capture loads only in the fallback or viewer. Measure both narrow and wide layouts. Avoid field telemetry.
 
 ## 8. Acceptance and review checklist
 
@@ -541,7 +344,7 @@ Use two reviews. First verify the design against the tag and actual frames. Then
 ### Design and copy
 
 - [ ] The Home visitor can answer what Riposte does, who acts next, who can write to GitHub and how to try it without credentials. A returning visitor can reach a setting, key or command by a stable Docs link.
-- [ ] Check Home and Docs independently for macOS Apple Silicon ARM64, Linux x86_64 and ARM64 glibc, source prerequisites, Windows status with #36, three methods, verification stop condition, PATH, offline demo, `git`, signed-in `gh`, four optional agent binaries and optional Rex.
+- [ ] Check Home and Docs independently for macOS Apple Silicon ARM64, Linux x86_64 and ARM64 glibc, source prerequisites, Windows status with #36, four methods, verification stop condition, PATH, offline demo, `git`, signed-in `gh`, four optional agent binaries and optional Rex.
 - [ ] Compare one-liner, manual filenames, checksum link, verification commands, extracted filename and Cargo command byte-for-byte with the tagged README and installer. Verify SHA-256 language applies to the archive and atomic replacement to the script installation.
 - [ ] Compare the four providers, three roles, `/riposte`, lowercase/uppercase, Enter, `--auto`, ask, stop, stale plan and deferral against the shipped skills. The illustrated combined demo plan never teaches self-approval. Enter never confirms. `riposte go` opens a session.
 - [ ] Cross-check all configuration fields and 57 binding names against the parser, including retained defaults and focus conflicts. Compare 18 user and skill commands, nested forms, global options and exit codes against `--help`. Verify demo JSON examples and test key sequences offline.

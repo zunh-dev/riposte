@@ -18,13 +18,13 @@ The static site MUST publish a promotional homepage at `/`, a complete TUI and C
 
 ### Requirement: Identical OS support and installation module on both pages
 
-Both `/` and `/docs/` MUST render an identical installation module with a permanently visible support matrix covering macOS Apple Silicon (ARM64), Linux x86_64 and ARM64 (glibc), Cargo source builds (`Rust >= rust-version` and C compiler), and Windows unsupported status linking issue `#36`. It MUST expose `#installer`, `#mise`, `#manual` (SHA-256 check before extraction), `#cargo`, `PATH` and upgrade guidance, and a separate `#demo` section.
+Both pages MUST offer the same supported platforms, four pinned installation methods, checksum checks before extraction and an offline demo. The homepage MAY summarize setup and link to full PATH, compiler, Windows issue and upgrade guidance in the manual. Identical commands and release URLs MUST use shared build inputs.
 
 #### Scenario: Deep links and history select the matching install method
 
-- **WHEN** a visitor opens `/` or `/docs/` with `#mise`, `#manual`, `#cargo`, `#installer`, `#install`, or no fragment, or navigates Back after activating `#cargo`
-- **THEN** `#mise`, `#manual`, and `#cargo` reveal their respective methods, `#installer`, `#install`, or an empty fragment reveals Installer, and unrelated fragments preserve the active selection
-- **AND** Back restores the prior panel without adding duplicate history entries, while the OS support matrix and `#demo` remain visible
+- **WHEN** a visitor opens either page at an installation method or returns via browser history
+- **THEN** the requested method opens, an empty fragment or #install selects Installer and unrelated fragments preserve the current choice
+- **AND** the support information and #demo remain visible
 
 ### Requirement: Single-source release version synchronization and build validation
 
@@ -38,13 +38,14 @@ The site build MUST read the release version and `rust-version` from the workspa
 
 ### Requirement: Authentic manufactured TUI media with reduced-motion fallbacks
 
-All terminal screenshots and walkthrough recordings published by the site MUST originate from unmodified demo-mode renders using invented work examples (`acme/*`, `WEB`, `API`, `KIT`, Mina, Jonas, Aiko) in paired dark and light themes. The 12-second reply walkthrough video MUST load only on explicit user activation at desktop widths with static poster, standalone text transcript, and immediate fallback to static frames under `prefers-reduced-motion: reduce`, theme change, or media failure.
+Screenshots and recordings MUST use paired dark and light demo-mode renders with invented examples. The interactive preview MUST be identifiable as a simulation. The reply walkthrough MUST require explicit activation, offer a transcript and avoid playback when reduced motion is requested.
 
 #### Scenario: User-initiated playback respects reduced motion and theme changes
 
-- **WHEN** a visitor views the homepage board under `prefers-reduced-motion: reduce` or without clicking the walkthrough trigger
-- **THEN** zero video bytes are requested and the static board image, full-size link, and text walkthrough remain accessible
-- **AND** if playback starts on desktop and the user switches theme, hides the tab, or enables reduced motion, playback stops and the matching static board restores
+- **WHEN** a visitor opens the walkthrough with reduced motion enabled
+- **THEN** the transcript is available without requesting a video
+- **AND** if playback is active, changing the theme, enabling reduced motion or hiding the tab stops playback
+- **AND** the board remains usable without the recording
 
 ### Requirement: Progressive enhancement and accessible local controls
 
@@ -74,3 +75,23 @@ The publish output MUST emit a static `_headers` file with a single-line strict 
 
 - **WHEN** the generated publish directory and root `wrangler.jsonc` are inspected for headers, routing, and discovery files
 - **THEN** `_headers` defines the exact single-line CSP and security headers, `wrangler.jsonc` serves `site/dist` with `404-page` on `riposte.zunh.dev`, HTML contains zero inline scripts, inline styles, or third-party resource URLs, and `sitemap.xml` lists only the two canonical production URLs
+
+### Requirement: Interactive dashboard and agent handoffs
+
+The homepage MUST provide a keyboard and pointer operated sample dashboard and independent examples of Attack, Defend and Flèche. Examples MUST use invented PRs, run entirely in the browser and allow a reset without side effects.
+
+#### Scenario: Several sessions report to one dashboard
+
+- **WHEN** a visitor selects sample PRs and starts the matching skills
+- **THEN** each session has its own tab and the dashboard shows its progress
+- **AND** reviewing a teammate’s PR leaves the merge to its author while a bot package update can be merged by the reviewer
+
+### Requirement: Responsive manual navigation
+
+The manual MUST offer chapter navigation and a current section outline that adapt to the available width. Local fonts MUST ship with their licenses and load only from the same origin.
+
+#### Scenario: Reader navigates a subsection
+
+- **WHEN** the current heading changes during scrolling or navigation
+- **THEN** the chapter and active heading are indicated in the available navigation
+- **AND** narrow screens provide chapter links through an accessible menu
