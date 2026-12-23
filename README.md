@@ -2,7 +2,7 @@
 
 **See which pull requests need you and why.** Riposte is a terminal dashboard and CLI for GitHub. Track reviews across teams, hand the next round to a coding agent, and check the exact commit before giving the go-ahead.
 
-[**Install**](#install) · [First run](#first-run) · [Phone](#on-a-phone) · [CLI](#cli) · [`v0.6.2`](https://github.com/zunh-dev/riposte/releases/tag/v0.6.2) [![CI on main](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml)
+[**Install**](#install) · [First run](#first-run) · [Phone](#on-a-phone) · [CLI](#cli) · [`v0.6.3`](https://github.com/zunh-dev/riposte/releases/tag/v0.6.3) [![CI on main](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml)
 
 **Try it offline in 10 seconds.** Run `riposte --demo` after installation. Press `g` to inspect Claude’s plan, then `Esc` to go back. No sign-in or agent needed.
 
@@ -18,7 +18,7 @@
 **The CLI and dashboard are ready to use.** This pre-1.0 release includes binaries for macOS (Apple Silicon) and Linux (x86_64 and ARM64, glibc).
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.6.2/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.6.3/scripts/install.sh | sh
 ```
 
 The [installer](scripts/install.sh) selects your platform, checks the archive against the release’s SHA-256 checksum, and installs `riposte` in `~/.local/bin`. If your shell can’t find it, run `export PATH="$HOME/.local/bin:$PATH"`. To upgrade later, use the same method you installed with (re-run the latest release’s installer for `~/.local/bin`, or use `mise` below if you installed with `mise`), then run `riposte skills status` (and `riposte skills install` if bundled skills changed).
@@ -29,7 +29,7 @@ The [installer](scripts/install.sh) selects your platform, checks the archive ag
 [mise](https://mise.jdx.dev) fetches the prebuilt release archive for macOS (Apple Silicon) or Linux and verifies `checksums.txt`.
 
 ```sh
-mise use -g github:zunh-dev/riposte@0.6.2
+mise use -g github:zunh-dev/riposte@0.6.3
 ```
 
 To upgrade later:
@@ -38,14 +38,14 @@ To upgrade later:
 mise upgrade github:zunh-dev/riposte --bump
 ```
 
-*(Pinning `@0.6.2` installs immediately even when `mise` has a `minimum_release_age` cooldown; `@latest` follows your cooldown setting.)*
+*(Pinning `@0.6.3` installs immediately even when `mise` has a `minimum_release_age` cooldown; `@latest` follows your cooldown setting.)*
 
 </details>
 
 <details>
 <summary>Download and verify a binary by hand</summary>
 
-Download `checksums.txt` and **one** archive from [Riposte v0.6.2](https://github.com/zunh-dev/riposte/releases/tag/v0.6.2) into an empty directory.
+Download `checksums.txt` and **one** archive from [Riposte v0.6.3](https://github.com/zunh-dev/riposte/releases/tag/v0.6.3) into an empty directory.
 
 | Platform | Archive |
 |---|---|
@@ -69,7 +69,7 @@ install -m 755 riposte "$HOME/.local/bin/riposte"
 Use Rust 1.100.0 or newer and a C compiler for bundled SQLite.
 
 ```sh
-cargo install --git https://github.com/zunh-dev/riposte --tag v0.6.2 --locked riposte
+cargo install --git https://github.com/zunh-dev/riposte --tag v0.6.3 --locked riposte
 ```
 
 </details>
