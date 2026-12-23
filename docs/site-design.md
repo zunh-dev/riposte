@@ -34,9 +34,11 @@ The first link skips to the main content. Docs adds a shortcut to the CLI refere
 
 ## 2. Visual system and design tokens
 
-[Shared styles](../site/src/assets/site.css) define the palette, typography, spacing and responsive breakpoints. Use Geist for prose, Geist Mono for small labels and JetBrains Mono for terminal rows and code. Use blue for actions and location, amber for attention, and green for successful outcomes. Pair state colors with descriptive text or symbols. Maintain a visible keyboard focus ring in both themes.
+[Shared styles](../site/src/assets/site.css) define the palette, typography, spacing and responsive breakpoints. Use Geist for prose, Geist Mono for small labels and JetBrains Mono for terminal rows and code. Ship each font license alongside its local files.
 
-Keep the fencer illustration in the opening spread. Serve responsive WebP files at 384, 768 and 1536 pixels wide, preserving the 3∶2 ratio. The manual uses the smallest image for its return link. Ship each font license alongside its local files.
+Use blue for actions and location, amber for attention, and green for successful outcomes. Pair state colors with descriptive text or symbols. Maintain a visible keyboard focus ring in both themes.
+
+Use a transparent blue wireframe fencer in the opening spread. Keep the mask rim and foil distinct against the dotted background in both themes. Serve responsive WebP files at 384, 768 and 1536 pixels wide, preserving the 3∶2 ratio. The manual uses the smallest image for its return link.
 
 ## 3. Promo page blueprint
 
