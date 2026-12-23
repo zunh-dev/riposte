@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing signed release tag to rebuild without publishing
+        required: true
+        type: string
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -50,12 +56,12 @@ jobs:
 
   build:
     name: Build (${{ matrix.target }})
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: blacksmith-6vcpu-macos-15
+          - os: ${{ github.event_name == 'push' && vars.RIPOSTE_BLACKSMITH_MACOS == 'true' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
             target: aarch64-apple-darwin
             archive: riposte-darwin-arm64.tar.gz
           - os: ubuntu-24.04
@@ -68,6 +74,7 @@ jobs:
     timeout-minutes: 20
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"
+      TAG: ${{ inputs.tag || github.ref_name }}
     permissions:
       contents: read
     steps:
@@ -75,11 +82,26 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Only what is on main gets released
-        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - name: Verify tag matches workspace, skills, and installer versions
+      - name: Select a verified release tag for a manual rebuild
+        if: github.event_name == 'workflow_dispatch'
         env:
-          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-rc[.][0-9]+)?$ ]]; then
+            echo "Expected a release tag such as v0.6.2" >&2
+            exit 1
+          fi
+          tag_oid=$(git rev-parse --verify "refs/tags/$TAG^{tag}")
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_oid" \
+            --jq 'select(.verification.verified and .object.type == "commit") | .object.sha')
+          test "$commit" = "$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          git merge-base --is-ancestor "$commit" origin/main
+          git checkout --detach "$commit"
+      - name: Only what is on main gets released
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Verify tag matches workspace, skills, and installer versions
         run: |
           expected="${TAG#v}"
           cargo_version=$(awk '
@@ -133,8 +155,6 @@ jobs:
           install_args: rust
       - run: cargo build --release --locked --bin riposte
       - name: Verify binary version and no-write demo smoke tests
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
           expected="riposte ${TAG#v}"
           actual=$(./target/release/riposte --version)
