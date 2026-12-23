@@ -5,13 +5,13 @@ expression: content
 meta: size=80x28 breakpoint=Medium mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ 🤺 Riposte    All (0)    WEB (0)    API (0)    KIT (0) ───────── Up to date ╮|
+00 |╭─ 🤺 Riposte    All 🔔0    WEB (0)    API (0)    KIT (0) ───────── Up to date ╮|
 01 |├────────────────━━━━━━━───────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  0 ──────────────────────────────────────────────────────────── │|
 03 |│   Nobody's waiting for you.                                                  │|
 04 |│ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │|
-05 |│ ▸ api          #118   API-402 Retry webhook                              15m │|
-06 |│   by @Aiko            Review changes · 1 of yours open      Codex rechecking │|
+05 |│▏▸ api          #118   API-402 Retry webhook                              15m │|
+06 |│▏  by @Aiko            Review changes · 1 of yours open      Codex rechecking │|
 07 |│   web-app      #98    WEB-319 Date picker                                10m │|
 08 |│   by you              Waiting for Mina · 2 threads resolved             Grok │|
 09 |│ ⏳ Waiting  2 ────────────────────────────────────────────────────────────── │|
@@ -23,7 +23,7 @@ rows:
 15 |│ API-402 Retry webhook                      acme/api#118 · 55c92ab · by @Aiko │|
 16 |│ Codex · reviewer · hold                                                      │|
 17 |│                                                                              │|
-18 |│ ✓ Checks passing   ✗ Changes requested by You                                │|
+18 |│ ✓ Checks passing   ✗ You requested changes                                   │|
 19 |│ ✗ 3 of 4 threads resolved · 1 open   ✗ Your threads · 3 resolved · 1 open    │|
 20 |│                                                                              │|
 21 |│ 14:15  🔧 Aiko pushed 55c92ab         13:00  ❌ You requested changes (4)    │|
@@ -52,7 +52,7 @@ style_runs:
 15: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#EBEDF2 bg=- mod=B] [23..45:fg=#EBEDF2 bg=- mod=-] [45..50:fg=#B5BDCA bg=- mod=-] [50..53:fg=#EBEDF2 bg=- mod=B] [53..57:fg=#FCA5DD bg=- mod=B] [57..73:fg=#B5BDCA bg=- mod=-] [73..78:fg=#FCA5DD bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 16: [0..1:fg=#A3ACBA bg=- mod=-] [2..7:fg=#98BEFF bg=- mod=-] [7..25:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 17: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
-18: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..21:fg=#EBEDF2 bg=- mod=-] [21..47:fg=#FF928D bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
+18: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#76D89B bg=- mod=-] [4..21:fg=#EBEDF2 bg=- mod=-] [21..44:fg=#FF928D bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 19: [0..1:fg=#A3ACBA bg=- mod=-] [2..36:fg=#FF928D bg=- mod=-] [36..39:fg=#EBEDF2 bg=- mod=-] [39..75:fg=#FF928D bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 20: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 21: [0..1:fg=#A3ACBA bg=- mod=-] [2..75:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]

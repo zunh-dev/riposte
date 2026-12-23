@@ -6,11 +6,11 @@ meta: size=70x16 breakpoint=Medium mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 | Needs you · Auto enabled for 2 scopes. Press ! to review.            |
-01 |╭─ All (3)  WEB (1)  API (1)  KIT (1)  OPS (0)  DATA (0)  AUTH (0) ──╮|
+01 |╭─ All (3)  WEB (1)  API 🔔1  KIT (1)  OPS (0)  DATA (0)  AUTH (0) ──╮|
 02 |├────────────────────━━━━━━━─────────────────────────────────────────┤|
 03 |│ 🔔 Needs you  1 ────────────────────────────────────────────────── │|
-04 |│ ▸ api        #121   API-408 Café 日本語タイトル multi-segmen…  45m │|
-05 |│   by @Mina          Antigravity asks — Include archives?           │|
+04 |│▏▸ api        #121   API-408 Café 日本語タイトル multi-segmen…  45m │|
+05 |│▏  by @Mina          Antigravity asks — Include archives?           │|
 06 |│                                                                    │|
 07 |│                                                                    │|
 08 |├─ Details ────────────────────────────────────────────────── List ↓ ┤|

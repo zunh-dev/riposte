@@ -8,8 +8,8 @@ rows:
 00 |+- Riposte    All (3)    WEB (1)    API (1)    KIT (1) ------------ Up to date +|
 01 |+-------------=======----------------------------------------------------------+|
 02 || Needs you  3 --------------------------------------------------------------- ||
-03 || > web-app      #95    WEB-311 Mark months held                  Overdue . 9h ||
-04 ||   by you              Claude holds for approval and merge                    ||
+03 |||> web-app      #95    WEB-311 Mark months held                  Overdue . 9h ||
+04 |||  by you              Claude holds for approval and merge                    ||
 05 ||   api          #121   API-408 Export history                             45m ||
 06 ||   by @Mina            Antigravity asks - Include archives?                   ||
 07 ||   design-kit   #64    Update tokens to 4.2.1                             18m ||

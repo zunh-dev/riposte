@@ -9,12 +9,12 @@ rows:
 01 |│ Agents can finish without asking.      │|
 02 |╰────────────────────────────────────────╯|
 03 |╭─ 🤺 Riposte ─────────────── Up to date ╮|
-04 |│ All (3)  WEB (1)  API (1)  KIT (1)     │|
+04 |│ All 🔔3  WEB (1)  API (1)  KIT (1)     │|
 05 |├─━━━━━━━────────────────────────────────┤|
 06 |│ 🔔 Needs you  3 ────────────────────── │|
 07 |╭─ web-app#95 by you ────── Overdue · 9h ╮|
-08 |│ ▸ WEB-311 Mark months held             │|
-09 |│   Claude holds for approval and merge  │|
+08 |│▏▸ WEB-311 Mark months held             │|
+09 |│▏  Claude holds for approval and merge  │|
 10 |╰────────────────────────────────────────╯|
 11 |│                                        │|
 12 |╭─ api#121 by @Mina ──────────────── 45m ╮|

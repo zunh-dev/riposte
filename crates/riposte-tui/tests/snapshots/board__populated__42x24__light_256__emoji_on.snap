@@ -6,12 +6,12 @@ meta: size=42x24 breakpoint=Narrow mode=Indexed256Light selected_bg=- cursor_rev
 cursor: none
 rows:
 00 |╭─ 🤺 Riposte ─────────────── Up to date ╮|
-01 |│ All (3)  WEB (1)  API (1)  KIT (1)     │|
+01 |│ All 🔔3  WEB (1)  API (1)  KIT (1)     │|
 02 |├─━━━━━━━────────────────────────────────┤|
 03 |│ 🔔 Needs you  3 ────────────────────── │|
 04 |╭─ web-app#95 by you ────── Overdue · 9h ╮|
-05 |│ ▸ WEB-311 Mark months held             │|
-06 |│   Claude holds for approval and merge  │|
+05 |│▏▸ WEB-311 Mark months held             │|
+06 |│▏  Claude holds for approval and merge  │|
 07 |╰────────────────────────────────────────╯|
 08 |│                                        │|
 09 |╭─ api#121 by @Mina ──────────────── 45m ╮|

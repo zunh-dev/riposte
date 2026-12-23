@@ -5,11 +5,11 @@ expression: content
 meta: size=80x28 breakpoint=Medium mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ───────── Up to date ╮|
+00 |╭─ 🤺 Riposte    All 🔔3    WEB (1)    API (1)    KIT (1) ───────── Up to date ╮|
 01 |├────────────────━━━━━━━───────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  3 ──────────────────────────────────────────────────────────── │|
-03 |│ ▸ web-app      #95    WEB-311 Mark months held                  Overdue · 9h │|
-04 |│   by you              Claude holds for approval and merge                    │|
+03 |│▏▸ web-app      #95    WEB-311 Mark months held                  Overdue · 9h │|
+04 |│▏  by you              Claude holds for approval and merge                    │|
 05 |│   api          #121   API-408 Export history                             45m │|
 06 |│   by @╭─ Confirm merge · acme/web-app#95 ────────────────────────────╮       │|
 07 |│   desi│ Agent     Claude                                             │   18m │|

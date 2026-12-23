@@ -5,15 +5,15 @@ expression: content
 meta: size=120x36 breakpoint=Wide mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ 🤺 Riposte    All (0)    WEB (0)    API (0)    KIT (0) ───────────────────────────────────────────────── Up to date ╮|
+00 |╭─ 🤺 Riposte    All 🔔0    WEB (0)    API (0)    KIT (0) ───────────────────────────────────────────────── Up to date ╮|
 01 |├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  0 ────────────────────────────────────────────── │ API-402 Retry webhook                               │|
 03 |│   Nobody's waiting for you.                                    │ acme/api#118 · 55c92ab · by @Aiko                   │|
 04 |│                                                                │ Codex · reviewer · hold                             │|
 05 |│ 🤖 With agent  2 ───────────────────────────────────────────── │                                                     │|
-06 |│ ▸ api        #118   API-402 Retry webhook                  15m │ Readiness ───────────────────────────────────────── │|
-07 |│   by @Aiko  Review changes · 1 of yours open  Codex rechecking │ ✓ Required checks passing                           │|
-08 |│                                                                │ ✗ Changes requested by You                          │|
+06 |│▏▸ api        #118   API-402 Retry webhook                  15m │ Readiness ───────────────────────────────────────── │|
+07 |│▏  by @Aiko  Review changes · 1 of yours open  Codex rechecking │ ✓ Required checks passing                           │|
+08 |│                                                                │ ✗ You requested changes                             │|
 09 |│   web-app    #98    WEB-319 Date picker                    10m │ ✗ 3 of 4 threads resolved · 1 open                  │|
 10 |│   by you            Waiting for Mina                      Grok │ ✗ Your threads · 3 resolved · 1 open                │|
 11 |│                                                                │                                                     │|
@@ -50,7 +50,7 @@ style_runs:
 05: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#98BEFF bg=- mod=-] [19..64:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 06: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..7:fg=#EBEDF2 bg=#2E2F3E mod=B] [7..15:fg=#B5BDCA bg=#2E2F3E mod=-] [15..19:fg=#FCA5DD bg=#2E2F3E mod=B] [19..22:fg=#B5BDCA bg=#2E2F3E mod=-] [22..43:fg=#EBEDF2 bg=#2E2F3E mod=B] [43..61:fg=- bg=#2E2F3E mod=-] [61..64:fg=#B5BDCA bg=#2E2F3E mod=-] [64..65:fg=- bg=#2E2F3E mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..77:fg=#EBEDF2 bg=- mod=-] [77..118:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 07: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..7:fg=#B5BDCA bg=#2E2F3E mod=-] [7..12:fg=#FCA5DD bg=#2E2F3E mod=-] [12..14:fg=#B5BDCA bg=#2E2F3E mod=-] [14..28:fg=#EBEDF2 bg=#2E2F3E mod=-] [28..31:fg=#B5BDCA bg=#2E2F3E mod=-] [31..46:fg=#FF928D bg=#2E2F3E mod=-] [46..48:fg=- bg=#2E2F3E mod=-] [48..53:fg=#98BEFF bg=#2E2F3E mod=-] [53..64:fg=#B5BDCA bg=#2E2F3E mod=-] [64..65:fg=- bg=#2E2F3E mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..69:fg=#76D89B bg=- mod=-] [69..92:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-08: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..93:fg=#FF928D bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..90:fg=#FF928D bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 09: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..11:fg=#EBEDF2 bg=- mod=B] [11..15:fg=#B5BDCA bg=- mod=-] [15..18:fg=#68DBDE bg=- mod=B] [18..22:fg=#B5BDCA bg=- mod=-] [22..41:fg=#EBEDF2 bg=- mod=-] [61..64:fg=#B5BDCA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..101:fg=#FF928D bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#B5BDCA bg=- mod=-] [7..10:fg=#68DBDE bg=- mod=-] [10..34:fg=#B5BDCA bg=- mod=-] [34..38:fg=#FCA5DD bg=- mod=-] [60..64:fg=#98BEFF bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..103:fg=#FF928D bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 11: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]

@@ -5,12 +5,12 @@ expression: content
 meta: size=80x28 breakpoint=Medium mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ 🤺 Riposte    All (0)    WEB (0)    API (0)    KIT (0) ───────── Up to date ╮|
+00 |╭─ 🤺 Riposte    All 🔔0    WEB (0)    API (0)    KIT (0) ───────── Up to date ╮|
 01 |├────────────────━━━━━━━───────────────────────────────────────────────────────┤|
 02 |│   No open pull requests.                                                     │|
 03 |│                                                                              │|
 04 |│ 🎉 Done today  6 ─────────────────────────────────────────────────────────── │|
-05 |│ ▸ design-kit   #61    KIT-88 Focus rings        by @Aiko        Merged 13:50 │|
+05 |│▏▸ design-kit   #61    KIT-88 Focus rings        by @Aiko        Merged 13:50 │|
 06 |│   api          #115   API-399 Parse dates       by you          Merged 13:10 │|
 07 |│   web-app      #94    WEB-307 Save filters      by you          Merged 12:20 │|
 08 |│   api          #114   API-396 Stream CSV rows   by @Mina        Merged 11:45 │|
@@ -25,7 +25,7 @@ rows:
 17 |│                                                                              │|
 18 |│ Merged at 13:50 after 2 rounds and 3 hours                                   │|
 19 |│                                                                              │|
-20 |│ 13:50  🚀 Merged by You               13:40  ✅ Approved by You              │|
+20 |│ 13:50  🚀 Merged by You               13:40  ✅ You approved                 │|
 21 |│                                                                              │|
 22 |│ o Open browser                                                               │|
 23 |│                                                                              │|
@@ -54,7 +54,7 @@ style_runs:
 17: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 18: [0..1:fg=#A3ACBA bg=- mod=-] [2..44:fg=#76D89B bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 19: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
-20: [0..1:fg=#A3ACBA bg=- mod=-] [2..65:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
+20: [0..1:fg=#A3ACBA bg=- mod=-] [2..62:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 21: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 22: [0..1:fg=#A3ACBA bg=- mod=-] [2..16:fg=#EBEDF2 bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 23: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]

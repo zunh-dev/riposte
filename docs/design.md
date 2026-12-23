@@ -13,7 +13,7 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 ### Dashboard · wide · 120×36
 
 ```text
-╭─ 🤺 Riposte    All (4)    WEB (4)    API (0)    KIT (0) ───────────────────────────────────────────────── Up to date ╮
+╭─ 🤺 Riposte    All (4)    WEB 🔔4    API (0)    KIT (0) ───────────────────────────────────────────────── Up to date ╮
 ├───────────────────────────━━━━━━━──────────────────────────────┬─────────────────────────────────────────────────────┤
 │ 🔔 Needs you  4 ────────────────────────────────────────────── │ Keep filters after reload                           │
 │   web-app    #253   WEB-311 Mark months held      Overdue · 9h │ acme/web-app#99 · 3f9c2ab · by you                  │
@@ -39,8 +39,8 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 │   api        #118   Preserve time zones                     2h │                                                     │
 │   by @Mina          You have 2 open threads                    │                                                     │
 │                                                                │                                                     │
-│ ▸ web-app    #99    Keep filters after reload              45m │                                                     │
-│   by you            Waiting for 2 reviews · 3 threads resolved │                                                     │
+│▏▸ web-app    #99    Keep filters after reload              45m │                                                     │
+│▏  by you            Waiting for 2 reviews · 3 threads resolved │                                                     │
 │                                                                │                                                     │
 │   api        #119   Parse empty dates                      15m │                                                     │
 │   by @Aiko          You approved · Waiting for Aiko to merge   │                                                     │
@@ -54,13 +54,13 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 ### Dashboard · medium · 80×28
 
 ```text
-╭─ 🤺 Riposte    All (3)    WEB (3)    API (0)    KIT (0) ───────── Up to date ╮
+╭─ 🤺 Riposte    All (3)    WEB 🔔3    API (0)    KIT (0) ───────── Up to date ╮
 ├───────────────────────────━━━━━━━────────────────────────────────────────────┤
 │ 🔔 Needs you  3 ──────────────────────────────────────────────────────────── │
 │   web-app      #253   WEB-311 Mark months held                  Overdue · 9h │
 │   by you              Merge conflicts · Checks failed                        │
-│ ▸ api          #98    WEB-315 Export history                             58m │
-│   by @Mina            Review changes · Your 2 threads resolved               │
+│▏▸ api          #98    WEB-315 Export history                             58m │
+│▏  by @Mina            Review changes · Your 2 threads resolved               │
 │   api          #118   Preserve time zones                                27m │
 │   by @Aiko            Claude asks — Include archived exports?                │
 │ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │
@@ -90,7 +90,7 @@ Scrolled one card into a four-item group. Its label stays visible. Identity and 
 
 ```text
 ╭─ 🤺 Riposte ─────────────── Up to date ╮
-│ All (4)  WEB (4)  API (0)  KIT (0)     │
+│ All (4)  WEB 🔔4  API (0)  KIT (0)     │
 ├──────────━━━━━━━───────────────────────┤
 │ 🔔 Needs you  4 ────────────────────── │
 ╭─ api#370 by bot ────────────────── 30m ╮
@@ -100,8 +100,8 @@ Scrolled one card into a four-item group. Its label stays visible. Identity and 
 │                                        │
 │ 🤖 With agent  2 ───────────────────── │
 ╭─ web-app#95 by you ─────────────── 21m ╮
-│ ▸ Keep the date picker open            │
-│   2 open threads          Codex fixing │
+│▏▸ Keep the date picker open            │
+│▏  2 open threads          Codex fixing │
 ╰────────────────────────────────────────╯
 │                                        │
 ╭─ api#121 by you ────────────────── 16m ╮
@@ -378,8 +378,8 @@ At 42 columns the full 40-digit hash fits exactly between the rails. At 38 it co
 │ / api  fix▏                                        1 match   │
 ├──────────────────────────────────────────────────────────────┤
 │ 🤖 With agent  1 ─────────────────────────────────────────── │
-│ ▸ api        #118   API-402 Retry webhook                15m │
-│   by @Aiko          Review changes          Codex rechecking │
+│▏▸ api        #118   API-402 Retry webhook                15m │
+│▏  by @Aiko          Review changes          Codex rechecking │
 ├──────────────────────────────────────────────────────────────┤
 │ ↑↓ Move         Enter Apply         Clear           Esc Back │
 ╰──────────────────────────────────────────────────────────────╯
@@ -512,7 +512,7 @@ Continue with the remaining groups below.
 With no open PRs, keep any Done today rows. A failed initial load gets the connection error instead.
 
 ```text
-╭─ All (0) ──────────────────────────────╮
+╭─ All 🔔0 ──────────────────────────────╮
 │ No open pull requests.                 │
 ╰────────────────────────────────────────╯
 ```
@@ -596,9 +596,9 @@ First reserve `L(B)` at the very top for notices. On desktop use one line per no
 | Medium, `70 <= W <= 109` | Same header and footer. Body height `b = h - 4` | Between rails stack `[L(P(55,b-1)), L(1), M(4)]`. At 80×28 list y=2…13, divider y=14, details y=15…25. Both panes have 78 inner cells |
 | Narrow, `38 <= W <= 69` | List `[L(3), M(7), L(3)]` for tabs, cards, navigation. Other views `[L(3), M(10)]` | One surface at a time. At 42×24 the list has 18 rows, details or a sheet has 21. Use the entire width for cards and buttons. Inset prose two cells per edge except full hashes (one) |
 
-- **Header and footer.** Keep tab order, counts and freshness. Below two teams show only the total. If cramped, remove brand, then move freshness into a notice, then window around the selected tab with previous/next controls. Preserve count before shortening a long label. Underline exactly the active label width. A desktop footer has a rule and one row of complete, valid hints. Use the wide frame’s order, with four spaces between hints on wide and two on medium. On medium omit decision shortcuts already visible in Details. If the row overflows, remove whole hints from the end, preserving Help.
+- **Header and footer.** Keep tab order, counts and freshness. Counts show Needs you before filtering. On the active tab the bell replaces the parentheses when emoji are enabled, including at zero. Below two teams show only the total. If cramped, remove brand, then move freshness into a notice, then window around the selected tab with previous/next controls. Preserve count before shortening a long label. Underline exactly the active label width. A desktop footer has a rule and one row of complete, valid hints. Use the wide frame’s order, with four spaces between hints on wide and two on medium. On medium omit decision shortcuts already visible in Details. If the row overflows, remove whole hints from the end, preserving Help.
 - **Scrolling.** Keep each pane's scroll independent. Reserve the top list row for a continuing group heading. Move a heading to the next page with its first PR if they cannot both fit. Keep selection in view on movement. At full height use one empty row after each open desktop PR when all fit, otherwise remove all gaps. On phone retain gaps. Move whole cards and buttons to the next page if necessary. Only split an oversized card, with continuation edges and all lines reachable. For an overflowing phone sheet reserve both paging zones in the three-row header. Keep the zones fixed while scrolling, disabling a direction at its limit. Use `Back  Older  Newer  ▲ more  ▼ more` in Week, `Back  History  ▲ more  ▼ more` in Details and `Back  ▲ more  ▼ more` elsewhere. Move displaced metadata into the body. The report button stays in its own band. Align a page boundary before a button so repeated paging always advances to a complete target.
-- **Details.** Inset one inside each rail. Order title, identity/head, provider and role, readiness, decision, history, secondary actions. Medium packs adjacent readiness and event fields into lines and puts actions together. Narrow puts history behind History, with the full title and readiness first, then Go ahead, Not yet, Open agent, Open browser and Stop session. At 42×24 in the reference these buttons occupy rows 9–11, 12–14, 15–17, 18–20 and 21–23. No sticky Stop or automatic scroll to a decision.
+- **Details.** Inset one inside each rail. Order title, identity/head, provider and role, readiness, decision, history, secondary actions. When a reviewer is waiting for the author to merge a green PR, show `Ready to merge · Awaiting author` above the checks, including during agent activity. For the viewer's own review use `You approved`, `You approved earlier` or `You requested changes` as appropriate. Medium packs adjacent readiness and event fields into lines and puts actions together. Narrow puts history behind History, with the full title and readiness first, then Go ahead, Not yet, Open agent, Open browser and Stop session. At 42×24 in the reference these buttons occupy rows 9–11, 12–14, 15–17, 18–20 and 21–23. No sticky Stop or automatic scroll to a decision.
 - **Panels.** Desktop width `L(64)`, height `L(min(content_rows + 2, h - 2))`, centered with odd spare cells right/below. Clear only its rectangle. Use a one-cell frame and one more cell of horizontal padding. A picker anchors below its trigger when it fits, otherwise above, clamped horizontally to one cell inside the terminal. If neither fits, center it. Search uses the same panel geometry. For overflow keep heading and bottom rule, scroll the interior `M(1)` including actions. On phone each panel replaces the active surface. Back stays in the three-row header. Put controls below the content and bottom-align Send/Cancel and confirmation pairs when space remains.
 - **Week.** Desktop uses `[L(2), M(6), L(4), L(2)]` for header, metrics, report and footer. At 16 rows with two notices, metrics get six rows. Wide splits metrics horizontally as on the board and scrolls both columns together. Medium stacks the columns in one scrolling body. Narrow uses `[L(3), M(7), L(3)]` for the sheet header, scrolling metrics and report action. Move the report status and any second action into the scroll body.
 - **Drawing.** Use `╭╮╰╯` on outer corners, cards, phone buttons and floating panels. Join single rules `─│` with `├┤┬┴`. Use `━` only for the active tab. Desktop groups use a trailing rule, no individual PR boxes. Bracket desktop decision buttons. Color only the primary border. `▸` marks selection, `▲ ▼` page, `…` ends a shortened title. No shadows or font-specific symbols.
@@ -609,7 +609,7 @@ Let `C` be desktop list width between rails (or Find interior `C = 62`) and `P =
 
 | Inner width `C` | Repo column `R` | Line 1 | Line 2 |
 |---|---:|---|---|
-| 59–69 (Min Wide, Wide 120, Desktop Find) | 10 | `[cursor 3][repo R] [#num 5]  [title … age] [1]` | `[blank 3][byline R+6]  [status … activity] [1]` |
+| 59–69 (Min Wide, Wide 120, Desktop Find) | 10 | `[cursor 3][repo R] [#num 5]  [title … age] [1]` | `[prefix 3][byline R+6]  [status … activity] [1]` |
 | 70–85 (Medium 80) | 12 | Same fixed anchors (`D = P - R - 8`) | Same fixed anchors |
 | 86–99 (Wide 160) | 16 | Same fixed anchors | Same fixed anchors |
 | 100+ (Wide 200+) | 20 | Same fixed anchors | Same fixed anchors |
@@ -637,7 +637,7 @@ Keep the native terminal background. Map semantic roles in `riposte-tui::theme` 
 | Lines | `#A3ACBA` | `#59606C` | 247 / 241 | 7 / 0 | DIM · rules only |
 
 - **Attention.** Use Needs you on its count, heading and the auto acknowledgement that needs the user's attention. No other yellow, including offline, permission status text, provider names or report reminders. Use Bad for failures and overdue labels, Quiet for waiting, Good for passing checks, progress and positive trends. A check mark never replaces the outcome.
-- **Selection.** Keep `▸` and the bold title in every mode. Underline the focused pane heading. For truecolor with known background, tint only the selected content rectangle. Per encoded sRGB byte, take `floor((92 × background + 8 × Text + 50) / 100)`. Test each foreground against that result. If any falls below 4.5, drop the tint. At lower depths or with an unknown background use no fill and apply `REVERSED` to the cursor cell only. Never reverse an entire PR or dialog.
+- **Selection.** Use the first cell of the three-cell prefix for `▏` on every selected line, including continuations. Keep `▸` in the second cell of the first line and the bold title in every mode. Underline the focused pane heading. For truecolor with known background, tint only the selected content rectangle. Per encoded sRGB byte, take `floor((92 × background + 8 × Text + 50) / 100)`. Test each foreground against that result. If any falls below 4.5, drop the tint. At lower depths or with an unknown background use no fill and apply `REVERSED` to the cursor cell only. Never reverse an entire PR or dialog.
 - **Providers.** Use one Agent foreground and the labels Claude (`claude`), Antigravity (`agy`), Codex (`codex`), Grok (`grok`), in that order. In rows style only the name in the sentence. In Details separate name, Quiet role (`author`, `reviewer`, `lander`) and literal finish with spaced middle dots. Use plain `hold` and bold `auto`. Without a session show `Next · Codex · repo` with the applicable role and finish. Week colors only the names. The picker marks the effective choice, lists each readiness in words and shows the winning source (picker, repo, team, default) and configured fallbacks. Never silently skip an unavailable winner.
 
 ### Verified minima
@@ -759,7 +759,7 @@ Lead with the action or the wait. Use names only when they explain who acts next
 | NEW_COMMITS after review | Review changes (`· Your 2 threads resolved` / `· You have 1 open thread`) |
 | CHANGES_REQUESTED / open threads | `2 open threads` / `Changes requested` / `You have 2 open threads` / `Review again` |
 | FAILED / CONFLICTING / BEHIND / BLOCKED | `Checks failed` (`Checks failing`) / `Merge conflicts` / `Branch behind` / `Blocked by repo rules` (only when unexplained) |
-| MERGEABLE / approved reviewer | `Ready to merge` / `You approved · Waiting for Mina to merge` |
+| MERGEABLE / approved reviewer | `Ready to merge · Awaiting author` / `You approved · Waiting for Mina to merge` |
 | BOT_PR | `Review package update` / `Package update ready` (only when merge-ready) |
 | SLA breach | Overdue · 9h |
 | PENDING / DRAFT / overview-only | Checks running / Draft / Details pending |

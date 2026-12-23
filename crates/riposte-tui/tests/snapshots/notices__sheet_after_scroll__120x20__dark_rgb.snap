@@ -7,11 +7,11 @@ cursor: none
 rows:
 00 | Needs you · Auto enabled for 20 scopes. Press ! to review.                                                             |
 01 | Line 14 in config.toml. Use claude, antigravity, codex, or grok. (+2)                                                  |
-02 |╭─ 🤺 Riposte    All (3)    WEB (1)    API (1)    KIT (1) ──────────────────────────────────────────────────── Offline ╮|
+02 |╭─ 🤺 Riposte    All 🔔3    WEB (1)    API (1)    KIT (1) ──────────────────────────────────────────────────── Offline ╮|
 03 |├────────────────━━━━━━━────╭─ Notices ────────────────────────────────────────────────────╮───────────────────────────┤|
 04 |│ 🔔 Needs you  3 ──────────│   Repo  acme/sdk-rust                                        │                           │|
-05 |│ ▸ web-app    #95    WEB-31│                                                              │ · by you                  │|
-06 |│   by you            Claude│ [ y Acknowledge ]                                            │                           │|
+05 |│▏▸ web-app    #95    WEB-31│                                                              │ · by you                  │|
+06 |│▏  by you            Claude│ [ y Acknowledge ]                                            │                           │|
 07 |│   api        #121   API-40├──────────────────────────────────────────────────────────────┤                           │|
 08 |│   by @Mina          Antigr│ Config error · line 14 in config.toml                        │────────────────────────── │|
 09 |│   design-kit #64    Update│ Unknown agent provider 'typo-agent'.                         │                           │|

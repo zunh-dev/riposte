@@ -5,18 +5,18 @@ expression: content
 meta: size=120x36 breakpoint=Wide mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ 🤺 Riposte    All (0)    WEB (0)    API (0)    KIT (0) ───────────────────────────────────────────────── Up to date ╮|
+00 |╭─ 🤺 Riposte    All 🔔0    WEB (0)    API (0)    KIT (0) ───────────────────────────────────────────────── Up to date ╮|
 01 |├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│   No open pull requests.                                       │ KIT-88 Focus rings                                  │|
 03 |│                                                                │ acme/design-kit#61 · 99002ab · by @Aiko             │|
 04 |│ 🎉 Done today  6 ───────────────────────────────────────────── │ Next · Grok · team KIT · reviewer · hold            │|
-05 |│ ▸ design-kit #61    KIT-88 Focus rin…  by @Aiko   Merged 13:50 │                                                     │|
+05 |│▏▸ design-kit #61    KIT-88 Focus rin…  by @Aiko   Merged 13:50 │                                                     │|
 06 |│   api        #115   API-399 Parse da…  by you     Merged 13:10 │ Merged ──────────────────────────────────────────── │|
 07 |│   web-app    #94    WEB-307 Save fil…  by you     Merged 12:20 │ Merged at 13:50 after 2 rounds and 3 hours          │|
 08 |│   api        #114   API-396 Stream C…  by @Mina   Merged 11:45 │                                                     │|
 09 |│   web-app    #92    WEB-304 Keyboard…  by you     Merged 10:30 │ History ─────────────────────────────────────────── │|
 10 |│   m Show 1 more merged                                         │ 13:50   🚀 Merged by You                            │|
-11 |│                                                                │ 13:40   ✅ Approved by You                          │|
+11 |│                                                                │ 13:40   ✅ You approved                             │|
 12 |│                                                                │ 12:20   🔧 Aiko pushed 99002ab                      │|
 13 |│                                                                │ 12:10   ❌ You requested changes (1)                │|
 14 |│                                                                │ 12:00   🔧 Aiko pushed 99002ab                      │|
@@ -53,7 +53,7 @@ style_runs:
 08: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..7:fg=#EBEDF2 bg=- mod=B] [7..15:fg=#B5BDCA bg=- mod=-] [15..19:fg=#FCA5DD bg=- mod=B] [19..44:fg=#B5BDCA bg=- mod=-] [44..49:fg=#FCA5DD bg=- mod=-] [49..50:fg=#B5BDCA bg=- mod=-] [52..64:fg=#76D89B bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 09: [0..1:fg=#A3ACBA bg=- mod=-] [1..4:fg=#EBEDF2 bg=- mod=-] [4..11:fg=#EBEDF2 bg=- mod=B] [11..15:fg=#B5BDCA bg=- mod=-] [15..18:fg=#68DBDE bg=- mod=B] [18..44:fg=#B5BDCA bg=- mod=-] [44..47:fg=#68DBDE bg=- mod=-] [47..50:fg=#B5BDCA bg=- mod=-] [52..64:fg=#76D89B bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#EBEDF2 bg=- mod=-] [75..118:fg=#A3ACBA bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [4..24:fg=#B5BDCA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..91:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
-11: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..93:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..90:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 12: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..97:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 13: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..103:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]
 14: [0..1:fg=#A3ACBA bg=- mod=-] [65..66:fg=#A3ACBA bg=- mod=-] [67..75:fg=#B5BDCA bg=- mod=-] [75..97:fg=#EBEDF2 bg=- mod=-] [119..120:fg=#A3ACBA bg=- mod=-]

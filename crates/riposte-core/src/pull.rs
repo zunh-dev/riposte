@@ -1897,9 +1897,12 @@ fn push_review_readiness_items(
     {
         let label = if reviews.approvers.len() == 1
             && viewer.is_some_and(|v| v.is_login(&reviews.approvers[0]))
-            && viewer_approved_earlier
         {
-            "You approved earlier".to_owned()
+            if viewer_approved_earlier {
+                "You approved earlier".to_owned()
+            } else {
+                "You approved".to_owned()
+            }
         } else {
             format!(
                 "Approved by {}",
@@ -1940,10 +1943,16 @@ fn push_review_readiness_items(
         items.push(ReadinessItem::new(
             ReadinessKind::ChangesRequested,
             ReadinessState::Fail,
-            format!(
-                "Changes requested by {}",
-                format_reviewer_names(&reviews.changes_requested_by, viewer, "You")
-            ),
+            if reviews.changes_requested_by.len() == 1
+                && viewer.is_some_and(|v| v.is_login(&reviews.changes_requested_by[0]))
+            {
+                "You requested changes".to_owned()
+            } else {
+                format!(
+                    "Changes requested by {}",
+                    format_reviewer_names(&reviews.changes_requested_by, viewer, "You")
+                )
+            },
         ));
     } else if pr.review_decision == Some(ReviewDecision::ChangesRequested) {
         items.push(ReadinessItem::new(
@@ -3489,7 +3498,7 @@ mod tests {
         assert!(items.contains(&ReadinessItem::new(
             ReadinessKind::ChangesRequested,
             ReadinessState::Fail,
-            "Changes requested by You",
+            "You requested changes",
         )));
         assert!(items.contains(&ReadinessItem::new(
             ReadinessKind::Threads,
@@ -3513,6 +3522,9 @@ mod tests {
                 requested_at: None,
             });
         assert!(is_merge_ready(&ready_with_pending));
+        let mina = Viewer::new("mina");
+        let approvals = readiness_items_for_viewer(&ready_with_pending, Some(&mina));
+        assert!(approvals.iter().any(|item| item.label == "You approved"));
 
         // ReviewProgress list and details labels cover singular/plural/partial forms.
         assert_eq!(

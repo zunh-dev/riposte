@@ -18,8 +18,8 @@ use riposte_core::agent::{
     AgentProvider, FinishMode, HoldVerification, Role, SessionSignal, WorkflowKind,
 };
 use riposte_core::board::{
-    AttentionGroup, BoardItem, DEFAULT_DONE_TODAY_CAP, RowActivity, RowClause, RowClauseKind,
-    RowClauseTone, format_age_label, format_compact_age,
+    AttentionGroup, AttentionReason, BoardItem, DEFAULT_DONE_TODAY_CAP, RowActivity, RowClause,
+    RowClauseKind, RowClauseTone, format_age_label, format_compact_age,
 };
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
@@ -1703,7 +1703,12 @@ fn draw_single_tab(
         } else {
             name_style
         };
-        let count_str = format!("({count_part}");
+        // The two-cell bell replaces both parentheses, keeping tab and hit widths stable.
+        let count_str = if is_active && theme.emoji_enabled() {
+            format!("{EMOJI_NEEDS_YOU}{}", tab.count)
+        } else {
+            format!("({count_part}")
+        };
         put_str_clipped(buf, x, y, max_x, &count_str, count_style, theme)
     } else {
         put_str_clipped(buf, start_x, y, max_x, &label, name_style, theme)
@@ -3970,8 +3975,9 @@ pub(crate) fn draw_row_line(
         theme.style(ThemeRole::Text)
     };
 
-    // Cells 0..3: " ▸ " (cursor cell gets cursor_style!) or "   ".
-    let _ = put_str_clipped(buf, x, y, max_x, " ", pad_style, theme);
+    // Keep the marker on continuation lines and reserve reverse video for the cursor.
+    let marker = if line.selected { g.caret } else { " " };
+    let _ = put_str_clipped(buf, x, y, max_x, marker, pad_style, theme);
     if line.has_cursor {
         let _ = put_str_clipped(buf, x + 1, y, max_x, g.cursor, theme.cursor_style(), theme);
     } else {
@@ -4784,6 +4790,26 @@ const fn is_post_pending_readiness_kind(kind: ReadinessKind) -> bool {
     )
 }
 
+const AUTHOR_MERGE_HEADING: &str = "Ready to merge · Awaiting author";
+
+fn awaiting_author_merge(item: &BoardItem) -> bool {
+    // Active sessions replace the reason, while an unconfirmed session can replace
+    // the secondary clause. Read the structured evidence retained in either case.
+    item.role == Role::Reviewer
+        && item.merge_ready
+        && matches!(
+            item.group,
+            AttentionGroup::Waiting | AttentionGroup::WithAgent
+        )
+        && (item.reason == AttentionReason::WaitingForAuthorToMerge
+            || item.row_status.primary.kind == RowClauseKind::WaitingForAuthor
+            || item
+                .row_status
+                .secondary
+                .as_ref()
+                .is_some_and(|clause| clause.kind == RowClauseKind::WaitingForAuthor))
+}
+
 #[allow(clippy::too_many_lines)]
 fn render_wide_details(
     buf: &mut Buffer,
@@ -4878,7 +4904,9 @@ fn render_wide_details(
             lines.push(DetailLine::single(seg, theme.style(ThemeRole::Good)));
         }
     } else {
-        let heading = if item.merge_ready {
+        let heading = if awaiting_author_merge(item) {
+            AUTHOR_MERGE_HEADING
+        } else if item.merge_ready {
             "Ready to merge"
         } else {
             "Readiness"
@@ -5171,7 +5199,11 @@ fn render_medium_details(
         overlay.picker_override,
         theme,
     ));
-    lines.push(DetailLine::blank());
+    lines.push(if awaiting_author_merge(item) {
+        build_section_rule(AUTHOR_MERGE_HEADING, inner_w, theme)
+    } else {
+        DetailLine::blank()
+    });
 
     // Line 3: Packed readiness items on one line (wrapping if needed).
     if item.group == AttentionGroup::DoneToday {
@@ -7252,6 +7284,12 @@ fn render_phone_details_surface(
             }
         }
 
+        if awaiting_author_merge(it) {
+            blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(
+                build_section_rule(AUTHOR_MERGE_HEADING, prose_w, theme).runs,
+            )));
+        }
+
         // Readiness: pair items ONLY when both fit completely without truncation; otherwise render
         // full-width wrapped lines. Pending reviews are placed right before mergeability/threads/
         // completeness using typed `ReadinessKind`.
@@ -8325,6 +8363,9 @@ fn format_history_event_parts_sized(
         } => {
             let who = actor_label(author);
             match verdict {
+                ReviewVerdict::Approved if is_viewer(author) => {
+                    (EMOJI_APPROVED, "You approved".to_owned())
+                }
                 ReviewVerdict::Approved => (EMOJI_APPROVED, format!("Approved by {who}")),
                 ReviewVerdict::ChangesRequested => {
                     if *points_raised > 0 {
@@ -9343,6 +9384,142 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn tab_attention_marker_keeps_the_count_and_hit_width_when_shortened() {
+        for (emoji, active, expected) in [
+            (true, true, "🔔0"),
+            (true, false, "(0)"),
+            (false, true, "(0)"),
+        ] {
+            let theme = test_theme(false, emoji);
+            let tab = TabDescriptor {
+                index: 1,
+                name: "WEB development".to_owned(),
+                count: 0,
+            };
+            let mut buf = Buffer::empty(Rect::new(0, 0, 12, 1));
+            let end = draw_single_tab(&mut buf, 0, 0, 12, &tab, active, Some(10), &theme);
+            assert_eq!(end, 10);
+            assert!(buffer_row_string(&buf, 0).trim_end().ends_with(expected));
+        }
+    }
+
+    #[test]
+    fn marker_tracks_selected_lines_without_shifting_content() {
+        let snap = DemoBackend::new().current_snapshot();
+        let item = &snap.board.items[0];
+        for wide in [false, true] {
+            let theme = test_theme(wide, false);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 64, 4));
+            for selected in [true, false] {
+                let lines = layout_open_pr_lines(item, 64, selected, &theme);
+                assert!(lines.len() >= 2);
+                for (line, y) in lines.iter().zip(0_u16..) {
+                    draw_row_line(&mut buf, 0, y, 64, line, &theme);
+                    let marker = if wide { "|" } else { "▏" };
+                    assert_eq!(buf[(0, y)].symbol(), if selected { marker } else { " " });
+                    assert_eq!(
+                        buf[(1, y)].symbol(),
+                        if selected && y == 0 {
+                            theme.glyphs().cursor
+                        } else {
+                            " "
+                        }
+                    );
+                    assert_eq!(buf[(2, y)].symbol(), " ");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reviewer_handoff_survives_agent_activity_across_details_layouts() {
+        let mut snap = (*DemoBackend::new().current_snapshot()).clone();
+        let key = PrKey::parse("acme/api#118").expect("demo key");
+        let item = snap
+            .board
+            .items
+            .iter_mut()
+            .find(|i| i.key == key)
+            .expect("demo item");
+        item.role = Role::Reviewer;
+        item.merge_ready = true;
+        item.group = AttentionGroup::Waiting;
+        item.reason = AttentionReason::WaitingForAuthorToMerge;
+        item.row_status.secondary = None;
+        assert!(awaiting_author_merge(item));
+
+        item.group = AttentionGroup::WithAgent;
+        item.reason = AttentionReason::AgentActive;
+        item.row_status.primary.kind = RowClauseKind::WaitingForAuthor;
+        assert!(awaiting_author_merge(item));
+        item.row_status.secondary = Some(item.row_status.primary.clone());
+        item.row_status.primary.kind = RowClauseKind::ViewerApproved;
+        item.reason = AttentionReason::AgentWatching;
+        assert!(awaiting_author_merge(item));
+        for role in [Role::Author, Role::Lander] {
+            item.role = role;
+            assert!(!awaiting_author_merge(item));
+        }
+        item.role = Role::Reviewer;
+        item.merge_ready = false;
+        assert!(!awaiting_author_merge(item));
+        item.merge_ready = true;
+        item.group = AttentionGroup::NeedsYou;
+        assert!(!awaiting_author_merge(item));
+        item.group = AttentionGroup::WithAgent;
+
+        for (width, height) in [(120, 36), (70, 24), (38, 16)] {
+            let theme = test_theme(false, true);
+            let ctx = ViewContext {
+                active_team_index: 0,
+                selected_pr: Some(&key),
+                focused_pane: FocusedPane::Details,
+                phone_surface: PhoneSurface::Details,
+                list_scroll: 0,
+                details_scroll: 0,
+                done_today_expanded: false,
+                theme: &theme,
+                time_zone: &TimeZone::UTC,
+            };
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .expect("terminal");
+            let rendered = term
+                .draw(|frame| {
+                    render_dashboard(frame, &snap, &ctx, &mut HitMap::default());
+                })
+                .expect("draw");
+            let text = buffer_rect_text(rendered.buffer, rendered.area);
+            assert!(
+                text.contains(AUTHOR_MERGE_HEADING),
+                "{width}x{height}\\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_identifies_the_viewer_without_rewriting_teammates() {
+        let approval = PrEvent {
+            id: "review".to_owned(),
+            at: "2026-12-22T17:04:00Z".parse().expect("ts"),
+            kind: PrEventKind::ReviewSubmitted {
+                author: "mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                is_bot: false,
+                points_raised: 0,
+            },
+        };
+        assert_eq!(
+            format_history_event_parts(&approval, Some("Mina")).1,
+            "You approved"
+        );
+        assert_eq!(
+            format_history_event_parts(&approval, Some("Jonas")).1,
+            "Approved by Mina"
+        );
     }
 
     #[test]
