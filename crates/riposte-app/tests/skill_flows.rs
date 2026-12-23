@@ -24,7 +24,7 @@ mod tests {
     };
     use riposte_app::github::{
         DetailResponse, EventStreamSupport, FixtureReader, GitHubError, GitHubReader,
-        OverviewResponse,
+        OverviewResponse, parse_details_payload,
     };
     use riposte_app::program::{BoxFuture, Clock};
     use riposte_app::store::{
@@ -4133,5 +4133,309 @@ mod tests {
             text.contains("17:05  Reviewed by Jonas"),
             "expected zero-comment review summary to stay reviewed:\n{text}"
         );
+    }
+
+    fn decode_zero_ci_pr_detail(
+        pr_key: &PrKey,
+        head: &str,
+        status_check_rollup: &serde_json::Value,
+        merge_state_status: &str,
+    ) -> PullRequest {
+        let keys = vec![pr_key.clone()];
+        let payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-23T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": "main" },
+                    "pullRequest": {
+                        "number": pr_key.number(),
+                        "title": "API-402 Fix summary test categories",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-23T10:00:00Z",
+                        "updatedAt": "2026-12-23T10:05:00Z",
+                        "mergedAt": null,
+                        "baseRefName": "main",
+                        "baseRef": { "branchProtectionRule": null },
+                        "headRefOid": head,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": merge_state_status,
+                        "reviewDecision": "REVIEW_REQUIRED",
+                        "author": { "__typename": "User", "login": "Mina" },
+                        "commits": {
+                            "nodes": [{
+                                "commit": {
+                                    "committedDate": "2026-12-23T10:05:00Z",
+                                    "statusCheckRollup": status_check_rollup
+                                }
+                            }]
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasPreviousPage": false },
+                            "nodes": []
+                        },
+                        "reviewRequests": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{
+                                "requestedReviewer": { "__typename": "Team", "slug": "api-qa" }
+                            }]
+                        },
+                        "reviewThreads": {
+                            "totalCount": 0,
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": []
+                        },
+                        "timelineItems": { "nodes": [] }
+                    }
+                }
+            }
+        });
+        parse_details_payload(&payload, &keys)
+            .expect("decode detail")
+            .pull_requests
+            .into_iter()
+            .next()
+            .expect("single PR")
+    }
+
+    #[tokio::test]
+    async fn approve_hold_verifies_on_null_status_check_rollup_and_catches_late_checks() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_485_200);
+        let head = sha('a');
+        let pr_key = PrKey::parse("acme/api#118").expect("key");
+
+        let pr_no_ci =
+            decode_zero_ci_pr_detail(&pr_key, &head, &serde_json::Value::Null, "BLOCKED");
+        assert_eq!(pr_no_ci.checks, Some(Vec::new()));
+        assert_eq!(pr_no_ci.mergeability, Mergeability::Blocked);
+
+        let approve_hold = store
+            .upsert_hold_replacing_open(
+                HoldRecord {
+                    id: "h-no-ci-approve".to_owned(),
+                    revision: 1,
+                    session_id: "sess-no-ci-1".to_owned(),
+                    pr_key: pr_key.clone(),
+                    head_sha: head.clone(),
+                    action_kind: HoldActionKind::Approve,
+                    review_lines: vec!["Verified locally; ready to approve.".to_owned()],
+                    merge_plan: None,
+                    impact: Some("Posts your approving review on acme/api#118.".to_owned()),
+                    readiness_evidence: None,
+                    state: HoldState::Open,
+                    verification: HoldVerification::CacheLag,
+                    created_at: t0,
+                    heartbeat_at: Some(t0),
+                },
+                t0,
+            )
+            .await
+            .expect("insert approve hold");
+
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 1),
+                detail_res(pr_no_ci),
+            )
+            .await,
+            HoldVerification::Verified
+        );
+        let stored_verified = store
+            .load_hold("h-no-ci-approve".to_owned())
+            .await
+            .expect("load")
+            .expect("present");
+        assert!(stored_verified.can_accept_go("h-no-ci-approve", 1, "sess-no-ci-1", &head));
+        let ev = stored_verified
+            .readiness_evidence
+            .as_ref()
+            .expect("readiness evidence");
+        assert_eq!(ev.checks_summary, "No required checks");
+        assert!(ev.checks_passing);
+        assert_eq!(ev.mergeability, Some(Mergeability::Blocked));
+
+        // Late-arriving check permanently supersedes the verified Approve hold as `ChecksChanged`.
+        let pr_late_check = decode_zero_ci_pr_detail(
+            &pr_key,
+            &head,
+            &serde_json::json!({
+                "state": "FAILURE",
+                "contexts": {
+                    "totalCount": 1,
+                    "pageInfo": { "hasNextPage": false },
+                    "nodes": [{
+                        "__typename": "CheckRun",
+                        "name": "ci/e2e",
+                        "status": "COMPLETED",
+                        "conclusion": "FAILURE",
+                        "isRequired": false
+                    }]
+                }
+            }),
+            "BLOCKED",
+        );
+        assert_eq!(
+            verify_once(
+                &store,
+                &approve_hold,
+                ts(t0.as_second() + 2),
+                detail_res(pr_late_check),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ChecksChanged,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_holds_stay_fail_closed_on_blocked_null_status_check_rollup() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_485_200);
+        let head = sha('a');
+        let pr_key = PrKey::parse("acme/api#118").expect("key");
+        let pr_no_ci =
+            decode_zero_ci_pr_detail(&pr_key, &head, &serde_json::Value::Null, "BLOCKED");
+
+        let merge_hold = store
+            .upsert_hold_replacing_open(
+                make_merge_hold("h-no-ci-merge", "sess-no-ci-m", pr_key.clone(), &head, t0),
+                t0,
+            )
+            .await
+            .expect("insert merge hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &merge_hold,
+                ts(t0.as_second() + 1),
+                detail_res(pr_no_ci.clone()),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+
+        let fleche_hold = store
+            .upsert_hold_replacing_open(
+                HoldRecord {
+                    id: "h-no-ci-fleche".to_owned(),
+                    revision: 1,
+                    session_id: "sess-no-ci-f".to_owned(),
+                    pr_key,
+                    head_sha: head,
+                    action_kind: HoldActionKind::ApproveAndMerge,
+                    review_lines: vec!["Looks good.".to_owned()],
+                    merge_plan: Some(MergePlan {
+                        method: MergeMethod::Squash,
+                        base_branch: "main".to_owned(),
+                        summary: Some("Squash into main".to_owned()),
+                    }),
+                    impact: None,
+                    readiness_evidence: None,
+                    state: HoldState::Open,
+                    verification: HoldVerification::CacheLag,
+                    created_at: t0,
+                    heartbeat_at: Some(t0),
+                },
+                t0,
+            )
+            .await
+            .expect("insert fleche hold");
+        assert_eq!(
+            verify_once(
+                &store,
+                &fleche_hold,
+                ts(t0.as_second() + 1),
+                detail_res(pr_no_ci),
+            )
+            .await,
+            HoldVerification::Superseded {
+                reason: StaleReason::PlanChanged,
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_hold_emits_go_for_approve_hold_on_null_status_check_rollup() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_485_200);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let head = sha('a');
+        let pr_key = PrKey::parse("acme/api#118").expect("key");
+        let pr = decode_zero_ci_pr_detail(&pr_key, &head, &serde_json::Value::Null, "BLOCKED");
+        reader.set_detail(pr);
+
+        let plan = parse_hold_plan_input(
+            "action = \"approve\"\nimpact = \"Posts your approving review.\"\nreview_lines = [\"Verified locally; looks good.\"]\n",
+            Role::Reviewer,
+        )
+        .expect("valid approve plan");
+
+        let cancel = CancellationToken::new();
+        let hold_handle = {
+            let (reader, store, clock, cancel, pr_key, head) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                cancel.clone(),
+                pr_key.clone(),
+                head.clone(),
+            );
+            tokio::spawn(async move {
+                run_hold(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    HoldRequest {
+                        pr_key,
+                        role: Role::Reviewer,
+                        head_sha: head,
+                        plan,
+                        session_ctx: SessionContext {
+                            provider: Some(AgentProvider::Claude),
+                            session_id: Some("sess-no-ci-go".to_owned()),
+                            ..SessionContext::default()
+                        },
+                    },
+                )
+                .await
+            })
+        };
+
+        let hold = wait_for_open_verified_hold(&store).await;
+        assert_eq!(
+            hold.readiness_evidence
+                .as_ref()
+                .map(|e| e.checks_summary.as_str()),
+            Some("No required checks")
+        );
+
+        let decided = store
+            .decide_hold(
+                HoldDecisionRequest {
+                    hold_id: hold.id,
+                    revision: hold.revision,
+                    session_id: hold.session_id,
+                    pr_key: hold.pr_key,
+                    head_sha: head.clone(),
+                    decision: HoldDecision::Go,
+                },
+                clock.now(),
+            )
+            .await
+            .expect("decide go");
+        assert!(matches!(decided, HoldDecisionOutcome::Accepted(_)));
+
+        advance_and_settle(Duration::from_secs(2)).await;
+        let outcome = hold_handle.await.expect("join").expect("exits GO");
+        assert_eq!(format_hold_outcome(&outcome), format!("GO {head}\n"));
     }
 }

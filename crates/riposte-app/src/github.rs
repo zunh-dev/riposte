@@ -2836,6 +2836,10 @@ fragment DetailPrFields on PullRequest {
       requiredApprovingReviewCount
       requiresApprovingReviews
       requiresStatusChecks
+      requiredStatusCheckContexts
+      requiredStatusChecks {
+        context
+      }
     }
   }
   headRefOid
@@ -3419,17 +3423,66 @@ fn count_active_approvals(pr_author: &str, reviews: &[Review]) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequiredStatusChecksPolicy {
+    /// Branch protection is absent or requires zero specific status check contexts.
+    NoneConfigured,
+    /// Branch protection requires status checks and at least one required check context is
+    /// configured (or the required-check list was omitted/unavailable in the payload).
+    Required,
+}
+
+fn resolve_required_status_checks_policy(
+    protection_rule: Option<&Value>,
+) -> RequiredStatusChecksPolicy {
+    let Some(rule) = protection_rule else {
+        return RequiredStatusChecksPolicy::NoneConfigured;
+    };
+    if rule.get("requiresStatusChecks").and_then(Value::as_bool) != Some(true) {
+        return RequiredStatusChecksPolicy::NoneConfigured;
+    }
+
+    // Both `requiredStatusCheckContexts` and `requiredStatusChecks` are requested in the detail
+    // query. Require both keys to be present, neither non-empty, and at least one an explicit empty
+    // array before treating `requiresStatusChecks: true` (for example, up-to-date-branch-only
+    // protection) as having zero required status checks; otherwise fail closed.
+    let (Some(contexts_val), Some(checks_val)) = (
+        rule.get("requiredStatusCheckContexts"),
+        rule.get("requiredStatusChecks"),
+    ) else {
+        return RequiredStatusChecksPolicy::Required;
+    };
+    let contexts_empty_arr = contexts_val.as_array().is_some_and(Vec::is_empty);
+    let checks_empty_arr = checks_val.as_array().is_some_and(Vec::is_empty);
+    let contexts_no_entries = contexts_val.is_null() || contexts_empty_arr;
+    let checks_no_entries = checks_val.is_null() || checks_empty_arr;
+
+    if contexts_no_entries && checks_no_entries && (contexts_empty_arr || checks_empty_arr) {
+        RequiredStatusChecksPolicy::NoneConfigured
+    } else {
+        RequiredStatusChecksPolicy::Required
+    }
+}
+
 fn parse_detail_checks(
     head_commit: Option<&Value>,
-    requires_status_checks: Option<bool>,
+    required_status_checks: RequiredStatusChecksPolicy,
 ) -> Option<Vec<CheckStatus>> {
-    let rollup = head_commit
-        .and_then(|c| c.get("statusCheckRollup"))
-        .filter(|v| !v.is_null());
-    let rollup_state = rollup.and_then(|r| r.get("state")).and_then(Value::as_str);
-    let contexts = rollup
-        .and_then(|r| r.get("contexts"))
-        .filter(|v| !v.is_null());
+    let rollup_value = head_commit?.get("statusCheckRollup")?;
+    if rollup_value.is_null() {
+        // GitHub GraphQL returns `statusCheckRollup: null` whenever a commit has zero CheckRuns
+        // and zero StatusContexts (because `StatusCheckRollup.state` is a non-null enum with no
+        // empty variant). Fail closed only when branch protection requires specific status checks
+        // that have not reported yet.
+        return match required_status_checks {
+            RequiredStatusChecksPolicy::Required => None,
+            RequiredStatusChecksPolicy::NoneConfigured => Some(Vec::new()),
+        };
+    }
+
+    let rollup = rollup_value.as_object()?;
+    let rollup_state = rollup.get("state").and_then(Value::as_str);
+    let contexts = rollup.get("contexts").filter(|v| !v.is_null());
     let contexts_has_next_page = contexts
         .and_then(|c| c.get("pageInfo"))
         .and_then(|p| p.get("hasNextPage"))
@@ -3461,7 +3514,7 @@ fn parse_detail_checks(
     {
         return None;
     }
-    if requires_status_checks == Some(true)
+    if required_status_checks == RequiredStatusChecksPolicy::Required
         && !parsed.iter().any(|c| c.required)
         && (parsed.is_empty() || rollup_state != Some("SUCCESS"))
     {
@@ -3483,7 +3536,7 @@ fn resolve_detail_approval_policy(
     node: &Value,
     author: &str,
     reviews: &[Review],
-) -> (u32, Option<bool>, Option<ReviewDecision>) {
+) -> (u32, RequiredStatusChecksPolicy, Option<ReviewDecision>) {
     let protection_rule = node
         .get("baseRef")
         .and_then(|b| b.get("branchProtectionRule"))
@@ -3495,9 +3548,7 @@ fn resolve_detail_approval_policy(
         .and_then(|r| r.get("requiredApprovingReviewCount"))
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok());
-    let requires_status_checks = protection_rule
-        .and_then(|r| r.get("requiresStatusChecks"))
-        .and_then(Value::as_bool);
+    let required_status_checks = resolve_required_status_checks_policy(protection_rule);
 
     let review_decision = parse_review_decision(node.get("reviewDecision").and_then(Value::as_str));
     let active_approvals = count_active_approvals(author, reviews);
@@ -3516,7 +3567,7 @@ fn resolve_detail_approval_policy(
         required_approvals = required_approvals.max(active_approvals.saturating_add(1));
     }
 
-    (required_approvals, requires_status_checks, review_decision)
+    (required_approvals, required_status_checks, review_decision)
 }
 
 fn parse_detail_pr_node(
@@ -6315,6 +6366,206 @@ mod tests {
             .expect("single PR");
         assert!(pr_unknown_ctx.checks.is_none());
         assert!(!riposte_core::pull::is_merge_ready(&pr_unknown_ctx));
+    }
+
+    fn decode_null_rollup_test_pr(
+        protection_rule: &Value,
+        merge_state_status: &str,
+        commit: &Value,
+    ) -> PullRequest {
+        let keys = vec![PrKey::parse("acme/api#118").expect("valid key")];
+        let payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4950, "resetAt": "2026-12-23T13:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": "main" },
+                    "pullRequest": {
+                        "number": 118,
+                        "title": "API-402 Update summary test",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-23T09:00:00Z",
+                        "updatedAt": "2026-12-23T10:00:00Z",
+                        "mergedAt": null,
+                        "baseRefName": "main",
+                        "baseRef": {
+                            "branchProtectionRule": protection_rule
+                        },
+                        "headRefOid": sha('a'),
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": merge_state_status,
+                        "reviewDecision": "REVIEW_REQUIRED",
+                        "author": { "__typename": "User", "login": "Mina" },
+                        "commits": {
+                            "nodes": [{ "commit": commit }]
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasPreviousPage": false },
+                            "nodes": []
+                        },
+                        "reviewRequests": {
+                            "totalCount": 1,
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": [{
+                                "requestedReviewer": { "__typename": "Team", "slug": "api-qa" }
+                            }]
+                        },
+                        "reviewThreads": {
+                            "totalCount": 0,
+                            "pageInfo": { "hasNextPage": false },
+                            "nodes": []
+                        },
+                        "timelineItems": { "nodes": [] }
+                    }
+                }
+            }
+        });
+        parse_details_payload(&payload, &keys)
+            .expect("decode detail")
+            .pull_requests
+            .into_iter()
+            .next()
+            .expect("single PR")
+    }
+
+    #[test]
+    fn detail_decoding_handles_null_status_check_rollup_without_required_checks() {
+        let keys = vec![PrKey::parse("acme/api#118").expect("valid key")];
+        let query = build_batched_detail_query(&keys).expect("valid read-only detail query");
+        let q = query.as_str();
+        assert!(q.contains("requiredStatusCheckContexts"));
+        assert!(q.contains("requiredStatusChecks"));
+        assert!(!q.contains("body"));
+
+        let null_rollup_commit = serde_json::json!({
+            "committedDate": "2026-12-23T09:30:00Z",
+            "statusCheckRollup": null
+        });
+
+        // Explicit `statusCheckRollup: null` with no branch protection rule -> `Some([])`
+        // (`No required checks`), while `Blocked` mergeability keeps `is_merge_ready` false.
+        let pr_no_rule = decode_null_rollup_test_pr(&Value::Null, "BLOCKED", &null_rollup_commit);
+        assert_eq!(pr_no_rule.checks, Some(Vec::new()));
+        assert_eq!(pr_no_rule.mergeability, Mergeability::Blocked);
+        assert!(!riposte_core::pull::is_merge_ready(&pr_no_rule));
+        let readiness_labels: Vec<String> = riposte_core::pull::readiness_items(&pr_no_rule)
+            .into_iter()
+            .map(|r| r.label)
+            .collect();
+        assert!(readiness_labels.iter().any(|l| l == "No required checks"));
+        assert!(!readiness_labels.iter().any(|l| l == "Checks unknown"));
+
+        // `requiresStatusChecks: false` and `requiresStatusChecks: true` with explicit empty
+        // required lists (up-to-date branch only) both decode `statusCheckRollup: null` cleanly.
+        for rule in [
+            serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": false,
+                "requiredStatusCheckContexts": [],
+                "requiredStatusChecks": []
+            }),
+            serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true,
+                "requiredStatusCheckContexts": [],
+                "requiredStatusChecks": []
+            }),
+        ] {
+            let pr = decode_null_rollup_test_pr(&rule, "BLOCKED", &null_rollup_commit);
+            assert_eq!(pr.checks, Some(Vec::new()));
+        }
+
+        // Pending non-required check under up-to-date-only protection (`requiredStatusChecks: []`,
+        // legacy `requiredStatusCheckContexts: null`) also decodes cleanly.
+        let pr_optional = decode_null_rollup_test_pr(
+            &serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true,
+                "requiredStatusCheckContexts": null,
+                "requiredStatusChecks": []
+            }),
+            "BLOCKED",
+            &serde_json::json!({
+                "committedDate": "2026-12-23T09:30:00Z",
+                "statusCheckRollup": {
+                    "state": "PENDING",
+                    "contexts": {
+                        "totalCount": 1,
+                        "pageInfo": { "hasNextPage": false },
+                        "nodes": [{
+                            "__typename": "CheckRun",
+                            "name": "optional-bot",
+                            "status": "IN_PROGRESS",
+                            "conclusion": null,
+                            "isRequired": false
+                        }]
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            pr_optional.checks,
+            Some(vec![CheckStatus {
+                name: "optional-bot".to_owned(),
+                required: false,
+                conclusion: CheckConclusion::Pending,
+            }])
+        );
+    }
+
+    #[test]
+    fn detail_decoding_fails_closed_when_required_checks_or_rollup_key_missing() {
+        let null_rollup_commit = serde_json::json!({
+            "committedDate": "2026-12-23T09:30:00Z",
+            "statusCheckRollup": null
+        });
+
+        for rule in [
+            serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true,
+                "requiredStatusCheckContexts": ["ci/test"],
+                "requiredStatusChecks": []
+            }),
+            serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true,
+                "requiredStatusCheckContexts": [],
+                "requiredStatusChecks": [{ "context": "ci/test" }]
+            }),
+            serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true,
+                "requiredStatusCheckContexts": null,
+                "requiredStatusChecks": null
+            }),
+            serde_json::json!({
+                "requiredApprovingReviewCount": 1,
+                "requiresApprovingReviews": true,
+                "requiresStatusChecks": true
+            }),
+        ] {
+            let pr = decode_null_rollup_test_pr(&rule, "BLOCKED", &null_rollup_commit);
+            assert!(
+                pr.checks.is_none(),
+                "expected fail-closed None for rule {rule}"
+            );
+        }
+
+        let pr_omitted_key = decode_null_rollup_test_pr(
+            &Value::Null,
+            "CLEAN",
+            &serde_json::json!({ "committedDate": "2026-12-23T09:30:00Z" }),
+        );
+        assert!(pr_omitted_key.checks.is_none());
+        let pr_null_commit = decode_null_rollup_test_pr(&Value::Null, "CLEAN", &Value::Null);
+        assert!(pr_null_commit.checks.is_none());
     }
 
     #[test]
