@@ -17,7 +17,7 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 ├───────────────────────────━━━━━━━──────────────────────────────┬─────────────────────────────────────────────────────┤
 │ 🔔 Needs you  4 ────────────────────────────────────────────── │ Keep filters after reload                           │
 │   web-app    #253   WEB-311 Mark months held      Overdue · 9h │ acme/web-app#99 · 3f9c2ab · by you                  │
-│   by you            Claude holds for merge                     │ Next · Grok · default · author · hold               │
+│   by you            Claude asks to merge                       │ Next · Grok · default · author · hold               │
 │                                                                │                                                     │
 │   api        #98    WEB-315 Export history                  2h │ Readiness ───────────────────────────────────────── │
 │   by @Mina          Needs your review                          │ ✓ Required checks passing                           │
@@ -28,12 +28,12 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 │   api        #370   Update packages to 4.2.1               30m │ History ─────────────────────────────────────────── │
 │   by bot            Package update ready                       │ 14:39   👀 Asked Aiko to review                     │
 │                                                                │ 14:37   👀 Asked team WEB to review                 │
-│ 🤖 With agent  2 ───────────────────────────────────────────── │ 14:22   🔧 You pushed 3f9c2ab                       │
+│ 🤖 Delegated  2 ────────────────────────────────────────────── │ 14:22   🔧 You pushed 3f9c2ab                       │
 │   web-app    #95    Keep the date picker open              21m │ 14:10   👀 Jonas reviewed                           │
 │   by you            2 open threads                Codex fixing │                                                     │
 │                                                                │ d Defend     D Defend · auto                        │
 │   api        #121   Retry webhook                          16m │ p Pick agent     o Open browser                     │
-│   by you            Waiting for Aiko                      Grok │                                                     │
+│   by you            Waiting for Aiko             Grok watching │                                                     │
 │                                                                │                                                     │
 │ ⏳ Waiting  3 ──────────────────────────────────────────────── │                                                     │
 │   api        #118   Preserve time zones                     2h │                                                     │
@@ -63,11 +63,11 @@ Dimensions are **columns × rows** including the visible rails. Read in terminal
 │▏  by @Mina            Review changes · Your 2 threads resolved               │
 │   api          #118   Preserve time zones                                27m │
 │   by @Aiko            Claude asks — Include archived exports?                │
-│ 🤖 With agent  2 ─────────────────────────────────────────────────────────── │
+│ 🤖 Delegated  2 ──────────────────────────────────────────────────────────── │
 │   web-app      #95    Keep the date picker open                          21m │
 │   by you              Checks failed · 2 open threads            Codex fixing │
 │   api          #121   Retry webhook                                      16m │
-│   by you              Waiting for Aiko                                  Grok │
+│   by you              Waiting for Aiko                         Grok watching │
 ├─ Details ──────────────────────────────────────────────────────────── List ↓ ┤
 │ WEB-315 Export history                      acme/api#98 · 27fb3a1 · by @Mina │
 │ Next · Codex · repo · reviewer · hold                                        │
@@ -98,7 +98,7 @@ Scrolled one card into a four-item group. Its label stays visible. Identity and 
 │   Package update ready                 │
 ╰────────────────────────────────────────╯
 │                                        │
-│ 🤖 With agent  2 ───────────────────── │
+│ 🤖 Delegated  2 ────────────────────── │
 ╭─ web-app#95 by you ─────────────── 21m ╮
 │▏▸ Keep the date picker open            │
 │▏  2 open threads          Codex fixing │
@@ -106,7 +106,7 @@ Scrolled one card into a four-item group. Its label stays visible. Identity and 
 │                                        │
 ╭─ api#121 by you ────────────────── 16m ╮
 │   Retry webhook                        │
-│   Waiting for Aiko                Grok │
+│   Waiting for Aiko       Grok watching │
 ╰────────────────────────────────────────╯
 │                                        │
 │                                        │
@@ -377,7 +377,7 @@ At 42 columns the full 40-digit hash fits exactly between the rails. At 38 it co
 ╭─ Find · All ─────────────────────────────────────────────────╮
 │ / api  fix▏                                        1 match   │
 ├──────────────────────────────────────────────────────────────┤
-│ 🤖 With agent  1 ─────────────────────────────────────────── │
+│ 🤖 Delegated  1 ──────────────────────────────────────────── │
 │▏▸ api        #118   API-402 Retry webhook                15m │
 │▏  by @Aiko          Review changes          Codex rechecking │
 ├──────────────────────────────────────────────────────────────┤
@@ -397,7 +397,7 @@ At 42 columns the full 40-digit hash fits exactly between the rails. At 38 it co
 ├──────────────────────────────────────────────────────────────┤
 │ a / A      Attack               d / D      Defend            │
 │ f / F      Flèche               p          Pick agent        │
-│ Lowercase waits for you. Uppercase finishes automatically.   │
+│ Hold asks before approval or merge. Auto skips that step.    │
 │ g          Go ahead             n          Not yet           │
 │ t          Open agent           x          Stop session      │
 │ o          Open browser         w          Week              │
@@ -429,12 +429,12 @@ At 42 columns the full 40-digit hash fits exactly between the rails. At 38 it co
 │   Merged                   6     ▂▄▃▅▃█▄▆                      │   Given            9     ▃▄▃█▃▆▄▇                   │
 │   WEB 3   API 2   KIT 1                                        │   Response      1.4h     ▄▅▃█▄▃▂▁  faster           │
 │                                                                │                                                     │
-│   Ready to merged       4.2h     ▅▆▄█▃▅▃▂  faster              │                                                     │
+│   Time to merge         4.2h     ▅▆▄█▃▅▃▂  faster              │                                                     │
 │   First human review    1.1h     ▃▄█▃▂▃▂▂  steady              │ Agents’ share ───────────────────────────────────── │
 │   Rounds                 1.5     ▄▃█▃▃▂▂▂  steady              │                                                     │
 │                                                                │   Rounds        14/18   78%                         │
 │   Medians in working hours                                     │   PRs             5/6   83%                         │
-│                                                                │   Called you in     2                               │
+│                                                                │   Questions asked   2                               │
 │ 🧊 Stuck  2 ────────────────────────────────────────────────── │                                                     │
 │                                                                │   Agent           Rounds     PRs                    │
 │   API-390 Backfill ledger                              6d      │   Claude               6       2                    │
@@ -453,7 +453,7 @@ At 42 columns the full 40-digit hash fits exactly between the rails. At 38 it co
 │                                                                │                                                     │
 │                                                                │                                                     │
 ├────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────┤
-│ Report   Not written yet        [ r Write report ]    Claude · local only                                            │
+│ Report   No draft yet           [ r Write report ]    Claude · local only                                            │
 │ Shipped      Reviewed      Stuck      Next                                                                           │
 │                                                                                                                      │
 ├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤
@@ -478,12 +478,12 @@ At 42 columns the full 40-digit hash fits exactly between the rails. At 38 it co
 │ Agents’ share · 14/18 rounds · 5/6 PRs │
 │ Claude 6 rounds       Antigravity 4    │
 │ Codex 3               Grok 1           │
-│ Called you in twice                    │
+│ 2 agent questions                      │
 │                                        │
 │ 🧊 Stuck                               │
 │ API-390   6d   Waiting for Jonas       │
 │ WEB-303   4d   Checks running          │
-│ Report · Not written yet               │
+│ Report · No draft yet                  │
 ╭────────────────────────────────────────╮
 │              Write report              │
 ╰────────────────────────────────────────╯
@@ -503,7 +503,7 @@ Continue with the remaining groups below.
 
 ```text
 ╭─ 🔔 Needs you  0 ──────────────────────╮
-│ Nobody's waiting for you.              │
+│ You're all caught up.                  │
 ╰────────────────────────────────────────╯
 ```
 
@@ -557,7 +557,7 @@ Expanded notice. The first three rows stay pinned on the board until acknowledge
 
 ```text
 ╭─ Needs you · Auto enabled for API ─────╮
-│ Agents can finish without asking.      │
+│ No prompt to approve or merge.         │
 ╰────────────────────────────────────────╯
 ╭────────────────────────────────────────╮
 │              Acknowledge               │
@@ -616,7 +616,7 @@ Let `C` be desktop list width between rails (or Find interior `C = 62`) and `P =
 
 Repository names render in **bold `Text`**; long repository names middle-ellipsize (`ceil((B - 1) × 0.6)` leading cells + `…` + trailing cells) to preserve distinguishing suffixes, and cross-owner repo-name collisions switch to `owner/repo`. Every PR `#number` receives equal **bold** emphasis: **`Yours` + bold** (`BOLD + UNDERLINED` in `NO_COLOR`) for authored PRs and **`Others` + bold** (`BOLD` in `NO_COLOR`) for teammate and bot PRs. Ownership is always explicit in the byline (`by you`, `by @Mina`, `by bot`) so roles remain unmistakable with colors and emoji off. Details split-styles `owner/` (`Quiet`), `repo` (`Text + BOLD`), `#number` (role + `BOLD`), `· sha ·` (`Quiet`), and byline, preserving individual styles inside verified `OSC 8` hyperlinks.
 
-Line 2 shows **one blocker-first explanation** (one primary clause, at most one secondary clause, plus concise right-aligned `With agent` activity: provider name only while watching, `Claude`, or provider + verb while working, `Codex fixing`). Agent interruptions (`stopped`, permission, sign-in, question, hold) own the entire line with no readiness filler. Unconfirmed activity appends mandatory `· {Agent} activity unknown`. Shedding order when line 2 exceeds `D`: drop optional resolved-thread context → compact wording → phone bottom-border agent activity → borrow unused space right of desktop byline (keeping 2-cell gap) → drop non-urgent secondary → wrap mandatory remainder onto a continuation line aligned at `R + 11`. Never ellipsize status meaning or split graphemes/PR numbers.
+Line 2 shows **one blocker-first explanation** (one primary clause, at most one secondary clause, plus concise right-aligned `Delegated` activity: provider and verb, e.g. `Claude watching` or `Codex fixing`). Agent interruptions (`stopped`, permission, sign-in, question, hold) own the entire line with no readiness filler. Unconfirmed activity appends mandatory `· {Agent} activity unknown`. Shedding order when line 2 exceeds `D`: drop optional resolved-thread context → compact wording → phone bottom-border agent activity → borrow unused space right of desktop byline (keeping 2-cell gap) → drop non-urgent secondary → wrap mandatory remainder onto a continuation line aligned at `R + 11`. Never ellipsize status meaning or split graphemes/PR numbers.
 
 `Done today` rows share the same desktop repository, `#number`, and title anchors, allocating `clamp(D - 38, 9, 14)` cells for the byline followed by local `Merged HH:MM`. On narrow/phone (`38 <= W <= 69`), `{repo}#{number} by {author} … {age}` (or `Merged HH:MM`) moves into the card's top border (`╭─ web-app#95 by you ── 21m ╮`), giving title and status full card width (`4` rows open, `3` rows merged) and placing overflowing agent activity at the right of the bottom border (`╰──────────────── Codex fixing ──╯`). Plain `riposte list` aligns full canonical slugs and bylines to a shared width and prints the same blocker-first `RowStatus` (`--json` keeps all existing fields and adds `row_status`, `mergeability`, and `thread_summary`).
 
@@ -767,12 +767,12 @@ Lead with the action or the wait. Use names only when they explain who acts next
 | Assigned reviewers (Details) | Pending reviews (2)  Aiko, team WEB / Pending reviews (24) · 20 shown / Review requests unknown |
 | Review requested / dismissed (History) | Asked Aiko to review / Asked team WEB to review / Asked you to review / Mina's review dismissed by Jonas |
 | Comment-only review (History) | `💬 Mina left 1 comment` / `💬 Mina left 4 comments` (condensing same-author bursts within 5 min on the same local day) · `👀 Mina reviewed` (zero inline comments) |
-| Agent busy / watching (`With agent`) | Right-aligned `Claude` (watching), `Claude reviewing`, `Codex fixing`, `Codex rechecking`, `Antigravity working` beside underlying PR status |
+| Agent busy / watching (`Delegated`) | Right-aligned `Claude watching`, `Claude reviewing`, `Codex fixing`, `Codex rechecking`, `Antigravity working` beside underlying PR status |
 | Agent activity unconfirmed | {ordinary PR reason} · {Agent} activity unknown (Details: `{Agent} activity unknown. Last update 18m ago.`) |
 | BLOCKED | {Agent} asks — {full question} |
 | Permission / login | {Agent} asks for permission / {Agent} needs sign-in |
 | Confirmed unexpected exit | {Agent} stopped (Details: `{Agent} stopped. Open agent to resume.` or `{Agent} stopped. Start Defend again to continue.`) |
-| HOLD, by plan | {Agent} holds for merge / {Agent} holds for approval / {Agent} holds for approval and merge |
+| HOLD, by plan | {Agent} asks to merge / {Agent} asks to approve / {Agent} asks to approve and merge |
 | Invalidated / expired hold | New commit. Nothing sent. / Reviews changed. Nothing sent. / Checks changed. Nothing sent. / Hold expired. Nothing sent. |
 | Question gone / session gone | Already answered. Close to return. / Session ended. Nothing stopped. |
 | GO queued / NOT YET | Decision sent to {Agent}. / {Agent} will wait. |
@@ -780,15 +780,15 @@ Lead with the action or the wait. Use names only when they explain who acts next
 | Syncing / OK / stale | From 08:12 / Up to date / Updated 4 min ago |
 | Network error / rate limit | Offline since 14:02. Showing saved PRs. / Rate limited. Retrying at 15:00. |
 | Unauthorized / no cache | Signed out. Run `gh auth login`. / No saved PRs. Refresh when online. |
-| Config error / silent auto | Line 8 in config.toml. Did you mean respond_within? / Auto enabled for API. Agents can finish without asking. |
+| Config error / silent auto | Line 8 in config.toml. Did you mean respond_within? / Auto enabled for API. No prompt to approve or merge. |
 | ENOENT repo | No folder for acme/api. Add a [[repo]] entry. |
 | ENOENT executable | {Agent} needs `{binary}` on PATH. Install it or pick another agent. |
 | Agent credentials / wrong skills | Sign in to {Agent}, then retry. / Run `riposte skills install` for {Agent}. |
-| Empty attention / empty board | Nobody's waiting for you. / No open pull requests. |
+| Empty attention / empty board | You're all caught up. / No open pull requests. |
 | Search miss / small terminal | No matches. Clear filter. / Resize to 38 × 16. |
-| Disabled shortcuts | No hold on this PR. / No session to stop. / Defend is for your own PRs. |
-| Backfill / reminder | Loading eight weeks. First run takes about 15–20 s. / Time to draft your week. |
-| Report states | Not written yet / Writing locally / Draft saved / Check marked claims / Agent unavailable. Facts saved. |
+| Disabled shortcuts | No go-ahead pending. / No session to stop. / Defend is for your own PRs. |
+| Backfill / reminder | Loading eight weeks. First run takes about 15–20 s. / Time to draft your weekly report. |
+| Report states | No draft yet / Writing locally / Draft saved / Check marked claims / Agent unavailable. Facts saved. |
 
 ### Control labels
 
@@ -813,7 +813,7 @@ Each entry is one unmodified scalar measuring two cells in both width modes of [
 |---|---|---|---|
 | 🤺 | Riposte | 🙋 | {Agent} asks |
 | 🔔 | Needs you | ✅ | Approved |
-| 🤖 | With agent | ❌ | Changes requested |
+| 🤖 | Delegated | ❌ | Changes requested |
 | ⏳ | Waiting | 👀 | Reviewed |
 | 🎉 | Done today | 🔧 | Fixed or pushed (use the actual verb) |
 | 🧊 | Stuck | 💬 | Commented |

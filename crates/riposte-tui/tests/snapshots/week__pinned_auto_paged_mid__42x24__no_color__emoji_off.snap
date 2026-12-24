@@ -6,22 +6,22 @@ meta: size=42x24 breakpoint=Narrow mode=NoColor selected_bg=- cursor_reversed=tr
 cursor: none
 rows:
 00 |╭─ Needs you · Auto enabled for WEB, AP…─╮|
-01 |│ Agents can finish without asking.      │|
+01 |│ No prompt to approve or merge.         │|
 02 |╰────────────────────────────────────────╯|
-03 |╭─ Week 51 · 14–20 Dec ────── 3 need you ╮|
+03 |╭─ Week 51 · 14–20 Dec ───── Needs you 3 ╮|
 04 |│ Back    Older   Newer   ▲ more  ▼ more │|
 05 |├────────────────────────────────────────┤|
-06 |│ Stuck                                  │|
-07 |│ API-390    6d   Waiting for Jonas to … │|
-08 |│ WEB-303    4d   Checks running         │|
-09 |│ KIT-88     1d   Waiting for Aiko to r… │|
-10 |│ KIT-91     1d   Waiting for Mina on d… │|
-11 |│ KIT-94     1d   Checks waiting on bui… │|
-12 |│ KIT-96     1d   Waiting for Jonas on … │|
-13 |│ KIT-97     1d   Waiting for Aiko on f… │|
-14 |│ KIT-98     1d   Waiting for Mina on f… │|
-15 |│ KIT-99     1d   Checks retrying flaky… │|
-16 |│ KIT-101    1d   Waiting for Jonas on … │|
+06 |│ API-390    6d   Waiting for Jonas to … │|
+07 |│ WEB-303    4d   Checks running         │|
+08 |│ KIT-88     1d   Waiting for Aiko to r… │|
+09 |│ KIT-91     1d   Waiting for Mina on d… │|
+10 |│ KIT-94     1d   Checks waiting on bui… │|
+11 |│ KIT-96     1d   Waiting for Jonas on … │|
+12 |│ KIT-97     1d   Waiting for Aiko on f… │|
+13 |│ KIT-98     1d   Waiting for Mina on f… │|
+14 |│ KIT-99     1d   Checks retrying flaky… │|
+15 |│ KIT-101    1d   Waiting for Jonas on … │|
+16 |│ KIT-102    1d   Waiting for Mina to r… │|
 17 |│ Report · Draft saved                   │|
 18 |│ 2026-W51.md                            │|
 19 |│                                        │|
@@ -33,10 +33,10 @@ style_runs:
 00: [0..42:fg=- bg=- mod=B]
 01: [0..1:fg=- bg=- mod=B] [41..42:fg=- bg=- mod=B]
 02: [0..42:fg=- bg=- mod=B]
-03: [0..2:fg=- bg=- mod=D] [3..22:fg=- bg=- mod=U] [23..29:fg=- bg=- mod=D] [29..41:fg=- bg=- mod=B] [41..42:fg=- bg=- mod=D]
+03: [0..2:fg=- bg=- mod=D] [3..22:fg=- bg=- mod=U] [23..28:fg=- bg=- mod=D] [28..41:fg=- bg=- mod=B] [41..42:fg=- bg=- mod=D]
 04: [0..1:fg=- bg=- mod=D] [41..42:fg=- bg=- mod=D]
 05: [0..42:fg=- bg=- mod=D]
-06: [0..1:fg=- bg=- mod=D] [2..7:fg=- bg=- mod=B] [41..42:fg=- bg=- mod=D]
+06: [0..1:fg=- bg=- mod=D] [41..42:fg=- bg=- mod=D]
 07: [0..1:fg=- bg=- mod=D] [41..42:fg=- bg=- mod=D]
 08: [0..1:fg=- bg=- mod=D] [41..42:fg=- bg=- mod=D]
 09: [0..1:fg=- bg=- mod=D] [41..42:fg=- bg=- mod=D]

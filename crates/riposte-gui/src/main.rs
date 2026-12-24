@@ -457,7 +457,12 @@ impl Inbox {
             .map(decisions::workflow_name)
             .unwrap_or_default();
         let text = format!(
-            "{} {} {} {} {} {role} {workflow}",
+            "{} {} {} {} {} {} {} {role} {workflow}",
+            item.group.label(),
+            item.row_status
+                .activity
+                .as_ref()
+                .map_or_default(riposte_core::board::RowActivity::dashboard_text),
             item.title,
             item.author,
             item.key.slug(),

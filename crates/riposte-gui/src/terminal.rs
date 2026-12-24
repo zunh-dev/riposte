@@ -92,9 +92,7 @@ impl Inbox {
             .and_then(|s| s.cwd.as_ref())
             .is_some_and(|path| !path.is_dir())
         {
-            self.notice = Some(
-                "Repository folder disappeared. Check the repo mapping before retrying.".into(),
-            );
+            self.notice = Some("Repository folder not found. Check its path in Settings.".into());
             self.dispatch(
                 UserAction::EmbeddedClosed {
                     target,
@@ -339,9 +337,9 @@ impl Inbox {
             .when(focused, |e| {
                 e.child(chip(
                     if cfg!(target_os = "macos") {
-                        "Terminal   ⌘B  Board"
+                        "Terminal   ⌘B  Inbox"
                     } else {
-                        "Terminal   Alt+B  Board"
+                        "Terminal   Alt+B  Inbox"
                     },
                     c.on_fill,
                     c.fill,

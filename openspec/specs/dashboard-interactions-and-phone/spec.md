@@ -97,7 +97,7 @@ Board controls MUST support role-specific hold/auto starts, flèche, context-sen
 #### Scenario: Unavailable board shortcuts and full phone Menu navigation
 
 - **WHEN** the user presses an unavailable board shortcut or taps Menu on a 42x24 or 38x16 phone viewport
-- **THEN** unavailable shortcuts consume the key and show the exact plain-English reason (`No hold on this PR.`, `No session to stop.`, `Defend is for your own PRs.`, `Attack is for teammates' PRs.`, or `Flèche is for bot updates.`)
+- **THEN** unavailable shortcuts consume the key and show the exact plain-English reason (`No go-ahead pending.`, `No session to stop.`, `Defend is for your own PRs.`, `Attack is for teammates' PRs.`, or `Flèche is for bot updates.`)
 - **AND** Phone Menu exposes full-width 3-row thumb controls completing the full workflow without a keyboard
 
 ### Requirement: Pointer press-release capture and 500 ms stability guards

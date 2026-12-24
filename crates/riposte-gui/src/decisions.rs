@@ -90,9 +90,7 @@ pub fn same_plan(s: &DashboardSnapshot, h: &HoldRecord) -> bool {
 }
 pub(super) fn blocked(s: &DashboardSnapshot, h: &HoldRecord) -> Option<String> {
     if !same_plan(s, h) {
-        return Some(
-            "This commit or plan was superseded. Close to review the latest version.".into(),
-        );
+        return Some("This plan is out of date. Close it to review the latest version.".into());
     }
     if s.refresh.signed_out || s.refresh.offline_since.is_some() {
         return Some("Offline · Reconnect to verify this commit.".into());
@@ -110,7 +108,7 @@ pub(super) fn blocked(s: &DashboardSnapshot, h: &HoldRecord) -> Option<String> {
         Some(HoldVerification::Offline) => {
             Some("Offline · Reconnect to verify this commit.".into())
         }
-        _ => Some("Missing evidence · Refresh to verify the plan.".into()),
+        _ => Some("Refresh to check the latest reviews and CI results.".into()),
     }
 }
 pub fn decide(h: &HoldRecord, decision: HoldDecision) -> Intent {
@@ -332,27 +330,23 @@ impl Inbox {
                     .gap(px(8.))
                     .child(bold(workflow_name(*kind), 14., c.ink).w(px(80.)))
                     .child(self.button(
-                        "Start · Hold",
+                        "Start with hold",
                         launch(key, *kind, choice, FinishMode::Hold),
                         cx,
                     ))
                     .child(self.link(
-                        "Auto…",
+                        "Start auto…",
                         Show(Dialog::Launch(key.clone(), *kind, winner)),
                         cx,
-                    ))
-                    .child(label(
-                        if d.next_launch.effective_finish == FinishMode::Auto {
-                            "Configured for auto"
-                        } else {
-                            "Configured for hold"
-                        },
-                        12.,
-                        c.sub,
                     )),
             );
         }
-        actions
+        let default = if d.next_launch.effective_finish == FinishMode::Auto {
+            "Auto is the default. Agents can approve or merge without asking."
+        } else {
+            "Hold is the default. Agents ask before approving or merging."
+        };
+        actions.child(label(default, 13., c.sub))
     }
 
     fn hold_form(
@@ -383,21 +377,31 @@ impl Inbox {
             let text = self.draft.read(cx).value().trim().to_owned();
             let note = (!text.is_empty()).then_some(text);
             form = form
-                .child(label("Send a preset or write a note", 14., c.second))
-                .child(row().gap(px(8.)).flex_wrap().children(
-                    PRESETS.into_iter().zip(keys::OPTIONS).map(|(v, k)| {
-                        self.button(
-                            format!("{}  {v}", self.hint(k)),
-                            decide(
-                                h,
-                                HoldDecision::NotYet {
-                                    note: Some(v.into()),
-                                },
-                            ),
-                            cx,
-                        )
-                    }),
+                .child(label(
+                    format!(
+                        "Choose a message or write a note for {}.",
+                        agent.display_name()
+                    ),
+                    14.,
+                    c.second,
                 ))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .children(PRESETS.into_iter().map(|v| {
+                            self.button(
+                                v,
+                                decide(
+                                    h,
+                                    HoldDecision::NotYet {
+                                        note: Some(v.into()),
+                                    },
+                                ),
+                                cx,
+                            )
+                        })),
+                )
                 .child(
                     Input::new(&self.draft)
                         .id("note")
@@ -406,7 +410,11 @@ impl Inbox {
                 );
             if !stale && !self.decision_pending() {
                 return form.child(row().justify_end().child(self.primary(
-                    "Send not yet",
+                    if note.is_some() {
+                        "Send note"
+                    } else {
+                        "Ask to wait"
+                    },
                     decide(h, HoldDecision::NotYet { note }),
                     cx,
                 )));
@@ -482,7 +490,7 @@ impl Inbox {
         }
         form.child(bold(
             if stale {
-                "This commit or plan was superseded. Close to review the latest version."
+                "This plan is out of date. Close it to review the latest version."
             } else {
                 "Waiting for confirmation…"
             },
@@ -604,7 +612,7 @@ impl Inbox {
             .gap(px(10.))
             .child(label(
                 format!(
-                    "Next launch for {} only. Active sessions stay with their agent.",
+                    "Applies to the next workflow on {}. Running sessions keep their agent.",
                     key.slug()
                 ),
                 14.,
@@ -612,10 +620,10 @@ impl Inbox {
             ))
             .child(bold(
                 format!(
-                    "{} wins from {}",
+                    "Next agent · {} · {}",
                     winner.display_name(),
                     if picked.is_some() {
-                        "picker".into()
+                        "your choice".into()
                     } else {
                         next.winning_source.to_string()
                     }
@@ -624,7 +632,7 @@ impl Inbox {
                 c.accent,
             ))
             .child(label(
-                format!("Configured order   {}", chain.join("  →  ")),
+                format!("Agent priority   {}", chain.join("  →  ")),
                 13.,
                 c.sub,
             ));
@@ -676,9 +684,9 @@ impl Inbox {
             "Alt+"
         };
         let mut commands = vec![
-            ("Find pull request", self.hint(K::Find), Search),
-            ("Next needs you", format!("{nav}J"), Next),
-            ("Return to board", format!("{nav}B"), Board),
+            ("Find a pull request", self.hint(K::Find), Search),
+            ("Next PR that needs you", format!("{nav}J"), Next),
+            ("Focus Inbox", format!("{nav}B"), Board),
         ];
         if self.week {
             for (name, k) in [
@@ -742,11 +750,35 @@ impl Inbox {
                 commands.push(("Toggle terminal", format!("{nav}T"), Collapse));
                 commands.push(("Expand terminal", format!("{nav}E"), Expand));
             }
-            commands.push(("Toggle full history", String::new(), History));
-            commands.push(("Toggle Done today", self.hint(K::More), Done));
+            commands.push((
+                if self.all_history {
+                    "Show recent history"
+                } else {
+                    "Show full history"
+                },
+                String::new(),
+                History,
+            ));
+            commands.push((
+                if self.show_done {
+                    "Show five PRs merged today"
+                } else {
+                    "Show all PRs merged today"
+                },
+                self.hint(K::More),
+                Done,
+            ));
         }
         commands.extend([
-            ("Switch Week / Inbox", self.hint(K::Week), Week),
+            (
+                if self.week {
+                    "Back to Inbox"
+                } else {
+                    "Open Week"
+                },
+                self.hint(K::Week),
+                Week,
+            ),
             (
                 "Refresh",
                 self.hint(K::Refresh),
@@ -854,10 +886,14 @@ impl Inbox {
                 ("Stop session?", confirmation(message, button))
             }
             Dialog::Launch(key, kind, p) => {
+                let permission = match kind {
+                    WorkflowKind::Attack => "approve",
+                    WorkflowKind::Defend => "merge",
+                    WorkflowKind::Fleche => "approve and merge",
+                };
                 let message = format!(
-                    "{} can finish {} on {} without waiting for your go-ahead.",
+                    "{} can {permission} {} without asking you first.",
                     p.display_name(),
-                    workflow_name(*kind),
                     key.slug()
                 );
                 let action = launch(key, *kind, Some(*p), FinishMode::Auto);

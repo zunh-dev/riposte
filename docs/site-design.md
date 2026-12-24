@@ -258,7 +258,7 @@ Encode both variants with AVFoundation, H.264 High, SDR Rec. 709, 4:2:0, no audi
 | 0–2 | 0–23 | Fresh B. All (3), #95 selected. Let the reader locate the three waits. |
 | 2–4 | 24–47 | `2` selects API. Its first Needs you item is Export history, #121. Keep all team counts visible. |
 | 4–9 | 48–107 | `Enter` opens Antigravity's question, inside the original board. Show all three choices and the line about testing the export. |
-| 9–10 | 108–119 | `1` sends the recommended answer to the demo backend. Show “Reply sent.”, All (2), API (0) and #121 moving into With agent with its one-second highlight. |
+| 9–10 | 108–119 | `1` sends the recommended answer to the demo backend. Show “Reply sent.”, All (2), API (0) and #121 moving into Delegated with its one-second highlight. |
 | 10–12 | 120–143 | Advance past the one-second highlight, holding the updated list through the end. The row reads “Antigravity is reviewing”. Stop here. |
 
 Render the reply outcome at the cut. Assert #121 leaves Needs you in the refreshed snapshot. If the renderer and desired narrative disagree, keep the genuine state, investigate and reconcile the caption before release. Never patch words or counts into a frame.

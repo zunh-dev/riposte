@@ -595,7 +595,7 @@ try {
   assert.doesNotMatch(homeHtml, /<video\b|<link[^>]+\.mp4/);
   assert.ok(homeHtml.includes('id="demo-board"') && homeHtml.includes('id="workflows"'));
   const boardJs = fs.readFileSync(path.join(outA, "assets", "board.js"), "utf8");
-  assert.doesNotMatch(boardJs, /Approve as you|holds for approval and merge/);
+  assert.doesNotMatch(boardJs, /Approve as you|asks to approve and merge/);
   assert.ok(homeHtml.includes("Flèche") && homeHtml.includes("You approve and merge it."));
   assert.ok(!docsHtml.includes("/assets/board.js") && !homeHtml.includes("/assets/docs.js"));
   console.log(`PASS 7: Critical bundles including local fonts and art (${wide}, ${narrow}, ${docs} bytes)`);

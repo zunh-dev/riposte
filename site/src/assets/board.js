@@ -8,7 +8,7 @@
   const teams = ["All", "WEB", "API", "KIT"];
   const groups = {
     needs: ["🔔", "Needs you"],
-    agent: ["🤖", "With agent"],
+    agent: ["🤖", "Delegated"],
     waiting: ["⏳", "Waiting"],
     done: ["🎉", "Done today"],
   };
@@ -21,7 +21,7 @@
       title: "WEB-311 Mark months held",
       age: "Overdue · 9h",
       agent: "Claude",
-      status: "holds for merge",
+      status: "asks to merge",
       group: "needs",
     },
     {
@@ -66,7 +66,7 @@
       title: "WEB-319 Date picker",
       age: "10m",
       agent: "Grok",
-      status: "",
+      status: "watching",
       group: "agent",
       blocker: 'Waiting for <span class="pink">Mina</span>',
       note: "Grok is watching for Mina’s review.",
@@ -209,8 +209,8 @@
     if (row.group === "agent")
       return (
         intro +
-        `<div><span class="sky">${row.agent}</span> · watching</div>
-      ${topic("With agent")}
+        `<div><span class="sky">${row.agent}</span> ${row.status}</div>
+      ${topic("Delegated")}
       <div>${row.blocker || row.status}</div><div class="dim">${row.note}</div>
       ${row.id === 118 || row.id === 98 ? "" : commands(action("reset", "", "Reset demo"))}`
       );
@@ -274,7 +274,7 @@
       <div class="dim"><span class="sky">Claude</span> · author · hold</div>
       ${topic("Ready to merge")}
       ${facts(["Required checks passing", "Approved by Mina", "No merge conflicts", "3 threads resolved"])}
-      ${topic("Claude holds for merge")}
+      ${topic("Claude asks to merge")}
       <div>Squash into main</div>
       <div class="dim">Deploys web-app after merge</div>
       ${commands(action("plan", "g", "Go ahead"), action("defer", "n", "Not yet"))}

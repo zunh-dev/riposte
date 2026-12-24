@@ -5,19 +5,19 @@ expression: content
 meta: size=120x36 breakpoint=Wide mode=NoColor selected_bg=- cursor_reversed=true emoji=false ambiguous_wide=true
 cursor: none
 rows:
-00 |+- Riposte   Week 51   14-20 Dec 2026 ------------------------------------ 3 need you    < Older   Newer >    Esc Back +|
+00 |+- Riposte   Week 51   14-20 Dec 2026 ----------------------------------- Needs you 3    < Older   Newer >    Esc Back +|
 01 |+----------------------------------------------------------------+-----------------------------------------------------+|
 02 || Your PRs ----------------------------------------------------- | Your reviews -------------------------------------- ||
 03 ||                                                                |                                                     ||
 04 ||   Merged                  2     .5.8..58                       |   Given          2     ..8.5.88                     ||
 05 ||   WEB 1   API 1   KIT 0                                        |   Response       -     ........                     ||
 06 ||                                                                |                                                     ||
-07 ||   Ready to merged      3.3h     .6.8..57                       |                                                     ||
+07 ||   Time to merge        3.3h     .6.8..57                       |                                                     ||
 08 ||   First human review      -     ...8....                       | Agents' share ------------------------------------- ||
 09 ||   Rounds                1.5     .5.8..56                       |                                                     ||
 10 ||                                                                |   Rounds          2/3   67%                         ||
-11 ||   Medians in working hours                                     |   PRs             1/2   50%                         ||
-12 ||                                                                |   Called you in     1                               ||
+11 ||   Median times use working hours                               |   PRs             1/2   50%                         ||
+12 ||                                                                |   Questions asked   1                               ||
 13 || Stuck  0 ----------------------------------------------------- |                                                     ||
 14 ||                                                                |   Agent           Rounds     PRs                    ||
 15 ||   No stuck pull requests.                                      |   Claude               6       2                    ||
@@ -36,13 +36,13 @@ rows:
 28 ||                                                                |                                                     ||
 29 ||                                                                |                                                     ||
 30 |+----------------------------------------------------------------+-----------------------------------------------------+|
-31 || Report   Not written yet    [ r Write report ]    Claude . local only                                                ||
+31 || Report   No draft yet    [ r Write report ]    Claude . local only                                                   ||
 32 || Shipped      Reviewed      Stuck      Next                                                                           ||
 33 ||                                                                                                                      ||
 34 |+----------------------------------------------------------------------------------------------------------------------+|
 35 |+ <> Change week        Enter Write report        w Back        ? Help                                                 +|
 style_runs:
-00: [0..2:fg=- bg=- mod=D] [13..37:fg=- bg=- mod=U] [38..74:fg=- bg=- mod=D] [75..85:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
+00: [0..2:fg=- bg=- mod=D] [13..37:fg=- bg=- mod=U] [38..73:fg=- bg=- mod=D] [74..85:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
 01: [0..120:fg=- bg=- mod=D]
 02: [0..1:fg=- bg=- mod=D] [2..10:fg=- bg=- mod=B] [10..64:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [67..79:fg=- bg=- mod=B] [79..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 03: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
@@ -73,7 +73,7 @@ style_runs:
 28: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 29: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 30: [0..120:fg=- bg=- mod=D]
-31: [0..1:fg=- bg=- mod=D] [2..11:fg=- bg=- mod=B] [30..48:fg=- bg=- mod=B] [52..58:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
+31: [0..1:fg=- bg=- mod=D] [2..11:fg=- bg=- mod=B] [27..45:fg=- bg=- mod=B] [49..55:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
 32: [0..1:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 33: [0..1:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 34: [0..120:fg=- bg=- mod=D]
@@ -113,7 +113,7 @@ hit_rects:
 [111, 117) x [35, 36) Board -> FooterAction { action: Quit }
 [89, 96) x [0, 1) Overlay -> WeekOlder
 [110, 118) x [0, 1) Overlay -> ModalBack
-[30, 48) x [31, 32) Overlay -> WeekWriteReport
+[27, 45) x [31, 32) Overlay -> WeekWriteReport
 [24, 42) x [35, 36) Overlay -> WeekWriteReport
 [50, 56) x [35, 36) Overlay -> ModalBack
 [64, 70) x [35, 36) Overlay -> FooterAction { action: Help }

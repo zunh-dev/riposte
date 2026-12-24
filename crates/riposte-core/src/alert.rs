@@ -1324,7 +1324,7 @@ mod tests {
         let ev_hold = AlertEvent::person_needed(
             key("acme/web-app#95"),
             "WEB-311 Mark months held",
-            "Claude holds for merge",
+            "Claude asks to merge",
             "sess-1",
             AgentProvider::Claude,
             PersonNeededKind::Hold {
@@ -1452,7 +1452,7 @@ mod tests {
         let ev_needed = AlertEvent::person_needed(
             key("acme/web-app#95"),
             "WEB-311 Hold",
-            "Claude holds for merge\x1b]0;bad\x07",
+            "Claude asks to merge\x1b]0;bad\x07",
             "sess-1",
             AgentProvider::Claude,
             PersonNeededKind::Stopped,

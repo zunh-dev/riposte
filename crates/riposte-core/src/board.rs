@@ -1,4 +1,4 @@
-//! Attention groups (`Needs you`, `With agent`, `Waiting`, `Done today`), team assignment,
+//! Attention groups (`Needs you`, `Delegated`, `Waiting`, `Done today`), team assignment,
 //! deterministic ordering, overdue tracking, and plain-English status sentences.
 
 use std::cmp::Ordering;
@@ -54,7 +54,7 @@ impl AttentionGroup {
     pub const fn label(self) -> &'static str {
         match self {
             Self::NeedsYou => "Needs you",
-            Self::WithAgent => "With agent",
+            Self::WithAgent => "Delegated",
             Self::Waiting => "Waiting",
             Self::DoneToday => "Done today",
         }
@@ -351,6 +351,19 @@ pub struct RowActivity {
 }
 
 impl RowActivity {
+    /// Dashboards name monitoring explicitly so a provider name never implies active work.
+    pub fn dashboard_verb(&self) -> &str {
+        self.verb
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .unwrap_or("watching")
+    }
+
+    /// Activity as it appears in the Inbox and dashboard search.
+    pub fn dashboard_text(&self) -> String {
+        format!("{} {}", self.provider.display_name(), self.dashboard_verb())
+    }
+
     /// Formats the compact display label (`Claude` when watching, `Codex fixing` when working).
     pub fn display_text(&self) -> String {
         match &self.verb {
@@ -3204,7 +3217,7 @@ mod tests {
             format_age_label(needs_you[0].working_wait_secs, true),
             "Overdue \u{00B7} 8h"
         );
-        assert_eq!(needs_you[0].status_sentence, "Claude holds for merge");
+        assert_eq!(needs_you[0].status_sentence, "Claude asks to merge");
         assert_eq!(needs_you[1].key.slug(), "acme/api#121");
         assert!(!needs_you[1].overdue);
         assert_eq!(needs_you[1].display_age, "7h");

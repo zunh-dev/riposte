@@ -6,35 +6,35 @@ meta: size=38x16 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 |╭─ Weekly report ────────────────────╮|
-01 |│ Time to draft your week.           │|
+01 |│ Time to draft your weekly report.  │|
 02 |╰────────────────────────────────────╯|
-03 |╭─ Week 51 · 14–20 Dec ── 3 need you ╮|
+03 |╭─ Week 51 · 14–20 Dec ─ Needs you 3 ╮|
 04 |│ Back   Older  Newer ▲ more  ▼ more │|
 05 |├────────────────────────────────────┤|
-06 |│ Time to draft your week.           │|
-07 |│ Your PRs     WEB 3   API 2   KIT 1 │|
-08 |│ Merged          6 ▂▄▃▅▃█▄▆         │|
-09 |│ To merge     4.2h ▅▆▄█▃▅▃▂ faster  │|
-10 |│ First review 1.1h ▃▄█▃▂▃▂▂ steady  │|
-11 |│ Rounds        1.5 ▄▃█▃▃▂▂▂ steady  │|
-12 |│                                    │|
+06 |│ Your PRs     WEB 3   API 2   KIT 1 │|
+07 |│ Merged          6 ▂▄▃▅▃█▄▆         │|
+08 |│ To merge     4.2h ▅▆▄█▃▅▃▂ faster  │|
+09 |│ First review 1.1h ▃▄█▃▂▃▂▂ steady  │|
+10 |│ Rounds        1.5 ▄▃█▃▃▂▂▂ steady  │|
+11 |│                                    │|
+12 |│ Your reviews    9 ▃▄▃█▃▆▄▇         │|
 13 |╭────────────────────────────────────╮|
 14 |│            Write report            │|
 15 |╰────────────────────────────────────╯|
 style_runs:
 00: [0..2:fg=#A3ACBA bg=- mod=-] [2..17:fg=#EBEDF2 bg=- mod=-] [17..38:fg=#A3ACBA bg=- mod=-]
-01: [0..1:fg=#A3ACBA bg=- mod=-] [2..26:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+01: [0..1:fg=#A3ACBA bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 02: [0..38:fg=#A3ACBA bg=- mod=-]
-03: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..22:fg=#EBEDF2 bg=- mod=U] [22..23:fg=#EBEDF2 bg=- mod=-] [23..25:fg=#A3ACBA bg=- mod=-] [25..37:fg=#FFD270 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+03: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..22:fg=#EBEDF2 bg=- mod=U] [22..23:fg=#EBEDF2 bg=- mod=-] [23..24:fg=#A3ACBA bg=- mod=-] [24..37:fg=#FFD270 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
 04: [0..1:fg=#A3ACBA bg=- mod=-] [2..6:fg=#EBEDF2 bg=- mod=-] [9..14:fg=#EBEDF2 bg=- mod=-] [16..21:fg=#B5BDCA bg=- mod=-] [22..28:fg=#B5BDCA bg=- mod=-] [30..36:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 05: [0..38:fg=#A3ACBA bg=- mod=-]
-06: [0..1:fg=#A3ACBA bg=- mod=-] [2..26:fg=#EBEDF2 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
-07: [0..1:fg=#A3ACBA bg=- mod=-] [2..10:fg=#EBEDF2 bg=- mod=B] [10..15:fg=#EBEDF2 bg=- mod=-] [15..36:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
-08: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
-09: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [28..35:fg=#76D89B bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [2..10:fg=#EBEDF2 bg=- mod=B] [10..15:fg=#EBEDF2 bg=- mod=-] [15..36:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [28..35:fg=#76D89B bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+09: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [28..35:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [28..35:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
-11: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [28..35:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
-12: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#EBEDF2 bg=- mod=B] [19..28:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 13: [0..38:fg=#A3ACBA bg=- mod=-]
 14: [0..1:fg=#A3ACBA bg=- mod=-] [13..25:fg=#EBEDF2 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
 15: [0..38:fg=#A3ACBA bg=- mod=-]

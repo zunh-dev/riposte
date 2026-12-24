@@ -2231,7 +2231,7 @@ mod tests {
         let ev = AlertEvent::person_needed(
             PrKey::parse("acme/web-app#95").expect("key"),
             "WEB-311 \"quoted\" \x1b[31mMark\x1b[0m months",
-            "Claude holds for merge",
+            "Claude asks to merge",
             "sess-1",
             AgentProvider::Claude,
             PersonNeededKind::Hold {

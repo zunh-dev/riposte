@@ -94,7 +94,7 @@ For your own PRs, install Git and the [GitHub CLI](https://cli.github.com/). Sig
 3. `riposte doctor` checks sign-in, folders, and installed agents and suggests fixes.
 4. `riposte` opens your board.
 
-Use `↑` and `↓` to move, `Tab` to change teams, `/` to find a PR, and `Space` for details. **Needs you** comes first, followed by **With agent**, **Waiting**, and **Done today**.
+Use `↑` and `↓` to move, `Tab` to change teams, `/` to find a PR, and `Space` for details. **Needs you** comes first, followed by **Delegated**, **Waiting**, and **Done today**.
 
 Riposte alerts you when someone else’s PR appears on your board, an agent needs you, or a PR you wrote or reviewed merges. Routine pushes and comments update quietly.
 

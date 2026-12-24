@@ -1310,7 +1310,7 @@ fn build_initial_demo_state() -> DemoState {
     );
 
     // -----------------------------------------------------------------------
-    // Group 2: With agent (2 PRs: Codex checking fixes + Grok watching)
+    // Group 2: Delegated (2 PRs: Codex checking fixes + Grok watching)
     // -----------------------------------------------------------------------
 
     let k_api118 = demo_key("acme", "api", 118);

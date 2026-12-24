@@ -1604,7 +1604,7 @@ impl UiState {
                     snapshot.report.status,
                     riposte_app::backend::ReportStatus::Writing
                 ) {
-                    self.show_feedback("Report is already writing locally.", now);
+                    self.show_feedback("Already writing this report.", now);
                     None
                 } else {
                     Some(PendingEffect::Dispatch(UserAction::WriteReport {
@@ -2048,7 +2048,7 @@ impl UiState {
                             snapshot.report.status,
                             riposte_app::backend::ReportStatus::Writing
                         ) {
-                            self.show_feedback("Report is already writing locally.", now);
+                            self.show_feedback("Already writing this report.", now);
                             None
                         } else {
                             Some(PendingEffect::Dispatch(UserAction::WriteReport {
@@ -2770,15 +2770,15 @@ impl UiState {
     /// Opens the commit-pinned Go-ahead confirmation modal for the currently selected PR.
     pub fn open_go_ahead_for_selected(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
         let Some(pr_key) = self.selected_pr.clone() else {
-            self.show_feedback("No hold on this PR.", now);
+            self.show_feedback("No go-ahead pending.", now);
             return;
         };
         let Some(detail) = snapshot.pr_details.get(&pr_key) else {
-            self.show_feedback("No hold on this PR.", now);
+            self.show_feedback("No go-ahead pending.", now);
             return;
         };
         let Some(hold) = detail.open_hold.clone() else {
-            self.show_feedback("No hold on this PR.", now);
+            self.show_feedback("No go-ahead pending.", now);
             return;
         };
         let provider = detail
@@ -2835,15 +2835,15 @@ impl UiState {
     /// Opens the Not-yet deferral modal for the currently selected PR.
     pub fn open_not_yet_for_selected(&mut self, snapshot: &DashboardSnapshot, now: Instant) {
         let Some(pr_key) = self.selected_pr.clone() else {
-            self.show_feedback("No hold on this PR.", now);
+            self.show_feedback("No go-ahead pending.", now);
             return;
         };
         let Some(detail) = snapshot.pr_details.get(&pr_key) else {
-            self.show_feedback("No hold on this PR.", now);
+            self.show_feedback("No go-ahead pending.", now);
             return;
         };
         let Some(hold) = detail.open_hold.as_ref() else {
-            self.show_feedback("No hold on this PR.", now);
+            self.show_feedback("No go-ahead pending.", now);
             return;
         };
         let provider = detail
@@ -3131,7 +3131,10 @@ impl UiState {
                     self.picker_override = Some((pk.pr_key, provider));
                     self.pop_modal(snapshot, now);
                     self.show_feedback(
-                        format!("Next launch: {} (picker).", provider.display_name()),
+                        format!(
+                            "{} will start the next workflow on this PR.",
+                            provider.display_name()
+                        ),
                         now,
                     );
                 } else if let Some(r) = readiness {
@@ -3517,7 +3520,7 @@ impl UiState {
             return None;
         }
         if !nt.seen_auto_scopes_end {
-            self.show_feedback("Scroll through all affected scopes first.", now);
+            self.show_feedback("Scroll through the full list first.", now);
             return None;
         }
         let key = InFlightActionKey::AcknowledgeAutoExposure { exposure_id };
@@ -3584,7 +3587,7 @@ impl UiState {
         if self.in_flight.request_quit(now) {
             self.should_quit = true;
         } else {
-            self.show_feedback("Waiting for decision confirmation...", now);
+            self.show_feedback("Waiting for confirmation...", now);
         }
     }
 
@@ -4080,8 +4083,8 @@ fn describe_session_stop_activity(sess: &riposte_app::backend::SessionSnapshot) 
             full.strip_prefix(&prefix).unwrap_or("working").to_owned()
         }
         SessionSignal::Watching { .. } => "watching".to_owned(),
-        SessionSignal::Hold { .. } => "waiting on this hold".to_owned(),
-        SessionSignal::Question { .. } => "waiting on this question".to_owned(),
+        SessionSignal::Hold { .. } => "waiting for your go-ahead".to_owned(),
+        SessionSignal::Question { .. } => "waiting for your reply".to_owned(),
         SessionSignal::PermissionRequired { .. } => "waiting for permission".to_owned(),
         SessionSignal::SignInRequired { .. } => "waiting for sign-in".to_owned(),
         SessionSignal::Unconfirmed { .. } => "running with unconfirmed activity".to_owned(),

@@ -125,9 +125,9 @@ Intentionally ended or replaced sessions are excluded. For open PRs, linked sess
 | Confirmed unexpected exit (explicit terminal native status or two consecutive complete Rex block inventories >= 30 s apart with block absent and no intervening heartbeat or live native process) | 🔔 **Needs you:** `<Agent> stopped` (Details shows resume or restart recovery sentence; releases active reservation) |
 | Native status reports permission / login prompt | 🔔 **Needs you:** `<Agent> asks for permission` / `<Agent> needs sign-in` |
 | Open `riposte ask` row in SQLite | 🔔 **Needs you:** `<Agent> asks — <question>` (even while agent continues other work) |
-| Active `riposte hold` row with fresh heartbeat (< 90 s old) | 🔔 **Needs you:** `<Agent> holds for merge` / `approval` / `approval and merge` |
-| Active `riposte watch` heartbeat (< 90 s old) | 🤖 **With agent:** underlying PR blocker status + right-aligned `<Agent>` |
-| Recent active work evidence (< 15 m old, including atomic return to `Working` after `watch`/`hold` returns normally) | 🤖 **With agent:** underlying PR blocker status + right-aligned `<Agent> <verb>` (`reviewing`, `rechecking`, `fixing`, `working`) |
+| Active `riposte hold` row with fresh heartbeat (< 90 s old) | 🔔 **Needs you:** `<Agent> asks to merge` / `approve` / `approve and merge` |
+| Active `riposte watch` heartbeat (< 90 s old) | 🤖 **Delegated:** underlying PR blocker status + right-aligned `<Agent> watching` |
+| Recent active work evidence (< 15 m old, including atomic return to `Working` after `watch`/`hold` returns normally) | 🤖 **Delegated:** underlying PR blocker status + right-aligned `<Agent> <verb>` (`reviewing`, `rechecking`, `fixing`, `working`) |
 | Expired wait (>= 90 s) or silent inactivity (>= 15 m) without confirmed exit | Ordinary PR classification annotated with `· <Agent> activity unknown` (retains active reservation; never emits a stopped alert) |
 
 ## Core runtime flows

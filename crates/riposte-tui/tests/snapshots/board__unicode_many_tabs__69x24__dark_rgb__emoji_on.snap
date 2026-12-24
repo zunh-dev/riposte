@@ -6,7 +6,7 @@ meta: size=69x24 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 |╭─ Needs you · Auto enabled for API, KIT ───────────────────────────╮|
-01 |│ Agents can finish without asking.                                 │|
+01 |│ No prompt to approve or merge.                                    │|
 02 |╰───────────────────────────────────────────────────────────────────╯|
 03 |╭─ 🤺 Riposte ────────────────────────────────────────── Up to date ╮|
 04 |│ All (3)  WEB (1)  API 🔔1  KIT (1)  OPS (0)  DATA (0)  AUTH (0)   │|
@@ -17,7 +17,7 @@ rows:
 09 |│▏  Antigravity asks — Include archives?                            │|
 10 |╰───────────────────────────────────────────────────────────────────╯|
 11 |│                                                                   │|
-12 |│ 🤖 With agent  1 ──────────────────────────────────────────────── │|
+12 |│ 🤖 Delegated  1 ───────────────────────────────────────────────── │|
 13 |╭─ api#118 by @Aiko ─────────────────────────────────────────── 15m ╮|
 14 |│   API-402 Retry webhook                                           │|
 15 |│   Review changes · You have 1 open thread        Codex rechecking │|
@@ -31,7 +31,7 @@ rows:
 23 |╰───────────────────────────────────────────────────────────────────╯|
 style_runs:
 00: [0..2:fg=#FFD270 bg=- mod=-] [2..41:fg=#FFD270 bg=- mod=B] [41..69:fg=#FFD270 bg=- mod=-]
-01: [0..1:fg=#FFD270 bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [68..69:fg=#FFD270 bg=- mod=-]
+01: [0..1:fg=#FFD270 bg=- mod=-] [2..32:fg=#EBEDF2 bg=- mod=-] [68..69:fg=#FFD270 bg=- mod=-]
 02: [0..69:fg=#FFD270 bg=- mod=-]
 03: [0..2:fg=#A3ACBA bg=- mod=-] [2..14:fg=#EBEDF2 bg=- mod=B] [14..56:fg=#A3ACBA bg=- mod=-] [56..68:fg=#B5BDCA bg=- mod=-] [68..69:fg=#A3ACBA bg=- mod=-]
 04: [0..1:fg=#A3ACBA bg=- mod=-] [2..6:fg=#B5BDCA bg=- mod=-] [6..9:fg=#FFD270 bg=- mod=-] [9..11:fg=#EBEDF2 bg=- mod=-] [11..15:fg=#B5BDCA bg=- mod=-] [15..18:fg=#FFD270 bg=- mod=-] [18..20:fg=#EBEDF2 bg=- mod=-] [20..24:fg=#EBEDF2 bg=- mod=B] [24..27:fg=#FFD270 bg=- mod=B] [27..29:fg=#EBEDF2 bg=- mod=-] [29..33:fg=#B5BDCA bg=- mod=-] [33..36:fg=#FFD270 bg=- mod=-] [36..38:fg=#EBEDF2 bg=- mod=-] [38..45:fg=#B5BDCA bg=- mod=-] [45..47:fg=#EBEDF2 bg=- mod=-] [47..55:fg=#B5BDCA bg=- mod=-] [55..57:fg=#EBEDF2 bg=- mod=-] [57..65:fg=#B5BDCA bg=- mod=-] [65..66:fg=#EBEDF2 bg=- mod=-] [68..69:fg=#A3ACBA bg=- mod=-]
@@ -42,7 +42,7 @@ style_runs:
 09: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..15:fg=#98BEFF bg=#2E2F3E mod=-] [15..40:fg=#EBEDF2 bg=#2E2F3E mod=-] [40..68:fg=- bg=#2E2F3E mod=-] [68..69:fg=#EBEDF2 bg=- mod=-]
 10: [0..69:fg=#EBEDF2 bg=- mod=-]
 11: [0..1:fg=#A3ACBA bg=- mod=-] [68..69:fg=#A3ACBA bg=- mod=-]
-12: [0..1:fg=#A3ACBA bg=- mod=-] [1..19:fg=#98BEFF bg=- mod=-] [19..67:fg=#A3ACBA bg=- mod=-] [68..69:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#98BEFF bg=- mod=-] [18..67:fg=#A3ACBA bg=- mod=-] [68..69:fg=#A3ACBA bg=- mod=-]
 13: [0..3:fg=#A3ACBA bg=- mod=-] [3..6:fg=#EBEDF2 bg=- mod=B] [6..10:fg=#FCA5DD bg=- mod=B] [10..14:fg=#B5BDCA bg=- mod=-] [14..19:fg=#FCA5DD bg=- mod=-] [19..64:fg=#A3ACBA bg=- mod=-] [64..67:fg=#B5BDCA bg=- mod=-] [67..69:fg=#A3ACBA bg=- mod=-]
 14: [0..1:fg=#A3ACBA bg=- mod=-] [1..25:fg=#EBEDF2 bg=- mod=-] [68..69:fg=#A3ACBA bg=- mod=-]
 15: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#EBEDF2 bg=- mod=-] [18..21:fg=#B5BDCA bg=- mod=-] [21..43:fg=#FF928D bg=- mod=-] [51..56:fg=#98BEFF bg=- mod=-] [56..67:fg=#B5BDCA bg=- mod=-] [68..69:fg=#A3ACBA bg=- mod=-]

@@ -61,16 +61,16 @@ Every shown PR belongs to **exactly one** group at any moment:
 | Group | Meaning | Typical situations |
 |---|---|---|
 | 🔔 **Needs you** | Waiting on your action, answer, or confirmation | Review requested; author pushed fixes to re-check; review points on your PR to answer; CI failed or merge conflicts on your PR; ready to merge; package update ready to land; agent asks a question; agent holds for go-ahead; agent asks for permission/sign-in; agent stopped unexpectedly. |
-| 🤖 **With agent** | A linked coding agent is actively working or watching | Claude reviewing; Codex re-reviewing fixes; Antigravity fixing comments; Grok watching for news. |
+| 🤖 **Delegated** | A linked coding agent is actively working or watching | Claude reviewing; Codex re-reviewing fixes; Antigravity fixing comments; Grok watching for news. |
 | ⏳ **Waiting** | Waiting on someone else, CI, or draft completion | Waiting for a review from Aiko; author is addressing comments; CI is running; PR is a draft. |
 | 🎉 **Done today** | Merged since local midnight | Your PRs and PRs you reviewed that merged today, selectable to inspect their summary and timeline. |
 
 ### Ordering, progress, and overdue rules
 
-- **Group priority:** `Needs you` → `With agent` → `Waiting` → `Done today`.
+- **Group priority:** `Needs you` → `Delegated` → `Waiting` → `Done today`.
 - **Within `Needs you`:** Longest wait appears at the top so stale obligations never hide beneath fresh notifications.
 - **Overdue threshold:** Any PR waiting on you longer than `[me].respond_within` (default `8h`, counted strictly in your working hours) is marked **overdue**.
-- **Blocker-first status and review threads:** Each board row leads with a fixed repository and PR number column and explains the immediate blocker or next step (plus concise right-aligned provider/activity under `With agent`), surfacing viewer-owned and aggregate thread counts only when they explain the wait (`2 open threads`, `You have 2 open threads`, `Review changes · Your 2 threads resolved`, `Waiting for Aiko · 3 threads resolved`). Complete readiness, mergeability, approvals, pending reviewers, and thread breakdowns (`2 of 5 threads resolved · 3 open`, `Your threads · 1 resolved · 2 open`) stay in Details.
+- **Blocker-first status and review threads:** Each board row leads with a fixed repository and PR number column and explains the immediate blocker or next step (plus concise right-aligned provider/activity under `Delegated`), surfacing viewer-owned and aggregate thread counts only when they explain the wait (`2 open threads`, `You have 2 open threads`, `Review changes · Your 2 threads resolved`, `Waiting for Aiko · 3 threads resolved`). Complete readiness, mergeability, approvals, pending reviewers, and thread breakdowns (`2 of 5 threads resolved · 3 open`, `Your threads · 1 resolved · 2 open`) stay in Details.
 - **Done today:** Shows the five most recently merged PRs by default (`m` expands the rest) so a productive day never pushes active PRs off screen.
 
 ## Teams

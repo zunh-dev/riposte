@@ -331,9 +331,9 @@ impl HoldActionKind {
     pub fn status_sentence(self, provider: AgentProvider) -> String {
         let name = provider.display_name();
         match self {
-            Self::Merge => format!("{name} holds for merge"),
-            Self::Approve => format!("{name} holds for approval"),
-            Self::ApproveAndMerge => format!("{name} holds for approval and merge"),
+            Self::Merge => format!("{name} asks to merge"),
+            Self::Approve => format!("{name} asks to approve"),
+            Self::ApproveAndMerge => format!("{name} asks to approve and merge"),
         }
     }
 }
@@ -1240,7 +1240,7 @@ mod tests {
         session.open_question = None;
         assert_eq!(
             resolve_session_signal(&session, now).status_sentence(),
-            "Antigravity holds for merge"
+            "Antigravity asks to merge"
         );
 
         // 5. Fresh watch beats active work.
@@ -1360,7 +1360,7 @@ mod tests {
         let mut hold = sample_hold(now, HoldActionKind::ApproveAndMerge);
         assert_eq!(
             hold.action_kind.status_sentence(AgentProvider::Grok),
-            "Grok holds for approval and merge"
+            "Grok asks to approve and merge"
         );
         assert!(hold.can_accept_go(
             "hold-1",

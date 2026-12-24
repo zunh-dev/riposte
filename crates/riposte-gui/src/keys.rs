@@ -348,7 +348,7 @@ impl Inbox {
                 return d
                     .open_hold
                     .as_ref()
-                    .map_or(Explain("No hold on this PR."), |plan| {
+                    .map_or(Explain("No go-ahead pending."), |plan| {
                         Show(Dialog::Hold {
                             plan: Box::new(plan.clone()),
                             agent: provider,
@@ -481,8 +481,8 @@ impl Inbox {
                     ("Previous / next PR", &[Up, Down][..]),
                     ("Previous / next team", &[PreviousTeam, NextTeam]),
                     ("All teams / jump to team", &TEAMS),
-                    ("Open / focus details", &[Main, Details]),
-                    ("Find / expand Done today", &[Find, More]),
+                    ("Open or focus details", &[Main, Details]),
+                    ("Find a PR / show more merged PRs", &[Find, More]),
                     ("Refresh / notices", &[Refresh, Notices]),
                     (
                         "Pick agent / open agent / browser",
@@ -497,13 +497,16 @@ impl Inbox {
                     ("Attack / Defend", &[Start][..]),
                     ("Attack / Defend with auto finish", &[StartAuto]),
                     ("Flèche / Flèche with auto finish", &[Fleche, FlecheAuto]),
-                    ("Review go-ahead / not yet / stop", &[GoAhead, NotYet, Stop]),
+                    (
+                        "Review plan / Not yet / Stop session",
+                        &[GoAhead, NotYet, Stop],
+                    ),
                 ],
             ),
             (
                 "Decisions",
                 &[
-                    ("Choose displayed option", &OPTIONS[..]),
+                    ("Choose an option", &OPTIONS[..]),
                     ("Reply / let agent decide", &[Reply, Delegate]),
                     ("Write a note / send text", &[Note, K::Send]),
                     ("Reset agent", &[ResetAgent]),
@@ -517,7 +520,7 @@ impl Inbox {
                 "Week",
                 &[
                     ("Older / newer", &[PreviousWeek, NextWeek][..]),
-                    ("Write draft / open report", &[WriteReport, OpenReport]),
+                    ("Write report / open report", &[WriteReport, OpenReport]),
                 ],
             ),
             (
@@ -557,8 +560,8 @@ impl Inbox {
             ("Settings", ","),
             ("Commands", "K"),
             ("Find", "F"),
-            ("Return to board", "B"),
-            ("Next Needs you", "J"),
+            ("Back to Inbox", "B"),
+            ("Next PR that needs you", "J"),
             ("Focus terminal", "L"),
             ("Expand terminal", "E"),
             ("Toggle terminal", "T"),

@@ -6,13 +6,13 @@ meta: size=42x24 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 |╭─ Needs you · Auto enabled for WEB, AP…─╮|
-01 |│ Agents can finish without asking.      │|
+01 |│ No prompt to approve or merge.         │|
 02 |╰────────────────────────────────────────╯|
 03 |╭─ Notices ──────────────────────────────╮|
 04 |│   ← Back       ▲ more        ▼ more    │|
 05 |├────────────────────────────────────────┤|
 06 |│ Needs you · Auto enabled               │|
-07 |│ Agents can finish without asking.      │|
+07 |│ No prompt to approve or merge.         │|
 08 |│ Team: WEB                              │|
 09 |│ Team: API                              │|
 10 |│ Team: KIT                              │|
@@ -31,13 +31,13 @@ rows:
 23 |│ Repo: acme/docs-site                   │|
 style_runs:
 00: [0..2:fg=#FFD270 bg=- mod=-] [2..40:fg=#FFD270 bg=- mod=B] [40..42:fg=#FFD270 bg=- mod=-]
-01: [0..1:fg=#FFD270 bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#FFD270 bg=- mod=-]
+01: [0..1:fg=#FFD270 bg=- mod=-] [2..32:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#FFD270 bg=- mod=-]
 02: [0..42:fg=#FFD270 bg=- mod=-]
 03: [0..2:fg=#A3ACBA bg=- mod=-] [2..11:fg=#FFD270 bg=- mod=B] [11..42:fg=#A3ACBA bg=- mod=-]
 04: [0..1:fg=#A3ACBA bg=- mod=-] [4..10:fg=#EBEDF2 bg=- mod=-] [17..23:fg=#B5BDCA bg=- mod=-] [31..37:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 05: [0..42:fg=#A3ACBA bg=- mod=-]
 06: [0..1:fg=#A3ACBA bg=- mod=-] [2..26:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
-07: [0..1:fg=#A3ACBA bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [2..32:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 08: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
 09: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]

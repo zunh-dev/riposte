@@ -11,9 +11,9 @@ rows:
 03 |│ 🔔 Needs you  3 ────────────────── │|
 04 |╭─ web-app#95 by you ── Overdue · 9h ╮|
 05 |│▏▸ WEB-311 Mark months held         │|
-06 |│▏  Claude holds for approval and    │|
-07 |│▏  merge                            │|
-08 |╰────────────────────────────────────╯|
+06 |│▏  Claude asks to approve and merge │|
+07 |╰────────────────────────────────────╯|
+08 |│                                    │|
 09 |│                                    │|
 10 |│                                    │|
 11 |│                                    │|
@@ -28,9 +28,9 @@ style_runs:
 03: [0..1:fg=#A3ACBA bg=- mod=-] [1..18:fg=#FFD270 bg=- mod=B] [18..36:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 04: [0..3:fg=#EBEDF2 bg=- mod=-] [3..10:fg=#EBEDF2 bg=- mod=B] [10..13:fg=#68DBDE bg=- mod=B] [13..17:fg=#B5BDCA bg=- mod=-] [17..20:fg=#68DBDE bg=- mod=-] [20..24:fg=#EBEDF2 bg=- mod=-] [24..36:fg=#FF928D bg=- mod=-] [36..38:fg=#EBEDF2 bg=- mod=-]
 05: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..28:fg=#EBEDF2 bg=#2E2F3E mod=B] [28..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
-06: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..10:fg=#98BEFF bg=#2E2F3E mod=-] [10..33:fg=#EBEDF2 bg=#2E2F3E mod=-] [33..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
-07: [0..1:fg=#EBEDF2 bg=- mod=-] [1..9:fg=#EBEDF2 bg=#2E2F3E mod=-] [9..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
-08: [0..38:fg=#EBEDF2 bg=- mod=-]
+06: [0..1:fg=#EBEDF2 bg=- mod=-] [1..4:fg=#EBEDF2 bg=#2E2F3E mod=-] [4..10:fg=#98BEFF bg=#2E2F3E mod=-] [10..36:fg=#EBEDF2 bg=#2E2F3E mod=-] [36..37:fg=- bg=#2E2F3E mod=-] [37..38:fg=#EBEDF2 bg=- mod=-]
+07: [0..38:fg=#EBEDF2 bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 09: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 11: [0..1:fg=#A3ACBA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
@@ -43,7 +43,7 @@ hit_rects:
 [10, 19) x [1, 2) Board -> TeamTab { index: 1 }
 [19, 28) x [1, 2) Board -> TeamTab { index: 2 }
 [28, 37) x [1, 2) Board -> TeamTab { index: 3 }
-[0, 38) x [4, 9) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
+[0, 38) x [4, 8) Board -> PrRow { pr_key: PrKey { owner: "acme", repo: "web-app", number: 95 } }
 [1, 10) x [13, 16) Board -> PhonePageUp
 [10, 19) x [13, 16) Board -> PhoneFind
 [19, 28) x [13, 16) Board -> PhoneMenu

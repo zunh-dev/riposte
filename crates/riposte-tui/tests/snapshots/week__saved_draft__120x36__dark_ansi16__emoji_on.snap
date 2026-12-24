@@ -5,19 +5,19 @@ expression: content
 meta: size=120x36 breakpoint=Wide mode=Ansi16Dark selected_bg=- cursor_reversed=true emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ 🤺 Riposte   Week 51   14–20 Dec 2026 ───────────────────────────────── 3 need you    ← Older   Newer →    Esc Back ╮|
+00 |╭─ 🤺 Riposte   Week 51   14–20 Dec 2026 ──────────────────────────────── Needs you 3    ← Older   Newer →    Esc Back ╮|
 01 |├────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│ Your PRs ───────────────────────────────────────────────────── │ Your reviews ────────────────────────────────────── │|
 03 |│                                                                │                                                     │|
 04 |│   Merged                  6     ▂▄▃▅▃█▄▆                       │   Given          9     ▃▄▃█▃▆▄▇                     │|
 05 |│   WEB 3   API 2   KIT 1                                        │   Response    1.4h     ▄▅▃█▄▃▂▁  faster             │|
 06 |│                                                                │                                                     │|
-07 |│   Ready to merged      4.2h     ▅▆▄█▃▅▃▂  faster               │                                                     │|
+07 |│   Time to merge        4.2h     ▅▆▄█▃▅▃▂  faster               │                                                     │|
 08 |│   First human review   1.1h     ▃▄█▃▂▃▂▂  steady               │ Agents’ share ───────────────────────────────────── │|
 09 |│   Rounds                1.5     ▄▃█▃▃▂▂▂  steady               │                                                     │|
 10 |│                                                                │   Rounds        14/18   78%                         │|
-11 |│   Medians in working hours                                     │   PRs             5/6   83%                         │|
-12 |│                                                                │   Called you in     2                               │|
+11 |│   Median times use working hours                               │   PRs             5/6   83%                         │|
+12 |│                                                                │   Questions asked   2                               │|
 13 |│ 🧊 Stuck  2 ────────────────────────────────────────────────── │                                                     │|
 14 |│                                                                │   Agent           Rounds     PRs                    │|
 15 |│   API-390 Backfill ledger                                   6d │   Claude               6       2                    │|
@@ -38,11 +38,11 @@ rows:
 30 |├────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────┤|
 31 |│ Report   Draft saved    [ r Write report ]   [ o Open report ]    Claude · local only                                │|
 32 |│ Shipped      Reviewed      Stuck      Next    ·    2026-W51.md                                                       │|
-33 |│ Saved locally to 2026-W51.md (never sent anywhere).                                                                  │|
+33 |│ Saved on this device as 2026-W51.md.                                                                                 │|
 34 |├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤|
 35 |╰ ←→ Change week        Enter Write report        o Open report        w Back        ? Help                            ╯|
 style_runs:
-00: [0..2:fg=i7 bg=- mod=-] [2..16:fg=i15 bg=- mod=-] [16..40:fg=i15 bg=- mod=U] [40..41:fg=i15 bg=- mod=-] [41..74:fg=i7 bg=- mod=-] [74..75:fg=i15 bg=- mod=-] [75..85:fg=i11 bg=- mod=B] [85..99:fg=i15 bg=- mod=-] [99..106:fg=i7 bg=- mod=-] [106..110:fg=i15 bg=- mod=-] [110..118:fg=i7 bg=- mod=-] [118..119:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+00: [0..2:fg=i7 bg=- mod=-] [2..16:fg=i15 bg=- mod=-] [16..40:fg=i15 bg=- mod=U] [40..41:fg=i15 bg=- mod=-] [41..73:fg=i7 bg=- mod=-] [73..74:fg=i15 bg=- mod=-] [74..85:fg=i11 bg=- mod=B] [85..99:fg=i15 bg=- mod=-] [99..106:fg=i7 bg=- mod=-] [106..110:fg=i15 bg=- mod=-] [110..118:fg=i7 bg=- mod=-] [118..119:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 01: [0..120:fg=i7 bg=- mod=-]
 02: [0..1:fg=i7 bg=- mod=-] [2..10:fg=i15 bg=- mod=B] [10..64:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..79:fg=i15 bg=- mod=B] [79..118:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 03: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
@@ -53,7 +53,7 @@ style_runs:
 08: [0..1:fg=i7 bg=- mod=-] [2..23:fg=i7 bg=- mod=-] [23..29:fg=i15 bg=- mod=B] [29..42:fg=i15 bg=- mod=-] [42..50:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..80:fg=i15 bg=- mod=B] [80..118:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 09: [0..1:fg=i7 bg=- mod=-] [2..23:fg=i7 bg=- mod=-] [23..29:fg=i15 bg=- mod=B] [29..42:fg=i15 bg=- mod=-] [42..50:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 10: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..81:fg=i7 bg=- mod=-] [81..88:fg=i15 bg=- mod=B] [88..94:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
-11: [0..1:fg=i7 bg=- mod=-] [2..28:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..81:fg=i7 bg=- mod=-] [81..88:fg=i15 bg=- mod=B] [88..94:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+11: [0..1:fg=i7 bg=- mod=-] [2..34:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..81:fg=i7 bg=- mod=-] [81..88:fg=i15 bg=- mod=B] [88..94:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 12: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..84:fg=i7 bg=- mod=-] [84..88:fg=i15 bg=- mod=B] [119..120:fg=i7 bg=- mod=-]
 13: [0..1:fg=i7 bg=- mod=-] [2..13:fg=i15 bg=- mod=B] [13..64:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 14: [0..1:fg=i7 bg=- mod=-] [65..66:fg=i7 bg=- mod=-] [67..99:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
@@ -75,7 +75,7 @@ style_runs:
 30: [0..120:fg=i7 bg=- mod=-]
 31: [0..1:fg=i7 bg=- mod=-] [2..11:fg=i15 bg=- mod=B] [11..22:fg=i10 bg=- mod=-] [22..26:fg=i15 bg=- mod=-] [26..44:fg=i15 bg=- mod=B] [44..74:fg=i15 bg=- mod=-] [74..87:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 32: [0..1:fg=i7 bg=- mod=-] [2..53:fg=i7 bg=- mod=-] [53..64:fg=i15 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
-33: [0..1:fg=i7 bg=- mod=-] [2..53:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
+33: [0..1:fg=i7 bg=- mod=-] [2..38:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 34: [0..120:fg=i7 bg=- mod=-]
 35: [0..1:fg=i7 bg=- mod=-] [2..91:fg=i7 bg=- mod=-] [119..120:fg=i7 bg=- mod=-]
 hit_rects:

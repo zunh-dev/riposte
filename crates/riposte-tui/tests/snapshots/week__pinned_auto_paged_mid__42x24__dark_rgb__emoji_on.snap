@@ -6,22 +6,22 @@ meta: size=42x24 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 |╭─ Needs you · Auto enabled for WEB, AP…─╮|
-01 |│ Agents can finish without asking.      │|
+01 |│ No prompt to approve or merge.         │|
 02 |╰────────────────────────────────────────╯|
-03 |╭─ Week 51 · 14–20 Dec ────── 3 need you ╮|
+03 |╭─ Week 51 · 14–20 Dec ───── Needs you 3 ╮|
 04 |│ Back    Older   Newer   ▲ more  ▼ more │|
 05 |├────────────────────────────────────────┤|
-06 |│ 🧊 Stuck                               │|
-07 |│ API-390    6d   Waiting for Jonas to … │|
-08 |│ WEB-303    4d   Checks running         │|
-09 |│ KIT-88     1d   Waiting for Aiko to r… │|
-10 |│ KIT-91     1d   Waiting for Mina on d… │|
-11 |│ KIT-94     1d   Checks waiting on bui… │|
-12 |│ KIT-96     1d   Waiting for Jonas on … │|
-13 |│ KIT-97     1d   Waiting for Aiko on f… │|
-14 |│ KIT-98     1d   Waiting for Mina on f… │|
-15 |│ KIT-99     1d   Checks retrying flaky… │|
-16 |│ KIT-101    1d   Waiting for Jonas on … │|
+06 |│ API-390    6d   Waiting for Jonas to … │|
+07 |│ WEB-303    4d   Checks running         │|
+08 |│ KIT-88     1d   Waiting for Aiko to r… │|
+09 |│ KIT-91     1d   Waiting for Mina on d… │|
+10 |│ KIT-94     1d   Checks waiting on bui… │|
+11 |│ KIT-96     1d   Waiting for Jonas on … │|
+12 |│ KIT-97     1d   Waiting for Aiko on f… │|
+13 |│ KIT-98     1d   Waiting for Mina on f… │|
+14 |│ KIT-99     1d   Checks retrying flaky… │|
+15 |│ KIT-101    1d   Waiting for Jonas on … │|
+16 |│ KIT-102    1d   Waiting for Mina to r… │|
 17 |│ Report · Draft saved                   │|
 18 |│ 2026-W51.md                            │|
 19 |│                                        │|
@@ -31,14 +31,14 @@ rows:
 23 |╰────────────────────────────────────────╯|
 style_runs:
 00: [0..2:fg=#FFD270 bg=- mod=-] [2..40:fg=#FFD270 bg=- mod=B] [40..42:fg=#FFD270 bg=- mod=-]
-01: [0..1:fg=#FFD270 bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#FFD270 bg=- mod=-]
+01: [0..1:fg=#FFD270 bg=- mod=-] [2..32:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#FFD270 bg=- mod=-]
 02: [0..42:fg=#FFD270 bg=- mod=-]
-03: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..22:fg=#EBEDF2 bg=- mod=U] [22..23:fg=#EBEDF2 bg=- mod=-] [23..29:fg=#A3ACBA bg=- mod=-] [29..41:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
+03: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..22:fg=#EBEDF2 bg=- mod=U] [22..23:fg=#EBEDF2 bg=- mod=-] [23..28:fg=#A3ACBA bg=- mod=-] [28..41:fg=#FFD270 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
 04: [0..1:fg=#A3ACBA bg=- mod=-] [2..6:fg=#EBEDF2 bg=- mod=-] [10..15:fg=#EBEDF2 bg=- mod=-] [18..23:fg=#B5BDCA bg=- mod=-] [26..32:fg=#EBEDF2 bg=- mod=-] [34..40:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 05: [0..42:fg=#A3ACBA bg=- mod=-]
-06: [0..1:fg=#A3ACBA bg=- mod=-] [2..10:fg=#EBEDF2 bg=- mod=B] [41..42:fg=#A3ACBA bg=- mod=-]
-07: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-08: [0..1:fg=#A3ACBA bg=- mod=-] [2..32:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+06: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+07: [0..1:fg=#A3ACBA bg=- mod=-] [2..32:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+08: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 09: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 11: [0..1:fg=#A3ACBA bg=- mod=-] [2..40:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]

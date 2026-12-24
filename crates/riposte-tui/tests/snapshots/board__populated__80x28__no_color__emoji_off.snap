@@ -9,23 +9,23 @@ rows:
 01 |├─────────────━━━━━━━──────────────────────────────────────────────────────────┤|
 02 |│ Needs you  3 ─────────────────────────────────────────────────────────────── │|
 03 |│▏▸ web-app      #95    WEB-311 Mark months held                  Overdue · 9h │|
-04 |│▏  by you              Claude holds for approval and merge                    │|
+04 |│▏  by you              Claude asks to approve and merge                       │|
 05 |│   api          #121   API-408 Export history                             45m │|
 06 |│   by @Mina            Antigravity asks — Include archives?                   │|
 07 |│   design-kit   #64    Update tokens to 4.2.1                             18m │|
 08 |│   by bot              Package update ready                                   │|
-09 |│ With agent  2 ────────────────────────────────────────────────────────────── │|
+09 |│ Delegated  2 ─────────────────────────────────────────────────────────────── │|
 10 |│   api          #118   API-402 Retry webhook                              15m │|
 11 |│   by @Aiko            Review changes · 1 of yours open      Codex rechecking │|
 12 |│   web-app      #98    WEB-319 Date picker                                10m │|
-13 |│   by you              Waiting for Mina · 2 threads resolved             Grok │|
+13 |│   by you              Waiting for Mina · 2 threads resolved    Grok watching │|
 14 |├─ Details ──────────────────────────────────────────────────────────── List ↓ ┤|
 15 |│ WEB-311 Mark months held                  acme/web-app#95 · 3f9c2ab · by you │|
 16 |│ Claude · author · hold                                                       │|
 17 |│                                                                              │|
 18 |│ ✓ Checks passing   ✓ Approved by Mina   ✓ Clean   ✓ 3 threads resolved       │|
 19 |│                                                                              │|
-20 |│ Claude holds for approval and merge · Squash into main · Deploys web-app af… │|
+20 |│ Claude asks to approve and merge · Squash into main · Deploys web-app after… │|
 21 |│ 14:10  Approved by Mina               13:35  You pushed 3f9c2ab              │|
 22 |│                                                                              │|
 23 |│ [ g Go ahead ]   [ n Not yet ]  t Open agent  o Open browser  x Stop session │|
@@ -43,11 +43,11 @@ style_runs:
 06: [0..1:fg=- bg=- mod=D] [24..35:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
 07: [0..1:fg=- bg=- mod=D] [4..14:fg=- bg=- mod=B] [17..20:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
 08: [0..1:fg=- bg=- mod=D] [24..44:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
-09: [0..1:fg=- bg=- mod=D] [1..16:fg=- bg=- mod=B] [16..78:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
+09: [0..1:fg=- bg=- mod=D] [1..15:fg=- bg=- mod=B] [15..78:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
 10: [0..1:fg=- bg=- mod=D] [4..7:fg=- bg=- mod=B] [17..21:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
 11: [0..1:fg=- bg=- mod=D] [41..56:fg=- bg=- mod=B] [62..67:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
 12: [0..1:fg=- bg=- mod=D] [4..11:fg=- bg=- mod=B] [17..20:fg=- bg=- mod=B+U] [79..80:fg=- bg=- mod=D]
-13: [0..1:fg=- bg=- mod=D] [7..10:fg=- bg=- mod=U] [74..78:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
+13: [0..1:fg=- bg=- mod=D] [7..10:fg=- bg=- mod=U] [65..69:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]
 14: [0..2:fg=- bg=- mod=D] [11..71:fg=- bg=- mod=D] [79..80:fg=- bg=- mod=D]
 15: [0..1:fg=- bg=- mod=D] [2..26:fg=- bg=- mod=B] [49..56:fg=- bg=- mod=B] [56..59:fg=- bg=- mod=B+U] [75..78:fg=- bg=- mod=U] [79..80:fg=- bg=- mod=D]
 16: [0..1:fg=- bg=- mod=D] [2..8:fg=- bg=- mod=B] [79..80:fg=- bg=- mod=D]

@@ -3,6 +3,11 @@ use Intent::*;
 use riposte_app::backend::{BackfillState, MetricSeriesSnapshot, ReportStatus, TrendDirection};
 use riposte_core::week::{IsoWeek, format_compact_age};
 
+fn counted(n: u32, noun: &str) -> String {
+    let suffix = if n == 1 { "" } else { "s" };
+    format!("{n} {noun}{suffix}")
+}
+
 fn metric(compact: bool, name: &str, series: &MetricSeriesSnapshot, c: Palette) -> Div {
     let max = series
         .samples
@@ -80,7 +85,7 @@ impl Inbox {
                     .gap(px(4.))
                     .child(bold(
                         if r.reminder_due {
-                            "Friday · Time for your weekly report"
+                            "Time to draft your weekly report."
                         } else {
                             "Weekly report"
                         },
@@ -102,7 +107,7 @@ impl Inbox {
             );
         for (binding, title) in [
             (Binding::OpenReport, "Open report"),
-            (Binding::WriteReport, "Write local draft"),
+            (Binding::WriteReport, "Write report"),
         ] {
             if let Some(action) = self.week_action(binding) {
                 bar = bar.child(self.primary(title, action, cx));
@@ -160,10 +165,14 @@ impl Inbox {
         let mut left = col()
             .flex_1()
             .child(bold("Last eight weeks", 16., c.ink))
-            .child(label("Time medians use working hours", 13., c.sub));
+            .child(label(
+                "Median times count working hours only. Merge time excludes drafts.",
+                13.,
+                c.sub,
+            ));
         for (title, series) in [
             ("Merged", &w.merged_series),
-            ("Ready to merged", &w.ready_to_merged_series),
+            ("Time to merge", &w.ready_to_merged_series),
             ("First human review", &w.first_human_review_series),
             ("Rounds per PR", &w.rounds_series),
             ("Reviews given", &w.reviews_given_series),
@@ -186,8 +195,12 @@ impl Inbox {
             .child(bold("Agent participation", 16., c.ink))
             .child(label(
                 format!(
-                    "{} of {} rounds  ·  {} of {} PRs  ·  {} interventions",
-                    w.handled_rounds, w.total_rounds, w.handled_prs, w.total_prs, w.interventions
+                    "{} of {}  ·  {} of {}  ·  {}",
+                    w.handled_rounds,
+                    counted(w.total_rounds, "round"),
+                    w.handled_prs,
+                    counted(w.total_prs, "PR"),
+                    counted(w.interventions, "question"),
                 ),
                 13.,
                 c.sub,
@@ -217,7 +230,11 @@ impl Inbox {
                                     .w(relative(share)),
                             ),
                     )
-                    .child(mono(format!("{n} rounds · {prs} PRs"), 12., c.sub)),
+                    .child(mono(
+                        format!("{} · {}", counted(n, "round"), counted(prs, "PR")),
+                        12.,
+                        c.sub,
+                    )),
             );
         }
         right = right
@@ -272,7 +289,7 @@ impl Inbox {
             )
             .when(w.backfill_state == BackfillState::DeferredLowQuota, |e| {
                 e.child(label(
-                    "Earlier weeks paused until GitHub quota resets",
+                    "Earlier weeks will load when GitHub’s rate limit resets.",
                     13.,
                     c.sub,
                 ))
