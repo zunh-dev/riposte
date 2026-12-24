@@ -903,7 +903,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "riposte"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "clap",
  "jiff",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "riposte-app"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "jiff",
  "riposte-core",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "riposte-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "jiff",
  "proptest",
@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "riposte-tui"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "crossterm",
  "futures-core",
