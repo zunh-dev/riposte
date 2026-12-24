@@ -17,6 +17,10 @@ if [[ ! -s "$icon" || assets/Riposte.svg -nt "$icon" || ../../scripts/gui-icon.s
     swift -module-cache-path "$target/swift-cache" ../../scripts/gui-icon.swift assets/Riposte.svg "$target/Riposte.iconset"
     iconutil -c icns "$target/Riposte.iconset" -o "$icon"
 fi
+# Finder can still show the previous mark even when the icon on disk is current.
+if [[ "$icon" -nt "$app" ]]; then
+    touch "$app"
+fi
 cp assets/Info.plist "$contents/Info.plist"
 # Replace the inode so a second build never rewrites a running executable.
 cp "$target/debug/riposte-gui" "$contents/MacOS/Riposte.new"

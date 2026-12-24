@@ -110,7 +110,7 @@ fn status(s: &SessionSnapshot) -> &'static str {
 }
 
 impl Inbox {
-    fn header(&self, compact: bool, cx: &Context<Self>) -> Div {
+    fn header(&self, compact: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let c = self.colors;
         let s = &self.snapshot;
         let r = &s.refresh;
@@ -130,6 +130,7 @@ impl Inbox {
             "Refresh"
         };
         let dark = gpui_cn::Theme::global(cx).is_dark();
+        let logo = icons::toolbar_logo(w, cx);
         let tool = |id: &'static str, icon: Glyph, action: Intent| {
             self.control(
                 id,
@@ -151,11 +152,7 @@ impl Inbox {
             .bg(rgb(c.chrome))
             .border_b_1()
             .border_color(rgb(c.cut))
-            .child(
-                img(Arc::clone(&icons::APP_ICON))
-                    .size(px(29.))
-                    .flex_shrink_0(),
-            )
+            .child(logo)
             .child(bold("Riposte", 17., c.ink).mr(px(if compact { 16. } else { 38. })))
             .child(label(if self.week { "Week" } else { "Inbox" }, 13., c.sub))
             .when(!self.week, |e| {
@@ -648,7 +645,7 @@ impl Render for Inbox {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(self.header(compact, cx))
+                    .child(self.header(compact, w, cx))
                     .child(body)
                     .child(self.sessions(cx))
                     .when_some(self.dialog.as_ref(), |e, d| e.child(self.modal(d, w, cx))),
