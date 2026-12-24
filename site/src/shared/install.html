@@ -188,12 +188,12 @@
     </div>
     <div class="support-row">
       <dt>Windows</dt>
-      <dd><strong>WSL 2 supported</strong> via the Linux prebuilt binary (Ubuntu 24.04 or 26.04) inside <strong>Windows Terminal</strong> · <a href="#windows-wsl">WSL 2 guide</a> · native Windows deferred in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a></dd>
+      <dd><strong>WSL 2 supported</strong> via the Linux prebuilt binary (Ubuntu 24.04 or 26.04, glibc 2.39+) inside <strong>Windows Terminal</strong> · <a href="#windows-wsl">WSL 2 setup guide</a></dd>
     </div>
   </dl>
   <h3 class="docs-subhead" id="windows-wsl">Windows via WSL 2<a class="anchor-link" href="#windows-wsl" aria-label="Link to Windows via WSL 2"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
   <p>
-    Riposte runs on Windows today using the prebuilt Linux binary (x86_64 or ARM64) inside <strong>WSL 2</strong>. Native Windows support is deferred (demand-driven) in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a>.
+    Riposte runs on Windows using the prebuilt Linux binary (x86_64 or ARM64) inside <strong>WSL 2</strong>.
   </p>
   <ul class="docs-list">
     <li><strong>Use Ubuntu 24.04 or 26.04 LTS on WSL 2:</strong> install from an elevated PowerShell with <code>wsl --install -d Ubuntu-26.04</code> (restart if prompted). Prebuilt Linux binaries target glibc 2.39+; older distributions such as Ubuntu 22.04 require building from source with Cargo.</li>
