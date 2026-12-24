@@ -55,7 +55,7 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 | **0.4 The Week & Reports** | Working-hours metrics, 8-week trends, GitHub history backfill, fact-checked multi-agent weekly reports | Week view + `riposte week` verified across DST and all configured agents |
 | **0.5 TUI Dogfooding & Polish** | Post-daily-use refinement pass based on real workflows across macOS, Linux, Rex desktop/phone, and all four coding agents | Real-world friction resolved and locked with updated golden snapshot tests |
 | **1.0 Public Release** | Cross-platform release packaging (macOS Apple Silicon & Linux x86_64/ARM64), checksums, docs polish, performance benchmark gates | Tagged signed release passing full `check`, `audit`, and clean install test |
-| **GUI (Future Workstream)** | Separate product, design (ChatGPT Astra 6.3 research), and tech (Rust GUI framework selection, e.g. Rune) specs + desktop client | Independent spec approval prior to creating `crates/riposte-gui` |
+| **GUI (Future Workstream)** | Separate product, design (ChatGPT Astra 6.3 in `#21`), and tech specs on verified GPUI (`gpui-cn` + `libghostty-vt`) + desktop client | Independent spec approval prior to creating `crates/riposte-gui` |
 
 ## Initial issue backlog
 
@@ -100,4 +100,4 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 
 ### Future Workstream — Desktop GUI
 
-1. **`[Future] Desktop GUI UI/UX research (with ChatGPT Astra 6.3) and dedicated product/design/tech specs`** (`type:spike`, `area:gui`) — Separate post-TUI workstream: conduct fresh desktop GUI UI research, evaluate modern Rust GUI frameworks (including Rune), and author standalone GUI product, design, and tech specs before introducing `crates/riposte-gui`.
+1. **`[Design] Desktop GUI UI/UX & architecture spec with ChatGPT Astra 6.3 (implementation-ready)`** (`#21`, `type:docs`, `area:gui`, `openspec`) — Author implementation-ready `docs/gui-design.md` and `docs/gui-architecture.md` on the verified GPUI (`gpui-cn`) + embedded `libghostty-vt` baseline (with optional Rex host parity) before introducing `crates/riposte-gui`.

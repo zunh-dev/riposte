@@ -214,9 +214,10 @@ On the afternoon of your last working day (3 hours before `work_hours` ends), Ri
 
 ## Future GUI client (separate workstream)
 
-A native desktop GUI client is planned as an independent workstream built on a modern Rust GUI framework (such as Rune; final framework choice is deferred):
+A native desktop GUI client is planned as an independent workstream built on **GPUI (`gpui-cn`) + embedded `libghostty-vt`** (verified in `#21`; see [Future GUI client boundary](architecture.md#future-gui-client-boundary-separate-workstream)):
 
-- **Separate specs:** GUI product UX, visual design (backed by fresh desktop UI research with ChatGPT Astra 6.3), and technical architecture will be authored in their own dedicated specs once the TUI milestones complete.
+- **Separate specs:** Desktop GUI product UX, visual design (backed by ChatGPT Astra 6.3 research in `#21`), and technical architecture will be authored in their own dedicated specs before creating `crates/riposte-gui`.
+- **Universal embedded agents + optional Rex:** Coding agent sessions run inside embedded `libghostty-vt` terminal panes by default (zero external terminal or Rex lock-in), with an optional Rex host mode for users who also want Rex Server persistence and phone access.
 - **Shared core guarantee:** The GUI will consume the exact same pure domain rules (`riposte-core`), local SQLite event store, multi-agent adapters, read-only GitHub boundary, and workflow engine (`riposte-app`) so TUI and GUI can even run side by side against the same data without divergence.
 
 ## Non-goals
