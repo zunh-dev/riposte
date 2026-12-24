@@ -43,11 +43,11 @@ use tracing::debug;
 
 use crate::agent::{
     AgentEnvProbe, AgentError, AttachOutcome, LaunchResolution, NativeAgentStatus,
-    ProviderReadiness, ProviderReadinessState, RepoFolderDiagnostic, SessionTarget,
+    ProviderReadiness, ProviderReadinessState, RepoFolderDiagnostic, SessionHost, SessionTarget,
     StartSessionOutcome, StartSessionRequest, adapter_for, build_session_view_info,
     diagnose_repo_folder, focus_or_attach_session_by_id, probe_all_providers,
-    probe_claude_native_status, probe_rex_live_blocks, resolve_next_launch, start_workflow_session,
-    stop_session_by_id,
+    probe_claude_native_status, probe_rex_live_blocks, resolve_next_launch,
+    start_workflow_session_on, stop_session_by_id,
 };
 use crate::config::{
     AutoExposure, Config, ConfigDiagnostic, ConfigError, ConfigReloader,
@@ -651,6 +651,13 @@ pub enum UserAction {
         /// Optional explicit finish mode override (`Hold` for lowercase, `Auto` for uppercase).
         finish_override: Option<FinishMode>,
     },
+    /// Close a desktop terminal. An attachment to another host never owns its session.
+    EmbeddedClosed {
+        /// Exact identity returned in the interactive handoff.
+        target: SessionTarget,
+        /// A failed spawn or unrequested exit should leave a recovery hint.
+        unexpected: bool,
+    },
     /// Stop a specific linked session identified by `(session_id, pr_key)`.
     StopSession {
         /// Exact displayed session identity.
@@ -778,7 +785,7 @@ pub enum BackendError {
     ActorClosed,
 }
 
-/// Frontend-agnostic backend boundary shared by `riposte-tui`, CLI commands, and future GUI.
+/// Frontend-agnostic backend boundary shared by `riposte-tui`, CLI commands, and the desktop Inbox.
 pub trait UiBackend: fmt::Debug + Send + Sync {
     /// Subscribes to coherent [`DashboardSnapshot`] updates (immediately containing the latest
     /// published snapshot).
@@ -792,6 +799,12 @@ pub trait UiBackend: fmt::Debug + Send + Sync {
         &'a self,
         target: &'a SessionTarget,
     ) -> BoxFuture<'a, Result<AttachOutcome, BackendError>>;
+
+    /// Returns a saved in-memory draft for hosts without files. Live reports
+    /// stay on disk and use the validated `OpenReport` action exclusively.
+    fn report_preview(&self, _iso_week: &str) -> Option<String> {
+        None
+    }
 
     /// Gracefully drains in-flight decision/answer actions (up to 2 s) and stops background tasks.
     fn shutdown(&self) -> BoxFuture<'_, ()>;
@@ -841,6 +854,8 @@ pub struct LiveBackendConfig {
     /// Whether this backend emits terminal escape sequences (`OSC 0` tab titles and `OSC 7577`
     /// resume/clear) (`true` for interactive dashboard sessions, `false` for one-shot CLI reads).
     pub emit_terminal_escapes: bool,
+    /// Host for new workflow launches. Defaults to the CLI/TUI routing policy.
+    pub session_host: SessionHost,
     /// Maximum drain wait during [`UiBackend::shutdown`] (defaults to `2 s`).
     pub shutdown_flush_timeout: Duration,
     /// Optional explicit reports directory override (defaults to `$XDG_DATA_HOME/riposte/reports`).
@@ -864,6 +879,7 @@ impl fmt::Debug for LiveBackendConfig {
                 &self.auto_start_network_refresh,
             )
             .field("alerts_enabled", &self.alerts_enabled)
+            .field("session_host", &self.session_host)
             .field("emit_terminal_escapes", &self.emit_terminal_escapes)
             .field("shutdown_flush_timeout", &self.shutdown_flush_timeout)
             .finish_non_exhaustive()
@@ -903,6 +919,7 @@ impl LiveBackendConfig {
             auto_start_network_refresh: true,
             alerts_enabled: true,
             emit_terminal_escapes: true,
+            session_host: SessionHost::System,
             shutdown_flush_timeout: DEFAULT_SHUTDOWN_FLUSH_TIMEOUT,
             reports_dir: None,
             #[cfg(test)]
@@ -1256,6 +1273,8 @@ impl LiveBackend {
             network_cancel: network_cancel.clone(),
             alerts_enabled: cfg.alerts_enabled,
             emit_terminal_escapes,
+            session_host: cfg.session_host,
+            embedded: BTreeMap::new(),
             auto_start_network_refresh: cfg.auto_start_network_refresh,
             liveness_polling_enabled,
             liveness_probe_in_flight: false,
@@ -1436,6 +1455,8 @@ struct LiveActor {
     network_cancel: CancellationToken,
     alerts_enabled: bool,
     emit_terminal_escapes: bool,
+    session_host: SessionHost,
+    embedded: BTreeMap<String, PrKey>,
     auto_start_network_refresh: bool,
     liveness_polling_enabled: bool,
     liveness_probe_in_flight: bool,
@@ -2015,6 +2036,19 @@ impl LiveActor {
             } => {
                 self.dispatch_start_workflow(pr_key, workflow, provider_override, finish_override)
                     .await
+            }
+            UserAction::EmbeddedClosed { target, unexpected } => {
+                if self.owns_terminal(&target) {
+                    self.finish_embedded(target, unexpected).await
+                } else {
+                    Ok(ActionOutcome::Accepted {
+                        message: "Terminal detached. Reopen the linked session to reconnect."
+                            .to_owned(),
+                    })
+                }
+            }
+            UserAction::StopSession { target } if self.owns_terminal(&target) => {
+                self.finish_embedded(target, false).await
             }
             UserAction::StopSession { target } => self.dispatch_stop_session(&target).await,
             UserAction::AttachSession { target } => self.dispatch_attach_session(&target).await,
@@ -3140,7 +3174,7 @@ impl LiveActor {
     }
 
     async fn dispatch_start_workflow(
-        &self,
+        &mut self,
         pr_key: PrKey,
         workflow: WorkflowKind,
         provider_override: Option<AgentProvider>,
@@ -3170,13 +3204,14 @@ impl LiveActor {
             skills_override: None,
         };
 
-        match start_workflow_session(
+        match start_workflow_session_on(
             req,
             &config,
             &self.store,
             self.runner.as_ref(),
             self.agent_env.as_ref(),
             self.clock.as_ref(),
+            self.session_host,
         )
         .await
         {
@@ -3219,6 +3254,11 @@ impl LiveActor {
                 },
             }),
             Ok(StartSessionOutcome::InteractiveHandoff { session, spec }) => {
+                // A fresh launch owns the process. A resume or attach above is only a client.
+                if self.session_host == SessionHost::Embedded {
+                    self.embedded
+                        .insert(session.session_id.clone(), session.pr_key.clone());
+                }
                 Ok(ActionOutcome::InteractiveHandoff { session, spec })
             }
             Err(
@@ -3237,6 +3277,47 @@ impl LiveActor {
             }),
             Err(err) => Err(BackendError::Agent(err)),
         }
+    }
+
+    fn owns_terminal(&self, target: &SessionTarget) -> bool {
+        self.embedded.get(&target.session_id) == Some(&target.pr_key)
+    }
+
+    // Only the owning host closes its PTY. Running the provider's background stop
+    // command here would target a different kind of session.
+    async fn finish_embedded(
+        &mut self,
+        target: SessionTarget,
+        unexpected: bool,
+    ) -> Result<ActionOutcome, BackendError> {
+        let id = target.session_id;
+        let now = self.clock.now();
+        let changed = if unexpected {
+            self.store
+                .mark_session_unexpectedly_stopped(id.clone(), target.pr_key, now)
+                .await?
+        } else {
+            matches!(
+                self.store
+                    .stop_session_matching(id.clone(), target.pr_key, now)
+                    .await?,
+                crate::store::StopSessionStoreOutcome::Stopped { .. }
+            )
+        };
+        self.embedded.remove(&id);
+        if changed {
+            return Ok(ActionOutcome::Accepted {
+                message: if unexpected {
+                    "Session exited. Start a new workflow to continue."
+                } else {
+                    "Session stopped."
+                }
+                .to_owned(),
+            });
+        }
+        Ok(ActionOutcome::Stale {
+            message: "Session already ended.".to_owned(),
+        })
     }
 
     async fn dispatch_stop_session(

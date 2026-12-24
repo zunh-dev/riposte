@@ -1,0 +1,687 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+use super::{AttentionGroup, DemoBackend, Dialog, Inbox, decisions, initialize};
+use gpui_cn::terminal::{TerminalInput, input::KeyAction};
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, Context, Entity, Focusable, TestAppContext, Window, px,
+    size,
+};
+use riposte_app::backend::AutoExposureSnapshot;
+use riposte_core::agent::HoldVerification;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+
+struct TestInbox {
+    window: AnyWindowHandle,
+    view: Entity<Inbox>,
+    client: Arc<DemoBackend>,
+    _runtime: Runtime,
+}
+impl TestInbox {
+    fn new(cx: &mut TestAppContext) -> Self {
+        cx.update(initialize);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = Arc::new(DemoBackend::new());
+        let build = client.clone();
+        let handle = runtime.handle().clone();
+        let mut view = None;
+        let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+            let v = cx.new(|cx| Inbox::new(build.clone(), handle.clone(), w, cx));
+            view = Some(v.clone());
+            gpui_kit::base::Root::new(v, w, cx)
+        });
+        let view = view.unwrap();
+        let app = Self {
+            view,
+            window: window.into(),
+            client,
+            _runtime: runtime,
+        };
+        app.draw(cx);
+        app
+    }
+    fn draw(&self, cx: &mut TestAppContext) {
+        for _ in 0..3 {
+            self._runtime.block_on(tokio::task::yield_now());
+            cx.run_until_parked();
+            cx.update_window(self.window, |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+    }
+    fn update<R>(
+        &self,
+        cx: &mut TestAppContext,
+        f: impl FnOnce(&mut Inbox, &mut Window, &mut Context<Inbox>) -> R,
+    ) -> R {
+        cx.update_window(self.window, |_, w, cx| {
+            self.view.update(cx, |v, cx| f(v, w, cx))
+        })
+        .unwrap()
+    }
+    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+        self.draw(cx);
+        cx.update_window(self.window, |_, w, cx| w.click(id, cx))
+            .unwrap();
+        self.draw(cx);
+    }
+    fn keys(&self, cx: &mut TestAppContext, keys: &str) {
+        self.draw(cx);
+        cx.simulate_keystrokes(self.window, keys);
+        self.draw(cx);
+    }
+    fn wait(&self, cx: &mut TestAppContext, f: impl Fn(&Inbox, &App) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.draw(cx);
+            if self.view.read_with(cx, |v, cx| f(v, cx)) {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "update never arrived: {:?}",
+                self.view.read_with(cx, |v, _| v.notice.clone())
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn board_search_teams_done_and_week(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.update(cx, |v, _, cx| {
+        assert_eq!(v.selected.as_ref().unwrap().number(), 95);
+        assert!(
+            v.current_pane()
+                .unwrap()
+                .state
+                .read(cx)
+                .frame()
+                .text()
+                .contains("Claude")
+        );
+        assert_eq!(
+            v.visible()
+                .iter()
+                .filter(|i| i.group == AttentionGroup::DoneToday)
+                .count(),
+            5
+        );
+    });
+    t.click(cx, "team-API");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.selected.as_ref().unwrap().number(), 121);
+        assert!(v.visible().iter().all(|i| i.team.as_deref() == Some("API")));
+    });
+    t.keys(cx, "/");
+    cx.simulate_input(t.window, "webhook");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.visible().len(), 1);
+        assert_eq!(v.selected.as_ref().unwrap().number(), 118);
+        assert_eq!(v.snapshot.board.all_needs_you_count, 3);
+    });
+    t.click(cx, "Week");
+    t.wait(cx, |v, cx| {
+        v.week && !v.current_pane().unwrap().state.read(cx).is_visible()
+    });
+    t.click(cx, "← Older");
+    t.wait(cx, |v, _| v.snapshot.week.has_next_week);
+    t.click(cx, "Inbox");
+    t.update(cx, |v, _, _| assert_eq!(v.query, "webhook"));
+}
+
+#[gpui_kit::test]
+fn terminal_receives_agent_keys_and_parks_without_losing_state(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "pty");
+    t.keys(cx, "a tab shift-tab escape ctrl-c shift-enter");
+    let first = t.update(cx, |v, w, cx| {
+        let p = v.current_pane().unwrap();
+        assert!(p.state.read(cx).focus_handle().is_focused(w));
+        let input = p.inputs.as_ref().unwrap().lock().unwrap();
+        let keys = input
+            .iter()
+            .filter_map(|i| match i {
+                TerminalInput::Key(k) if k.action == KeyAction::Press => Some(k.key.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["a", "tab", "tab", "escape", "c", "enter"]);
+        assert!(input.iter().any(TerminalInput::is_interrupt));
+        p.state.clone()
+    });
+    t.client.set_emoji(false);
+    t.wait(cx, |v, _| !v.snapshot.config.emoji);
+    t.update(cx, |_, w, cx| {
+        assert!(first.read(cx).focus_handle().is_focused(w))
+    });
+    let mac = cfg!(target_os = "macos");
+    t.keys(cx, if mac { "cmd-k" } else { "ctrl-k" });
+    t.update(cx, |v, _, _| {
+        assert!(matches!(v.dialog, Some(Dialog::Commands)))
+    });
+    t.keys(cx, "escape");
+    t.keys(cx, if mac { "cmd-e" } else { "alt-e" });
+    t.update(cx, |v, w, cx| {
+        assert!(v.expanded && first.read(cx).focus_handle().is_focused(w))
+    });
+    t.keys(cx, if mac { "cmd-b" } else { "alt-b" });
+    t.update(cx, |v, w, _| assert!(v.focus.is_focused(w) && !v.expanded));
+    t.keys(cx, if mac { "cmd-l cmd-j" } else { "alt-l alt-j" });
+    t.update(cx, |v, _, cx| {
+        assert!(!first.read(cx).is_visible());
+        assert_eq!(v.current().unwrap().pr_key.number(), 121);
+    });
+    t.click(cx, "session-acme/web-app#95");
+    t.update(cx, |v, _, cx| {
+        assert!(first.read(cx).is_visible() && v.current_pane().unwrap().state == first)
+    });
+    t.keys(cx, if mac { "cmd-t" } else { "alt-t" });
+    t.update(cx, |v, _, cx| {
+        assert!(v.collapsed && !first.read(cx).is_visible())
+    });
+}
+
+#[gpui_kit::test]
+fn confirmation_stays_pinned_and_enter_never_approves(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "Go ahead…");
+    t.keys(cx, "enter");
+    t.update(cx, |v, w, cx| {
+        let original = v.snapshot.clone();
+        let Some(Dialog::Hold { plan, .. }) = v.dialog.clone() else {
+            panic!("missing hold")
+        };
+        assert_eq!(plan.head_sha.len(), 40);
+        assert!(decisions::blocked(&original, &plan).is_none());
+        for kind in [
+            HoldVerification::CacheLag,
+            HoldVerification::Offline,
+            HoldVerification::MissingEvidence,
+        ] {
+            let mut s = (*original).clone();
+            s.pr_details
+                .get_mut(&plan.pr_key)
+                .unwrap()
+                .hold_verification = Some(kind);
+            v.receive(Arc::new(s), w, cx);
+            assert!(decisions::blocked(&v.snapshot, &plan).is_some());
+            assert!(matches!(v.dialog, Some(Dialog::Hold { stale: false, .. })));
+        }
+        let mut s = (*original).clone();
+        s.pr_details
+            .get_mut(&plan.pr_key)
+            .unwrap()
+            .pull_request
+            .head_sha = "a".repeat(40);
+        v.receive(Arc::new(s), w, cx);
+        assert!(decisions::blocked(&v.snapshot, &plan).is_some());
+        v.receive(original, w, cx);
+        assert!(matches!(&v.dialog,Some(Dialog::Hold{plan:held,stale:true,..}) if held==&plan));
+    });
+    t.click(cx, "Cancel");
+    t.click(cx, "Go ahead…");
+    t.click(cx, "Confirm go-ahead");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none() && v.current().unwrap().open_hold.is_none()
+    });
+}
+
+#[gpui_kit::test]
+fn question_revision_and_quit_guard(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "acme/api#121");
+    t.click(cx, "Review options…");
+    t.update(cx, |v, w, cx| {
+        let Some(Dialog::Ask(q, _)) = v.dialog.clone() else {
+            panic!("missing question")
+        };
+        let original = v.snapshot.clone();
+        v.draft
+            .update(cx, |s, cx| s.set_value("Keep the API stable", w, cx));
+        let mut s = (*original).clone();
+        s.pr_details
+            .get_mut(&q.pr_key)
+            .unwrap()
+            .open_question
+            .as_mut()
+            .unwrap()
+            .revision += 1;
+        v.receive(Arc::new(s), w, cx);
+        assert!(matches!(&v.dialog,Some(Dialog::Ask(held,_)) if held==&q));
+        assert_eq!(v.draft.read(cx).value().as_ref(), "Keep the API stable");
+        v.receive(original, w, cx);
+    });
+    t.click(cx, "answer-opt-1");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none() && v.current().unwrap().open_question.is_none()
+    });
+    t.keys(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-q"
+        } else {
+            "alt-q"
+        },
+    );
+    t.update(cx, |v, _, cx| {
+        assert!(matches!(v.dialog, Some(Dialog::Quit)) && v.needs_guard(cx))
+    });
+    t.click(cx, "Cancel");
+    t.update(cx, |v, _, cx| {
+        assert!(!v.current_pane().unwrap().state.read(cx).is_closed())
+    });
+}
+
+#[gpui_kit::test]
+fn exposure_is_acknowledged_by_reload_id_even_with_a_dialog_open(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "Not yet");
+    for id in [42, 43] {
+        t.client.set_auto_exposure(Some(AutoExposureSnapshot {
+            exposure_id: id,
+            newly_exposed_teams: vec!["WEB".to_owned()],
+            newly_exposed_repos: vec![],
+        }));
+        t.wait(cx, |v, _| {
+            v.snapshot
+                .config
+                .auto_exposure
+                .as_ref()
+                .is_some_and(|a| a.exposure_id == id)
+        });
+        t.click(cx, "Acknowledge");
+        t.wait(cx, |v, _| v.snapshot.config.auto_exposure.is_none());
+        t.update(cx, |v, _, _| {
+            assert!(matches!(v.dialog, Some(Dialog::Hold { defer: true, .. })))
+        });
+    }
+}
+
+mod contrast {
+    use crate::style::*;
+    fn luminance(c: u32) -> f64 {
+        let channel = |shift: u32| {
+            let x = f64::from((c >> shift) & 255) / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+    #[test]
+    fn text_and_terminal_meet_contrast_targets() {
+        let check = |a, b, min| {
+            let (a1, b1) = (luminance(a), luminance(b));
+            let ratio = (a1.max(b1) + 0.05) / (a1.min(b1) + 0.05);
+            assert!(ratio >= min, "{a:x} over {b:x} has contrast {ratio}");
+        };
+        for c in [LIGHT, DARK] {
+            for fg in [c.ink, c.second, c.sub, c.good, c.accent, c.bad, c.need] {
+                for bg in [c.paper, c.side, c.soft, c.chrome, c.hover] {
+                    check(fg, bg, 5.);
+                }
+                check(fg, c.tint, 4.5);
+            }
+            check(c.need, c.gold, 5.);
+            check(c.on_fill, c.fill, 5.);
+            for fg in c.ansi.into_iter().chain([c.ink, c.accent]) {
+                check(fg, c.term, 5.);
+            }
+        }
+    }
+}
+mod pty {
+    use crate::terminal::options;
+    use gpui_cn::terminal::{
+        Engine, FrameSink, FrameSource, LocalPty, StartOptions, TerminalInput, TerminalStatus,
+    };
+    use riposte_app::program::ProgramSpec;
+    use std::{
+        fs::File,
+        io::Write,
+        time::{Duration, Instant},
+    };
+
+    // Test harness invoked in the PTY. Holding an OS file lock gives the parent
+    // an independent signal that the child really exited.
+    #[test]
+    fn child() {
+        let Some(path) = std::env::var_os("RIPOSTE_TEST_LOCK") else {
+            return;
+        };
+        let file = File::open(path).unwrap();
+        file.lock().unwrap();
+        assert!(std::env::var_os("OSC7577_TOKEN").is_none());
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        writeln!(std::io::stdout(), "received-{}", line.trim()).unwrap();
+        std::thread::sleep(Duration::from_secs(12));
+    }
+
+    #[test]
+    fn local_process_receives_argv_and_exits_on_close() {
+        let path = std::env::temp_dir().join(format!("riposte-pty-{}.lock", std::process::id()));
+        let lock = File::create_new(&path).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let spec = ProgramSpec::new(executable.to_string_lossy())
+            .args(["--exact", "tests::pty::child", "--nocapture"])
+            .env("RIPOSTE_TEST_LOCK", path.to_string_lossy())
+            .env("OSC7577_TOKEN", "discard");
+        let opts = options(spec);
+        assert!(opts.env_remove().iter().any(|k| k == "OSC7577_TOKEN"));
+        let engine = Engine::new(LocalPty::new(opts.clone()), opts.engine().clone());
+        let (sink, _) = FrameSink::new();
+        let handle = Box::new(engine)
+            .start(sink.clone(), StartOptions::default())
+            .unwrap();
+        handle.input(TerminalInput::Text("ping\r".into())).unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(frame) = sink.take() {
+                assert!(
+                    matches!(
+                        frame.status,
+                        TerminalStatus::Starting | TerminalStatus::Live
+                    ),
+                    "{:?}",
+                    frame.status
+                );
+                if frame.frame.text().contains("received-ping") {
+                    break;
+                }
+                handle.request_frame();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "PTY did not answer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock.try_lock().is_err());
+        handle.set_visible(false);
+        handle.close();
+        while lock.try_lock().is_err() {
+            assert!(
+                start.elapsed() < Duration::from_secs(9),
+                "child still owns its lock"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(lock);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+#[gpui_kit::test]
+fn palette_picker_and_stop_do_not_retarget_the_linked_agent(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.keys(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        },
+    );
+    cx.simulate_input(t.window, "pick");
+    t.keys(cx, "enter");
+    t.click(cx, "codex");
+    let terminal = t.update(cx, |v, _, _| {
+        let d = v.current().unwrap();
+        assert_eq!(v.overrides[&d.pr_key], super::AgentProvider::Codex);
+        assert_eq!(
+            d.session.as_ref().unwrap().session.provider,
+            super::AgentProvider::Claude
+        );
+        v.current_pane().unwrap().state.clone()
+    });
+    t.click(cx, "•••");
+    t.keys(cx, "enter escape");
+    t.update(cx, |v, _, cx| {
+        assert!(v.dialog.is_none());
+        assert!(!terminal.read(cx).is_closed());
+    });
+    t.click(cx, "•••");
+    t.click(cx, "Stop session");
+    t.wait(cx, |v, cx| {
+        v.dialog.is_none() && terminal.read(cx).is_closed()
+    });
+}
+
+#[gpui_kit::test]
+fn compact_theme_switch_and_local_weekly_report(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    cx.simulate_window_resize(t.window, size(px(960.), px(680.)));
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::Theme(super::ThemeMode::Dark), w, cx)
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, cx| {
+        assert_eq!(
+            v.current_pane().unwrap().state.read(cx).colors(),
+            &super::DARK.terminal()
+        );
+    });
+    t.click(cx, "Week");
+    t.wait(cx, |v, _| v.pending.is_empty());
+    t.click(cx, "Write local draft");
+    t.wait(cx, |v, _| v.snapshot.report.can_open);
+    t.update(cx, |v, _, _| {
+        assert!(
+            t.client
+                .saved_demo_report(&v.snapshot.week.iso_week)
+                .is_some()
+        )
+    });
+    t.click(cx, "Open report");
+    t.wait(
+        cx,
+        |v, _| matches!(&v.dialog,Some(Dialog::Report(text)) if !text.is_empty()),
+    );
+}
+
+#[gpui_kit::test]
+fn keyboard_triage_and_workflow_labels(cx: &mut TestAppContext) {
+    use super::{WorkflowKind::*, board::ownership};
+    let t = TestInbox::new(cx);
+    t.update(cx, |v, _, _| {
+        let items = v.visible();
+        for (i, (owner, kind)) in [("You", Defend), ("mina", Attack), ("Bot", Fleche)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(ownership(items[i]), owner);
+            assert_eq!(items[i].eligible_workflows.first(), Some(&kind));
+        }
+        assert_eq!(items[2].eligible_workflows, [Fleche, Attack]);
+        assert!(
+            items
+                .iter()
+                .filter(|i| i.group == AttentionGroup::DoneToday)
+                .all(|i| i.eligible_workflows.is_empty())
+        );
+    });
+    t.keys(cx, "a");
+    t.update(cx, |v, _, _| {
+        assert!(v.notice.as_ref().unwrap().starts_with("Attack is for"))
+    });
+    t.keys(cx, "escape tab");
+    t.update(cx, |v, _, _| assert_eq!(v.team.as_deref(), Some("WEB")));
+    t.keys(cx, "shift-tab 2");
+    t.update(cx, |v, _, _| assert_eq!(v.team.as_deref(), Some("API")));
+    t.keys(cx, "0 k j");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.selected.as_ref().unwrap().number(), 121)
+    });
+    t.keys(cx, "j p 3");
+    t.update(cx, |v, _, _| {
+        assert_eq!(
+            v.overrides[v.selected.as_ref().unwrap()],
+            super::AgentProvider::Codex
+        )
+    });
+    t.keys(cx, "shift-f enter");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(
+            v.dialog,
+            Some(Dialog::Launch(_, Fleche, super::AgentProvider::Codex))
+        ));
+        assert!(v.current().unwrap().session.is_none());
+    });
+    t.keys(cx, "escape f");
+    t.wait(cx, |v, _| {
+        v.current().unwrap().session.as_ref().is_some_and(|s| {
+            s.session.role == riposte_core::agent::Role::Lander
+                && s.session.finish_mode == super::FinishMode::Hold
+        })
+    });
+    t.keys(cx, "x enter");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(v.dialog, Some(Dialog::Session(_))))
+    });
+    t.keys(cx, "y");
+    t.wait(cx, |v, _| v.dialog.is_none() && v.current_pane().is_none());
+}
+
+#[gpui_kit::test]
+fn keyboard_search_and_editors_keep_letters_and_numbers(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.keys(cx, "/ down");
+    t.update(cx, |v, w, cx| {
+        assert_eq!(v.selected.as_ref().unwrap().number(), 121);
+        assert!(v.search.focus_handle(cx).is_focused(w));
+    });
+    cx.simulate_input(t.window, "adf12");
+    t.keys(cx, "escape");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.selected.as_ref().unwrap().number(), 95);
+        assert!(v.query.is_empty());
+    });
+    t.keys(cx, "j enter r");
+    t.keys(cx, "a d f 1 q y");
+    t.update(cx, |v, _, cx| {
+        assert!(matches!(v.dialog, Some(Dialog::Ask(..))));
+        assert_eq!(v.draft.read(cx).value().as_ref(), "adf1qy");
+    });
+    t.keys(cx, "escape");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(v.dialog, Some(Dialog::Ask(..))))
+    });
+    t.keys(cx, "1");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none()
+            && v.snapshot
+                .pr_details
+                .values()
+                .all(|d| d.pr_key.number() != 121 || d.open_question.is_none())
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_decisions_configuration_and_week(cx: &mut TestAppContext) {
+    use riposte_app::config::{KeyAction as K, KeyCode, Keymap};
+    let t = TestInbox::new(cx);
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.config.keymap = Keymap::from_overrides(
+            &[(K::GoAhead, (vec![KeyCode::Char('b')], 1))].into(),
+            std::path::Path::new("config.toml"),
+        )
+        .unwrap();
+        v.receive(Arc::new(s), w, cx);
+        assert_eq!(v.hint(K::GoAhead), "b");
+    });
+    t.keys(cx, "g");
+    t.update(cx, |v, _, _| assert!(v.dialog.is_none()));
+    t.keys(cx, "b enter");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(v.dialog, Some(Dialog::Hold { .. })))
+    });
+    t.keys(cx, "y");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none() && v.current().unwrap().open_hold.is_none()
+    });
+    t.keys(cx, "w left");
+    t.wait(cx, |v, _| v.week && v.snapshot.week.has_next_week);
+    t.keys(cx, "right");
+    t.wait(cx, |v, _| v.week && !v.snapshot.week.has_next_week);
+    t.keys(cx, "shift-/");
+    t.update(cx, |v, _, _| assert!(v.dialog == Some(Dialog::Help)));
+    t.keys(cx, "pagedown escape w q enter");
+    t.update(cx, |v, _, _| {
+        assert!(!v.week && v.dialog == Some(Dialog::Quit))
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_notices_and_note(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.client.set_auto_exposure(Some(AutoExposureSnapshot {
+        exposure_id: 51,
+        newly_exposed_teams: vec!["WEB".to_owned()],
+        newly_exposed_repos: vec![],
+    }));
+    t.wait(cx, |v, _| v.snapshot.config.auto_exposure.is_some());
+    t.keys(cx, "shift-1");
+    t.update(cx, |v, _, _| assert!(v.dialog == Some(Dialog::Notices)));
+    t.keys(cx, "y");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none() && v.snapshot.config.auto_exposure.is_none()
+    });
+    t.keys(cx, "n r");
+    cx.simulate_input(t.window, "Wait for Mina");
+    t.keys(cx, "enter");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none() && v.current().unwrap().open_hold.is_none()
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_palette_and_workflow_search(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.keys(cx, "/");
+    cx.simulate_input(t.window, "mine");
+    t.keys(cx, "enter");
+    t.update(cx, |v, _, _| {
+        assert!(!v.visible().is_empty());
+        assert!(
+            v.visible()
+                .iter()
+                .all(|i| i.role == riposte_core::agent::Role::Author)
+        );
+    });
+    t.keys(cx, "escape /");
+    cx.simulate_input(t.window, "fleche");
+    t.keys(cx, "enter");
+    t.update(cx, |v, _, _| assert_eq!(v.item().unwrap().key.number(), 64));
+    let commands = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+    t.keys(cx, commands);
+    cx.simulate_input(t.window, "fleche");
+    t.keys(cx, "down enter");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(
+            v.dialog,
+            Some(Dialog::Launch(_, super::WorkflowKind::Fleche, _))
+        ))
+    });
+    t.keys(cx, "escape");
+    t.keys(cx, commands);
+    t.keys(cx, "up");
+    t.update(cx, |v, _, cx| {
+        assert_eq!(v.highlight + 1, v.choices(cx).len());
+        assert!(v.command_scroll.offset().y < px(0.));
+    });
+    t.keys(cx, "escape shift-/ pagedown");
+    t.update(cx, |v, _, _| assert!(v.dialog_scroll.offset().y < px(0.)));
+}

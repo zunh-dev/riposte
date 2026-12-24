@@ -1,0 +1,40 @@
+[package]
+name = "riposte-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+riposte-core = { path = "../riposte-core" }
+riposte-app = { path = "../riposte-app" }
+gpui-cn = { version = "0.9", features = ["ghostty", "jetbrains-mono"] }
+gpui-kit = { version = "0.8.1", default-features = false, features = [
+  "gpui-fast",
+] }
+jiff = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+gpui-cn = { version = "0.9", features = ["test-support"] }
+gpui-kit = { version = "0.8.1", default-features = false, features = [
+  "test-support",
+] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+exit = "deny"
+disallowed_types = "deny"
+
+[profile.dev]
+debug = 0

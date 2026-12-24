@@ -1,0 +1,903 @@
+use super::*;
+use Intent::*;
+use riposte_app::store::{HoldDecision, HoldDecisionRequest, QuestionAnswerRequest};
+use riposte_core::agent::{
+    HoldActionKind, HoldRecord, HoldVerification, QuestionAnswer, QuestionRecord,
+};
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Dialog {
+    Hold {
+        plan: Box<HoldRecord>,
+        agent: AgentProvider,
+        defer: bool,
+        stale: bool,
+    },
+    Ask(Box<QuestionRecord>, AgentProvider),
+    Session(SessionTarget),
+    Picker(PrKey),
+    Commands,
+    Help,
+    Notices,
+    Report(Arc<str>),
+    Quit,
+    Launch(PrKey, WorkflowKind, AgentProvider),
+}
+
+fn plan_text(h: &HoldRecord) -> String {
+    let merge = h
+        .merge_plan
+        .as_ref()
+        .map(|m| m.method.describe(&m.base_branch))
+        .unwrap_or_else(|| "Merge".into());
+    match h.action_kind {
+        HoldActionKind::Approve => "Approve the pull request".into(),
+        HoldActionKind::Merge => merge,
+        HoldActionKind::ApproveAndMerge => {
+            let mut chars = merge.chars();
+            let first = chars.next().unwrap_or_default().to_ascii_lowercase();
+            format!("Approve and {first}{}", chars.as_str())
+        }
+    }
+}
+pub const PRESETS: [&str; 3] = ["Wait for me", "After the release", "I want to look first"];
+
+pub fn ordered_options(q: &QuestionRecord) -> Vec<&riposte_core::agent::QuestionOption> {
+    let mut options = q.options.iter().collect::<Vec<_>>();
+    options.sort_by_key(|o| !o.recommended);
+    options
+}
+
+pub fn workflow_name(kind: WorkflowKind) -> &'static str {
+    match kind {
+        WorkflowKind::Attack => "Attack",
+        WorkflowKind::Defend => "Defend",
+        WorkflowKind::Fleche => "Flèche",
+    }
+}
+pub fn same_plan(s: &DashboardSnapshot, h: &HoldRecord) -> bool {
+    let Some(d) = s.pr_details.get(&h.pr_key) else {
+        return false;
+    };
+    let Some(current) = &d.open_hold else {
+        return false;
+    };
+    current.id == h.id
+        && current.revision == h.revision
+        && current.session_id == h.session_id
+        && current.head_sha == h.head_sha
+        && current.pr_key == h.pr_key
+        && current.action_kind == h.action_kind
+        && current.merge_plan == h.merge_plan
+        && current.review_lines == h.review_lines
+        && current.impact == h.impact
+        && current.is_open()
+        && !matches!(
+            d.hold_verification,
+            Some(HoldVerification::Superseded { .. })
+        )
+        && !matches!(current.verification, HoldVerification::Superseded { .. })
+        && (d.pull_request.head_sha == h.head_sha
+            || matches!(
+                d.hold_verification,
+                Some(
+                    HoldVerification::CacheLag
+                        | HoldVerification::Offline
+                        | HoldVerification::MissingEvidence
+                )
+            ))
+}
+pub(super) fn blocked(s: &DashboardSnapshot, h: &HoldRecord) -> Option<String> {
+    if !same_plan(s, h) {
+        return Some(
+            "This commit or plan was superseded. Close to review the latest version.".into(),
+        );
+    }
+    if s.refresh.signed_out || s.refresh.offline_since.is_some() {
+        return Some("Offline · Reconnect to verify this commit.".into());
+    }
+    let d = s.pr_details.get(&h.pr_key)?;
+    match d.hold_verification {
+        Some(HoldVerification::Verified) => {
+            let current = d.open_hold.as_ref()?;
+            current
+                .validate_for_go_at(&h.id, h.revision, &h.session_id, &h.head_sha, s.captured_at)
+                .err()
+                .map(|e| clean(&e.to_string()))
+        }
+        Some(HoldVerification::CacheLag) => Some("Verifying this commit against GitHub…".into()),
+        Some(HoldVerification::Offline) => {
+            Some("Offline · Reconnect to verify this commit.".into())
+        }
+        _ => Some("Missing evidence · Refresh to verify the plan.".into()),
+    }
+}
+pub fn decide(h: &HoldRecord, decision: HoldDecision) -> Intent {
+    Send(UserAction::DecideHold {
+        request: HoldDecisionRequest {
+            hold_id: h.id.clone(),
+            session_id: h.session_id.clone(),
+            revision: h.revision,
+            pr_key: h.pr_key.clone(),
+            head_sha: h.head_sha.clone(),
+            decision,
+        },
+    })
+}
+pub fn answer(q: &QuestionRecord, answer: QuestionAnswer) -> Intent {
+    Send(UserAction::AnswerQuestion {
+        request: QuestionAnswerRequest {
+            question_id: q.id.clone(),
+            session_id: q.session_id.clone(),
+            revision: q.revision,
+            answer,
+        },
+    })
+}
+pub fn launch(
+    key: &PrKey,
+    workflow: WorkflowKind,
+    provider: Option<AgentProvider>,
+    finish: FinishMode,
+) -> Intent {
+    Send(UserAction::StartWorkflow {
+        pr_key: key.clone(),
+        workflow,
+        provider_override: provider,
+        finish_override: Some(finish),
+    })
+}
+
+impl Inbox {
+    // A snapshot can change after layout but before mouse-up. Never redirect a
+    // click to a different prompt, even if its control has the same label.
+    pub fn can_submit(&self, action: &UserAction) -> bool {
+        match action {
+            UserAction::DecideHold { request } => {
+                let Some(Dialog::Hold {
+                    plan,
+                    defer,
+                    stale: false,
+                    ..
+                }) = &self.dialog
+                else {
+                    return false;
+                };
+                let go = matches!(request.decision, HoldDecision::Go);
+                go != *defer
+                    && !self.decision_pending()
+                    && same_plan(&self.snapshot, plan)
+                    && request.hold_id == plan.id
+                    && request.revision == plan.revision
+                    && request.session_id == plan.session_id
+                    && request.pr_key == plan.pr_key
+                    && request.head_sha == plan.head_sha
+                    && (!go || blocked(&self.snapshot, plan).is_none())
+            }
+            UserAction::AnswerQuestion { request } => {
+                let Some(Dialog::Ask(q, _)) = &self.dialog else {
+                    return false;
+                };
+                !self.decision_pending()
+                    && q.can_accept_answer(
+                        &request.question_id,
+                        request.revision,
+                        &request.session_id,
+                    )
+                    && self
+                        .snapshot
+                        .pr_details
+                        .get(&q.pr_key)
+                        .and_then(|d| d.open_question.as_ref())
+                        .is_some_and(|v| v.can_accept_answer(&q.id, q.revision, &q.session_id))
+            }
+            UserAction::StopSession { target } => {
+                matches!(&self.dialog,Some(Dialog::Session(t)) if t==target)
+            }
+            _ => true,
+        }
+    }
+
+    fn decision_pending(&self) -> bool {
+        self.pending.iter().any(|a| {
+            matches!(
+                a,
+                UserAction::AnswerQuestion { .. } | UserAction::DecideHold { .. }
+            )
+        })
+    }
+
+    pub fn check_dialog(&mut self) {
+        if let Some(Dialog::Hold { plan, stale, .. }) = &mut self.dialog {
+            *stale |= !same_plan(&self.snapshot, plan);
+        }
+    }
+
+    pub fn actions(&self, d: &PrDetailSnapshot, item: &BoardItem, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let key = &d.pr_key;
+        let session = d.session.as_ref().filter(|s| !s.session.stopped);
+        let agent = session.map_or(d.next_launch.provider, |s| s.session.provider);
+        let callout = col()
+            .gap(px(7.))
+            .p(px(14.))
+            .bg(rgb(c.soft))
+            .border_1()
+            .border_color(rgb(c.rim))
+            .rounded(px(10.));
+        let callout = callout.when_some(
+            session.filter(|s| s.can_attach && self.current_pane().is_none()),
+            |e, s| {
+                e.child(row().child(self.link(
+                    format!("Open {}", agent.display_name()),
+                    Send(UserAction::AttachSession { target: target(s) }),
+                    cx,
+                )))
+            },
+        );
+        if let Some(plan) = &d.open_hold {
+            let show = |defer| {
+                Show(Dialog::Hold {
+                    plan: Box::new(plan.clone()),
+                    agent,
+                    defer,
+                    stale: !same_plan(&self.snapshot, plan),
+                })
+            };
+            return callout
+                .child(bold(
+                    format!("{} is waiting for your go-ahead", agent.display_name()),
+                    15.,
+                    c.ink,
+                ))
+                .child(label(
+                    format!(
+                        "{}. {}",
+                        plan_text(plan),
+                        plan.impact.as_deref().unwrap_or("")
+                    ),
+                    13.5,
+                    c.second,
+                ))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .mt(px(3.))
+                        .child(self.primary("Go ahead…", show(false), cx))
+                        .child(self.button("Not yet", show(true), cx)),
+                );
+        }
+        if let Some(q) = &d.open_question {
+            return callout
+                .child(bold(
+                    format!("{} needs your input", agent.display_name()),
+                    15.,
+                    c.ink,
+                ))
+                .child(label(&q.prompt, 14., c.second))
+                .child(row().child(self.primary(
+                    "Review options…",
+                    Show(Dialog::Ask(Box::new(q.clone()), agent)),
+                    cx,
+                )));
+        }
+        let mut actions = col()
+            .gap(px(7.))
+            .child(bold(&item.status_sentence, 13.5, c.second));
+        if let Some(s) = session {
+            if self.current_pane().is_none() {
+                if s.can_attach {
+                    actions = actions.child(row().child(self.button(
+                        format!("Open {}", agent.display_name()),
+                        Send(UserAction::AttachSession { target: target(s) }),
+                        cx,
+                    )));
+                }
+                if let Some(hint) = &s.fallback_hint {
+                    actions = actions.child(label(hint, 13., c.sub));
+                }
+            }
+            return actions;
+        }
+        if d.session
+            .as_ref()
+            .is_some_and(|s| s.session.unexpected_exit_at.is_some())
+        {
+            actions = actions.child(label(
+                "Agent exited. Start a new workflow to continue.",
+                13.,
+                c.bad,
+            ));
+        }
+        if item.eligible_workflows.is_empty() {
+            return actions;
+        }
+        if let Some(remedy) = d.repo_diagnostic.remedy() {
+            actions = actions.child(label(remedy, 13., c.bad));
+        }
+        let choice = self.overrides.get(key).copied();
+        let winner = choice.unwrap_or(d.next_launch.provider);
+        if let Some(r) = self
+            .snapshot
+            .provider_readiness
+            .iter()
+            .find(|r| r.provider == winner && !r.is_ready())
+        {
+            actions = actions.child(label(format!("{}  {}", r.reason, r.remedy), 13., c.bad));
+        }
+        for kind in &item.eligible_workflows {
+            actions = actions.child(
+                row()
+                    .gap(px(8.))
+                    .child(bold(workflow_name(*kind), 14., c.ink).w(px(80.)))
+                    .child(self.button(
+                        "Start · Hold",
+                        launch(key, *kind, choice, FinishMode::Hold),
+                        cx,
+                    ))
+                    .child(self.link(
+                        "Auto…",
+                        Show(Dialog::Launch(key.clone(), *kind, winner)),
+                        cx,
+                    ))
+                    .child(label(
+                        if d.next_launch.effective_finish == FinishMode::Auto {
+                            "Configured for auto"
+                        } else {
+                            "Configured for hold"
+                        },
+                        12.,
+                        c.sub,
+                    )),
+            );
+        }
+        actions
+    }
+
+    fn hold_form(
+        &self,
+        h: &HoldRecord,
+        agent: AgentProvider,
+        defer: bool,
+        stale: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let c = self.colors;
+        let mut form = col()
+            .gap(px(11.))
+            .child(bold(
+                format!("{}  ·  {}", agent.display_name(), h.pr_key.slug()),
+                14.,
+                c.accent,
+            ))
+            .child(bold(plan_text(h), 16., c.ink))
+            .child(
+                mono(&h.head_sha, 13., c.second)
+                    .p(px(10.))
+                    .bg(rgb(c.side))
+                    .rounded(px(6.)),
+            );
+        let stale = stale || !same_plan(&self.snapshot, h);
+        if defer {
+            let text = self.draft.read(cx).value().trim().to_owned();
+            let note = (!text.is_empty()).then_some(text);
+            form = form
+                .child(label("Send a preset or write a note", 14., c.second))
+                .child(row().gap(px(8.)).flex_wrap().children(
+                    PRESETS.into_iter().zip(keys::OPTIONS).map(|(v, k)| {
+                        self.button(
+                            format!("{}  {v}", self.hint(k)),
+                            decide(
+                                h,
+                                HoldDecision::NotYet {
+                                    note: Some(v.into()),
+                                },
+                            ),
+                            cx,
+                        )
+                    }),
+                ))
+                .child(
+                    Input::new(&self.draft)
+                        .id("note")
+                        .cleanable(true)
+                        .suffix(mono(self.hint(Binding::Note), 12., c.sub)),
+                );
+            if !stale && !self.decision_pending() {
+                return form.child(row().justify_end().child(self.primary(
+                    "Send not yet",
+                    decide(h, HoldDecision::NotYet { note }),
+                    cx,
+                )));
+            }
+        } else {
+            if let Some(summary) = h.merge_plan.as_ref().and_then(|p| p.summary.as_ref()) {
+                form = form.child(label(summary, 14., c.second));
+            }
+            let ev = self
+                .snapshot
+                .pr_details
+                .get(&h.pr_key)
+                .and_then(|d| d.open_hold.as_ref())
+                .filter(|_| !stale)
+                .and_then(|r| r.readiness_evidence.as_ref())
+                .or(h.readiness_evidence.as_ref());
+            if let Some(ev) = ev {
+                form = form
+                    .child(label(
+                        format!("Checks   ·   {}", ev.checks_summary),
+                        14.,
+                        c.second,
+                    ))
+                    .child(label(
+                        format!(
+                            "Approvals   ·   {}",
+                            if ev.approvers.is_empty() {
+                                "None recorded".into()
+                            } else {
+                                ev.approvers.join(", ")
+                            }
+                        ),
+                        14.,
+                        c.second,
+                    ));
+            } else {
+                form = form.child(label("Checks and approvals unavailable", 14., c.bad));
+            }
+            form = form.child(label(
+                format!(
+                    "Impact   ·   {}",
+                    h.impact
+                        .as_deref()
+                        .unwrap_or("No additional impact reported")
+                ),
+                14.,
+                c.second,
+            ));
+            if !h.review_lines.is_empty() {
+                let review = riposte_core::clean::clean_multiline(&h.review_lines.join("\n"));
+                form = form.child(bold("Proposed review", 13., c.ink)).child(
+                    div()
+                        .bg(rgb(c.side))
+                        .rounded(px(7.))
+                        .p(px(12.))
+                        .text_size(px(14.))
+                        .line_height(px(21.))
+                        .child(review),
+                );
+            }
+            if !stale {
+                if let Some(reason) = blocked(&self.snapshot, h) {
+                    return form.child(bold(reason, 14., c.bad));
+                }
+                if !self.decision_pending() {
+                    return form.child(row().justify_end().child(self.primary(
+                        "Confirm go-ahead",
+                        decide(h, HoldDecision::Go),
+                        cx,
+                    )));
+                }
+            }
+        }
+        form.child(bold(
+            if stale {
+                "This commit or plan was superseded. Close to review the latest version."
+            } else {
+                "Waiting for confirmation…"
+            },
+            14.,
+            c.bad,
+        ))
+    }
+
+    fn question(&self, q: &QuestionRecord, agent: AgentProvider, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let mut out = col()
+            .gap(px(10.))
+            .child(bold(
+                format!("{}  ·  {}", agent.display_name(), q.pr_key.slug()),
+                14.,
+                c.accent,
+            ))
+            .child(bold(&q.prompt, 16., c.ink))
+            .when_some(q.context.as_ref(), |e, t| e.child(label(t, 14., c.second)));
+        let valid = self
+            .snapshot
+            .pr_details
+            .get(&q.pr_key)
+            .and_then(|d| d.open_question.as_ref())
+            .is_some_and(|v| v.can_accept_answer(&q.id, q.revision, &q.session_id));
+        let enabled = valid && !self.decision_pending();
+        for (o, binding) in ordered_options(q).into_iter().zip(keys::OPTIONS) {
+            let body = col()
+                .gap(px(3.))
+                .p(px(10.))
+                .border_1()
+                .border_color(rgb(if o.recommended { c.rim } else { c.cut }))
+                .bg(rgb(if o.recommended { c.soft } else { c.paper }))
+                .rounded(px(7.))
+                .child(
+                    row()
+                        .gap(px(7.))
+                        .child(chip(self.hint(binding), c.second, c.hover))
+                        .child(bold(&o.label, 14., c.ink).flex_1())
+                        .when(o.recommended, |e| {
+                            e.child(chip("Recommended", c.accent, c.tint))
+                        }),
+                )
+                .when_some(o.explanation.as_ref(), |e, t| e.child(label(t, 13., c.sub)));
+            out = if enabled {
+                out.child(self.control(
+                    format!("answer-{}", o.id),
+                    body,
+                    answer(
+                        q,
+                        QuestionAnswer::Option {
+                            option_id: o.id.clone(),
+                        },
+                    ),
+                    cx,
+                ))
+            } else {
+                out.child(body)
+            };
+        }
+        let text = self.draft.read(cx).value().trim().to_owned();
+        out = out
+            .child(
+                Input::new(&self.draft)
+                    .id("reply")
+                    .cleanable(true)
+                    .suffix(mono(self.hint(Binding::Reply), 12., c.sub)),
+            )
+            .when_some(q.independent_work.as_ref(), |e, t| {
+                e.child(label(t, 13., c.sub))
+            });
+        if !enabled {
+            return out.child(bold(
+                if valid {
+                    "Sending reply…"
+                } else {
+                    "This question changed. Close and review the new question."
+                },
+                14.,
+                c.bad,
+            ));
+        }
+        out.child(
+            row()
+                .child(self.link(
+                    format!("Let {} decide", agent.display_name()),
+                    answer(q, QuestionAnswer::Delegated),
+                    cx,
+                ))
+                .child(space())
+                .when(!text.is_empty(), |e| {
+                    e.child(self.primary(
+                        "Send reply",
+                        answer(q, QuestionAnswer::CustomReply { text }),
+                        cx,
+                    ))
+                }),
+        )
+    }
+    fn picker(&self, key: &PrKey, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let Some(d) = self.snapshot.pr_details.get(key) else {
+            return label("PR no longer available", 14., c.bad);
+        };
+        let next = &d.next_launch;
+        let picked = self.overrides.get(key).copied();
+        let winner = picked.unwrap_or(next.provider);
+        let mut chain = vec![format!(
+            "{} · {}",
+            next.provider.display_name(),
+            next.winning_source
+        )];
+        chain.extend(
+            next.fallbacks
+                .iter()
+                .map(|(p, s)| format!("{} · {s}", p.display_name())),
+        );
+        let mut out = col()
+            .gap(px(10.))
+            .child(label(
+                format!(
+                    "Next launch for {} only. Active sessions stay with their agent.",
+                    key.slug()
+                ),
+                14.,
+                c.second,
+            ))
+            .child(bold(
+                format!(
+                    "{} wins from {}",
+                    winner.display_name(),
+                    if picked.is_some() {
+                        "picker".into()
+                    } else {
+                        next.winning_source.to_string()
+                    }
+                ),
+                14.,
+                c.accent,
+            ))
+            .child(label(
+                format!("Configured order   {}", chain.join("  →  ")),
+                13.,
+                c.sub,
+            ));
+        for (provider, binding) in AgentProvider::ALL.into_iter().zip(keys::OPTIONS) {
+            let r = self
+                .snapshot
+                .provider_readiness
+                .iter()
+                .find(|r| r.provider == provider);
+            let info = r.map_or_else(
+                || "Checking availability".into(),
+                |r| {
+                    if r.is_ready() {
+                        "Ready".into()
+                    } else {
+                        format!("{}  {}", r.reason, r.remedy)
+                    }
+                },
+            );
+            let body = row()
+                .gap(px(9.))
+                .p(px(11.))
+                .rounded(px(7.))
+                .bg(rgb(if winner == provider { c.tint } else { c.side }))
+                .child(chip(self.hint(binding), c.second, c.hover))
+                .child(bold(provider.display_name(), 14., c.ink).w(px(115.)))
+                .child(label(info, 13., c.second).flex_1())
+                .when(winner == provider, |e| e.child(bold("✓", 15., c.accent)));
+            out =
+                out.child(self.control(provider.id(), body, Pick(key.clone(), Some(provider)), cx));
+        }
+        out.child(row().child(self.link("Use configured agent", Pick(key.clone(), None), cx)))
+    }
+
+    pub fn choices(&self, cx: &App) -> Vec<(&'static str, String, Intent)> {
+        use Binding as K;
+        let query = self
+            .draft
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase()
+            .replace('è', "e");
+        let nav = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Alt+"
+        };
+        let mut commands = vec![
+            ("Find pull request", self.hint(K::Find), Search),
+            ("Next needs you", format!("{nav}J"), Next),
+            ("Return to board", format!("{nav}B"), Board),
+        ];
+        if self.week {
+            for (name, k) in [
+                ("Older week", K::PreviousWeek),
+                ("Newer week", K::NextWeek),
+                ("Write weekly report", K::WriteReport),
+                ("Open weekly report", K::OpenReport),
+            ] {
+                if let Some(action) = self.week_action(k) {
+                    commands.push((name, self.hint(k), action));
+                }
+            }
+        } else if let (Some(d), Some(item)) = (self.current(), self.item()) {
+            let key = &item.key;
+            if d.session.as_ref().is_none_or(|s| s.session.stopped) {
+                for &kind in &item.eligible_workflows {
+                    let names = match kind {
+                        WorkflowKind::Attack => ("Attack · hold", "Attack · auto…"),
+                        WorkflowKind::Defend => ("Defend · hold", "Defend · auto…"),
+                        WorkflowKind::Fleche => ("Flèche · hold", "Flèche · auto…"),
+                    };
+                    let selected = self.overrides.get(key).copied();
+                    commands.push((
+                        names.0,
+                        self.launch_hint(kind, false),
+                        launch(key, kind, selected, FinishMode::Hold),
+                    ));
+                    commands.push((
+                        names.1,
+                        self.launch_hint(kind, true),
+                        Show(Dialog::Launch(
+                            key.clone(),
+                            kind,
+                            selected.unwrap_or(d.next_launch.provider),
+                        )),
+                    ));
+                }
+            }
+            if d.open_question.is_some() {
+                commands.push((
+                    "Reply to question",
+                    self.hint(K::Main),
+                    self.pr_action(K::Main),
+                ));
+            }
+            for (name, k) in [
+                ("Review go-ahead", K::GoAhead),
+                ("Not yet", K::NotYet),
+                ("Pick agent", K::PickAgent),
+                ("Open agent", K::Agent),
+                ("Open pull request in browser", K::Browser),
+                ("Stop session…", K::Stop),
+            ] {
+                let action = self.pr_action(k);
+                if !matches!(action, Explain(_)) {
+                    commands.push((name, self.hint(k), action));
+                }
+            }
+            if self.current_pane().is_some() {
+                commands.push(("Focus terminal", format!("{nav}L"), Focus));
+                commands.push(("Toggle terminal", format!("{nav}T"), Collapse));
+                commands.push(("Expand terminal", format!("{nav}E"), Expand));
+            }
+            commands.push(("Toggle full history", String::new(), History));
+            commands.push(("Toggle Done today", self.hint(K::More), Done));
+        }
+        commands.extend([
+            ("Switch Week / Inbox", self.hint(K::Week), Week),
+            (
+                "Refresh",
+                self.hint(K::Refresh),
+                Send(UserAction::Refresh { force_pr: None }),
+            ),
+            ("Notices", self.hint(K::Notices), Show(Dialog::Notices)),
+            ("Keyboard shortcuts", self.hint(K::Help), Show(Dialog::Help)),
+            ("Light theme", String::new(), Theme(ThemeMode::Light)),
+            ("Dark theme", String::new(), Theme(ThemeMode::Dark)),
+            (
+                "Follow system theme",
+                String::new(),
+                Theme(ThemeMode::System),
+            ),
+            ("Quit Riposte", self.hint(K::Quit), Quit),
+        ]);
+        commands.retain(|(name, _, _)| name.to_lowercase().replace('è', "e").contains(&query));
+        commands
+    }
+
+    fn commands(&self, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let out = col()
+            .gap(px(8.))
+            .child(Input::new(&self.draft).id("command-search").cleanable(true));
+        let commands = self.choices(cx);
+        if commands.is_empty() {
+            return out.child(label("No matching commands", 13., c.sub));
+        }
+        let mut list = gpui_cn::ScrollArea::new("command-list")
+            .h(px(36. * commands.len().min(9) as f32))
+            .track(&self.command_scroll);
+        for (i, (name, key, action)) in commands.into_iter().enumerate() {
+            list = list.child(
+                self.control(
+                    name,
+                    row()
+                        .h(px(36.))
+                        .flex_shrink_0()
+                        .px(px(12.))
+                        .rounded(px(6.))
+                        .when(i == self.highlight, |e| e.bg(rgb(c.tint)))
+                        .child(label(name, 14., c.ink))
+                        .child(space())
+                        .when(!key.is_empty(), |e| e.child(chip(key, c.second, c.hover))),
+                    action,
+                    cx,
+                ),
+            );
+        }
+        out.child(list)
+    }
+
+    pub fn modal(&self, d: &Dialog, w: &Window, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let confirmation =
+            |message: String, button: gpui_kit::base::ObservedElement<Stateful<Div>>| {
+                col()
+                    .gap(px(18.))
+                    .child(label(message, 15., c.second))
+                    .child(row().justify_end().child(button))
+            };
+        let (heading, form) = match d {
+            Dialog::Hold {
+                plan,
+                agent,
+                defer,
+                stale,
+            } => (
+                if *defer { "Not yet" } else { "Go ahead?" },
+                self.hold_form(plan, *agent, *defer, *stale, cx),
+            ),
+            Dialog::Ask(q, a) => ("Reply to agent", self.question(q, *a, cx)),
+            Dialog::Picker(key) => ("Pick agent", self.picker(key, cx)),
+            Dialog::Commands => ("Commands", self.commands(cx)),
+            Dialog::Help => ("Keyboard shortcuts", self.help()),
+            Dialog::Notices => ("Notices", self.notice_list(cx)),
+            Dialog::Report(text) => (
+                "Weekly report",
+                div()
+                    .text_size(px(14.))
+                    .line_height(px(22.))
+                    .child(riposte_core::clean::clean_multiline(text)),
+            ),
+            Dialog::Session(t) => {
+                let message = format!(
+                    "Stop the agent on {} and close its open decisions?",
+                    t.pr_key.slug()
+                );
+                let action = Send(UserAction::StopSession { target: t.clone() });
+                let button = self
+                    .button("Stop session", action, cx)
+                    .border_color(rgb(c.bad));
+                ("Stop session?", confirmation(message, button))
+            }
+            Dialog::Launch(key, kind, p) => {
+                let message = format!(
+                    "{} can finish {} on {} without waiting for your go-ahead.",
+                    p.display_name(),
+                    workflow_name(*kind),
+                    key.slug()
+                );
+                let action = launch(key, *kind, Some(*p), FinishMode::Auto);
+                (
+                    "Start with auto finish?",
+                    confirmation(message, self.primary("Start with auto finish", action, cx)),
+                )
+            }
+            Dialog::Quit if self.busy() => (
+                "Quit Riposte?",
+                label("Waiting for the current action…", 13., c.sub),
+            ),
+            Dialog::Quit => {
+                let message="Quitting closes embedded sessions. Agents running in other hosts will continue.".to_owned();
+                (
+                    "Quit Riposte?",
+                    confirmation(message, self.button("Quit Riposte", ConfirmQuit, cx)),
+                )
+            }
+        };
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x0a0c1a70))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                col()
+                    .w(px(570.))
+                    .max_h(w.viewport_size().height - px(135.))
+                    .shadow_xl()
+                    .bg(rgb(c.paper))
+                    .border_1()
+                    .border_color(rgb(c.cut))
+                    .rounded(px(14.))
+                    .p(px(22.))
+                    .gap(px(16.))
+                    .child(
+                        row()
+                            .child(bold(heading, 21., c.ink))
+                            .child(space())
+                            .child(self.button("Cancel", Cancel, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("dialog-content")
+                            .min_h_0()
+                            .max_h(w.viewport_size().height - px(238.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.dialog_scroll)
+                            .child(form.flex_shrink_0()),
+                    ),
+            )
+    }
+}

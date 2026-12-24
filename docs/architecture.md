@@ -1,20 +1,21 @@
 # Tech spec
 
-How Riposte is architected in Rust, how it enforces strict purity and security boundaries at compile time, how it integrates cleanly across four coding agents, what Rust-specific engineering challenges it must solve, and how it prepares cleanly for a future native GUI client. Product goals live in [`docs/product.md`](product.md), visual design in [`docs/design.md`](design.md), configuration in [`docs/configuration.md`](configuration.md), and threat analysis in [`docs/security.md`](security.md).
+How Riposte is architected in Rust, how it enforces strict purity and security boundaries at compile time, how it integrates cleanly across four coding agents, what Rust-specific engineering challenges it must solve, and how it supports the native desktop client. Product goals live in [`docs/product.md`](product.md), visual design in [`docs/design.md`](design.md), configuration in [`docs/configuration.md`](configuration.md), and threat analysis in [`docs/security.md`](security.md).
 
 ## Architectural overview
 
-Riposte compiles to one local Rust binary serving two faces today (plus a clean boundary reserved for a future native desktop GUI crate):
+The CLI and terminal dashboard share a binary. The desktop client builds separately.
 
 1. **Interactive terminal dashboard** (`riposte`, `riposte --demo`) for you.
 2. **Read-only workflow CLI** (`state`, `watch`, `hold`, `ask`, `history`, `done`, `config`) invoked by your coding agents running `/attack`, `/defend`, `/fleche`, and `/riposte`.
+3. **Desktop Inbox** (`riposte-gui`, `riposte-gui --demo`) for native PR decisions and embedded terminals.
 
-Both faces share the same pure domain rules and local SQLite database in WAL mode. There is no background daemon to install or supervise: active coding agent sessions keep following their pull requests independently when the dashboard closes.
+All three share the pure domain rules and local SQLite database in WAL mode. External agent sessions can outlive a dashboard. Closing the desktop client ends its embedded processes.
 
 ```mermaid
 flowchart LR
   you([You]) --> tui["riposte-tui (Ratatui + Crossterm)"]
-  futureGui["Future: riposte-gui (separate workstream)"] -.-> backend
+  you --> gui["riposte-gui (GPUI + Ghostty)"] --> backend
   agents(["Coding agents<br>Claude · Antigravity · Codex · Grok"]) --> cli["riposte CLI (clap)"]
 
   tui --> backend["riposte-app::backend (UiBackend actor)"]
@@ -39,7 +40,7 @@ A four-crate Cargo workspace enforces architectural layering **at compile time**
 | `crates/riposte-tui` | Face (TUI) | `riposte-core`, `riposte-app` (via `UiBackend`), `ratatui`, `crossterm`. | RAII terminal lifecycle, panic safety, child-attach suspend/resume, accessible palettes, responsive views (110+ / 70–109 / 38–69 / phone / week), unified key/mouse/tap action dispatch. |
 | `crates/riposte` | Main binary | `riposte-core`, `riposte-app`, `riposte-tui`, `clap`. | CLI parsing, deterministic exit codes, wiring live or demo backends into TUI and subcommands. |
 | `skills/` | Embedded content | None | Markdown workflow skills (`/attack`, `/defend`, `/fleche`, `/riposte`) embedded into `riposte-app` via `include_str!`. |
-| `crates/riposte-gui` *(isolated)* | Face (GUI) | Excluded from root workspace (`exclude = ["crates/riposte-gui"]`) with its own `Cargo.toml`/`Cargo.lock`/`deny.toml`; depends on `riposte-core`, `riposte-app` (via `UiBackend`), and `gpui-cn` (`libghostty-vt`). | Native desktop GUI designed and built directly in `#21` (see [Future GUI client boundary](#future-gui-client-boundary-separate-workstream)). |
+| `crates/riposte-gui` *(isolated)* | Face (GUI) | Excluded from root workspace (`exclude = ["crates/riposte-gui"]`) with its own `Cargo.toml`/`Cargo.lock`/`deny.toml`; depends on `riposte-core`, `riposte-app` (via `UiBackend`), and `gpui-cn` (`libghostty-vt`). | Native desktop GUI designed and built directly in `#21` (see [Desktop client boundary](#desktop-client-boundary)). |
 
 ### Workspace-enforced safety invariants
 
@@ -150,7 +151,7 @@ sequenceDiagram
   participant A as Coding agent<br>(Claude / Agy / Codex / Grok)
   participant H as riposte hold
   participant DB as SQLite WAL
-  participant T as Dashboard (TUI / future GUI)
+  participant T as Dashboard (TUI / GUI)
   participant G as GitHub (read-only)
 
   A->>H: riposte hold <pr> --head 3f9c2ab --text-file plan.txt
@@ -246,21 +247,17 @@ Every known and anticipated Rust-specific pitfall for a multi-process, terminal-
 | 10 | **Span-accurate TOML diagnostics without destroying comments** | Standard `serde` struct errors lack fuzzy suggestions for unknown fields, and writing structs back to TOML strips user comments. | Use span-aware TOML parsing (`toml` / `toml_edit`) with custom Levenshtein "Did you mean …?" diagnostics; never rewrite existing `config.toml` programmatically (only `setup` appends new entries cleanly). |
 | 11 | **Heterogeneous multi-agent CLIs without brittle breakage** | `claude`, `agy`, `codex`, and `grok` evolve independently with different flags, status outputs, and skill directories. | Isolate every provider behind `AgentAdapter` with explicit capability flags and graceful heartbeat fallback, gating all CLI flags behind Prove-First spikes and recorded fixture tests. |
 | 12 | **Compile times, dependency bloat, supply chain, and cross-builds** | Proc-macro sprawl and OpenSSL (`reqwest`) bloat builds and CVE exposure; bundled SQLite requires a C compiler per target. | Keep the crate graph minimal (zero OpenSSL — delegate HTTP/auth to `gh`), run `cargo-shear` in `lint` and `cargo-deny` in `audit`, pin `mise.lock` + `Cargo.lock`, and build release binaries on native macOS/Linux runners without caches. |
-| 13 | **Future native GUI main-thread ownership** | Desktop Rust GUI frameworks (e.g., Rune, Iced, GPUI, Slint) require owning the OS main thread (mandatory on macOS AppKit) and use reactive/retained state trees, unlike Ratatui's immediate-mode loop. | Keep `riposte-core` 100% pure synchronous Rust and isolate Tokio + SQLite behind `riposte-app::backend::UiBackend` (`mpsc` commands + `watch::Receiver<DashboardSnapshot>`). Any GUI crate can own the main thread cleanly without touching core or app logic. |
+| 13 | **Native GUI main-thread ownership** | Desktop Rust GUI frameworks (e.g., Rune, Iced, GPUI, Slint) require owning the OS main thread (mandatory on macOS AppKit) and use reactive/retained state trees, unlike Ratatui's immediate-mode loop. | Keep `riposte-core` 100% pure synchronous Rust and isolate Tokio + SQLite behind `riposte-app::backend::UiBackend` (`mpsc` commands + `watch::Receiver<DashboardSnapshot>`). Any GUI crate can own the main thread cleanly without touching core or app logic. |
 
-## Future GUI client boundary (separate workstream)
+## Desktop client boundary
 
-A native desktop GUI client is scoped as a **separate isolated workstream** (`#21`), designed and implemented directly in GPUI with ChatGPT Astra 6.3 alongside living design/architecture docs:
-
-- **Verified stack (`#21` spike):** **GPUI via `gpui-cn` + `ghostty-vt` (`libghostty-vt`)** — selected over `alacritty_terminal` (`gpui_xterm` / `gpui-terminal`) for turnkey desktop terminal fidelity across Claude, Antigravity, Codex, and Grok (`Shift+Enter`, Kitty keyboard protocol, macOS `Cmd-C`/`Cmd-V`, `Ctrl-C` passthrough, `Shift`+drag selection bypass, `OSC 8` links, `set_visible(false)` idle parking, `needs_confirm_close()`, and Unix full-session + Windows Job Object cleanup; see [Prove first](#prove-first)).
-- **Isolated nested package (`exclude = ["crates/riposte-gui"]`):** `crates/riposte-gui` carries its own `Cargo.toml`, `Cargo.lock`, and `deny.toml` (depending on `riposte-core` and `riposte-app` by path) so zero windowing, GPU, or desktop toolkit crates ever enter the root TUI workspace. The `riposte` CLI/TUI binary keeps its minimal ~161-crate graph, fast `mise run check`, and `< 40 MB` footprint.
-- **Guaranteed seam (`UiBackend` + `SessionHost`):** `crates/riposte-core` and `crates/riposte-app` expose dashboard state and actions through `UiBackend`. The GUI runs **embedded `libghostty-vt` panes by default** (universal across macOS, Linux, and future Windows — menu-bar/tray hide + Quit confirmation + native provider `--resume` in v1, with `gpui-cn`'s `StreamSource` ready for detached PTY sockets later) while keeping a clean `SessionHost` seam for **optional `RexHost`** (Rex Server persistence and iOS phone access).
+The [native Inbox](gui-design.md) uses the same `UiBackend` as the terminal dashboard. Its independent package owns GPUI on the main thread and hosts agent terminals through `SessionHost::Embedded`. See [desktop architecture](gui-architecture.md) for the launch and shutdown protocol, offline build and license policy.
 
 ## Architectural choices
 
 | # | Choice | Why | What we accept |
 |---|---|---|---|
-| 1 | **Multi-crate Cargo workspace** | Compile-time enforcement of pure rules vs I/O vs TUI (and future GUI). | Slightly more manifest setup upfront. |
+| 1 | **Multi-crate Cargo workspace** | Compile-time enforcement of pure rules vs I/O vs TUI and GUI. | Slightly more manifest setup upfront. |
 | 2 | **Ratatui + Crossterm** | Fast, mature Rust TUI with deterministic headless `TestBackend` rendering at any viewport size. | Explicit terminal guard, probe, and suspend/resume management. |
 | 3 | **Strictly read-only toward GitHub** | Makes accidental approvals or merges from Riposte bugs structurally impossible. | Final write actions require an active coding agent session. |
 | 4 | **No background daemon** | Nothing to install, supervise, or troubleshoot; agent sessions keep following PRs independently. | Dashboard alerts fire only while open (or via agent notifications). |
@@ -288,6 +285,9 @@ Every third-party crate earns its place, passes `cargo-deny` (advisories, licens
 | `tracing` | `riposte-app` *(planned: `riposte`)* | Opt-in structured diagnostics (redacting sensitive fields) |
 | `ratatui`, `crossterm`, `futures-core` | `riposte-tui` | Responsive terminal rendering, RAII terminal lifecycle, async `EventStream` (`futures-core` already transitive via `crossterm`), mouse/tap events, and headless `TestBackend` |
 | `clap` | `riposte` | Typed CLI parsing, help output, and shell completions |
+| `gpui-cn` (Ghostty, JetBrains Mono) | `riposte-gui` | Native controls, theme, bundled monospace font and embedded PTY with the Ghostty VT engine |
+| `gpui-kit` (GPUI Fast) | `riposte-gui` | Window, focus, layout and entity APIs matching `gpui-cn`, plus headless test support |
+| `tokio`, `jiff` | `riposte-gui` | Drive the shared backend off the main thread and use the local time zone for weekly metrics |
 | `insta` *(dev only)* | `riposte-tui` tests | Structured golden TUI frame snapshots (rows, cell style runs, cursor, and hit rectangles) |
 | `proptest` *(dev only)* | Workspace tests | Property testing on hostile input |
 | `tempfile` *(dev only)* | `riposte-app`, `riposte` tests | Isolated temporary directories for config, SQLite WAL concurrency, and CLI tests |

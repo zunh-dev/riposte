@@ -231,6 +231,11 @@ impl UiBackend for DemoBackend {
         })
     }
 
+    fn report_preview(&self, iso_week: &str) -> Option<String> {
+        self.saved_demo_report(iso_week)
+            .map(|(markdown, _)| markdown)
+    }
+
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
@@ -283,7 +288,9 @@ impl DemoState {
                 provider_override,
                 finish_override,
             } => self.apply_start_workflow(&pr_key, workflow, provider_override, finish_override),
-            UserAction::StopSession { target } => self.apply_stop_session(&target),
+            UserAction::EmbeddedClosed { target, .. } | UserAction::StopSession { target } => {
+                self.apply_stop_session(&target)
+            }
             UserAction::AttachSession { target } => self.apply_attach_session(&target),
             UserAction::OpenBrowser { pr_key } => ActionOutcome::FocusedExternal {
                 message: format!("Opened {} (demo)", pr_key.github_url()),

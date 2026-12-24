@@ -2202,6 +2202,29 @@ pub async fn start_workflow_session(
     env: &dyn AgentEnvProbe,
     clock: &dyn Clock,
 ) -> Result<StartSessionOutcome, AgentError> {
+    start_workflow_session_on(req, config, store, runner, env, clock, SessionHost::System).await
+}
+
+/// Where a newly reserved interactive workflow should run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SessionHost {
+    /// Prefer Rex and provider background launches when available.
+    #[default]
+    System,
+    /// Hand off an argv vector to the owning desktop PTY.
+    Embedded,
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn start_workflow_session_on(
+    req: StartSessionRequest,
+    config: &Config,
+    store: &StoreHandle,
+    runner: &dyn ProgramRunner,
+    env: &dyn AgentEnvProbe,
+    clock: &dyn Clock,
+    host: SessionHost,
+) -> Result<StartSessionOutcome, AgentError> {
     // 1. One active session per PR: focus/attach to existing non-stopped session (or reject if a
     //    prior launch is still cancelling so no duplicate spawns during cleanup).
     let existing_sessions = store.load_sessions().await?;
@@ -2321,8 +2344,10 @@ pub async fn start_workflow_session(
     let prompt = build_workflow_prompt(req.workflow, &req.pr_key, resolution.effective_finish);
     let tab_label = format_agent_tab_label(req.workflow, &req.pr_key, config.look.agent_tab_owner);
 
-    let rex_bin = env.in_rex().then(|| env.resolve_rex_binary()).flatten();
-    let bg_spec = if rex_bin.is_none() {
+    let rex_bin = (host == SessionHost::System && env.in_rex())
+        .then(|| env.resolve_rex_binary())
+        .flatten();
+    let bg_spec = if host == SessionHost::System && rex_bin.is_none() {
         generated_uuid.as_deref().and_then(|ext_id| {
             adapter.build_background_launch_spec(
                 env,
@@ -6263,6 +6288,151 @@ folder = "~/code/missing-web-app"
         assert!(truncated.starts_with(&format!("/defend {long_owner}/")));
         assert!(truncated.ends_with("#987654"));
         assert!(truncated.contains('~'));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn desktop_owns_new_launches_and_closes_only_the_matching_session() {
+        use crate::backend::{
+            ActionOutcome, LiveBackend, LiveBackendConfig, UiBackend, UserAction,
+        };
+        use crate::{
+            config::ConfigReloader, github::FixtureReader, host::NoopHost, store::StoredSnapshot,
+        };
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let repo = dir.path().join("web-app");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+owners = ["acme"]
+[[repo]]
+name = "acme/web-app"
+folder = '{}'
+"#,
+                repo.display()
+            ),
+        )
+        .expect("config");
+
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let clock = Arc::new(FakeClock::new(now));
+        let skills = SkillEnv::new(Some(home.clone()), None, None);
+        install_skills(
+            &skills,
+            &[AgentProvider::Claude],
+            &load_embedded_skills(),
+            clock.as_ref(),
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("skills");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("store");
+        let pr = sample_pr("acme/web-app#250", "jonas", false, PrLifecycleState::Open);
+        let pr_key = pr.key.clone();
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr,
+                overview_fingerprint: "fp".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("cache");
+        let env = StubEnv {
+            home: Some(home),
+            dirs: BTreeSet::from([repo.clone()]),
+            binaries: BTreeSet::from(["claude".to_owned(), "rex".to_owned()]),
+            vars: BTreeMap::from([("REX_BLOCK".to_owned(), "block:local".to_owned())]),
+            ..StubEnv::default()
+        };
+        let runner = Arc::new(FakeRunner::default());
+        runner.set_response("claude", &["auth", "status"], 0, r#"{"loggedIn":true}"#, "");
+        let viewer = Viewer::new("jonas");
+        let mut cfg = LiveBackendConfig::new(
+            store.clone(),
+            ConfigReloader::load(&path).expect("config"),
+            Arc::new(FixtureReader::new(viewer.clone())),
+            runner.clone(),
+            Arc::new(env),
+            Arc::new(NoopHost::default()),
+            clock,
+            jiff::tz::TimeZone::UTC,
+        );
+        cfg.initial_viewer = viewer;
+        cfg.session_host = SessionHost::Embedded;
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_polling_enabled = false;
+        cfg.emit_terminal_escapes = false;
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let result = backend
+            .dispatch(UserAction::StartWorkflow {
+                pr_key: pr_key.clone(),
+                workflow: WorkflowKind::Defend,
+                provider_override: Some(AgentProvider::Claude),
+                finish_override: Some(FinishMode::Hold),
+            })
+            .await
+            .expect("dispatch");
+        let (session, spec) = match result {
+            ActionOutcome::InteractiveHandoff { session, spec } => Some((session, spec)),
+            _ => None,
+        }
+        .expect("desktop must bypass Rex and background launch");
+        assert_eq!(spec.program, "claude");
+        assert_eq!(spec.cwd.as_ref(), Some(&repo));
+        assert!(
+            spec.args
+                .iter()
+                .any(|arg| arg == "/defend acme/web-app#250")
+        );
+        let target = SessionTarget {
+            pr_key,
+            session_id: session.session_id.clone(),
+        };
+        let unrelated = SessionTarget {
+            session_id: "another-session".to_owned(),
+            ..target.clone()
+        };
+        backend
+            .dispatch(UserAction::EmbeddedClosed {
+                target: unrelated,
+                unexpected: true,
+            })
+            .await
+            .expect("detach");
+        assert!(
+            !store
+                .load_session(session.session_id.clone())
+                .await
+                .expect("read")
+                .expect("present")
+                .stopped
+        );
+        backend
+            .dispatch(UserAction::EmbeddedClosed {
+                target,
+                unexpected: true,
+            })
+            .await
+            .expect("exit");
+        assert!(
+            store
+                .load_session(session.session_id)
+                .await
+                .expect("read")
+                .expect("present")
+                .unexpected_exit_at
+                .is_some()
+        );
+        assert!(!runner.recorded().iter().any(|c| c.program == "rex"));
+        backend.shutdown().await;
     }
 
     #[tokio::test]

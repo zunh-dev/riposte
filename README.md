@@ -206,9 +206,9 @@ The `/attack`, `/defend`, and `/fleche` skills use `state`, `watch`, `hold`, `as
 
 ## Project
 
-Riposte is one Rust binary with a local SQLite database. There’s no background daemon or telemetry.
+The CLI and terminal dashboard share one Rust binary and a local SQLite database. There’s no background daemon or telemetry.
 
-[Milestone 0.5](docs/roadmap.md) focuses on improvements from daily use. [Issue #12](https://github.com/zunh-dev/riposte/issues/12) tracks remaining checks on real terminals and phones running Rex. A native desktop GUI is [planned separately](docs/product.md#future-gui-client-separate-workstream).
+[Milestone 0.5](docs/roadmap.md) focuses on improvements from daily use. [Issue #12](https://github.com/zunh-dev/riposte/issues/12) tracks remaining checks on real terminals and phones running Rex. The [desktop Inbox](docs/gui-design.md) builds separately. Try `mise run gui-dev -- --demo` from a checkout. See the [native build instructions](docs/gui-architecture.md) for prerequisites.
 
 [Configuration](docs/configuration.md) · [Keymap](docs/design.md#default-keymap) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Contributing](CONTRIBUTING.md)
 
