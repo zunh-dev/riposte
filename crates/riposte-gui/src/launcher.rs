@@ -1,0 +1,234 @@
+use super::*;
+use decisions::workflow_name;
+use gpui_cn::{Button, ButtonSize, DropdownMenu, MenuItem};
+
+#[derive(Clone)]
+pub struct Choice {
+    pub key: PrKey,
+    pub workflow: WorkflowKind,
+    pub finish: FinishMode,
+}
+
+pub fn permission(kind: WorkflowKind) -> &'static str {
+    match kind {
+        WorkflowKind::Attack => "approve",
+        WorkflowKind::Defend => "merge",
+        WorkflowKind::Fleche => "approve and merge",
+    }
+}
+
+fn explanation(agent: AgentProvider, kind: WorkflowKind, finish: FinishMode) -> String {
+    let name = agent.display_name();
+    if finish == FinishMode::Auto {
+        return format!("{name} can {} without asking.", permission(kind));
+    }
+    let step = match kind {
+        WorkflowKind::Attack => "approving",
+        WorkflowKind::Defend => "merging",
+        WorkflowKind::Fleche => "approving or merging",
+    };
+    format!("{name} will ask before {step}.")
+}
+
+impl Inbox {
+    fn idle_item(&self) -> Option<&BoardItem> {
+        let d = self.current()?;
+        if d.session.as_ref().is_some_and(|s| !s.session.stopped)
+            || d.open_hold.is_some()
+            || d.open_question.is_some()
+        {
+            return None;
+        }
+        self.item()
+    }
+
+    fn eligible(&self, key: &PrKey, workflow: WorkflowKind) -> bool {
+        self.idle_item()
+            .is_some_and(|item| item.key == *key && item.eligible_workflows.contains(&workflow))
+    }
+
+    pub fn can_launch(&self, key: &PrKey, workflow: WorkflowKind) -> bool {
+        self.eligible(key, workflow)
+            && !self
+                .pending
+                .iter()
+                .any(|a| matches!(a, UserAction::StartWorkflow { pr_key, .. } if pr_key == key))
+    }
+
+    pub fn sync_launcher(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        // A refresh may reorder rows. Only keep an override for the same idle PR.
+        if self
+            .launch_choice
+            .as_ref()
+            .is_some_and(|choice| !self.eligible(&choice.key, choice.workflow))
+        {
+            self.launch_choice = None;
+        }
+        if self.workflow_menu.read(cx).is_open()
+            && (self.week
+                || self.dialog.is_some()
+                || self
+                    .idle_item()
+                    .is_none_or(|item| item.eligible_workflows.len() < 2))
+        {
+            self.workflow_menu.update(cx, |menu, cx| menu.close(w, cx));
+        }
+    }
+
+    pub fn launch_options(
+        &self,
+        d: &PrDetailSnapshot,
+        primary: WorkflowKind,
+    ) -> (WorkflowKind, FinishMode) {
+        self.launch_choice
+            .as_ref()
+            .filter(|choice| choice.key == d.pr_key)
+            .map_or((primary, d.next_launch.effective_finish), |choice| {
+                (choice.workflow, choice.finish)
+            })
+    }
+
+    fn workflow_picker(
+        &self,
+        item: &BoardItem,
+        selected: WorkflowKind,
+        cx: &Context<Self>,
+    ) -> DropdownMenu {
+        let entries: Vec<_> = item
+            .eligible_workflows
+            .iter()
+            .map(|&workflow| {
+                let view = cx.weak_entity();
+                let key = item.key.clone();
+                let name = workflow_name(workflow);
+                MenuItem::new(name, name)
+                    .radio(workflow == selected)
+                    .on_select(move |w, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            if workflow != selected
+                                && let Some(d) = this.current()
+                            {
+                                let choice = Choice {
+                                    key: key.clone(),
+                                    workflow,
+                                    finish: d.next_launch.effective_finish,
+                                };
+                                this.act(Intent::ConfigureLaunch(choice), w, cx);
+                            }
+                        });
+                    })
+                    .into()
+            })
+            .collect();
+        DropdownMenu::new("workflow", &self.workflow_menu)
+            .align(gpui_kit::base::Align::Start)
+            .menu_width(px(145.))
+            .trigger(
+                Button::new("workflow-trigger")
+                    .outline()
+                    .size(ButtonSize::Lg)
+                    .h(px(34.))
+                    .label(workflow_name(selected))
+                    .trailing_icon(Glyph::Down.draw(13., self.colors.sub)),
+            )
+            .items(move |_, _| entries.clone())
+    }
+
+    pub fn launcher(
+        &self,
+        d: &PrDetailSnapshot,
+        item: &BoardItem,
+        agent: AgentProvider,
+        cx: &Context<Self>,
+    ) -> Div {
+        let Some(&primary) = item.eligible_workflows.first() else {
+            return div();
+        };
+        let (workflow, finish) = self.launch_options(d, primary);
+        let c = self.colors;
+        let multiple = item.eligible_workflows.len() > 1;
+        let mut controls = row().gap(px(10.)).w_full();
+        controls = if multiple {
+            controls.child(self.workflow_picker(item, workflow, cx))
+        } else {
+            controls.child(bold("Finish", 13., c.second).flex_shrink_0())
+        };
+        let mut modes = row()
+            .flex_shrink_0()
+            .h(px(34.))
+            .p(px(3.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .bg(rgb(c.side));
+        for (mode, title) in [(FinishMode::Hold, "Ask first"), (FinishMode::Auto, "Auto")] {
+            let segment = row().w(px(73.)).h(px(26.)).rounded(px(5.)).justify_center();
+            let segment = if mode == finish {
+                segment
+                    .bg(rgb(if Theme::global(cx).is_dark() {
+                        c.rim
+                    } else {
+                        c.paper
+                    }))
+                    .child(bold(title, 13., c.ink))
+            } else {
+                segment
+                    .hover(|e| e.bg(rgb(c.hover)))
+                    .child(label(title, 13., c.sub))
+            };
+            modes = modes.child(self.control(
+                title,
+                segment,
+                Intent::ConfigureLaunch(Choice {
+                    key: item.key.clone(),
+                    workflow,
+                    finish: mode,
+                }),
+                cx,
+            ));
+        }
+        let glyph = match workflow {
+            WorkflowKind::Attack => Glyph::Review,
+            WorkflowKind::Defend => Glyph::Shield,
+            WorkflowKind::Fleche => Glyph::Package,
+        };
+        let title = if multiple {
+            "Start".to_owned()
+        } else {
+            format!("Start {}", workflow_name(workflow))
+        };
+        let start = row()
+            .h(px(34.))
+            .flex_shrink_0()
+            .min_w(px(if multiple { 96. } else { 124. }))
+            .justify_center()
+            .gap(px(7.))
+            .px(px(13.))
+            .rounded(px(7.))
+            .bg(rgb(c.fill))
+            .child(glyph.draw(16., c.on_fill))
+            .child(bold(&title, 13., c.on_fill).whitespace_nowrap());
+        controls = controls.child(modes).child(space()).child(self.control(
+            title,
+            start,
+            self.pr_action(Binding::Main),
+            cx,
+        ));
+        col()
+            .gap(px(9.))
+            .py(px(14.))
+            .border_y_1()
+            .border_color(rgb(c.cut))
+            .child(controls)
+            .child(label(
+                explanation(agent, workflow, finish),
+                13.,
+                if finish == FinishMode::Auto {
+                    c.need
+                } else {
+                    c.sub
+                },
+            ))
+    }
+}

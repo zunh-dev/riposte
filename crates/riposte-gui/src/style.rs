@@ -239,12 +239,7 @@ impl Inbox {
             Intent::Send(UserAction::OpenBrowser { .. }) => {
                 Some(format!("Open in browser   {}", self.hint(Binding::Browser)))
             }
-            _ => hint.map(|k| {
-                format!(
-                    "{}   {k}",
-                    id.split_once('-').map_or(id.as_ref(), |(name, _)| name)
-                )
-            }),
+            _ => hint.map(|k| format!("{id}   {k}")),
         };
         body.id(id)
             .when_some(tip, |e, text| {
@@ -266,14 +261,8 @@ impl Inbox {
     ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
         let c = self.colors;
         let title = clean(title.as_ref());
-        let id = match &action {
-            Intent::Send(UserAction::StartWorkflow { workflow, .. }) => {
-                format!("{title}-{workflow:?}")
-            }
-            _ => title.clone(),
-        };
         self.control(
-            id,
+            title.clone(),
             action_body(c).child(bold(title, 13., c.second).whitespace_nowrap()),
             action,
             cx,
@@ -307,12 +296,8 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
         let title = clean(title.as_ref());
-        let id = match &action {
-            Intent::Show(Dialog::Launch(_, kind, _)) => format!("{title}-{kind:?}"),
-            _ => title.clone(),
-        };
         self.control(
-            id,
+            title.clone(),
             bold(title, 12.5, self.colors.accent)
                 .flex_shrink_0()
                 .px(px(6.))

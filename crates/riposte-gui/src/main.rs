@@ -4,6 +4,7 @@ mod decisions;
 mod icons;
 mod intents;
 mod keys;
+mod launcher;
 mod settings;
 mod sidebar;
 mod style;
@@ -176,6 +177,7 @@ enum Intent {
     Dismiss,
     Send(UserAction),
     Pick(PrKey, Option<AgentProvider>),
+    ConfigureLaunch(launcher::Choice),
     Focus,
     Expand,
     Collapse,
@@ -213,6 +215,8 @@ struct Inbox {
     notice: Option<String>,
     pending: Vec<UserAction>,
     overrides: BTreeMap<PrKey, AgentProvider>,
+    launch_choice: Option<launcher::Choice>,
+    workflow_menu: Entity<gpui_cn::MenuState>,
     panes: BTreeMap<PrKey, Pane>,
     expanded: bool,
     collapsed: bool,
@@ -353,6 +357,8 @@ impl Inbox {
             notice: None,
             pending: vec![],
             overrides: BTreeMap::new(),
+            launch_choice: None,
+            workflow_menu: cx.new(gpui_cn::MenuState::new),
             panes: BTreeMap::new(),
             expanded: false,
             collapsed: false,
@@ -500,6 +506,7 @@ impl Inbox {
             self.selected = items.first().map(|i| i.key.clone());
             self.detail_scroll.set_offset(Point::default());
         }
+        self.sync_launcher(window, cx);
         self.sync_panes(window, cx);
     }
 }

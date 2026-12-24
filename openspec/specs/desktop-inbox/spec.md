@@ -24,6 +24,25 @@ Details SHALL include identity, blocker, commit, readiness, pending reviewers, t
 - **WHEN** a provider is picked for a PR with a linked agent
 - **THEN** only the next launch changes and opening the existing session never creates a duplicate
 
+#### Scenario: Choosing how to finish
+
+- **WHEN** an idle eligible PR is selected
+- **THEN** Details show one Start action and an Ask first or Auto selector initialized from the PR’s finish setting
+- **AND** choosing a mode describes what the selected agent can approve or merge without starting work or editing settings
+
+#### Scenario: Starting the selected workflow
+
+- **WHEN** the reviewer clicks Start or presses Enter on the idle PR
+- **THEN** Ask first starts the selected workflow in hold mode, while Auto opens a separate confirmation for that PR, agent and workflow
+- **AND** canceling the confirmation leaves the session unstarted, and direct launch shortcuts keep their explicit modes
+
+#### Scenario: Bot update with a choice of workflows
+
+- **WHEN** both Flèche and Attack are available
+- **THEN** one workflow picker initially shows Flèche and permits switching to Attack before starting
+- **AND** changing PR or workflow restores the configured finish, while routine refreshes preserve the current choice
+- **AND** a PR with one eligible workflow names it on Start and omits the workflow picker
+
 ### Requirement: Versioned questions and decisions
 
 The desktop client MUST bind each response to the displayed session, decision ID and revision. Questions SHALL show context, 2–4 options with recommendation first, independent work, reply and delegation. Not yet SHALL support presets and a custom note. Both hold decisions MUST identify the original full head.

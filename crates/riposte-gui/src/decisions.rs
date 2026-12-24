@@ -190,6 +190,21 @@ impl Inbox {
                         .and_then(|d| d.open_question.as_ref())
                         .is_some_and(|v| v.can_accept_answer(&q.id, q.revision, &q.session_id))
             }
+            UserAction::StartWorkflow {
+                pr_key,
+                workflow,
+                provider_override,
+                finish_override,
+            } => {
+                self.can_launch(pr_key, *workflow)
+                    && match finish_override {
+                        Some(FinishMode::Hold) => true,
+                        Some(FinishMode::Auto) => matches!(&self.dialog,
+                            Some(Dialog::Launch(key, kind, agent))
+                            if key == pr_key && kind == workflow && Some(agent) == provider_override.as_ref()),
+                        None => false,
+                    }
+            }
             UserAction::StopSession { target } => {
                 matches!(&self.dialog,Some(Dialog::Session(t)) if t==target)
             }
@@ -280,9 +295,16 @@ impl Inbox {
                     cx,
                 )));
         }
-        let mut actions = col()
-            .gap(px(7.))
-            .child(bold(&item.status_sentence, 13.5, c.second));
+        let mut actions = col().gap(px(7.));
+        if session.is_some()
+            || item.eligible_workflows.is_empty()
+            || !item
+                .readiness
+                .iter()
+                .any(|entry| entry.label == item.status_sentence)
+        {
+            actions = actions.child(bold(&item.status_sentence, 13.5, c.second));
+        }
         if let Some(s) = session {
             if self.current_pane().is_none() {
                 if s.can_attach {
@@ -324,29 +346,7 @@ impl Inbox {
         {
             actions = actions.child(label(format!("{}  {}", r.reason, r.remedy), 13., c.bad));
         }
-        for kind in &item.eligible_workflows {
-            actions = actions.child(
-                row()
-                    .gap(px(8.))
-                    .child(bold(workflow_name(*kind), 14., c.ink).w(px(80.)))
-                    .child(self.button(
-                        "Start with hold",
-                        launch(key, *kind, choice, FinishMode::Hold),
-                        cx,
-                    ))
-                    .child(self.link(
-                        "Start auto…",
-                        Show(Dialog::Launch(key.clone(), *kind, winner)),
-                        cx,
-                    )),
-            );
-        }
-        let default = if d.next_launch.effective_finish == FinishMode::Auto {
-            "Auto is the default. Agents can approve or merge without asking."
-        } else {
-            "Hold is the default. Agents ask before approving or merging."
-        };
-        actions.child(label(default, 13., c.sub))
+        actions.child(self.launcher(d, item, winner, cx))
     }
 
     fn hold_form(
@@ -704,9 +704,9 @@ impl Inbox {
             if d.session.as_ref().is_none_or(|s| s.session.stopped) {
                 for &kind in &item.eligible_workflows {
                     let names = match kind {
-                        WorkflowKind::Attack => ("Attack · hold", "Attack · auto…"),
-                        WorkflowKind::Defend => ("Defend · hold", "Defend · auto…"),
-                        WorkflowKind::Fleche => ("Flèche · hold", "Flèche · auto…"),
+                        WorkflowKind::Attack => ("Attack · Ask first", "Attack · Auto…"),
+                        WorkflowKind::Defend => ("Defend · Ask first", "Defend · Auto…"),
+                        WorkflowKind::Fleche => ("Flèche · Ask first", "Flèche · Auto…"),
                     };
                     let selected = self.overrides.get(key).copied();
                     commands.push((
@@ -886,11 +886,7 @@ impl Inbox {
                 ("Stop session?", confirmation(message, button))
             }
             Dialog::Launch(key, kind, p) => {
-                let permission = match kind {
-                    WorkflowKind::Attack => "approve",
-                    WorkflowKind::Defend => "merge",
-                    WorkflowKind::Fleche => "approve and merge",
-                };
+                let permission = launcher::permission(*kind);
                 let message = format!(
                     "{} can {permission} {} without asking you first.",
                     p.display_name(),
@@ -898,8 +894,12 @@ impl Inbox {
                 );
                 let action = launch(key, *kind, Some(*p), FinishMode::Auto);
                 (
-                    "Start with auto finish?",
-                    confirmation(message, self.primary("Start with auto finish", action, cx)),
+                    match kind {
+                        WorkflowKind::Attack => "Start Attack with Auto?",
+                        WorkflowKind::Defend => "Start Defend with Auto?",
+                        WorkflowKind::Fleche => "Start Flèche with Auto?",
+                    },
+                    confirmation(message, self.primary("Start with Auto", action, cx)),
                 )
             }
             Dialog::Quit if self.busy() => (
