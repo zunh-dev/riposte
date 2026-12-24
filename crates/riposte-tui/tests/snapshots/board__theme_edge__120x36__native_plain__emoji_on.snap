@@ -9,7 +9,7 @@ rows:
 01 |├────────────────━━━━━━━─────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│ 🔔 Needs you  3 ────────────────────────────────────────────── │ WEB-311 Mark months held                            │|
 03 |│▏▸ web-app    #95    WEB-311 Mark months held      Overdue · 9h │ acme/web-app#95 · 3f9c2ab · by you                  │|
-04 |│▏  by you            Claude holds for approval and merge        │ Claude · author · hold                              │|
+04 |│▏  by you            Claude asks to approve and merge           │ Claude · author · hold                              │|
 05 |│                                                                │                                                     │|
 06 |│   api        #121   API-408 Export history                 45m │ Ready to merge ──────────────────────────────────── │|
 07 |│   by @Mina          Antigravity asks — Include archives?       │ ✓ Required checks passing                           │|
@@ -17,12 +17,12 @@ rows:
 09 |│   design-kit #64    Update tokens to 4.2.1                 18m │ ✓ No merge conflicts                                │|
 10 |│   by bot            Package update ready                       │ ✓ 3 threads resolved                                │|
 11 |│                                                                │                                                     │|
-12 |│ 🤖 With agent  2 ───────────────────────────────────────────── │ Claude holds for approval and merge ─────────────── │|
+12 |│ 🤖 Delegated  2 ────────────────────────────────────────────── │ Claude asks to approve and merge ────────────────── │|
 13 |│   api        #118   API-402 Retry webhook                  15m │ Squash into main                                    │|
 14 |│   by @Aiko  Review changes · 1 of yours open  Codex rechecking │ Deploys web-app after merge                         │|
 15 |│                                                                │                                                     │|
 16 |│   web-app    #98    WEB-319 Date picker                    10m │ [ g Go ahead ]   [ n Not yet ]                      │|
-17 |│   by you            Waiting for Mina                      Grok │                                                     │|
+17 |│   by you            Waiting for Mina             Grok watching │                                                     │|
 18 |│                                                                │ History ─────────────────────────────────────────── │|
 19 |│ ⏳ Waiting  2 ──────────────────────────────────────────────── │ 14:10   ✅ Approved by Mina                         │|
 20 |│   web-app    #99    WEB-324 Sidebar width                   5m │ 13:35   🔧 You pushed 3f9c2ab                       │|
@@ -54,12 +54,12 @@ style_runs:
 09: [0..1:fg=- bg=- mod=D] [4..14:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [67..69:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
 10: [0..1:fg=- bg=- mod=D] [22..42:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [67..69:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
 11: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
-12: [0..1:fg=- bg=- mod=D] [1..19:fg=- bg=- mod=B] [19..64:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [103..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+12: [0..1:fg=- bg=- mod=D] [1..18:fg=- bg=- mod=B] [18..64:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [100..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 13: [0..1:fg=- bg=- mod=D] [4..7:fg=- bg=- mod=B] [15..19:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 14: [0..1:fg=- bg=- mod=D] [31..46:fg=- bg=- mod=B] [48..53:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 15: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 16: [0..1:fg=- bg=- mod=D] [4..11:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B+U] [65..66:fg=- bg=- mod=D] [67..81:fg=- bg=- mod=B] [119..120:fg=- bg=- mod=D]
-17: [0..1:fg=- bg=- mod=D] [7..10:fg=- bg=- mod=U] [60..64:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
+17: [0..1:fg=- bg=- mod=D] [7..10:fg=- bg=- mod=U] [51..55:fg=- bg=- mod=B] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 18: [0..1:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [75..118:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 19: [0..1:fg=- bg=- mod=D] [16..64:fg=- bg=- mod=D] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]
 20: [0..1:fg=- bg=- mod=D] [4..11:fg=- bg=- mod=B] [15..18:fg=- bg=- mod=B+U] [65..66:fg=- bg=- mod=D] [119..120:fg=- bg=- mod=D]

@@ -77,7 +77,7 @@ fn wide_date_range(wk: &WeekSnapshot, theme: &Theme) -> String {
 
 fn report_status_label_and_role(status: &ReportStatus) -> (String, ThemeRole, bool) {
     match status {
-        ReportStatus::Absent => ("Not written yet".to_owned(), ThemeRole::Quiet, false),
+        ReportStatus::Absent => ("No draft yet".to_owned(), ThemeRole::Quiet, false),
         ReportStatus::Writing => ("Writing locally".to_owned(), ThemeRole::Text, true),
         ReportStatus::Draft => ("Draft saved".to_owned(), ThemeRole::Good, false),
         ReportStatus::NeedsReview => ("Check marked claims".to_owned(), ThemeRole::Bad, true),
@@ -117,12 +117,11 @@ fn week_is_empty(wk: &WeekSnapshot) -> bool {
         && wk.stuck.is_empty()
 }
 
-fn format_called_you_in_phone(count: u32) -> String {
+fn agent_questions(count: u32) -> String {
     match count {
-        0 => "Called you in 0 times".to_owned(),
-        1 => "Called you in once".to_owned(),
-        2 => "Called you in twice".to_owned(),
-        n => format!("Called you in {n} times"),
+        0 => "No agent questions".to_owned(),
+        1 => "1 agent question".to_owned(),
+        n => format!("{n} agent questions"),
     }
 }
 
@@ -226,7 +225,6 @@ fn render_desktop_week(
     let right_w = inner_w.saturating_sub(left_w + 1);
 
     let wk = &snapshot.week;
-    let rep = &snapshot.report;
     let keymap = &snapshot.config.keymap;
 
     // 1. Header (`L(2)`): top border + title + right controls, separator rule with optional `┬`.
@@ -262,7 +260,7 @@ fn render_desktop_week(
     let (resolved_scroll, max_scroll) = if is_wide {
         let left_inner_w = usize::from(left_w.saturating_sub(2));
         let right_inner_w = usize::from(right_w.saturating_sub(2));
-        let left_lines = build_desktop_left_lines(wk, rep, left_inner_w, theme);
+        let left_lines = build_desktop_left_lines(wk, left_inner_w, theme);
         let right_lines = build_desktop_right_lines(wk, right_inner_w, theme);
         let total_rows = left_lines.len().max(right_lines.len());
         let max_s = total_rows.saturating_sub(view_h);
@@ -286,7 +284,7 @@ fn render_desktop_week(
         (scroll, max_s)
     } else {
         let content_w = usize::from(inner_w.saturating_sub(2));
-        let mut stacked = build_desktop_left_lines(wk, rep, content_w, theme);
+        let mut stacked = build_desktop_left_lines(wk, content_w, theme);
         stacked.push(MetricLine::blank());
         stacked.extend(build_desktop_right_lines(wk, content_w, theme));
         let max_s = stacked.len().saturating_sub(view_h);
@@ -412,7 +410,7 @@ fn draw_desktop_week_header(
 
     // Right controls: ` 3 need you    ← Older   Newer →    Esc Back `
     let needs_count = snapshot.alerts.needs_you_count;
-    let needs_text = format!("{needs_count} need you");
+    let needs_text = format!("Needs you {needs_count}");
     let needs_style = if needs_count > 0 {
         theme.bold(ThemeRole::NeedsYou)
     } else {
@@ -741,16 +739,11 @@ fn build_metric_series_line(
 }
 
 #[allow(clippy::too_many_lines)]
-fn build_desktop_left_lines(
-    wk: &WeekSnapshot,
-    rep: &riposte_app::backend::ReportSnapshot,
-    width: usize,
-    theme: &Theme,
-) -> Vec<MetricLine> {
+fn build_desktop_left_lines(wk: &WeekSnapshot, width: usize, theme: &Theme) -> Vec<MetricLine> {
     let g = theme.glyphs();
     let mut lines = Vec::new();
 
-    // First-run backfill estimate, low-quota deferred notice, or Friday afternoon reminder above metrics.
+    // The weekly reminder already appears in the pinned notices above Week.
     match wk.backfill_state {
         BackfillState::Loading { .. } => {
             let msg = if week_is_empty(wk) {
@@ -764,22 +757,13 @@ fn build_desktop_left_lines(
             lines.push(MetricLine::blank());
         }
         BackfillState::DeferredLowQuota => {
-            let msg = "Backfill deferred while GitHub quota is below 1,000 points.";
+            let msg = "History paused. Fewer than 1,000 GitHub API points left.";
             for seg in wrap_text_to_width(msg, width, width, theme) {
                 lines.push(MetricLine::single(seg, theme.style(ThemeRole::Quiet)));
             }
             lines.push(MetricLine::blank());
         }
         BackfillState::Idle | BackfillState::Complete => {}
-    }
-
-    if rep.reminder_due {
-        // Never yellow (`docs/design.md#theme-and-contrast`).
-        lines.push(MetricLine::single(
-            "Time to draft your week.".to_owned(),
-            theme.bold(ThemeRole::Text),
-        ));
-        lines.push(MetricLine::blank());
     }
 
     lines.push(build_section_heading_line("Your PRs", width, theme));
@@ -817,7 +801,7 @@ fn build_desktop_left_lines(
 
     lines.push(MetricLine::blank());
     lines.push(build_metric_series_line(
-        "Ready to merged",
+        "Time to merge",
         19,
         &wk.ready_to_merged_series,
         theme,
@@ -836,7 +820,7 @@ fn build_desktop_left_lines(
     ));
     lines.push(MetricLine::blank());
     lines.push(MetricLine::single(
-        "  Medians in working hours".to_owned(),
+        "  Median times use working hours".to_owned(),
         theme.style(ThemeRole::Quiet),
     ));
     lines.push(MetricLine::blank());
@@ -953,7 +937,7 @@ fn build_desktop_right_lines(wk: &WeekSnapshot, width: usize, theme: &Theme) -> 
     lines.push(MetricLine {
         runs: vec![
             StyledRun {
-                text: format!("  {:<15}", "Called you in"),
+                text: format!("  {:<15}", "Questions asked"),
                 style: theme.style(ThemeRole::Quiet),
             },
             StyledRun {
@@ -1252,7 +1236,7 @@ fn draw_desktop_report_band(
         }
     }
 
-    // Row 3: review / facts-only / reminder detail note when applicable.
+    // Row 3: review / facts-only detail note when applicable.
     if report_area.height >= 4 {
         let y3 = report_area.y + 3;
         let fname = saved_filename(rep.local_path.as_deref());
@@ -1266,21 +1250,17 @@ fn draw_desktop_report_band(
             )),
             ReportStatus::FactsOnly => Some((
                 fname.map_or_else(
-                    || "Clean facts saved locally.".to_owned(),
-                    |f| format!("Clean facts saved locally to {f}."),
+                    || "Facts saved locally.".to_owned(),
+                    |f| format!("Facts saved locally to {f}."),
                 ),
                 theme.style(ThemeRole::Quiet),
             )),
             ReportStatus::Draft => fname.map(|f| {
                 (
-                    format!("Saved locally to {f} (never sent anywhere)."),
+                    format!("Saved on this device as {f}."),
                     theme.style(ThemeRole::Quiet),
                 )
             }),
-            ReportStatus::Absent if rep.reminder_due => Some((
-                "Time to draft your week.".to_owned(),
-                theme.style(ThemeRole::Text),
-            )),
             ReportStatus::Absent | ReportStatus::Writing | ReportStatus::Failed { .. } => None,
         };
         if let Some((text, style)) = note {
@@ -1524,7 +1504,7 @@ fn render_phone_week(
         compact_date_range(wk, theme)
     );
     let needs_count = snapshot.alerts.needs_you_count;
-    let needs_str = format!(" {needs_count} need you ");
+    let needs_str = format!(" Needs you {needs_count} ");
     let needs_w = u16::try_from(theme.display_width(&needs_str)).unwrap_or(0);
     let title_max_w = usize::from(header_area.width.saturating_sub(4 + needs_w));
     let fitted_title = truncate_to_width(&title_str, title_max_w, theme);
@@ -1913,12 +1893,9 @@ fn build_phone_week_blocks(
             }
         }
         BackfillState::DeferredLowQuota => {
-            for seg in wrap_text_to_width(
-                "Backfill paused while quota is low.",
-                prose_w,
-                prose_w,
-                theme,
-            ) {
+            for seg in
+                wrap_text_to_width("History paused. Low GitHub quota.", prose_w, prose_w, theme)
+            {
                 blocks.push(PhoneWeekBlock::Line(vec![StyledRun {
                     text: seg,
                     style: theme.style(ThemeRole::Quiet),
@@ -1926,13 +1903,6 @@ fn build_phone_week_blocks(
             }
         }
         BackfillState::Idle | BackfillState::Complete => {}
-    }
-
-    if rep.reminder_due {
-        blocks.push(PhoneWeekBlock::Line(vec![StyledRun {
-            text: "Time to draft your week.".to_owned(),
-            style: theme.bold(ThemeRole::Text),
-        }]));
     }
 
     // `Your PRs       WEB 3   API 2   KIT 1`
@@ -2056,7 +2026,7 @@ fn build_phone_week_blocks(
     }
 
     blocks.push(PhoneWeekBlock::Line(vec![StyledRun {
-        text: format_called_you_in_phone(wk.interventions),
+        text: agent_questions(wk.interventions),
         style: theme.style(ThemeRole::Quiet),
     }]));
 

@@ -705,9 +705,9 @@ fn collect_notices(
         };
         let scope_count = scopes.len().max(1);
         let title = format!("Needs you {dot} Auto enabled for {scope_label}");
-        let body = "Agents can finish without asking.".to_owned();
+        let body = "No prompt to approve or merge.".to_owned();
         let desktop_line = format!(
-            "Needs you {dot} Auto enabled for {scope_label}. Agents can finish without asking."
+            "Needs you {dot} Auto enabled for {scope_label}. Agents may approve or merge without asking."
         );
         let compact_desktop_line = format!(
             "Needs you {dot} Auto enabled for {scope_count} {}. Press ! to review.",
@@ -801,7 +801,7 @@ fn collect_notices(
 
     // 6. Weekly report reminder (never yellow).
     if snapshot.report.reminder_due {
-        let body = "Time to draft your week.".to_owned();
+        let body = "Time to draft your weekly report.".to_owned();
         notices.push(BannerNotice {
             title: "Weekly report".to_owned(),
             body: body.clone(),
@@ -2513,7 +2513,7 @@ fn style_row_clause(
     }]
 }
 
-/// Builds styled runs for the right-aligned `WithAgent` activity indicator (`Claude` or `Codex fixing`).
+/// Builds styled runs for the right-aligned `WithAgent` activity indicator (`Claude watching` or `Codex fixing`).
 fn build_activity_runs(activity: &RowActivity, selected: bool, theme: &Theme) -> Vec<StyledRun> {
     let style_for = |role: ThemeRole| -> Style {
         if selected {
@@ -2522,17 +2522,16 @@ fn build_activity_runs(activity: &RowActivity, selected: bool, theme: &Theme) ->
             theme.style(role)
         }
     };
-    let mut runs = vec![StyledRun {
-        text: activity.provider.display_name().to_owned(),
-        style: style_for(ThemeRole::Agent),
-    }];
-    if let Some(verb) = activity.verb.as_deref().filter(|v| !v.is_empty()) {
-        runs.push(StyledRun {
-            text: format!(" {verb}"),
+    vec![
+        StyledRun {
+            text: activity.provider.display_name().to_owned(),
+            style: style_for(ThemeRole::Agent),
+        },
+        StyledRun {
+            text: format!(" {}", activity.dashboard_verb()),
             style: style_for(ThemeRole::Quiet),
-        });
-    }
-    runs
+        },
+    ]
 }
 
 fn join_status_runs(
@@ -4293,7 +4292,7 @@ fn render_desktop_list(
                 });
                 if needs_you.is_empty() {
                     rows.push(DesktopListRow::PlainMessage {
-                        text: "Nobody's waiting for you.".to_owned(),
+                        text: "You're all caught up.".to_owned(),
                         role: ThemeRole::Quiet,
                     });
                     if include_gaps {
@@ -8128,8 +8127,8 @@ pub(crate) const fn hold_verification_notice(ver: &HoldVerification) -> &'static
             "Latest checks and approvals are still loading for this commit."
         }
         HoldVerification::Superseded { reason } => reason.sentence(),
-        HoldVerification::Offline => "Offline. Cannot verify commit.",
-        HoldVerification::MissingEvidence => "Readiness evidence incomplete.",
+        HoldVerification::Offline => "Reconnect to verify this commit.",
+        HoldVerification::MissingEvidence => "Refresh to verify the plan.",
     }
 }
 

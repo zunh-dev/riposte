@@ -5,19 +5,19 @@ expression: content
 meta: size=120x36 breakpoint=Wide mode=TrueColorLight selected_bg=#DEE0E5 cursor_reversed=false emoji=false ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ Riposte   Week 51   14–20 Dec 2026 ──────────────────────────────────── 3 need you    ← Older   Newer →    Esc Back ╮|
+00 |╭─ Riposte   Week 51   14–20 Dec 2026 ─────────────────────────────────── Needs you 3    ← Older   Newer →    Esc Back ╮|
 01 |├────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────────┤|
 02 |│ Your PRs ───────────────────────────────────────────────────── │ Your reviews ────────────────────────────────────── │|
 03 |│                                                                │                                                     │|
 04 |│   Merged                  6     ▂▄▃▅▃█▄▆                       │   Given          9     ▃▄▃█▃▆▄▇                     │|
 05 |│   WEB 3   API 2   KIT 1                                        │   Response    1.4h     ▄▅▃█▄▃▂▁  faster             │|
 06 |│                                                                │                                                     │|
-07 |│   Ready to merged      4.2h     ▅▆▄█▃▅▃▂  faster               │                                                     │|
+07 |│   Time to merge        4.2h     ▅▆▄█▃▅▃▂  faster               │                                                     │|
 08 |│   First human review   1.1h     ▃▄█▃▂▃▂▂  steady               │ Agents’ share ───────────────────────────────────── │|
 09 |│   Rounds                1.5     ▄▃█▃▃▂▂▂  steady               │                                                     │|
 10 |│                                                                │   Rounds        14/18   78%                         │|
-11 |│   Medians in working hours                                     │   PRs             5/6   83%                         │|
-12 |│                                                                │   Called you in     2                               │|
+11 |│   Median times use working hours                               │   PRs             5/6   83%                         │|
+12 |│                                                                │   Questions asked   2                               │|
 13 |│ Stuck  2 ───────────────────────────────────────────────────── │                                                     │|
 14 |│                                                                │   Agent           Rounds     PRs                    │|
 15 |│   API-390 Backfill ledger                                   6d │   Claude               6       2                    │|
@@ -36,13 +36,13 @@ rows:
 28 |│                                                                │                                                     │|
 29 |│                                                                │                                                     │|
 30 |├────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────────┤|
-31 |│ Report   Not written yet    [ r Write report ]    Claude · local only                                                │|
+31 |│ Report   No draft yet    [ r Write report ]    Claude · local only                                                   │|
 32 |│ Shipped      Reviewed      Stuck      Next                                                                           │|
 33 |│                                                                                                                      │|
 34 |├──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┤|
 35 |╰ ←→ Change week        Enter Write report        w Back        ? Help                                                 ╯|
 style_runs:
-00: [0..2:fg=#59606C bg=- mod=-] [2..13:fg=#1C2028 bg=- mod=-] [13..37:fg=#1C2028 bg=- mod=U] [37..38:fg=#1C2028 bg=- mod=-] [38..74:fg=#59606C bg=- mod=-] [74..75:fg=#1C2028 bg=- mod=-] [75..85:fg=#785000 bg=- mod=B] [85..99:fg=#1C2028 bg=- mod=-] [99..106:fg=#515A67 bg=- mod=-] [106..110:fg=#1C2028 bg=- mod=-] [110..118:fg=#515A67 bg=- mod=-] [118..119:fg=#1C2028 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
+00: [0..2:fg=#59606C bg=- mod=-] [2..13:fg=#1C2028 bg=- mod=-] [13..37:fg=#1C2028 bg=- mod=U] [37..38:fg=#1C2028 bg=- mod=-] [38..73:fg=#59606C bg=- mod=-] [73..74:fg=#1C2028 bg=- mod=-] [74..85:fg=#785000 bg=- mod=B] [85..99:fg=#1C2028 bg=- mod=-] [99..106:fg=#515A67 bg=- mod=-] [106..110:fg=#1C2028 bg=- mod=-] [110..118:fg=#515A67 bg=- mod=-] [118..119:fg=#1C2028 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 01: [0..120:fg=#59606C bg=- mod=-]
 02: [0..1:fg=#59606C bg=- mod=-] [2..10:fg=#1C2028 bg=- mod=B] [10..64:fg=#59606C bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [67..79:fg=#1C2028 bg=- mod=B] [79..118:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 03: [0..1:fg=#59606C bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
@@ -53,7 +53,7 @@ style_runs:
 08: [0..1:fg=#59606C bg=- mod=-] [2..23:fg=#515A67 bg=- mod=-] [23..29:fg=#1C2028 bg=- mod=B] [29..42:fg=#1C2028 bg=- mod=-] [42..50:fg=#515A67 bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [67..80:fg=#1C2028 bg=- mod=B] [80..118:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 09: [0..1:fg=#59606C bg=- mod=-] [2..23:fg=#515A67 bg=- mod=-] [23..29:fg=#1C2028 bg=- mod=B] [29..42:fg=#1C2028 bg=- mod=-] [42..50:fg=#515A67 bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 10: [0..1:fg=#59606C bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [67..81:fg=#515A67 bg=- mod=-] [81..88:fg=#1C2028 bg=- mod=B] [88..94:fg=#515A67 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
-11: [0..1:fg=#59606C bg=- mod=-] [2..28:fg=#515A67 bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [67..81:fg=#515A67 bg=- mod=-] [81..88:fg=#1C2028 bg=- mod=B] [88..94:fg=#515A67 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
+11: [0..1:fg=#59606C bg=- mod=-] [2..34:fg=#515A67 bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [67..81:fg=#515A67 bg=- mod=-] [81..88:fg=#1C2028 bg=- mod=B] [88..94:fg=#515A67 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 12: [0..1:fg=#59606C bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [67..84:fg=#515A67 bg=- mod=-] [84..88:fg=#1C2028 bg=- mod=B] [119..120:fg=#59606C bg=- mod=-]
 13: [0..1:fg=#59606C bg=- mod=-] [2..10:fg=#1C2028 bg=- mod=B] [10..64:fg=#59606C bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 14: [0..1:fg=#59606C bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [67..99:fg=#515A67 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
@@ -73,7 +73,7 @@ style_runs:
 28: [0..1:fg=#59606C bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 29: [0..1:fg=#59606C bg=- mod=-] [65..66:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 30: [0..120:fg=#59606C bg=- mod=-]
-31: [0..1:fg=#59606C bg=- mod=-] [2..11:fg=#1C2028 bg=- mod=B] [11..26:fg=#515A67 bg=- mod=-] [26..30:fg=#1C2028 bg=- mod=-] [30..48:fg=#1C2028 bg=- mod=B] [48..52:fg=#1C2028 bg=- mod=-] [52..58:fg=#234F9F bg=- mod=-] [58..71:fg=#515A67 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
+31: [0..1:fg=#59606C bg=- mod=-] [2..11:fg=#1C2028 bg=- mod=B] [11..23:fg=#515A67 bg=- mod=-] [23..27:fg=#1C2028 bg=- mod=-] [27..45:fg=#1C2028 bg=- mod=B] [45..49:fg=#1C2028 bg=- mod=-] [49..55:fg=#234F9F bg=- mod=-] [55..68:fg=#515A67 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 32: [0..1:fg=#59606C bg=- mod=-] [2..44:fg=#515A67 bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 33: [0..1:fg=#59606C bg=- mod=-] [119..120:fg=#59606C bg=- mod=-]
 34: [0..120:fg=#59606C bg=- mod=-]
@@ -113,7 +113,7 @@ hit_rects:
 [111, 117) x [35, 36) Board -> FooterAction { action: Quit }
 [89, 96) x [0, 1) Overlay -> WeekOlder
 [110, 118) x [0, 1) Overlay -> ModalBack
-[30, 48) x [31, 32) Overlay -> WeekWriteReport
+[27, 45) x [31, 32) Overlay -> WeekWriteReport
 [24, 42) x [35, 36) Overlay -> WeekWriteReport
 [50, 56) x [35, 36) Overlay -> ModalBack
 [64, 70) x [35, 36) Overlay -> FooterAction { action: Help }

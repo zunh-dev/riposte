@@ -607,7 +607,7 @@ impl DashboardSnapshot {
             .collect()
     }
 
-    /// Convenience view of open active items (`Needs you`, `With agent`, `Waiting`) in board order.
+    /// Convenience view of open active items (`Needs you`, `Delegated`, `Waiting`) in board order.
     pub fn active_items(&self) -> Vec<&BoardItem> {
         self.board
             .items

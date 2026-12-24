@@ -11,7 +11,7 @@ rows:
 03 |│ Needs you  3 ───────────────────────── │|
 04 |╭─ web-app#95 by you ────── Overdue · 9h ╮|
 05 |│▏▸ WEB-311 Mark months held             │|
-06 |│▏  Claude holds for approval and merge  │|
+06 |│▏  Claude asks to approve and merge     │|
 07 |╰────────────────────────────────────────╯|
 08 |│                                        │|
 09 |╭─ api#121 by @Mina ──────────────── 45m ╮|

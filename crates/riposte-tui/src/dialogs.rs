@@ -3739,8 +3739,8 @@ pub(crate) fn unavailable_board_action_reasons(
     let has_attach = detail.is_some_and(|d| d.session.as_ref().is_some_and(|s| s.can_attach));
 
     if !has_hold {
-        out.push((KeyAction::GoAhead, "Go ahead", "No hold on this PR."));
-        out.push((KeyAction::NotYet, "Not yet", "No hold on this PR."));
+        out.push((KeyAction::GoAhead, "Go ahead", "No go-ahead pending."));
+        out.push((KeyAction::NotYet, "Not yet", "No go-ahead pending."));
     }
     if !has_stop {
         out.push((KeyAction::Stop, "Stop session", "No session to stop."));
@@ -4007,7 +4007,7 @@ fn render_desktop_help(
         rows.push(format_pair(&chunk[0], chunk.get(1)));
     }
     rows.push(PanelRow::single(
-        "Lowercase waits for you. Uppercase finishes automatically.".to_owned(),
+        "Hold asks before approval or merge. Auto skips that step.".to_owned(),
         theme.style(ThemeRole::Quiet),
     ));
     for chunk in entries[14..24].chunks(2) {
@@ -4411,12 +4411,12 @@ fn render_desktop_notices_sheet(
             theme.bold(ThemeRole::NeedsYou),
         ));
         rows.push(PanelRow::single(
-            "Agents can finish without asking.".to_owned(),
+            "No prompt to approve or merge.".to_owned(),
             theme.style(ThemeRole::Text),
         ));
         rows.push(PanelRow::Blank);
         rows.push(PanelRow::single(
-            "Affected scopes:".to_owned(),
+            "Teams and repositories".to_owned(),
             theme.style(ThemeRole::Quiet),
         ));
         for team in &exp.newly_exposed_teams {
@@ -4545,7 +4545,7 @@ fn render_desktop_notices_sheet(
             rows.push(PanelRow::Rule);
         }
         rows.push(PanelRow::single(
-            "Time to draft your week.".to_owned(),
+            "Time to draft your weekly report.".to_owned(),
             theme.style(ThemeRole::Text),
         ));
     }
@@ -4641,7 +4641,7 @@ fn render_desktop_notices_sheet(
             rows.insert(
                 ack_idx,
                 PanelRow::single(
-                    "Scroll to view all affected scopes before acknowledging.".to_owned(),
+                    "Scroll through the full list before acknowledging.".to_owned(),
                     theme.style(ThemeRole::Quiet),
                 ),
             );
@@ -4692,7 +4692,7 @@ fn render_phone_notices_sheet(
             theme.bold(ThemeRole::NeedsYou),
         ));
         blocks.push(PhoneSheetBlock::single_prose(
-            "Agents can finish without asking.".to_owned(),
+            "No prompt to approve or merge.".to_owned(),
             theme.style(ThemeRole::Text),
         ));
         for team in &exp.newly_exposed_teams {
@@ -4800,7 +4800,7 @@ fn render_phone_notices_sheet(
             blocks.push(PhoneSheetBlock::Rule);
         }
         blocks.push(PhoneSheetBlock::single_prose(
-            "Time to draft your week.".to_owned(),
+            "Time to draft your weekly report.".to_owned(),
             theme.style(ThemeRole::Text),
         ));
     }
@@ -4905,9 +4905,9 @@ fn render_phone_menu(
 ) -> ModalRenderOutput {
     let theme = ctx.theme;
     let done_label = if ctx.done_today_expanded {
-        "Show fewer Done today"
+        "Show five merged PRs"
     } else {
-        "Show all Done today"
+        "Show all merged PRs"
     };
 
     let mut blocks = vec![

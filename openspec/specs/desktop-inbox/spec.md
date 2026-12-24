@@ -8,7 +8,7 @@ Bring review decisions, agent sessions and weekly progress together in a native 
 
 ### Requirement: Live and demo Inbox
 
-The desktop client SHALL show live shared state by default and use only in-memory actions and terminal fixtures in demo mode. The Inbox SHALL show unfiltered team attention counts, local search and the ordered Needs you, With agent, Waiting and Done today groups. Show the longest wait first in Needs you, label overdue items and limit Done today to 5 until expanded.
+The desktop client SHALL show live shared state by default and use only in-memory actions and terminal fixtures in demo mode. The Inbox SHALL show unfiltered team attention counts, local search and the ordered Needs you, Delegated, Waiting and Done today groups. Show the longest wait first in Needs you, label overdue items and limit Done today to 5 until expanded.
 
 #### Scenario: An interrupt arrives during filtering
 
@@ -112,11 +112,11 @@ The desktop SHALL honor the configured dashboard bindings in their active contex
 
 ### Requirement: Desktop sidebar and queues
 
-The sidebar SHALL display counts and select Needs you, With agent, Waiting, Done today or All PRs independently of team. Each group SHALL collapse and expand by mouse or keyboard. Search SHALL span the team's queues and offer a visible clear control. Hidden rows MUST be excluded from row navigation.
+The sidebar SHALL display counts and select Needs you, Delegated, Waiting, Done today or All PRs independently of team. Each group SHALL collapse and expand by mouse or keyboard. Search SHALL span the team's queues and offer a visible clear control. Hidden rows MUST be excluded from row navigation.
 
 #### Scenario: Focused review
 
-- **WHEN** a reviewer selects With agent and then WEB
+- **WHEN** a reviewer selects Delegated and then WEB
 - **THEN** only WEB items with an agent appear and the sidebar identifies both filters
 
 #### Scenario: Finding a hidden PR
@@ -126,7 +126,7 @@ The sidebar SHALL display counts and select Needs you, With agent, Waiting, Done
 
 ### Requirement: Desktop identity and controls
 
-The macOS development app SHALL have a Riposte Dock icon. The desktop SHALL use consistent action heights, show shortcuts separately from button labels, and distinguish history actors, event kinds and commits. Hover and selection SHALL share a corner radius and leave row geometry unchanged.
+The macOS development app SHALL have a Dock icon with the folded Riposte R in indigo and mint. The desktop toolbar SHALL use the same artwork. The desktop SHALL use consistent action heights, show shortcuts separately from button labels, and distinguish history actors, event kinds and commits. Hover and selection SHALL share a corner radius and leave row geometry unchanged.
 
 #### Scenario: Selecting a review
 
@@ -156,3 +156,13 @@ Settings SHALL offer guided changes and a full TOML editor. Only explicit Save o
 
 - **WHEN** a draft is invalid
 - **THEN** the editor reports the problem and keeps the last working configuration
+
+### Requirement: Inbox row separators
+
+The Inbox SHALL draw a divider only between adjacent unselected PRs in the same visible group.
+
+#### Scenario: Selection moves through a group of three
+
+- **WHEN** selection moves from the first PR to the second and then to the third
+- **THEN** the only divider moves from below the second PR to none and then to below the first PR
+- **AND** no divider touches the selected card or follows the last row

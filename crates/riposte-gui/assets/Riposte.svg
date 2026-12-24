@@ -1,11 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64" aria-hidden="true">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 100 100" aria-hidden="true">
   <defs>
-    <linearGradient id="rp-foil-face" x1="0" x2=".85" y1="0" y2="1"><stop stop-color="#8786ff"/><stop offset=".48" stop-color="#5857d6"/><stop offset="1" stop-color="#37379e"/></linearGradient>
-    <linearGradient id="rp-metal" x1=".85" x2=".25" y1=".1" y2=".9"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#dedfff"/></linearGradient>
+    <linearGradient id="rp-tile" x1="0.15" x2="0.78" y1="0" y2="1"><stop offset="0" stop-color="#8774ff"/><stop offset="0.5" stop-color="#5746df"/><stop offset="1" stop-color="#29249b"/></linearGradient>
+    <linearGradient id="rp-rim" x1="0.15" x2="0.78" y1="0" y2="1"><stop offset="0" stop-color="#cfcaff"/><stop offset="0.5" stop-color="#8677ff"/><stop offset="1" stop-color="#4b41bf"/></linearGradient>
+    <linearGradient id="rp-loop" x1="0.15" x2="0.78" y1="0" y2="1"><stop offset="0" stop-color="#f3fbff"/><stop offset="0.5" stop-color="#c1eeff"/><stop offset="1" stop-color="#83c9ff"/></linearGradient>
+    <linearGradient id="rp-stem" x1="0.15" x2="0.78" y1="0" y2="1"><stop offset="0" stop-color="#4eeaf8"/><stop offset="1" stop-color="#31ffce"/></linearGradient>
+    <linearGradient id="rp-fold" x1="0.15" x2="0.78" y1="0" y2="1"><stop offset="0" stop-color="#199dce"/><stop offset="0.5" stop-color="#8392ff"/><stop offset="1" stop-color="#9ef0ff"/></linearGradient>
   </defs>
-  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#rp-foil-face)" stroke="#8582ff"/>
-  <path d="M22 39 48 13l4-1-1 5-26 26Z" fill="url(#rp-metal)"/>
-  <path d="m23 41-9 9" stroke="#fcfcff" stroke-width="4" stroke-linecap="round"/>
-  <path d="M13 31c3 7 11 15 20 18" fill="none" stroke="#fcfcff" stroke-width="4.3" stroke-linecap="round"/>
-  <circle cx="14" cy="50" r="3.3" fill="#ffffff"/>
+  <path fill="url(#rp-tile)" stroke="url(#rp-rim)" stroke-width="1.25" d="M50 1C68 1 77 1 84 4.7A26 26 0 0 1 95.3 16C99 23 99 32 99 50S99 77 95.3 84A26 26 0 0 1 84 95.3C77 99 68 99 50 99S23 99 16 95.3A26 26 0 0 1 4.7 84C1 77 1 68 1 50S1 23 4.7 16A26 26 0 0 1 16 4.7C23 1 32 1 50 1Z"/>
+  <path fill="#231478" opacity=".38" d="M22 39 36 23H57C85 23 87 56 65 62L80 82H60L36 49H55Q64 49 64 43Q64 39 56 39Z"/>
+  <path fill="url(#rp-stem)" d="M22 79V46H31L38 56V63Z"/>
+  <path fill="url(#rp-fold)" d="M36 46H55L80 79H60Z"/>
+  <path fill="url(#rp-loop)" d="M21 36 34 21H57C86 21 86 60 57 60H46L36 46H56C65 46 65 36 56 36Z"/>
 </svg>

@@ -156,7 +156,7 @@ else:
     plain = re.sub(rb"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", b"", s)
     opened_confirm = b"Confirm approval" in plain or b"Confirm merge" in plain or b"Confirm go ahead" in plain
     opened_find = b"Find:" in plain or b"kinds=permission" in plain
-    no_hold_msg = b"No hold on this PR" in plain
+    no_hold_msg = b"No go-ahead pending" in plain
 
     print(
         f"replied={int(replied)} late={int(late_injected)} quit={int(quit_sent)} "

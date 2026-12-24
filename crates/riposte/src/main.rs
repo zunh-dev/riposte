@@ -1459,7 +1459,7 @@ fn validate_cli_iso_week(raw: Option<&str>, current_week: IsoWeek) -> Result<Iso
 
 fn report_status_plain_label(status: &ReportStatus) -> String {
     match status {
-        ReportStatus::Absent => "Not written yet".to_owned(),
+        ReportStatus::Absent => "No draft yet".to_owned(),
         ReportStatus::Writing => "Writing locally".to_owned(),
         ReportStatus::Draft => "Draft saved".to_owned(),
         ReportStatus::NeedsReview => "Check marked claims".to_owned(),
@@ -1592,7 +1592,7 @@ fn render_week_cli_output(
         let _ = writeln!(stdout, "  {}", teams_line.join("   "));
     }
     for (label, series) in [
-        ("Ready to merged", &week.ready_to_merged_series),
+        ("Time to merge", &week.ready_to_merged_series),
         ("First human review", &week.first_human_review_series),
         ("Rounds", &week.rounds_series),
     ] {
@@ -1644,7 +1644,7 @@ fn render_week_cli_output(
         "  PRs                 {}/{}  ({prs_pct}%)",
         week.handled_prs, week.total_prs
     );
-    let _ = writeln!(stdout, "  Called you in       {}", week.interventions);
+    let _ = writeln!(stdout, "  Questions asked     {}", week.interventions);
     for share in &week.provider_shares {
         let _ = writeln!(
             stdout,
@@ -2130,7 +2130,7 @@ async fn run_alert_with_host(
             AlertEvent::person_needed(
                 pr_key,
                 "WEB-311 Mark months held",
-                "Claude holds for merge",
+                "Claude asks to merge",
                 "preview-session",
                 AgentProvider::Claude,
                 PersonNeededKind::Hold {
@@ -5385,8 +5385,8 @@ summary = "Squash WEB-311 into main."
             .expect("Needs you heading");
         let pos_agent = plain
             .stdout
-            .find("With agent (2)")
-            .expect("With agent heading");
+            .find("Delegated (2)")
+            .expect("Delegated heading");
         let pos_wait = plain.stdout.find("Waiting (2)").expect("Waiting heading");
         let pos_done = plain
             .stdout
@@ -5406,7 +5406,7 @@ summary = "Squash WEB-311 into main."
         assert!(plain.stdout.contains("by @Aiko \u{00B7} Merged "));
         assert!(
             !plain.stdout.contains("Grok is watching"),
-            "plain list should use concise provider activity under With agent:\n{}",
+            "plain list should use concise provider activity under Delegated:\n{}",
             plain.stdout
         );
 

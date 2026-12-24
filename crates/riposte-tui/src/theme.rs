@@ -73,7 +73,7 @@ pub const REFERENCE_ANSI16_PALETTE: [RgbColor; 16] = [
 pub const EMOJI_RIPOSTE: &str = "\u{1F93A}";
 /// Needs you attention group symbol (`🔔`).
 pub const EMOJI_NEEDS_YOU: &str = "\u{1F514}";
-/// With agent attention group symbol (`🤖`).
+/// Delegated attention group symbol (`🤖`).
 pub const EMOJI_WITH_AGENT: &str = "\u{1F916}";
 /// Waiting attention group symbol (`⏳`).
 pub const EMOJI_WAITING: &str = "\u{23F3}";
@@ -100,7 +100,10 @@ pub const EMOJI_COMMENTED: &str = "\u{1F4AC}";
 pub const FIXED_EMOJIS: [(&str, &str); 13] = [
     (EMOJI_RIPOSTE, "Riposte"),
     (EMOJI_NEEDS_YOU, "Needs you"),
-    (EMOJI_WITH_AGENT, "With agent"),
+    (
+        EMOJI_WITH_AGENT,
+        riposte_core::board::AttentionGroup::WithAgent.label(),
+    ),
     (EMOJI_WAITING, "Waiting"),
     (EMOJI_DONE_TODAY, "Done today"),
     (EMOJI_STUCK, "Stuck"),

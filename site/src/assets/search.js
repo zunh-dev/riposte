@@ -19,7 +19,7 @@
     demo: "offline try sample 10 seconds",
     "first-run": "setup doctor gh auth login onboarding start",
     upgrade: "upgrade update bump mise install.sh skills status new version latest",
-    board: "groups needs you with agent waiting done today overdue teams tabs",
+    board: "groups needs you delegated waiting done today overdue teams tabs",
     find: "search filter subsequence",
     agents: "claude antigravity agy codex grok providers picker skills sessions",
     providers: "claude antigravity agy codex grok tmux binary executable",

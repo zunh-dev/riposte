@@ -5,7 +5,7 @@ expression: content
 meta: size=80x28 breakpoint=Medium mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 | Needs you · Auto enabled for WEB, API. Agents can finish without asking.       |
+00 | Needs you · Auto enabled for 2 scopes. Press ! to review.                      |
 01 |╭─ 🤺 Riposte   Week 51   14–20 Dec 2026 ────────── ← Older  Newer →  Esc Back ╮|
 02 |├──────────────────────────────────────────────────────────────────────────────┤|
 03 |│ Your PRs ─────────────────────────────────────────────────────────────────── │|
@@ -13,11 +13,11 @@ rows:
 05 |│   Merged                  6     ▂▄▃▅▃█▄▆                                     │|
 06 |│   WEB 3   API 2   KIT 1                                                      │|
 07 |│                                                                              │|
-08 |│   Ready to merged      4.2h     ▅▆▄█▃▅▃▂  faster                             │|
+08 |│   Time to merge        4.2h     ▅▆▄█▃▅▃▂  faster                             │|
 09 |│   First human review   1.1h     ▃▄█▃▂▃▂▂  steady                             │|
 10 |│   Rounds                1.5     ▄▃█▃▃▂▂▂  steady                             │|
 11 |│                                                                              │|
-12 |│   Medians in working hours                                                   │|
+12 |│   Median times use working hours                                             │|
 13 |│                                                                              │|
 14 |│ 🧊 Stuck  2 ──────────────────────────────────────────────────────────────── │|
 15 |│                                                                              │|
@@ -28,13 +28,13 @@ rows:
 20 |│   Checks running                                                             │|
 21 |│                                                                              │|
 22 |├──────────────────────────────────────────────────────────────────────────────┤|
-23 |│ Report Not written yet  [ r Write report ]    Claude · local only            │|
+23 |│ Report No draft yet  [ r Write report ]    Claude · local only               │|
 24 |│ Shipped      Reviewed      Stuck      Next                                   │|
 25 |│                                                                              │|
 26 |├──────────────────────────────────────────────────────────────────────────────┤|
 27 |╰ ←→ Change week  Enter Write report  w Back  ? Help                           ╯|
 style_runs:
-00: [1..73:fg=#FFD270 bg=- mod=B]
+00: [1..58:fg=#FFD270 bg=- mod=B]
 01: [0..2:fg=#A3ACBA bg=- mod=-] [2..16:fg=#EBEDF2 bg=- mod=-] [16..40:fg=#EBEDF2 bg=- mod=U] [40..41:fg=#EBEDF2 bg=- mod=-] [41..51:fg=#A3ACBA bg=- mod=-] [51..61:fg=#EBEDF2 bg=- mod=-] [61..68:fg=#B5BDCA bg=- mod=-] [68..70:fg=#EBEDF2 bg=- mod=-] [70..78:fg=#B5BDCA bg=- mod=-] [78..79:fg=#EBEDF2 bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 02: [0..80:fg=#A3ACBA bg=- mod=-]
 03: [0..1:fg=#A3ACBA bg=- mod=-] [2..10:fg=#EBEDF2 bg=- mod=B] [10..78:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
@@ -46,7 +46,7 @@ style_runs:
 09: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..29:fg=#EBEDF2 bg=- mod=B] [29..42:fg=#EBEDF2 bg=- mod=-] [42..50:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..29:fg=#EBEDF2 bg=- mod=B] [29..42:fg=#EBEDF2 bg=- mod=-] [42..50:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 11: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
-12: [0..1:fg=#A3ACBA bg=- mod=-] [2..28:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
+12: [0..1:fg=#A3ACBA bg=- mod=-] [2..34:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 13: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 14: [0..1:fg=#A3ACBA bg=- mod=-] [2..13:fg=#EBEDF2 bg=- mod=B] [13..78:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 15: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
@@ -57,7 +57,7 @@ style_runs:
 20: [0..1:fg=#A3ACBA bg=- mod=-] [2..18:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 21: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 22: [0..80:fg=#A3ACBA bg=- mod=-]
-23: [0..1:fg=#A3ACBA bg=- mod=-] [2..9:fg=#EBEDF2 bg=- mod=B] [9..24:fg=#B5BDCA bg=- mod=-] [24..26:fg=#EBEDF2 bg=- mod=-] [26..44:fg=#EBEDF2 bg=- mod=B] [44..48:fg=#EBEDF2 bg=- mod=-] [48..54:fg=#98BEFF bg=- mod=-] [54..67:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
+23: [0..1:fg=#A3ACBA bg=- mod=-] [2..9:fg=#EBEDF2 bg=- mod=B] [9..21:fg=#B5BDCA bg=- mod=-] [21..23:fg=#EBEDF2 bg=- mod=-] [23..41:fg=#EBEDF2 bg=- mod=B] [41..45:fg=#EBEDF2 bg=- mod=-] [45..51:fg=#98BEFF bg=- mod=-] [51..64:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 24: [0..1:fg=#A3ACBA bg=- mod=-] [2..44:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 25: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 26: [0..80:fg=#A3ACBA bg=- mod=-]
@@ -89,7 +89,7 @@ hit_rects:
 [70, 76) x [27, 28) Board -> FooterAction { action: Quit }
 [52, 59) x [1, 2) Overlay -> WeekOlder
 [70, 78) x [1, 2) Overlay -> ModalBack
-[26, 44) x [23, 24) Overlay -> WeekWriteReport
+[23, 41) x [23, 24) Overlay -> WeekWriteReport
 [18, 36) x [27, 28) Overlay -> WeekWriteReport
 [38, 44) x [27, 28) Overlay -> ModalBack
 [46, 52) x [27, 28) Overlay -> FooterAction { action: Help }

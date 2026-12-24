@@ -11,7 +11,7 @@ rows:
 03 |│ 🔔 Needs you  3 ────────────────────── │|
 04 |╭─ web-app#95 by you ────── Overdue · 9h ╮|
 05 |│▏▸ WEB-311 Mark months held             │|
-06 |│▏  Claude holds for approval and merge  │|
+06 |│▏  Claude asks to approve and merge     │|
 07 |╰────────────────────────────────────────╯|
 08 |│                                        │|
 09 |╭─ api#121 by @Mina ──────────────── 45m ╮|
@@ -36,7 +36,7 @@ style_runs:
 03: [0..1:fg=#59606C bg=- mod=-] [1..18:fg=#785000 bg=- mod=B] [18..40:fg=#59606C bg=- mod=-] [41..42:fg=#59606C bg=- mod=-]
 04: [0..3:fg=#1C2028 bg=- mod=-] [3..10:fg=#1C2028 bg=- mod=B] [10..13:fg=#005E67 bg=- mod=B] [13..17:fg=#515A67 bg=- mod=-] [17..20:fg=#005E67 bg=- mod=-] [20..28:fg=#1C2028 bg=- mod=-] [28..40:fg=#AD221D bg=- mod=-] [40..42:fg=#1C2028 bg=- mod=-]
 05: [0..1:fg=#1C2028 bg=- mod=-] [1..4:fg=#1C2028 bg=#DEE0E5 mod=-] [4..28:fg=#1C2028 bg=#DEE0E5 mod=B] [28..41:fg=- bg=#DEE0E5 mod=-] [41..42:fg=#1C2028 bg=- mod=-]
-06: [0..1:fg=#1C2028 bg=- mod=-] [1..4:fg=#1C2028 bg=#DEE0E5 mod=-] [4..10:fg=#234F9F bg=#DEE0E5 mod=-] [10..39:fg=#1C2028 bg=#DEE0E5 mod=-] [39..41:fg=- bg=#DEE0E5 mod=-] [41..42:fg=#1C2028 bg=- mod=-]
+06: [0..1:fg=#1C2028 bg=- mod=-] [1..4:fg=#1C2028 bg=#DEE0E5 mod=-] [4..10:fg=#234F9F bg=#DEE0E5 mod=-] [10..36:fg=#1C2028 bg=#DEE0E5 mod=-] [36..41:fg=- bg=#DEE0E5 mod=-] [41..42:fg=#1C2028 bg=- mod=-]
 07: [0..42:fg=#1C2028 bg=- mod=-]
 08: [0..1:fg=#59606C bg=- mod=-] [41..42:fg=#59606C bg=- mod=-]
 09: [0..3:fg=#59606C bg=- mod=-] [3..6:fg=#1C2028 bg=- mod=B] [6..10:fg=#90205F bg=- mod=B] [10..14:fg=#515A67 bg=- mod=-] [14..19:fg=#90205F bg=- mod=-] [19..37:fg=#59606C bg=- mod=-] [37..40:fg=#515A67 bg=- mod=-] [40..42:fg=#59606C bg=- mod=-]

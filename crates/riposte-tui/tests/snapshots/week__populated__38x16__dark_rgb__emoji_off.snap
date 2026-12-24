@@ -5,7 +5,7 @@ expression: content
 meta: size=38x16 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor_reversed=false emoji=false ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ Week 51 · 14–20 Dec ── 3 need you ╮|
+00 |╭─ Week 51 · 14–20 Dec ─ Needs you 3 ╮|
 01 |│ Back   Older  Newer ▲ more  ▼ more │|
 02 |├────────────────────────────────────┤|
 03 |│ Your PRs     WEB 3   API 2   KIT 1 │|
@@ -22,7 +22,7 @@ rows:
 14 |│            Write report            │|
 15 |╰────────────────────────────────────╯|
 style_runs:
-00: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..22:fg=#EBEDF2 bg=- mod=U] [22..23:fg=#EBEDF2 bg=- mod=-] [23..25:fg=#A3ACBA bg=- mod=-] [25..37:fg=#FFD270 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
+00: [0..2:fg=#A3ACBA bg=- mod=-] [2..3:fg=#EBEDF2 bg=- mod=-] [3..22:fg=#EBEDF2 bg=- mod=U] [22..23:fg=#EBEDF2 bg=- mod=-] [23..24:fg=#A3ACBA bg=- mod=-] [24..37:fg=#FFD270 bg=- mod=B] [37..38:fg=#A3ACBA bg=- mod=-]
 01: [0..1:fg=#A3ACBA bg=- mod=-] [2..6:fg=#EBEDF2 bg=- mod=-] [9..14:fg=#EBEDF2 bg=- mod=-] [16..21:fg=#B5BDCA bg=- mod=-] [22..28:fg=#B5BDCA bg=- mod=-] [30..36:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 02: [0..38:fg=#A3ACBA bg=- mod=-]
 03: [0..1:fg=#A3ACBA bg=- mod=-] [2..10:fg=#EBEDF2 bg=- mod=B] [10..15:fg=#EBEDF2 bg=- mod=-] [15..36:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]

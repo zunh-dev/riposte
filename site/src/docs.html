@@ -162,12 +162,12 @@
             <tr>
               <th scope="row"><span class="tone-need">Needs you</span></th>
               <td>Waiting on your review, re-check, reply, fix, merge, go-ahead, permission, sign-in, or stopped agent. Longest wait leads.</td>
-              <td><code>Claude holds for merge</code> · <code>Overdue · 9h</code></td>
+              <td><code>Claude asks to merge</code> · <code>Overdue · 9h</code></td>
             </tr>
             <tr>
-              <th scope="row">With agent</th>
-              <td>A linked coding agent is actively working or watching via heartbeat.</td>
-              <td><code>2 open threads · Codex fixing</code> · <code>Waiting for Aiko · Grok</code></td>
+              <th scope="row">Delegated</th>
+              <td>An agent is working on the PR or watching for updates.</td>
+              <td><code>2 open threads · Codex fixing</code> · <code>Waiting for Aiko · Grok watching</code></td>
             </tr>
             <tr>
               <th scope="row">Waiting</th>
@@ -183,7 +183,7 @@
         </table>
       </div>
       <p>
-        Wait time exceeding <code>[me].respond_within</code> (default <code>8h</code> in working hours) adds an <span class="tone-bad">Overdue</span> label. Each desktop row anchors to a fixed repository and bold role-colored <code>#number</code> column with an explicit ownership byline (<code>by you</code>, <code>by @Mina</code>, <code>by bot</code>) beneath it, showing the immediate blocker or next step (such as <code>2 open threads</code>, <code>Review changes · Your 2 threads resolved</code>, or <code>Waiting for Aiko</code>) alongside a concise right-aligned agent activity label under <strong>With agent</strong>. Complete readiness checklists, approvals, pending reviewers, and thread breakdowns stay in Details. Selection stays pinned to the PR identifier across reorders and refreshes. Press <kbd>Space</kbd> to focus details and scroll history, or <kbd>Enter</kbd> for the contextual main action.
+        Wait time exceeding <code>[me].respond_within</code> (default <code>8h</code> in working hours) adds an <span class="tone-bad">Overdue</span> label. Each desktop row anchors to a fixed repository and bold role-colored <code>#number</code> column with an explicit ownership byline (<code>by you</code>, <code>by @Mina</code>, <code>by bot</code>) beneath it, showing the immediate blocker or next step (such as <code>2 open threads</code>, <code>Review changes · Your 2 threads resolved</code>, or <code>Waiting for Aiko</code>) alongside a concise right-aligned agent activity label under <strong>Delegated</strong>. Complete readiness checklists, approvals, pending reviewers, and thread breakdowns stay in Details. Selection stays pinned to the PR identifier across reorders and refreshes. Press <kbd>Space</kbd> to focus details and scroll history, or <kbd>Enter</kbd> for the contextual main action.
       </p>
 
       <h3 id="find" class="docs-subhead">
@@ -280,7 +280,7 @@
         <a class="anchor-link" href="#sessions" aria-label="Link to Linking, attaching, and stopping sessions"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Hand-started <code>/attack</code>, <code>/defend</code>, or <code>/fleche</code> sessions register automatically as soon as they call <code>riposte state</code>. At most one active session links to a PR: launching again focuses or attaches to it instead of spawning a duplicate. Press <kbd>t</kbd> (or run <code>riposte go</code>) to focus the Rex tab or perform a clean terminal suspend/resume attach outside Rex. Press <kbd>x</kbd> (and confirm with <kbd>y</kbd>) to stop a session: where a provider supports native stop, Riposte stops the remote process; otherwise it closes the local session record and any open holds or questions while leaving the pull request open. A fresh <code>riposte watch</code> heartbeat keeps a PR in <strong>With agent</strong>; an idle session with no active watch or hold moves to <strong>Needs you</strong> as stopped.
+        Hand-started <code>/attack</code>, <code>/defend</code>, or <code>/fleche</code> sessions register automatically as soon as they call <code>riposte state</code>. At most one active session links to a PR: launching again focuses or attaches to it instead of spawning a duplicate. Press <kbd>t</kbd> (or run <code>riposte go</code>) to focus the Rex tab or perform a clean terminal suspend/resume attach outside Rex. Press <kbd>x</kbd> (and confirm with <kbd>y</kbd>) to stop a session: where a provider supports native stop, Riposte stops the remote process; otherwise it closes the local session record and any open holds or questions while leaving the pull request open. A fresh <code>riposte watch</code> heartbeat keeps a PR in <strong>Delegated</strong>; an idle session with no active watch or hold moves to <strong>Needs you</strong> as stopped.
       </p>
 
     </section>
@@ -1052,7 +1052,7 @@ riposte week --demo</code></pre>
       "group": "Needs you",
       "age": "Overdue · 9h",
       "provider": "Claude",
-      "status": "Claude holds for approval and merge",
+      "status": "Claude asks to approve and merge",
       "review_progress": { "resolved": 3, "total": 3 }
     }
   ]
@@ -1070,7 +1070,7 @@ riposte week --demo</code></pre>
         <div class="code-box-row">
           <pre class="code-pre"><code>2026-W51  14–20 Dec 2026
   Merged                  6  ▂▄▃▅▃█▄▆   (WEB 3  API 2  KIT 1)
-  Ready to merged      4.2h  ▅▆▄█▃▅▃▂   faster
+  Time to merge        4.2h  ▅▆▄█▃▅▃▂   faster
   Your reviews            9  ▃▄▃█▃▆▄▇   Response 1.4h faster
   Agents' share       14/18 rounds (78%) · 5/6 PRs (83%)</code></pre>
         </div>
@@ -1212,7 +1212,7 @@ riposte palette choose acme/web-app#95</code></pre>
       <div class="code-box">
         <div class="code-box-head"><span class="code-lang">tsv · excerpt from riposte palette list --demo</span></div>
         <div class="code-box-row">
-          <pre class="code-pre"><code>acme/web-app#95	Needs you	WEB-311 Mark months held	Claude holds for approval and merge
+          <pre class="code-pre"><code>acme/web-app#95	Needs you	WEB-311 Mark months held	Claude asks to approve and merge
 acme/api#121	Needs you	API-408 Export history	Antigravity asks — Include archives?</code></pre>
         </div>
       </div>

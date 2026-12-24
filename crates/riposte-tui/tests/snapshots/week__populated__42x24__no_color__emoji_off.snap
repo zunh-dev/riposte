@@ -5,7 +5,7 @@ expression: content
 meta: size=42x24 breakpoint=Narrow mode=NoColor selected_bg=- cursor_reversed=true emoji=false ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ Week 51 · 14–20 Dec ────── 3 need you ╮|
+00 |╭─ Week 51 · 14–20 Dec ───── Needs you 3 ╮|
 01 |│ ← Back          Older            Newer │|
 02 |├────────────────────────────────────────┤|
 03 |│ Your PRs         WEB 3   API 2   KIT 1 │|
@@ -20,17 +20,17 @@ rows:
 12 |│ Agents’ share · 14/18 rounds · 5/6 PRs │|
 13 |│ Claude 6 rounds       Antigravity 4    │|
 14 |│ Codex 3               Grok 1           │|
-15 |│ Called you in twice                    │|
+15 |│ 2 agent questions                      │|
 16 |│                                        │|
 17 |│ Stuck                                  │|
 18 |│ API-390    6d   Waiting for Jonas to … │|
 19 |│ WEB-303    4d   Checks running         │|
-20 |│ Report · Not written yet               │|
+20 |│ Report · No draft yet                  │|
 21 |╭────────────────────────────────────────╮|
 22 |│              Write report              │|
 23 |╰────────────────────────────────────────╯|
 style_runs:
-00: [0..2:fg=- bg=- mod=D] [3..22:fg=- bg=- mod=U] [23..29:fg=- bg=- mod=D] [29..41:fg=- bg=- mod=B] [41..42:fg=- bg=- mod=D]
+00: [0..2:fg=- bg=- mod=D] [3..22:fg=- bg=- mod=U] [23..28:fg=- bg=- mod=D] [28..41:fg=- bg=- mod=B] [41..42:fg=- bg=- mod=D]
 01: [0..1:fg=- bg=- mod=D] [41..42:fg=- bg=- mod=D]
 02: [0..42:fg=- bg=- mod=D]
 03: [0..1:fg=- bg=- mod=D] [2..10:fg=- bg=- mod=B] [41..42:fg=- bg=- mod=D]

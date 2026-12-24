@@ -6,7 +6,7 @@ meta: size=38x16 breakpoint=Narrow mode=TrueColorDark selected_bg=#2E2F3E cursor
 cursor: none
 rows:
 00 |╭─ Needs you · Auto enabled for API…─╮|
-01 |│ Agents can finish without asking.  │|
+01 |│ No prompt to approve or merge.     │|
 02 |╰────────────────────────────────────╯|
 03 |╭─ 🤺 Riposte ─────────── Up to date ╮|
 04 |│ ← WEB (1)  API 🔔1  KIT (1)      → │|
@@ -23,7 +23,7 @@ rows:
 15 |╰────────────────────────────────────╯|
 style_runs:
 00: [0..2:fg=#FFD270 bg=- mod=-] [2..36:fg=#FFD270 bg=- mod=B] [36..38:fg=#FFD270 bg=- mod=-]
-01: [0..1:fg=#FFD270 bg=- mod=-] [2..35:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#FFD270 bg=- mod=-]
+01: [0..1:fg=#FFD270 bg=- mod=-] [2..32:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#FFD270 bg=- mod=-]
 02: [0..38:fg=#FFD270 bg=- mod=-]
 03: [0..2:fg=#A3ACBA bg=- mod=-] [2..14:fg=#EBEDF2 bg=- mod=B] [14..25:fg=#A3ACBA bg=- mod=-] [25..37:fg=#B5BDCA bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]
 04: [0..1:fg=#A3ACBA bg=- mod=-] [2..4:fg=#EBEDF2 bg=- mod=-] [4..8:fg=#B5BDCA bg=- mod=-] [8..11:fg=#FFD270 bg=- mod=-] [11..13:fg=#EBEDF2 bg=- mod=-] [13..17:fg=#EBEDF2 bg=- mod=B] [17..20:fg=#FFD270 bg=- mod=B] [20..22:fg=#EBEDF2 bg=- mod=-] [22..26:fg=#B5BDCA bg=- mod=-] [26..29:fg=#FFD270 bg=- mod=-] [34..36:fg=#EBEDF2 bg=- mod=-] [37..38:fg=#A3ACBA bg=- mod=-]

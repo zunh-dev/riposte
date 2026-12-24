@@ -769,6 +769,7 @@ fn golden_week_pinned_auto_and_phone_paging() {
         (98, "KIT-98", "Waiting for Mina on font scale"),
         (99, "KIT-99", "Checks retrying flaky lint"),
         (101, "KIT-101", "Waiting for Jonas on snapshot diff"),
+        (102, "KIT-102", "Waiting for Mina to review spacing"),
     ] {
         tall_pinned.week.stuck.push(StuckPrSnapshot {
             pr_key: PrKey::new("acme", "design-kit", num).expect("valid key"),
@@ -870,12 +871,13 @@ fn week_semantic_color_invariants_good_only_on_faster_and_reminder_never_yellow(
             assert_ne!(buf[(x, y)].fg, good_fg.expect("good fg"));
             checked_slower = true;
         }
-        if let Some(start) = find_cell_x(&buf, y, "Time to draft your week.") {
-            for dx in 0..24u16 {
+        if let Some(start) = find_cell_x(&buf, y, "Time to draft your weekly report.") {
+            assert!(!checked_reminder, "show the report reminder only once");
+            for dx in 0..33u16 {
                 assert_ne!(
                     buf[(start + dx, y)].fg,
                     needs_you_fg.expect("needs you fg"),
-                    "Friday reminder text must NEVER use yellow/NeedsYou"
+                    "weekly report reminder text must NEVER use yellow/NeedsYou"
                 );
             }
             checked_reminder = true;
@@ -885,7 +887,7 @@ fn week_semantic_color_invariants_good_only_on_faster_and_reminder_never_yellow(
     assert!(checked_faster, "expected at least one 'faster' trend label");
     assert!(checked_steady, "expected at least one 'steady' trend label");
     assert!(checked_slower, "expected at least one 'slower' trend label");
-    assert!(checked_reminder, "expected Friday reminder line");
+    assert!(checked_reminder, "expected weekly report reminder line");
 }
 
 // ---------------------------------------------------------------------------
@@ -901,7 +903,7 @@ async fn demo_backend_week_navigation_reminder_clearance_and_report_lifecycle() 
     assert!(!backend.current_snapshot().week.has_next_week);
     assert!(backend.current_snapshot().week.has_previous_week);
 
-    // 1. Visiting Week via `LoadWeek { iso_week: None }` clears the Friday reminder.
+    // 1. Visiting Week via `LoadWeek { iso_week: None }` clears the weekly report reminder.
     let outcome = backend
         .dispatch(UserAction::LoadWeek { iso_week: None })
         .await

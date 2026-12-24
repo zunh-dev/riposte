@@ -12,11 +12,11 @@ rows:
 04 |│   Merged                  6     ▂▄▃▅▃█▄▆                                     │|
 05 |│   WEB 3   API 2   KIT 1                                                      │|
 06 |│                                                                              │|
-07 |│   Ready to merged      4.2h     ▅▆▄█▃▅▃▂  faster                             │|
+07 |│   Time to merge        4.2h     ▅▆▄█▃▅▃▂  faster                             │|
 08 |│   First human review   1.1h     ▃▄█▃▂▃▂▂  steady                             │|
 09 |│   Rounds                1.5     ▄▃█▃▃▂▂▂  steady                             │|
 10 |│                                                                              │|
-11 |│   Medians in working hours                                                   │|
+11 |│   Median times use working hours                                             │|
 12 |│                                                                              │|
 13 |│ 🧊 Stuck  2 ──────────────────────────────────────────────────────────────── │|
 14 |│                                                                              │|
@@ -45,7 +45,7 @@ style_runs:
 08: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..29:fg=#EBEDF2 bg=- mod=B] [29..42:fg=#EBEDF2 bg=- mod=-] [42..50:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 09: [0..1:fg=#A3ACBA bg=- mod=-] [2..23:fg=#B5BDCA bg=- mod=-] [23..29:fg=#EBEDF2 bg=- mod=B] [29..42:fg=#EBEDF2 bg=- mod=-] [42..50:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 10: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
-11: [0..1:fg=#A3ACBA bg=- mod=-] [2..28:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
+11: [0..1:fg=#A3ACBA bg=- mod=-] [2..34:fg=#B5BDCA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 12: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 13: [0..1:fg=#A3ACBA bg=- mod=-] [2..13:fg=#EBEDF2 bg=- mod=B] [13..78:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]
 14: [0..1:fg=#A3ACBA bg=- mod=-] [79..80:fg=#A3ACBA bg=- mod=-]

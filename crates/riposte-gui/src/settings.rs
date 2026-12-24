@@ -204,7 +204,7 @@ impl Editor {
                     (
                         "respond_within",
                         "Overdue after",
-                        "Working time before a warning",
+                        "Counts only working hours",
                         "8h",
                     ),
                 ] {
@@ -227,7 +227,7 @@ impl Editor {
                     );
                     push(
                         "Finish mode",
-                        "For new workflows",
+                        "Hold asks before approval or merge. Auto skips that step.",
                         Field::Finish(index, team.finish),
                     );
                 }
@@ -589,7 +589,7 @@ impl Inbox {
         } else if s.can_save() {
             ("Unsaved changes", c.sub)
         } else if self.snapshot.is_demo {
-            ("Demo changes last until you quit.", c.sub)
+            ("Demo settings reset when you quit.", c.sub)
         } else {
             ("Shared with the dashboard and CLI", c.sub)
         };

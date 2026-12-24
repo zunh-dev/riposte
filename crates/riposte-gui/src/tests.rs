@@ -472,7 +472,7 @@ fn compact_theme_switch_and_local_weekly_report(cx: &mut TestAppContext) {
     });
     t.click(cx, "Week");
     t.wait(cx, |v, _| v.pending.is_empty());
-    t.click(cx, "Write local draft");
+    t.click(cx, "Write report");
     t.wait(cx, |v, _| v.snapshot.report.can_open);
     t.update(cx, |v, _, _| {
         assert!(
@@ -774,6 +774,19 @@ fn settings_shortcuts_and_validation(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn delegated_search_finds_watching_agents(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "category-Delegated");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.visible().len(), 2);
+        v.query = "delegated grok watching".into();
+        let rows = v.visible();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.number(), 98);
+    });
+}
+
+#[gpui_kit::test]
 fn selection_keeps_inbox_geometry(cx: &mut TestAppContext) {
     let t = TestInbox::new(cx);
     t.click(cx, "category-All PRs");
@@ -783,7 +796,7 @@ fn selection_keeps_inbox_geometry(cx: &mut TestAppContext) {
                 "acme/web-app#95",
                 "acme/api#121",
                 "acme/design-kit#64",
-                "fold-With agent",
+                "fold-Delegated",
             ]
             .map(|id| w.find(id).bounds())
         })
@@ -798,6 +811,25 @@ fn selection_keeps_inbox_geometry(cx: &mut TestAppContext) {
     assert_eq!(bounds(cx), initial);
     t.keys(cx, "k k");
     assert_eq!(bounds(cx), initial);
+}
+
+#[gpui_kit::test]
+fn dividers_only_separate_unselected_neighbors(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "category-All PRs");
+    let dividers = |cx: &mut TestAppContext| {
+        t.update(cx, |_, w, _| {
+            ["acme/web-app#95", "acme/api#121", "acme/design-kit#64"]
+                .map(|id| w.within(id).try_find("pr-divider").is_some())
+        })
+    };
+    assert_eq!(dividers(cx), [false, true, false]);
+    t.click(cx, "acme/api#121");
+    assert_eq!(dividers(cx), [false, false, false]);
+    t.keys(cx, "j");
+    assert_eq!(dividers(cx), [true, false, false]);
+    t.keys(cx, "j");
+    assert_eq!(dividers(cx), [true, true, false]);
 }
 
 #[gpui_kit::test]

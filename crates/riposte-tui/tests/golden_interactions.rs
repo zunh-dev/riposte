@@ -792,12 +792,12 @@ async fn golden_go_ahead_dialog_matrix() {
         (
             "offline",
             HoldVerification::Offline,
-            "Offline. Cannot verify commit.",
+            "Reconnect to verify this commit.",
         ),
         (
             "missing_evidence",
             HoldVerification::MissingEvidence,
-            "Readiness evidence incomplete.",
+            "Refresh to verify the plan.",
         ),
     ] {
         let mut vsnap = merge_snap.clone();
@@ -1007,7 +1007,7 @@ async fn golden_not_yet_picker_find_help_stop_notices_menu() {
         st.selected_pr = Some(k_api121);
         st.open_help("board");
         let (buf, frame) = render_state_frame(&mut st, &rebound_snap, 120, 36, now);
-        assert!(buffer_text(&buf).contains("No hold on this PR."));
+        assert!(buffer_text(&buf).contains("No go-ahead pending."));
         assert_named_snapshot("help__rebound__120x36__dark_rgb", &frame);
     }
 
@@ -1718,18 +1718,18 @@ async fn unavailable_shortcuts_feedback_and_transient_picker_override_lifecycle(
             .is_none()
     );
 
-    // On teammate PR with no hold: `g`/`n` -> "No hold on this PR.", `d` -> "Defend is for your own PRs."
+    // On teammate PR with no hold: `g`/`n` -> "No go-ahead pending.", `d` -> "Defend is for your own PRs."
     st.selected_pr = Some(k_api121);
     assert!(
         st.handle_key_event_at(key_press(CtKeyCode::Char('g')), &snap, now)
             .is_none()
     );
-    assert_eq!(st.feedback.current(now), Some("No hold on this PR."));
+    assert_eq!(st.feedback.current(now), Some("No go-ahead pending."));
     assert!(
         st.handle_key_event_at(key_press(CtKeyCode::Char('n')), &snap, now)
             .is_none()
     );
-    assert_eq!(st.feedback.current(now), Some("No hold on this PR."));
+    assert_eq!(st.feedback.current(now), Some("No go-ahead pending."));
     assert!(
         st.handle_key_event_at(key_press(CtKeyCode::Char('d')), &snap, now)
             .is_none()
@@ -2192,7 +2192,7 @@ async fn motion_highlight_999_vs_1000_ms_feedback_2999_vs_3000_ms_and_zero_idle_
 
     // Feedback banner at 2,999 ms (active, footer hints disabled, keyboard active) vs 3,000 ms (cleared)!
     let tf = t0 + Duration::from_secs(5);
-    st.show_feedback("No hold on this PR.", tf);
+    st.show_feedback("No go-ahead pending.", tf);
     let (fbuf, _) = render_state_frame(
         &mut st,
         &snap,
@@ -2200,7 +2200,7 @@ async fn motion_highlight_999_vs_1000_ms_feedback_2999_vs_3000_ms_and_zero_idle_
         36,
         tf + FEEDBACK_BANNER_DURATION - Duration::from_millis(1),
     );
-    assert!(buffer_text(&fbuf).contains("No hold on this PR."));
+    assert!(buffer_text(&fbuf).contains("No go-ahead pending."));
     assert!(
         !st.hit_map
             .entries()
@@ -2217,7 +2217,7 @@ async fn motion_highlight_999_vs_1000_ms_feedback_2999_vs_3000_ms_and_zero_idle_
         24,
         tf + FEEDBACK_BANNER_DURATION - Duration::from_millis(1),
     );
-    assert!(buffer_text(&pbuf).contains("No hold on this PR."));
+    assert!(buffer_text(&pbuf).contains("No go-ahead pending."));
     assert!(
         find_hit_rect(&st.hit_map, |t| matches!(t, HitTarget::PhoneBack)).is_some(),
         "phone feedback banner must keep Back active"

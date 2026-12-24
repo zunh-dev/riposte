@@ -1,5 +1,13 @@
 //! Local artwork remains available in offline builds and tests.
 use super::*;
+use std::sync::LazyLock;
+
+pub static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Svg,
+        include_bytes!("../assets/Riposte.svg").to_vec(),
+    ))
+});
 
 macro_rules! path {
     ($d:literal) => {
@@ -33,7 +41,6 @@ pub enum Glyph {
     Sliders,
     Refresh,
     More,
-    Foil,
 }
 
 impl Glyph {
@@ -73,7 +80,6 @@ impl Glyph {
             ),
             Self::Refresh => path!("M21 5v6h-6M3 19v-6h6M5 8a8 8 0 0 1 15 2M4 14a8 8 0 0 0 15 2"),
             Self::More => path!("M5 12h.2M12 12h.2M19 12h.2"),
-            Self::Foil => path!("M8 16 19 5l1-1-.4 2L8 17m0-1-3 3m0-7q3 5 7 6"),
         };
         gpui_cn::Icon::from_bytes(data)
             .size(px(side))

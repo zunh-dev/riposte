@@ -5,7 +5,7 @@ expression: content
 meta: size=38x16 breakpoint=Narrow mode=Ansi16Light selected_bg=- cursor_reversed=true emoji=true ambiguous_wide=false
 cursor: none
 rows:
-00 |╭─ Week 51 · 14–20 Dec ── 3 need you ╮|
+00 |╭─ Week 51 · 14–20 Dec ─ Needs you 3 ╮|
 01 |│ Back   Older  Newer ▲ more  ▼ more │|
 02 |├────────────────────────────────────┤|
 03 |│ Your PRs     WEB 3   API 2   KIT 1 │|
@@ -22,7 +22,7 @@ rows:
 14 |│            Write report            │|
 15 |╰────────────────────────────────────╯|
 style_runs:
-00: [0..3:fg=i0 bg=- mod=-] [3..22:fg=i0 bg=- mod=U] [22..25:fg=i0 bg=- mod=-] [25..37:fg=i0 bg=- mod=U] [37..38:fg=i0 bg=- mod=-]
+00: [0..3:fg=i0 bg=- mod=-] [3..22:fg=i0 bg=- mod=U] [22..24:fg=i0 bg=- mod=-] [24..37:fg=i0 bg=- mod=U] [37..38:fg=i0 bg=- mod=-]
 01: [0..1:fg=i0 bg=- mod=-] [2..6:fg=i0 bg=- mod=-] [9..14:fg=i0 bg=- mod=-] [16..21:fg=i0 bg=- mod=-] [22..28:fg=i0 bg=- mod=-] [30..36:fg=i0 bg=- mod=-] [37..38:fg=i0 bg=- mod=-]
 02: [0..38:fg=i0 bg=- mod=-]
 03: [0..1:fg=i0 bg=- mod=-] [2..10:fg=i0 bg=- mod=U] [10..36:fg=i0 bg=- mod=-] [37..38:fg=i0 bg=- mod=-]

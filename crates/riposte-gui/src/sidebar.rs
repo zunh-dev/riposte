@@ -238,9 +238,11 @@ impl Inbox {
         )
     }
 
-    fn card(&self, item: &BoardItem) -> Div {
+    fn card(&self, item: &BoardItem, next: Option<&ListRow<'_>>) -> Div {
         let c = self.colors;
         let selected = Some(&item.key) == self.selected.as_ref();
+        let divider = !selected
+            && matches!(next, Some(ListRow::Pr(other)) if Some(&other.key) != self.selected.as_ref());
         let (_, title) = title_parts(item);
         let primary = &item.row_status.primary;
         let fg = match primary.tone {
@@ -254,7 +256,7 @@ impl Inbox {
             primary.text.clone()
         };
         if let Some(a) = &item.row_status.activity {
-            status.push_str(&format!("  ·  {}", a.display_text()));
+            status.push_str(&format!("  ·  {}", a.dashboard_text()));
         }
         let (icon, workflow, color) = match item.eligible_workflows.first() {
             Some(WorkflowKind::Defend) => (Glyph::Shield, "Defend", c.accent),
@@ -286,9 +288,18 @@ impl Inbox {
             // Paint changes must not move this row's text or any following row.
             .border_color(rgba(0))
             .when(selected, |e| e.bg(rgb(c.tint)).border_color(rgb(c.rim)))
-            .when(!selected, |e| e.hover(|e| e.bg(rgb(c.chrome))).child(
-                div().absolute().left(px(11.)).right(px(11.)).bottom(px(-3.)).h(px(1.)).bg(rgb(c.cut))
-            ))
+            .when(!selected, |e| e.hover(|e| e.bg(rgb(c.chrome))))
+            .when(divider, |e| {
+                e.child(div()
+                    .id("pr-divider")
+                    .test_support()
+                    .absolute()
+                    .left(px(11.))
+                    .right(px(11.))
+                    .bottom(px(-3.))
+                    .h(px(1.))
+                    .bg(rgb(c.cut)))
+            })
             .child(
                 row()
                     .gap(px(6.))
@@ -332,12 +343,13 @@ impl Inbox {
         if rows.is_empty() {
             list = list.child(label("No matches. Try a different search.", 13., c.sub).p(px(12.)));
         }
-        for row in rows {
+        let mut rows = rows.into_iter().peekable();
+        while let Some(row) = rows.next() {
             list = match row {
                 ListRow::Header(group, n) => list.child(self.heading(group, n, cx)),
                 ListRow::Pr(item) => list.child(self.control(
                     item.key.slug(),
-                    self.card(item),
+                    self.card(item, rows.peek()),
                     Select(item.key.clone()),
                     cx,
                 )),

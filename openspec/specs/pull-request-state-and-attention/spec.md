@@ -33,7 +33,7 @@ The system MUST track each agent question and go-ahead hold with an opaque ident
 #### Scenario: Combined flèche hold carries distinct review lines and merge plan
 
 - **WHEN** a Grok session holds for approval and merge on `acme/design-kit#64`
-- **THEN** the hold preserves both the exact review lines and the merge method and base branch separately and reports status `Grok holds for approval and merge`
+- **THEN** the hold preserves both the exact review lines and the merge method and base branch separately and reports status `Grok asks to approve and merge`
 
 #### Scenario: Unverified or superseded hold blocks confirmation
 
@@ -87,7 +87,7 @@ The system MUST model mergeability (`Mergeable`, `Conflicting`, `Behind`, `Block
 #### Scenario: With-agent rows lead with the immediate PR blocker and concise provider activity
 
 - **WHEN** a linked coding agent session has a fresh watch heartbeat versus active fixing or reviewing work on an open pull request
-- **THEN** the pull request stays in `With agent` with the underlying role-specific blocker as its primary status and displays only the provider name (`Claude`) when watching or `{Provider} {verb}` (`Codex fixing`, `Grok reviewing`) when actively working
+- **THEN** the pull request stays in `Delegated` with the underlying role-specific blocker as its primary status and displays `{Provider} watching` (`Claude watching`) on the desktop and terminal dashboards when monitoring or `{Provider} {verb}` (`Codex fixing`, `Grok reviewing`) when actively working
 - **AND** an unconfirmed session falls back to ordinary classification with `{Agent} activity unknown`, while an agent interruption (`stopped`, `permission`, `sign-in`, `question`, `hold`) owns the status line cleanly without trailing readiness filler
 
 #### Scenario: Incomplete or overview-only snapshots fail closed without false readiness claims
@@ -125,7 +125,7 @@ The system MUST map each pull request to a team by matching a configured team ke
 
 ### Requirement: Attention grouping, plain-English statuses, ordering, and overdue tracking
 
-The system MUST place each open or merged-today pull request into exactly one group ordered "needs you", "with agent", "waiting", then "done today", sort "needs you" longest working-time wait first, sort "done today" most recently merged first with a default visible cap of 5, exclude closed and older merged pull requests, and mark "needs you" items overdue when elapsed working hours are greater than or equal to the configured threshold (default 8 hours).
+The system MUST place each open or merged-today pull request into exactly one group ordered "needs you", "delegated", "waiting", then "done today", sort "needs you" longest working-time wait first, sort "done today" most recently merged first with a default visible cap of 5, exclude closed and older merged pull requests, and mark "needs you" items overdue when elapsed working hours are greater than or equal to the configured threshold (default 8 hours).
 
 #### Scenario: Working-hours overdue boundary skips weekends and days off
 

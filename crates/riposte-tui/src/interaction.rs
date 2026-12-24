@@ -216,13 +216,7 @@ impl FindFilter {
             .row_status
             .activity
             .as_ref()
-            .map_or_default(riposte_core::board::RowActivity::display_text);
-        let watching_label = item
-            .row_status
-            .activity
-            .as_ref()
-            .filter(|a| a.verb.is_none())
-            .map_or_default(|a| format!("{} watching", a.provider.display_name()));
+            .map_or_default(riposte_core::board::RowActivity::dashboard_text);
         let overview_texts: Vec<String> = item
             .overview_facts
             .iter()
@@ -247,7 +241,7 @@ impl FindFilter {
             secondary_text.as_str(),
             secondary_compact.as_str(),
             activity_display.as_str(),
-            watching_label.as_str(),
+            item.group.label(),
         ]);
         for fact in &overview_texts {
             fields.push(fact.as_str());
@@ -1464,9 +1458,9 @@ mod tests {
 
         // Feedback banner: active at 2,999 ms, cleared at 3,000 ms.
         let mut fb = FeedbackState::default();
-        fb.show("No hold on this PR.", Instant::now());
+        fb.show("No go-ahead pending.", Instant::now());
         tokio::time::advance(Duration::from_millis(2_999)).await;
-        assert_eq!(fb.current(Instant::now()), Some("No hold on this PR."));
+        assert_eq!(fb.current(Instant::now()), Some("No go-ahead pending."));
         assert!(!fb.expire(Instant::now()));
 
         tokio::time::advance(Duration::from_millis(1)).await;

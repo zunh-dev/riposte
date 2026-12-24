@@ -12,11 +12,11 @@ rows:
 04 |│   Merged                  6     ▂▄▃▅▃█▄▆                                     │|
 05 |│   WEB 3   API 2   KIT 1                                                      │|
 06 |│                                                                              │|
-07 |│   Ready to merged      4.2h     ▅▆▄█▃▅▃▂  faster                             │|
+07 |│   Time to merge        4.2h     ▅▆▄█▃▅▃▂  faster                             │|
 08 |│   First human review   1.1h     ▃▄█▃▂▃▂▂  steady                             │|
 09 |│   Rounds                1.5     ▄▃█▃▃▂▂▂  steady                             │|
 10 |│                                                                              │|
-11 |│   Medians in working hours                                                   │|
+11 |│   Median times use working hours                                             │|
 12 |│                                                                              │|
 13 |│ 🧊 Stuck  2 ──────────────────────────────────────────────────────────────── │|
 14 |│                                                                              │|
@@ -28,7 +28,7 @@ rows:
 20 |│                                                                              │|
 21 |│ Your reviews ─────────────────────────────────────────────────────────────── │|
 22 |├──────────────────────────────────────────────────────────────────────────────┤|
-23 |│ Report Not written yet  [ r Write report ]    Claude · local only            │|
+23 |│ Report No draft yet  [ r Write report ]    Claude · local only               │|
 24 |│ Shipped      Reviewed      Stuck      Next                                   │|
 25 |│                                                                              │|
 26 |├──────────────────────────────────────────────────────────────────────────────┤|
@@ -45,7 +45,7 @@ style_runs:
 08: [0..1:fg=i241 bg=- mod=-] [2..23:fg=i240 bg=- mod=-] [23..29:fg=i235 bg=- mod=B] [29..42:fg=i235 bg=- mod=-] [42..50:fg=i240 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 09: [0..1:fg=i241 bg=- mod=-] [2..23:fg=i240 bg=- mod=-] [23..29:fg=i235 bg=- mod=B] [29..42:fg=i235 bg=- mod=-] [42..50:fg=i240 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 10: [0..1:fg=i241 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
-11: [0..1:fg=i241 bg=- mod=-] [2..28:fg=i240 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
+11: [0..1:fg=i241 bg=- mod=-] [2..34:fg=i240 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 12: [0..1:fg=i241 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 13: [0..1:fg=i241 bg=- mod=-] [2..13:fg=i235 bg=- mod=B] [13..78:fg=i241 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 14: [0..1:fg=i241 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
@@ -57,7 +57,7 @@ style_runs:
 20: [0..1:fg=i241 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 21: [0..1:fg=i241 bg=- mod=-] [2..14:fg=i235 bg=- mod=B] [14..78:fg=i241 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 22: [0..80:fg=i241 bg=- mod=-]
-23: [0..1:fg=i241 bg=- mod=-] [2..9:fg=i235 bg=- mod=B] [9..24:fg=i240 bg=- mod=-] [24..26:fg=i235 bg=- mod=-] [26..44:fg=i235 bg=- mod=B] [44..48:fg=i235 bg=- mod=-] [48..54:fg=i25 bg=- mod=-] [54..67:fg=i240 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
+23: [0..1:fg=i241 bg=- mod=-] [2..9:fg=i235 bg=- mod=B] [9..21:fg=i240 bg=- mod=-] [21..23:fg=i235 bg=- mod=-] [23..41:fg=i235 bg=- mod=B] [41..45:fg=i235 bg=- mod=-] [45..51:fg=i25 bg=- mod=-] [51..64:fg=i240 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 24: [0..1:fg=i241 bg=- mod=-] [2..44:fg=i240 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 25: [0..1:fg=i241 bg=- mod=-] [79..80:fg=i241 bg=- mod=-]
 26: [0..80:fg=i241 bg=- mod=-]
@@ -88,7 +88,7 @@ hit_rects:
 [70, 76) x [27, 28) Board -> FooterAction { action: Quit }
 [52, 59) x [0, 1) Overlay -> WeekOlder
 [70, 78) x [0, 1) Overlay -> ModalBack
-[26, 44) x [23, 24) Overlay -> WeekWriteReport
+[23, 41) x [23, 24) Overlay -> WeekWriteReport
 [18, 36) x [27, 28) Overlay -> WeekWriteReport
 [38, 44) x [27, 28) Overlay -> ModalBack
 [46, 52) x [27, 28) Overlay -> FooterAction { action: Help }

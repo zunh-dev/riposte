@@ -98,12 +98,12 @@ fn history(event: &PrEventKind, c: Palette) -> Div {
 
 fn status(s: &SessionSnapshot) -> &'static str {
     match s.signal {
-        SessionSignal::Question { .. } => "Ask",
-        SessionSignal::Hold { .. } => "Hold",
+        SessionSignal::Question { .. } => "Question",
+        SessionSignal::Hold { .. } => "Go-ahead",
         SessionSignal::Watching { .. } => "Watching",
         SessionSignal::Stopped { .. } => "Exited",
-        SessionSignal::Unconfirmed { .. } => "Unconfirmed",
-        SessionSignal::PermissionRequired { .. } => "Permission",
+        SessionSignal::Unconfirmed { .. } => "Status unknown",
+        SessionSignal::PermissionRequired { .. } => "Needs permission",
         SessionSignal::SignInRequired { .. } => "Sign in",
         SessionSignal::Active { .. } => "Working",
     }
@@ -152,12 +152,9 @@ impl Inbox {
             .border_b_1()
             .border_color(rgb(c.cut))
             .child(
-                row()
+                img(Arc::clone(&icons::APP_ICON))
                     .size(px(29.))
-                    .rounded(px(8.))
-                    .justify_center()
-                    .bg(rgb(0x5957d6))
-                    .child(Glyph::Foil.draw(25., 0xffffff)),
+                    .flex_shrink_0(),
             )
             .child(bold("Riposte", 17., c.ink).mr(px(if compact { 16. } else { 38. })))
             .child(label(if self.week { "Week" } else { "Inbox" }, 13., c.sub))
@@ -231,7 +228,7 @@ impl Inbox {
                 .join(", ");
             notices = notices.child(
                 banner(format!(
-                    "Auto finish enabled for {list}. Agents can finish without a go-ahead."
+                    "Auto is on for {list}. Agents can approve or merge without asking."
                 ))
                 .child(self.button(
                     "Acknowledge",
@@ -257,7 +254,12 @@ impl Inbox {
             ));
         } else if s.refresh.offline_since.is_some() {
             notices = notices.child(banner(
-                "Offline · Showing saved data. Go ahead needs a fresh verification.".into(),
+                if s.refresh.has_cache {
+                    "Offline. Showing saved PRs. Reconnect to verify plans."
+                } else {
+                    "Offline. Reconnect and refresh to load PRs."
+                }
+                .into(),
             ));
         }
         if let Some(msg) = &self.notice {
@@ -290,7 +292,7 @@ impl Inbox {
             } else if self.snapshot.refresh.refreshing {
                 "Loading pull requests…"
             } else if !self.snapshot.refresh.has_cache {
-                "Waiting for the first refresh"
+                "Refresh to load pull requests"
             } else {
                 "No open pull requests"
             };
@@ -300,12 +302,14 @@ impl Inbox {
                 .items_center()
                 .gap(px(12.))
                 .child(bold(title, 18., c.sub))
-                .when(empty, |e| {
-                    e.child(label(
-                        "Check gh auth status and your configured repositories.",
-                        14.,
-                        c.sub,
-                    ))
+                .when(empty && !self.snapshot.refresh.refreshing, |e| {
+                    e.when(self.snapshot.refresh.has_cache, |e| {
+                        e.child(label(
+                            "You can check which repositories are listed in Settings.",
+                            14.,
+                            c.sub,
+                        ))
+                    })
                     .child(self.button(
                         "Refresh",
                         Send(UserAction::Refresh { force_pr: None }),
@@ -335,7 +339,7 @@ impl Inbox {
         let source = self.overrides.get(&d.pr_key);
         let provider = source.copied().unwrap_or(d.next_launch.provider);
         let source = if source.is_some() {
-            "picker".into()
+            "your choice".into()
         } else {
             d.next_launch.winning_source.to_string()
         };
@@ -460,7 +464,7 @@ impl Inbox {
             );
         }
         if item.readiness.is_empty() {
-            checklist = checklist.child(label("Waiting for PR details", 13., c.sub));
+            checklist = checklist.child(label("Loading PR details…", 13., c.sub));
         }
         details = details.child(checklist).child(line(c));
         let mut timeline = col().gap(px(7.)).child(

@@ -14,7 +14,7 @@ context: |
   Link between them instead of duplicating details.
 
   Vocabulary used in specs:
-  - Groups: "needs you", "with agent", "waiting", "done today".
+  - Groups: "needs you", "delegated", "waiting", "done today".
   - Workflows: "attack" reviews a teammate's PR, "defend" gets your own PR merged,
     "flèche" lands a bot-authored package update.
   - "hold" means an agent pauses for your explicit "go-ahead" before approving or merging.

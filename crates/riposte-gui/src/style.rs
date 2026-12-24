@@ -166,6 +166,15 @@ impl Inbox {
             {
                 Binding::Confirm
             }
+            Send(UserAction::DecideHold { request }) => {
+                let riposte_app::store::HoldDecision::NotYet { note: Some(note) } =
+                    &request.decision
+                else {
+                    return None;
+                };
+                let index = decisions::PRESETS.iter().position(|v| *v == note)?;
+                *keys::OPTIONS.get(index)?
+            }
             Send(UserAction::StartWorkflow {
                 finish_override: Some(FinishMode::Auto),
                 ..
