@@ -422,7 +422,13 @@ impl Inbox {
                     plan, defer: false, ..
                 },
                 K::Confirm,
-            ) if bottom() => decide(plan, HoldDecision::Go),
+            ) => {
+                if bottom() {
+                    decide(plan, HoldDecision::Go)
+                } else {
+                    Explain("Scroll to the bottom to review the full plan before confirming.")
+                }
+            }
             (
                 Dialog::Hold {
                     plan, defer: true, ..
@@ -460,10 +466,13 @@ impl Inbox {
                 launch(key, *kind, Some(*p), FinishMode::Auto)
             }
             (Dialog::Quit, K::Confirm) if !self.busy() => ConfirmQuit,
-            (Dialog::Notices, K::Acknowledge) if bottom() => {
-                Send(UserAction::AcknowledgeAutoExposure {
-                    exposure_id: self.snapshot.config.auto_exposure.as_ref()?.exposure_id,
-                })
+            (Dialog::Notices, K::Acknowledge) => {
+                let exposure_id = self.snapshot.config.auto_exposure.as_ref()?.exposure_id;
+                if bottom() {
+                    Send(UserAction::AcknowledgeAutoExposure { exposure_id })
+                } else {
+                    Explain("Scroll to the bottom before acknowledging.")
+                }
             }
             _ => return None,
         })

@@ -63,24 +63,72 @@ async fn live() -> Result<LiveBackend, Box<dyn std::error::Error>> {
     Ok(LiveBackend::start(options).await?)
 }
 
-fn main() -> Result<(), String> {
+const USAGE: &str =
+    "Usage: riposte-gui [--demo] [--light | --dark] [--compact | --wide] [--version] [--help]";
+
+#[derive(Debug, PartialEq)]
+enum CliOutcome {
+    Run {
+        demo: bool,
+        mode: ThemeMode,
+        dimensions: Size<Pixels>,
+    },
+    Print(String),
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliOutcome, String> {
     let mut demo = false;
     let mut mode = ThemeMode::System;
     let mut dimensions = size(px(1280.), px(800.));
-    for arg in std::env::args().skip(1) {
+    for arg in args {
         match arg.as_str() {
             "--demo" => demo = true,
             "--compact" => dimensions = size(px(960.), px(680.)),
             "--wide" => dimensions = size(px(1728.), px(1080.)),
             "--dark" => mode = ThemeMode::Dark,
             "--light" => mode = ThemeMode::Light,
-            _ => {
-                return Err(
-                    "Usage: riposte-gui [--demo] [--light | --dark] [--compact | --wide]".into(),
-                );
+            "--version" | "-V" => {
+                return Ok(CliOutcome::Print(format!(
+                    "riposte-gui {}\n",
+                    env!("CARGO_PKG_VERSION")
+                )));
             }
+            "--help" | "-h" => {
+                return Ok(CliOutcome::Print(format!(
+                    "{USAGE}\n\n\
+                     Options:\n  \
+                     --demo       Run with in-memory fixtures (no GitHub or config I/O)\n  \
+                     --light      Force light appearance\n  \
+                     --dark       Force dark appearance\n  \
+                     --compact    Start in a compact 960x680 window\n  \
+                     --wide       Start in a wide 1728x1080 window\n  \
+                     -V, --version  Print version\n  \
+                     -h, --help     Print help\n"
+                )));
+            }
+            _ => return Err(USAGE.into()),
         }
     }
+    Ok(CliOutcome::Run {
+        demo,
+        mode,
+        dimensions,
+    })
+}
+
+fn main() -> Result<(), String> {
+    let (demo, mode, dimensions) = match parse_args(std::env::args().skip(1))? {
+        CliOutcome::Print(text) => {
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(text.as_bytes());
+            return Ok(());
+        }
+        CliOutcome::Run {
+            demo,
+            mode,
+            dimensions,
+        } => (demo, mode, dimensions),
+    };
     let runtime = Runtime::new().map_err(|e| clean(&e.to_string()))?;
     let backend: Arc<dyn UiBackend> = if demo {
         Arc::new(DemoBackend::new())
@@ -181,6 +229,7 @@ enum Intent {
     Focus,
     Expand,
     Collapse,
+    DismissTerminal,
     Quit,
     ConfirmQuit,
 }
