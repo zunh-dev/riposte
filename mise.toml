@@ -41,7 +41,7 @@ run = "cargo run --bin riposte"
 [tasks.gui-dev]
 description = "Run the native Inbox (pass --demo for offline fixtures)"
 dir = "crates/riposte-gui"
-run = "cargo run --locked --"
+run = "bash ../../scripts/gui-dev.sh"
 
 [tasks.gui-check]
 description = "Check the isolated desktop package"

@@ -921,10 +921,7 @@ pub fn apply_setup_plan(plan: &SetupPlan) -> Result<(), FlowError> {
     apply_setup_plan_with_hook(plan, |_| {})
 }
 
-fn apply_setup_plan_with_hook<H>(
-    plan: &SetupPlan,
-    mut before_commit_hook: H,
-) -> Result<(), FlowError>
+fn apply_setup_plan_with_hook<H>(plan: &SetupPlan, before_commit_hook: H) -> Result<(), FlowError>
 where
     H: FnMut(&Path),
 {
@@ -932,14 +929,28 @@ where
         return Ok(());
     }
 
+    write_config(
+        &plan.config_path,
+        &plan.resolved_target_path,
+        plan.original_sha256.as_deref(),
+        &plan.final_content,
+        before_commit_hook,
+    )
+}
+
+pub fn write_config(
+    config_path: &Path,
+    target: &Path,
+    original_sha256: Option<&str>,
+    content: &str,
+    mut before_commit_hook: impl FnMut(&Path),
+) -> Result<(), FlowError> {
     // Re-verify TOML validity right before writing.
-    Config::parse_str(&plan.final_content, &plan.config_path)
+    Config::parse_str(content, config_path)
         .map_err(|err| FlowError::Runtime(format!("refusing to write invalid config: {err}")))?;
 
-    let target = &plan.resolved_target_path;
-
     // Fast-fail before creating directories if a fresh target already appeared.
-    if !plan.is_existing {
+    if original_sha256.is_none() {
         match fs::symlink_metadata(target) {
             Ok(_) => {
                 return Err(FlowError::Runtime(format!(
@@ -964,13 +975,13 @@ where
     let lock_path = sibling_config_lock_path(target);
     let _lock = acquire_config_lock_0600(&lock_path)?;
 
-    verify_setup_target_unchanged(plan, target, "while waiting for confirmation")?;
-    let tmp_path = stage_temp_config_file_0600(target, plan.final_content.as_bytes())?;
+    verify_setup_target_unchanged(original_sha256, target, "while waiting for confirmation")?;
+    let tmp_path = stage_temp_config_file_0600(target, content.as_bytes())?;
 
     before_commit_hook(target);
 
-    if plan.is_existing {
-        if let Err(err) = verify_setup_target_unchanged(plan, target, "during write") {
+    if original_sha256.is_some() {
+        if let Err(err) = verify_setup_target_unchanged(original_sha256, target, "during write") {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -980,16 +991,16 @@ where
         }
         Ok(())
     } else {
-        publish_new_config_file(&tmp_path, target, plan.final_content.as_bytes())
+        publish_new_config_file(&tmp_path, target, content.as_bytes())
     }
 }
 
 fn verify_setup_target_unchanged(
-    plan: &SetupPlan,
+    original_sha256: Option<&str>,
     target: &Path,
     phase: &str,
 ) -> Result<(), FlowError> {
-    if plan.is_existing {
+    if original_sha256.is_some() {
         let current_bytes = match fs::read(target) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -1001,7 +1012,7 @@ fn verify_setup_target_unchanged(
             Err(err) => return Err(err.into()),
         };
         let current_sha = sha256_hex(&current_bytes);
-        if plan.original_sha256.as_deref() != Some(current_sha.as_str()) {
+        if original_sha256 != Some(current_sha.as_str()) {
             return Err(FlowError::Runtime(format!(
                 "configuration file {} was modified {phase}; aborting without discarding concurrent edits",
                 clean_single_line(&target.to_string_lossy())

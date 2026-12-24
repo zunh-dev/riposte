@@ -8,22 +8,14 @@ impl Inbox {
     }
 
     fn select_row(&mut self, key: PrKey) {
-        // The scroll container includes a header for each group and
-        // an empty-state row when the first group is clear.
-        let items = self.visible();
-        if let Some(i) = items.iter().position(|v| v.key == key) {
-            let groups = items[..=i]
-                .windows(2)
-                .filter(|pair| pair[0].group != pair[1].group)
-                .count()
-                + 1;
-            let empty = if items[0].group == AttentionGroup::NeedsYou {
-                0
-            } else {
-                2
-            };
-            self.list_scroll.scroll_to_item(i + groups + empty);
+        if let Some(i) = self
+            .rows()
+            .iter()
+            .position(|row| matches!(row, sidebar::ListRow::Pr(item) if item.key == key))
+        {
+            self.list_scroll.scroll_to_item(i);
         }
+        self.last_fold = None;
         self.selected = Some(key);
         self.all_history = false;
         self.expanded = false;
@@ -45,6 +37,7 @@ impl Inbox {
             self.focus.focus(window, cx);
         }
         match action {
+            Preferences(action) => self.settings_action(action, window, cx),
             Explain(message) => self.notice = Some(message.into()),
             Edit => {
                 self.draft.focus_handle(cx).focus(window, cx);
@@ -74,13 +67,53 @@ impl Inbox {
                     .clamp(-scroll.max_offset().y, px(0.));
                 scroll.set_offset(offset);
             }
+            Category(category) => {
+                self.category = category;
+                self.last_fold = None;
+                if let Some(group) = category {
+                    self.folded.remove(&group);
+                }
+                self.act(ClearSearch, window, cx);
+            }
+            Fold(group, fold) => {
+                if fold {
+                    self.folded.insert(group);
+                    self.last_fold = Some(group);
+                } else {
+                    self.folded.remove(&group);
+                    self.last_fold = None;
+                    self.selected = self
+                        .visible()
+                        .iter()
+                        .find(|i| i.group == group)
+                        .map(|i| i.key.clone())
+                        .or_else(|| self.selected.clone());
+                }
+                self.focus.focus(window, cx);
+            }
+            ClearSearch => {
+                self.saved_search = None;
+                self.details_focus = false;
+                if !self.query.is_empty() {
+                    self.selected = self.before_search.take();
+                }
+                self.query.clear();
+                self.search.update(cx, |s, cx| s.set_value("", window, cx));
+                self.list_scroll.set_offset(Point::default());
+                self.week = false;
+                self.focus.focus(window, cx);
+            }
             RestoreSearch => {
                 let (query, selected) = self
                     .saved_search
                     .take()
                     .unwrap_or_else(|| (String::new(), self.selected.clone()));
+                if query.is_empty() && !self.query.is_empty() {
+                    self.selected = self.before_search.take().or(selected);
+                } else {
+                    self.selected = selected;
+                }
                 self.query = query.clone();
-                self.selected = selected;
                 self.search
                     .update(cx, |s, cx| s.set_value(query, window, cx));
                 self.focus.focus(window, cx);
@@ -92,16 +125,30 @@ impl Inbox {
                 self.saved_search = None;
                 self.details_focus = false;
                 self.team = team;
+                self.last_fold = None;
                 self.week = false;
                 self.list_scroll.set_offset(Point::default());
                 self.focus.focus(window, cx);
             }
             Select(key) => {
                 if !self.visible().iter().any(|i| i.key == key) {
-                    self.team = None;
+                    if let Some(item) = self.snapshot.board.items.iter().find(|i| i.key == key) {
+                        let group = item.group;
+                        if self
+                            .team
+                            .as_ref()
+                            .is_some_and(|t| Some(t) != item.team.as_ref())
+                        {
+                            self.team = None;
+                        }
+                        self.reveal(group);
+                        if group == AttentionGroup::DoneToday {
+                            self.show_done = true;
+                        }
+                    }
                     self.query.clear();
+                    self.before_search = None;
                     self.search.update(cx, |s, cx| s.set_value("", window, cx));
-                    self.show_done = true;
                 }
                 self.details_focus = false;
                 self.saved_search = None;
@@ -178,9 +225,18 @@ impl Inbox {
                     self.focus.focus(window, cx);
                 }
                 self.dialog_generation = self.dialog_generation.wrapping_add(1);
+                let settings = dialog == Dialog::Settings;
                 self.dialog = Some(dialog);
+                self.settings = None;
+                if settings {
+                    self.open_settings(window, cx);
+                }
             }
             Cancel => {
+                if self.settings.as_ref().is_some_and(|s| s.saving) {
+                    return;
+                }
+                self.settings = None;
                 self.dialog = None;
                 self.focus.focus(window, cx);
             }
@@ -242,7 +298,6 @@ impl Inbox {
                 .map_err(|e| e.to_string())
                 .and_then(|r| r.map_err(|e| e.to_string()));
             let _ = this.update_in(cx, |this, w, cx| {
-                this.pending.retain(|a| a != &action);
                 let quiet = matches!(
                     action,
                     UserAction::SetFocused { .. }
@@ -253,6 +308,7 @@ impl Inbox {
                 // The watch wake and the reply can arrive in either order.
                 let snapshot = this.client.subscribe().borrow().clone();
                 this.receive(snapshot, w, cx);
+                this.pending.retain(|a| a != &action);
                 match result {
                     Ok(ActionOutcome::InteractiveHandoff { session, spec }) => {
                         this.overrides.remove(&session.pr_key);

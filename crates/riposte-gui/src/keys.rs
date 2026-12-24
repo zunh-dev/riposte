@@ -125,6 +125,9 @@ impl Inbox {
             m.control && m.shift && !m.alt || m.alt && !m.control
         };
         let k = key.key.as_str();
+        if self.dialog == Some(Dialog::Settings) {
+            return self.settings_key(k, primary, m.shift, w);
+        }
         if nav && matches!(k, "q" | "w") {
             return Some(Quit);
         }
@@ -143,6 +146,19 @@ impl Inbox {
             };
         }
         if self.dialog.is_none() {
+            if m.alt
+                && !m.control
+                && !m.platform
+                && !m.shift
+                && self.focus.is_focused(w)
+                && !self.week
+                && let Some(intent) = self.sidebar_key(k)
+            {
+                return Some(intent);
+            }
+            if primary && k == "," {
+                return Some(Show(Dialog::Settings));
+            }
             if primary && k == "k" {
                 return Some(Show(Dialog::Commands));
             }
@@ -185,7 +201,7 @@ impl Inbox {
             return;
         };
         let context = match &self.dialog {
-            Some(Dialog::Commands) => return,
+            Some(Dialog::Commands | Dialog::Settings) => return,
             Some(Dialog::Picker(_)) => F::Picker,
             Some(Dialog::Ask(..)) => F::Question,
             Some(Dialog::Hold { defer: true, .. }) => F::NotYet,
@@ -536,6 +552,9 @@ impl Inbox {
         let mac = cfg!(target_os = "macos");
         out = out.child(bold("Desktop and terminal", 14., c.accent).mt(px(6.)));
         for (name, k) in [
+            ("Previous / next queue", "↑ / ↓"),
+            ("Collapse / expand group", "← / →"),
+            ("Settings", ","),
             ("Commands", "K"),
             ("Find", "F"),
             ("Return to board", "B"),
@@ -544,9 +563,11 @@ impl Inbox {
             ("Expand terminal", "E"),
             ("Toggle terminal", "T"),
         ] {
-            let modifier = if mac {
+            let modifier = if k.contains('/') {
+                if mac { "⌥" } else { "Alt+" }
+            } else if mac {
                 "⌘"
-            } else if matches!(k, "K" | "F") {
+            } else if matches!(k, "K" | "F" | ",") {
                 "Ctrl+"
             } else {
                 "Alt+"

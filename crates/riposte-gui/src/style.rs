@@ -131,6 +131,19 @@ pub fn line(c: Palette) -> Div {
     div().h(px(1.)).bg(rgb(c.cut)).w_full().flex_shrink_0()
 }
 
+pub fn action_body(c: Palette) -> Div {
+    row()
+        .h(px(32.))
+        .flex_shrink_0()
+        .bg(rgb(c.paper))
+        .border_1()
+        .border_color(rgb(c.cut))
+        .px(px(11.))
+        .rounded(px(7.))
+        .gap(px(8.))
+        .hover(|e| e.bg(rgb(c.hover)))
+}
+
 impl Inbox {
     fn button_hint(&self, action: &Intent) -> Option<String> {
         use Intent::*;
@@ -182,10 +195,55 @@ impl Inbox {
         action: Intent,
         cx: &Context<Self>,
     ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
-        body.id(id.into())
+        let id = id.into();
+        let hint = self.button_hint(&action);
+        let tip = match &action {
+            Intent::Theme(_) | Intent::Show(Dialog::Session(_)) => Some(id.to_string()),
+            Intent::Show(Dialog::Help) => {
+                Some(format!("Keyboard shortcuts   {}", self.hint(Binding::Help)))
+            }
+            Intent::Show(Dialog::Settings) => Some(
+                if cfg!(target_os = "macos") {
+                    "Settings   ⌘,"
+                } else {
+                    "Settings   Ctrl+,"
+                }
+                .into(),
+            ),
+            Intent::Show(Dialog::Commands) => Some(
+                if cfg!(target_os = "macos") {
+                    "Commands   ⌘K"
+                } else {
+                    "Commands   Ctrl+K"
+                }
+                .into(),
+            ),
+            Intent::ClearSearch => Some("Clear search".into()),
+            Intent::Preferences(settings::Action::Save) => Some(
+                if cfg!(target_os = "macos") {
+                    "Save changes   ⌘S"
+                } else {
+                    "Save changes   Ctrl+S"
+                }
+                .into(),
+            ),
+            Intent::Send(UserAction::OpenBrowser { .. }) => {
+                Some(format!("Open in browser   {}", self.hint(Binding::Browser)))
+            }
+            _ => hint.map(|k| {
+                format!(
+                    "{}   {k}",
+                    id.split_once('-').map_or(id.as_ref(), |(name, _)| name)
+                )
+            }),
+        };
+        body.id(id)
+            .when_some(tip, |e, text| {
+                e.tooltip(move |_, cx| gpui_cn::Tooltip::build(text.clone(), cx))
+            })
             .test_support()
             .cursor_pointer()
-            .hover(|e| e.opacity(0.82))
+            .active(|e| e.opacity(0.78))
             .on_click(cx.listener(move |this, _, w, cx| {
                 cx.stop_propagation();
                 this.act(action.clone(), w, cx);
@@ -207,19 +265,7 @@ impl Inbox {
         };
         self.control(
             id,
-            row()
-                .h(px(30.))
-                .flex_shrink_0()
-                .bg(rgb(c.paper))
-                .border_1()
-                .border_color(rgb(c.cut))
-                .px(px(11.))
-                .rounded(px(7.))
-                .gap(px(9.))
-                .child(bold(title, 13., c.second).whitespace_nowrap())
-                .when_some(self.button_hint(&action), |e, key| {
-                    e.child(chip(key, c.second, c.hover))
-                }),
+            action_body(c).child(bold(title, 13., c.second).whitespace_nowrap()),
             action,
             cx,
         )
@@ -240,16 +286,7 @@ impl Inbox {
                 .px(px(14.))
                 .rounded(px(7.))
                 .gap(px(9.))
-                .child(bold(title, 13., c.on_fill))
-                .when_some(self.button_hint(&action), |e, key| {
-                    e.child(
-                        bold(key, 11.5, c.on_fill)
-                            .border_1()
-                            .border_color(rgb(c.on_fill))
-                            .rounded(px(4.))
-                            .px(px(4.)),
-                    )
-                }),
+                .child(bold(title, 13., c.on_fill)),
             action,
             cx,
         )
@@ -267,19 +304,11 @@ impl Inbox {
         };
         self.control(
             id,
-            bold(
-                if let Some(hint) = self.button_hint(&action) {
-                    format!("{title}   {hint}")
-                } else {
-                    title
-                },
-                12.5,
-                self.colors.accent,
-            )
-            .flex_shrink_0()
-            .px(px(6.))
-            .py(px(4.))
-            .rounded(px(5.)),
+            bold(title, 12.5, self.colors.accent)
+                .flex_shrink_0()
+                .px(px(6.))
+                .py(px(4.))
+                .rounded(px(5.)),
             action,
             cx,
         )

@@ -8,10 +8,12 @@ Everything personal to your setup lives in one file: `~/.config/riposte/config.t
 |---|---|
 | Create the file | Run `riposte setup`. It inspects your recent PRs, local clones, installed agents, and Rex sessions, previews the file, and writes it after confirmation. |
 | Add new repos or teams later | Run `riposte setup` again. It appends only missing entries without touching existing lines or comments. |
-| Change a setting | Edit `config.toml` in any editor and save. A running dashboard reloads automatically within a second. |
+| Change a setting | Open **Settings** from the desktop gear or edit `config.toml` in any editor and save. A running dashboard reloads automatically within a second. |
 | Validate it | Run `riposte config check`. It checks syntax, unknown keys, agent binaries, and local repository folders. |
 | Let an agent update it | Ask your coding agent (for example, "add this repo to riposte" or "mark next week as days off") using the embedded `/riposte` skill. |
 | Start fresh | Move the existing file aside and run `riposte setup`. |
+
+Desktop Settings offers guided edits for notifications, appearance, agents, working hours, team keys, finish modes and common shortcuts. The **config.toml** tab edits the entire draft. **Save changes** validates the file first. If another editor saved changes, copy your draft before reopening Settings. In demo mode, changes last only until you quit.
 
 Symlinked dotfile setups are supported: `riposte setup` follows symlinks when appending.
 

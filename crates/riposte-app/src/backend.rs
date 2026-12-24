@@ -800,6 +800,26 @@ pub trait UiBackend: fmt::Debug + Send + Sync {
         target: &'a SessionTarget,
     ) -> BoxFuture<'a, Result<AttachOutcome, BackendError>>;
 
+    /// Opens the current configuration on a blocking worker.
+    ///
+    /// # Errors
+    /// Returns a diagnostic if editing is unsupported or the file cannot be read safely.
+    fn open_settings(&self) -> Result<crate::settings::SettingsDocument, String> {
+        Err("Settings unavailable".into())
+    }
+
+    /// Commits an explicit edit on a blocking worker.
+    ///
+    /// # Errors
+    /// Refuses invalid, stale or unsupported edits.
+    fn save_settings(
+        &self,
+        _original: &crate::settings::SettingsDocument,
+        _text: &str,
+    ) -> Result<(), String> {
+        Err("Settings unavailable".into())
+    }
+
     /// Returns a saved in-memory draft for hosts without files. Live reports
     /// stay on disk and use the validated `OpenReport` action exclusively.
     fn report_preview(&self, _iso_week: &str) -> Option<String> {
@@ -980,6 +1000,7 @@ pub fn restore_viewer_from_metadata(explicit: &Viewer, meta: &RefreshMetadata) -
 /// hold verification, live config reload, multi-agent adapters, and single-channel alert routing.
 #[derive(Clone)]
 pub struct LiveBackend {
+    config_path: std::path::PathBuf,
     snapshot_rx: watch::Receiver<Arc<DashboardSnapshot>>,
     cmd_tx: mpsc::Sender<ActorCommand>,
     shutting_down: Arc<AtomicBool>,
@@ -1148,6 +1169,7 @@ impl LiveBackend {
     /// Returns [`BackendError::Store`] if initial SQLite cache reads fail.
     #[allow(clippy::too_many_lines)]
     pub async fn start(cfg: LiveBackendConfig) -> Result<Self, BackendError> {
+        let config_path = cfg.config_reloader.path().to_owned();
         let data_poll = cfg
             .data_version_poll_interval
             .clamp(Duration::from_millis(10), MAX_DATA_VERSION_POLL_INTERVAL);
@@ -1303,6 +1325,7 @@ impl LiveBackend {
         });
 
         Ok(Self {
+            config_path,
             snapshot_rx,
             cmd_tx,
             shutting_down: Arc::new(AtomicBool::new(false)),
@@ -1319,6 +1342,18 @@ impl LiveBackend {
 }
 
 impl UiBackend for LiveBackend {
+    fn open_settings(&self) -> Result<crate::settings::SettingsDocument, String> {
+        crate::settings::SettingsDocument::open(&self.config_path)
+    }
+
+    fn save_settings(
+        &self,
+        original: &crate::settings::SettingsDocument,
+        text: &str,
+    ) -> Result<(), String> {
+        original.save(&self.config_path, text)
+    }
+
     fn subscribe(&self) -> watch::Receiver<Arc<DashboardSnapshot>> {
         self.snapshot_rx.clone()
     }

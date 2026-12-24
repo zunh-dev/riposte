@@ -326,13 +326,14 @@ impl Inbox {
             .height
             .unwrap_or(height * if height < px(730.) { 0.24 } else { 0.27 })
             .clamp(px(116.), height * 0.63);
+        let header_height = px(38.);
         let head = row()
             .px(px(15.))
-            .h(px(36.))
+            .h(header_height)
             .gap(px(8.))
             .flex_shrink_0()
             .bg(rgb(if focused { c.tint } else { c.chrome }))
-            .child(mono(">_", 14., c.accent))
+            .child(Glyph::Terminal.draw(16., c.accent))
             .child(bold(provider, 13., c.ink))
             .child(label(info, 12., c.sub).truncate().flex_1())
             .when(focused, |e| {
@@ -364,30 +365,44 @@ impl Inbox {
                 cx,
             ));
         col()
+            .relative()
             .w_full()
             .overflow_hidden()
             .bg(rgb(c.term))
             .when(self.expanded, |e| e.flex_1())
             .when(!self.expanded, |e| {
-                e.h(if self.collapsed { px(41.) } else { size })
+                e.h(if self.collapsed { header_height } else { size })
                     .flex_shrink_0()
             })
+            .child(head)
+            // Overlay the hit target on the header so the divider paints just one hairline.
             .child(
                 div()
-                    .h(px(5.))
-                    .flex_shrink_0()
+                    .id("terminal-divider")
+                    .test_support()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(8.))
                     .border_t_1()
-                    .border_color(rgb(if focused { c.accent } else { c.cut }))
+                    .border_color(rgb(if focused || self.resize_start.is_some() {
+                        c.accent
+                    } else {
+                        c.cut
+                    }))
                     .when(!self.expanded && !self.collapsed, |e| {
                         e.cursor(CursorStyle::ResizeUpDown)
-                            .hover(move |e| e.bg(rgb(c.rim)))
+                            .hover(move |e| e.border_color(rgb(c.accent)))
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, _| this.dragging = true),
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    this.resize_start = Some((ev.position.y, size));
+                                    cx.notify();
+                                }),
                             )
                     }),
             )
-            .child(head)
             .when(!self.collapsed, |e| {
                 e.child(
                     div()

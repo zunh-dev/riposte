@@ -2,7 +2,6 @@ use super::*;
 use Intent::*;
 use riposte_core::{
     agent::SessionSignal,
-    board::RowClauseTone,
     pull::{PrEventKind, ReadinessState, ReviewVerdict},
     week::format_compact_age,
 };
@@ -15,7 +14,7 @@ pub fn ownership(item: &BoardItem) -> &str {
     }
 }
 
-fn title_parts(item: &BoardItem) -> (String, String) {
+pub(super) fn title_parts(item: &BoardItem) -> (String, String) {
     let title = clean(&item.title);
     if let Some((tag, rest)) = title.split_once(' ')
         && let Some((prefix, number)) = tag.trim_matches(['[', ']', '(', ')']).split_once('-')
@@ -30,37 +29,71 @@ fn title_parts(item: &BoardItem) -> (String, String) {
     (String::new(), title)
 }
 
-fn history(event: &PrEventKind) -> String {
+fn history(event: &PrEventKind, c: Palette) -> Div {
     use PrEventKind::*;
-    match event {
-        CommitPushed { sha, author } => format!(
-            "{author} pushed {}",
-            sha.chars().take(7).collect::<String>()
-        ),
+    let (icon, actor, verb, color) = match event {
+        CommitPushed { author, .. } => (Glyph::Commit, author.as_str(), "pushed", c.second),
         ReviewSubmitted {
             author, verdict, ..
-        } => format!(
-            "{author} {}",
-            match verdict {
-                ReviewVerdict::Approved => "approved",
-                ReviewVerdict::ChangesRequested => "requested changes",
-                ReviewVerdict::Commented => "left a review",
-                ReviewVerdict::Dismissed => "had a review dismissed",
+        } => match verdict {
+            ReviewVerdict::Approved => (Glyph::Approved, author.as_str(), "approved", c.good),
+            ReviewVerdict::ChangesRequested => {
+                (Glyph::Review, author.as_str(), "requested changes", c.need)
             }
+            ReviewVerdict::Commented => (Glyph::Review, author.as_str(), "left a review", c.second),
+            ReviewVerdict::Dismissed => (
+                Glyph::Review,
+                author.as_str(),
+                "had a review dismissed",
+                c.sub,
+            ),
+        },
+        ReviewDismissed { reviewer, .. } => (
+            Glyph::Review,
+            reviewer.as_deref().unwrap_or("Reviewer"),
+            "had a review dismissed",
+            c.sub,
         ),
-        ReviewDismissed { reviewer, .. } => format!(
-            "Review dismissed · {}",
-            reviewer.as_deref().unwrap_or("reviewer")
-        ),
-        CommentAdded { author, .. } => format!("{author} commented"),
-        ReviewRequested { .. } => "Review requested".into(),
-        ThreadResolved { .. } => "Review point resolved".into(),
-        MarkedReadyForReview => "Ready for review".into(),
-        ConvertedToDraft => "Moved back to draft".into(),
-        Merged { .. } => "Merged".into(),
-        Closed => "Closed".into(),
-        Reopened => "Reopened".into(),
-    }
+        CommentAdded { author, .. } => (Glyph::Review, author.as_str(), "commented", c.second),
+        ReviewRequested { .. } => (Glyph::Review, "", "Review requested", c.second),
+        ThreadResolved { .. } => (Glyph::Approved, "", "Review point resolved", c.good),
+        MarkedReadyForReview => (Glyph::Review, "", "Ready for review", c.accent),
+        ConvertedToDraft => (Glyph::File, "", "Moved back to draft", c.sub),
+        Merged { .. } => (Glyph::Branch, "", "Merged", c.good),
+        Closed => (Glyph::Clear, "", "Closed", c.bad),
+        Reopened => (Glyph::Branch, "", "Reopened", c.accent),
+    };
+    row()
+        .flex_1()
+        .gap(px(7.))
+        .child(
+            row()
+                .size(px(23.))
+                .rounded_full()
+                .justify_center()
+                .bg(rgb(c.hover))
+                .child(icon.draw(15., if color == c.second { c.accent } else { color })),
+        )
+        .when(!actor.is_empty(), |e| {
+            e.child(bold(actor, 13., c.ink).truncate().max_w(px(162.)))
+        })
+        .child(label(verb, 13., color))
+        .when_some(
+            if let CommitPushed { sha, .. } = event {
+                Some(sha)
+            } else {
+                None
+            },
+            |e, sha| {
+                e.child(
+                    mono(sha.chars().take(7).collect::<String>(), 11.5, c.accent)
+                        .px(px(6.))
+                        .py(px(1.))
+                        .bg(rgb(c.soft))
+                        .rounded(px(5.)),
+                )
+            },
+        )
 }
 
 fn status(s: &SessionSnapshot) -> &'static str {
@@ -96,84 +129,70 @@ impl Inbox {
         } else {
             "Refresh"
         };
-        let mut bar = row()
-            .h(px(57.))
+        let dark = gpui_cn::Theme::global(cx).is_dark();
+        let tool = |id: &'static str, icon: Glyph, action: Intent| {
+            self.control(
+                id,
+                row()
+                    .size(px(32.))
+                    .rounded(px(7.))
+                    .justify_center()
+                    .hover(|e| e.bg(rgb(c.hover)))
+                    .child(icon.draw(18., c.second)),
+                action,
+                cx,
+            )
+        };
+        row()
+            .h(px(58.))
             .flex_shrink_0()
-            .px(px(if compact { 12. } else { 20. }))
+            .px(px(if compact { 12. } else { 18. }))
             .gap(px(7.))
             .bg(rgb(c.chrome))
             .border_b_1()
             .border_color(rgb(c.cut))
             .child(
-                bold("R", 18., c.on_fill)
-                    .bg(rgb(c.fill))
+                row()
+                    .size(px(29.))
                     .rounded(px(8.))
-                    .px(px(8.))
-                    .py(px(2.)),
+                    .justify_center()
+                    .bg(rgb(0x5957d6))
+                    .child(Glyph::Foil.draw(25., 0xffffff)),
             )
-            .child(bold("Riposte", 17., c.ink).mr(px(if compact { 6. } else { 21. })));
-        let mut tabs = row().id("teams").flex_1().gap(px(4.)).overflow_x_scroll();
-        for (key, n) in std::iter::once((None, s.board.all_needs_you_count)).chain(
-            s.board
-                .team_counts
-                .iter()
-                .map(|t| (Some(t.key.clone()), t.needs_you_count)),
-        ) {
-            let name = key.as_deref().unwrap_or("All");
-            let active = self.team == key && !self.week;
-            let body = row()
-                .flex_shrink_0()
-                .gap(px(7.))
-                .rounded(px(8.))
-                .px(px(10.))
-                .h(px(32.))
-                .when(active, |e| e.bg(rgb(c.tint)))
-                .child(bold(name, 13., if active { c.accent } else { c.second }))
-                .child(if n > 0 {
-                    chip(n.to_string(), c.need, c.gold)
-                } else {
-                    label("0", 12., c.sub)
-                });
-            tabs = tabs.child(self.control(format!("team-{name}"), body, Team(key), cx));
-        }
-        let dark = gpui_cn::Theme::global(cx).is_dark();
-        bar = bar
-            .child(tabs)
+            .child(bold("Riposte", 17., c.ink).mr(px(if compact { 16. } else { 38. })))
+            .child(label(if self.week { "Week" } else { "Inbox" }, 13., c.sub))
+            .when(!self.week, |e| {
+                e.child(Glyph::Right.draw(12., c.sub)).child(
+                    bold(self.team.as_deref().unwrap_or("All teams"), 13., c.second).truncate(),
+                )
+            })
+            .child(space())
             .child(
                 self.control(
-                    "refresh",
+                    "Refresh",
                     row()
-                        .px(px(8.))
-                        .py(px(4.))
+                        .px(px(7.))
                         .gap(px(6.))
-                        .rounded(px(6.))
-                        .child(label("↻", 17., c.second))
+                        .h(px(32.))
+                        .child(Glyph::Refresh.draw(15., c.sub))
                         .child(label(sync, 12.5, c.sub)),
                     Send(UserAction::Refresh { force_pr: None }),
                     cx,
                 ),
             )
-            .child(self.button(
-                if cfg!(target_os = "macos") {
-                    "⌘ K"
-                } else {
-                    "Ctrl K"
-                },
-                Show(Dialog::Commands),
-                cx,
-            ))
-            .child(self.button(self.hint(Binding::Help), Show(Dialog::Help), cx))
-            .child(self.button(
-                if dark { "☼  Light" } else { "◐  Dark" },
-                Theme(if dark {
+            .child(self.button(if self.week { "Inbox" } else { "Week" }, Week, cx))
+            .child(self.button("Commands", Show(Dialog::Commands), cx))
+            .child(tool(
+                if dark { "Light theme" } else { "Dark theme" },
+                if dark { Glyph::Sun } else { Glyph::Moon },
+                Intent::Theme(if dark {
                     ThemeMode::Light
                 } else {
                     ThemeMode::Dark
                 }),
-                cx,
             ))
-            .child(self.button(if self.week { "Inbox" } else { "Week" }, Week, cx));
-        bar
+            .child(tool("Keyboard shortcuts", Glyph::Keys, Show(Dialog::Help)))
+            .child(tool("Settings", Glyph::Gear, Show(Dialog::Settings)))
     }
 
     pub fn notice_list(&self, cx: &Context<Self>) -> Div {
@@ -247,202 +266,26 @@ impl Inbox {
         notices
     }
 
-    fn board(&self, cx: &Context<Self>) -> Div {
-        use AttentionGroup::*;
-        let c = self.colors;
-        let items = self.visible();
-        let mut list = col()
-            .id("board")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.list_scroll)
-            .px(px(10.))
-            .pb(px(14.));
-        if items.is_empty() {
-            list = list.child(
-                label(
-                    if self.query.is_empty() {
-                        "No open pull requests"
-                    } else {
-                        "No matches. Try a different search."
-                    },
-                    14.,
-                    c.sub,
-                )
-                .p(px(12.)),
-            );
-        }
-        for (group, mark) in [
-            (NeedsYou, "●"),
-            (WithAgent, "◈"),
-            (Waiting, "◷"),
-            (DoneToday, "✓"),
-        ] {
-            let n = self
-                .snapshot
-                .board
-                .items
-                .iter()
-                .filter(|i| i.group == group && self.matches(i))
-                .count();
-            if n == 0 && group != NeedsYou {
-                continue;
-            }
-            let urgent = group == NeedsYou && n > 0;
-            list = list.child(
-                row()
-                    .h(px(40.))
-                    .flex_shrink_0()
-                    .px(px(9.))
-                    .gap(px(8.))
-                    .child(label(mark, 13., if urgent { c.need } else { c.sub }))
-                    .child(bold(group.label(), 14., c.ink))
-                    .child(chip(
-                        n.to_string(),
-                        if urgent { c.need } else { c.second },
-                        if urgent { c.gold } else { c.hover },
-                    ))
-                    .child(space())
-                    .when(urgent, |e| e.child(self.link("Next ↓", Next, cx)))
-                    .when(group == DoneToday && n > 5 && self.query.is_empty(), |e| {
-                        e.child(self.link(
-                            if self.show_done {
-                                "Show five"
-                            } else {
-                                "Show all"
-                            },
-                            Done,
-                            cx,
-                        ))
-                    }),
-            );
-            if n == 0 {
-                list = list.child(
-                    label("Nobody’s waiting for you", 13., c.sub)
-                        .px(px(12.))
-                        .py(px(6.)),
-                );
-            }
-            for item in items.iter().filter(|i| i.group == group) {
-                let selected = Some(&item.key) == self.selected.as_ref();
-                let (_, title) = title_parts(item);
-                let primary = &item.row_status.primary;
-                let fg = match primary.tone {
-                    RowClauseTone::Bad => c.bad,
-                    RowClauseTone::Good => c.good,
-                    _ if urgent => c.need,
-                    _ => c.second,
-                };
-                let mut status = if primary.text.is_empty() {
-                    item.status_sentence.clone()
-                } else {
-                    primary.text.clone()
-                };
-                if let Some(a) = &item.row_status.activity {
-                    status.push_str(&format!("  ·  {}", a.display_text()));
-                }
-                let body = col()
-                    .gap(px(3.))
-                    .flex_shrink_0()
-                    .mb(px(3.))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(rgb(if selected { c.rim } else { c.side }))
-                    .bg(rgb(if selected { c.tint } else { c.side }))
-                    .px(px(12.))
-                    .py(px(9.))
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(bold(title, 14.5, c.ink).truncate().flex_1())
-                            .child(
-                                label(
-                                    if item.overdue {
-                                        format!("Overdue · {}", item.display_age)
-                                    } else {
-                                        item.display_age.clone()
-                                    },
-                                    12.,
-                                    if item.overdue { c.bad } else { c.sub },
-                                )
-                                .flex_shrink_0(),
-                            ),
-                    )
-                    .child(
-                        row()
-                            .gap(px(7.))
-                            .when_some(item.eligible_workflows.first(), |e, kind| {
-                                let own = *kind == WorkflowKind::Defend;
-                                e.child(
-                                    chip(
-                                        decisions::workflow_name(*kind),
-                                        if own { c.accent } else { c.second },
-                                        if own && !selected {
-                                            c.tint
-                                        } else if selected {
-                                            c.paper
-                                        } else {
-                                            c.hover
-                                        },
-                                    )
-                                    .w(px(62.))
-                                    .text_center(),
-                                )
-                            })
-                            .child(
-                                bold(
-                                    ownership(item),
-                                    12.5,
-                                    if item.role == riposte_core::agent::Role::Author {
-                                        c.accent
-                                    } else {
-                                        c.second
-                                    },
-                                )
-                                .max_w(px(95.))
-                                .truncate(),
-                            )
-                            .child(label("·", 12., c.sub))
-                            .child(
-                                mono(
-                                    item.key.slug(),
-                                    12.,
-                                    if selected { c.accent } else { c.sub },
-                                )
-                                .truncate()
-                                .flex_1(),
-                            ),
-                    )
-                    .child(label(status, 13., fg).truncate());
-                list =
-                    list.child(self.control(item.key.slug(), body, Select(item.key.clone()), cx));
-            }
-        }
-        col()
-            .h_full()
-            .w(relative(0.39))
-            .max_w(px(580.))
-            .flex_shrink_0()
-            .bg(rgb(c.side))
-            .border_r_1()
-            .border_color(rgb(c.cut))
-            .child(
-                div().px(px(16.)).pt(px(14.)).pb(px(4.)).child(
-                    Input::new(&self.search)
-                        .id("search")
-                        .cleanable(true)
-                        .suffix(mono(self.hint(Binding::Find), 13., c.sub)),
-                ),
-            )
-            .child(list)
-    }
-
     fn detail(&self, compact: bool, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let Some(d) = self.current() else {
             let empty = self.snapshot.board.items.is_empty();
-            let title = if !empty {
+            let folded = self
+                .snapshot
+                .board
+                .items
+                .iter()
+                .find(|i| {
+                    self.matches(i)
+                        && self.category.is_none_or(|g| g == i.group)
+                        && self.folded.contains(&i.group)
+                })
+                .map(|i| i.group);
+            let title = if folded.is_some() {
+                "Queue collapsed"
+            } else if !empty && self.query.is_empty() {
+                "This queue is empty"
+            } else if !empty {
                 "No matching pull requests"
             } else if self.snapshot.refresh.refreshing {
                 "Loading pull requests…"
@@ -469,7 +312,20 @@ impl Inbox {
                         cx,
                     ))
                 })
-                .when(!empty, |e| e.child(self.button("Edit search", Search, cx)));
+                .when_some(folded, |e, group| {
+                    e.child(self.button(
+                        format!("Expand {}", group.label()),
+                        Fold(group, false),
+                        cx,
+                    ))
+                })
+                .when(!empty && folded.is_none(), |e| {
+                    if self.query.is_empty() {
+                        e.child(self.button("View all PRs", Category(None), cx))
+                    } else {
+                        e.child(self.button("Clear search", ClearSearch, cx))
+                    }
+                });
         };
         let Some(item) = self.snapshot.board.items.iter().find(|i| i.key == d.pr_key) else {
             return div();
@@ -486,27 +342,45 @@ impl Inbox {
         let mut identity = row()
             .gap(px(7.))
             .child(
-                self.link(
-                    format!("{}  ↗", d.pr_key.slug()),
+                self.control(
+                    "Open in browser",
+                    row()
+                        .gap(px(5.))
+                        .flex_1()
+                        .child(mono(d.pr_key.slug(), 12.5, c.accent).truncate())
+                        .child(Glyph::External.draw(14., c.accent)),
                     Send(UserAction::OpenBrowser {
                         pr_key: d.pr_key.clone(),
                     }),
                     cx,
-                )
-                .font_family("JetBrains Mono"),
+                ),
             )
-            .child(space())
-            .child(self.button(
-                format!("{}  ·  {}  ⌄", provider.display_name(), source),
-                Show(Dialog::Picker(d.pr_key.clone())),
-                cx,
-            ));
+            .child(
+                self.control(
+                    "Pick agent",
+                    action_body(c)
+                        .child(bold(provider.display_name(), 13., c.ink))
+                        .child(label(source, 12., c.sub).truncate().max_w(px(if compact {
+                            68.
+                        } else {
+                            124.
+                        })))
+                        .child(Glyph::Down.draw(13., c.sub)),
+                    Show(Dialog::Picker(d.pr_key.clone())),
+                    cx,
+                ),
+            );
         if let Some(s) = d
             .session
             .as_ref()
             .filter(|s| !s.session.stopped && s.can_stop)
         {
-            identity = identity.child(self.button("•••", Show(Dialog::Session(target(s))), cx));
+            identity = identity.child(self.control(
+                "Session actions",
+                action_body(c).child(Glyph::More.draw(18., c.second)),
+                Show(Dialog::Session(target(s))),
+                cx,
+            ));
         }
         let mut details = col()
             .gap(px(if compact { 10. } else { 14. }))
@@ -542,16 +416,16 @@ impl Inbox {
         let mut checks = vec![];
         for entry in &item.readiness {
             let (symbol, color) = match entry.state {
-                ReadinessState::Pass => ("✓", c.good),
-                ReadinessState::Pending => ("○", c.sub),
-                ReadinessState::Fail => ("×", c.bad),
+                ReadinessState::Pass => (Glyph::Approved, c.good),
+                ReadinessState::Pending => (Glyph::Clock, c.sub),
+                ReadinessState::Fail => (Glyph::Clear, c.bad),
             };
             checks.push(
                 row()
                     .gap(px(8.))
                     .items_start()
                     .flex_1()
-                    .child(bold(symbol, 14., color))
+                    .child(symbol.draw(15., color))
                     .child(label(&entry.label, 13., c.second).flex_1()),
             );
         }
@@ -560,7 +434,7 @@ impl Inbox {
                 row()
                     .gap(px(7.))
                     .flex_1()
-                    .child(label("○", 14., c.sub))
+                    .child(Glyph::Clock.draw(15., c.sub))
                     .child(
                         label(
                             format!(
@@ -620,8 +494,7 @@ impl Inbox {
             timeline = timeline.child(
                 row()
                     .gap(px(10.))
-                    .child(label("•", 15., c.sub))
-                    .child(label(history(&event.kind), 13., c.second).flex_1())
+                    .child(history(&event.kind, c))
                     .child(mono(format_compact_age(age), 11.5, c.sub)),
             );
         }
@@ -717,13 +590,19 @@ impl Render for Inbox {
         let body = if self.week {
             self.week_view(w.viewport_size().height < px(755.), cx)
         } else {
-            row().flex_1().min_h_0().child(self.board(cx)).child(
-                col()
-                    .flex_1()
-                    .h_full()
-                    .when(!self.expanded, |e| e.child(self.detail(compact, cx)))
-                    .child(self.terminal(w, cx)),
-            )
+            row()
+                .flex_1()
+                .min_h_0()
+                .when(!self.expanded, |e| {
+                    e.child(self.sidebar(compact, cx)).child(self.board(cx))
+                })
+                .child(
+                    col()
+                        .flex_1()
+                        .h_full()
+                        .when(!self.expanded, |e| e.child(self.detail(compact, cx)))
+                        .child(self.terminal(w, cx)),
+                )
         };
         col()
             .size_full()
@@ -735,19 +614,29 @@ impl Render for Inbox {
             .bg(rgb(c.paper))
             .text_color(rgb(c.ink))
             .text_size(px(14.))
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, w, cx| {
-                if this.dragging && e.pressed_button == Some(MouseButton::Left) {
-                    this.height = Some(w.viewport_size().height - e.position.y - px(52.));
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                if let Some((start, height)) = this.resize_start
+                    && e.pressed_button == Some(MouseButton::Left)
+                {
+                    this.height = Some(height + start - e.position.y);
                     cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, _, _, cx| {
+                    if this.resize_start.take().is_some() {
+                        cx.notify();
+                    }
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| this.dragging = false),
+                cx.listener(|this, _, _, cx| {
+                    if this.resize_start.take().is_some() {
+                        cx.notify();
+                    }
+                }),
             )
             .child(self.notices(cx))
             .child(

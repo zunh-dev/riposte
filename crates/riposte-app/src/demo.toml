@@ -1,0 +1,36 @@
+owners = ["acme"]
+update_bots = ["acme-renovate"]
+
+[agent]
+default = "claude"
+
+[[team]]
+key = "WEB"
+repos = ["acme/web-app"]
+finish = "hold"
+
+[[team]]
+key = "API"
+repos = ["acme/api"]
+finish = "hold"
+agent = "antigravity"
+
+[[team]]
+key = "KIT"
+repos = ["acme/design-kit"]
+finish = "hold"
+agent = "grok"
+
+[[repo]]
+name = "acme/web-app"
+folder = "/demo/acme/web-app"
+
+[[repo]]
+name = "acme/api"
+folder = "/demo/acme/api"
+rex_session = "backend"
+agent = "codex"
+
+[[repo]]
+name = "acme/design-kit"
+folder = "/demo/acme/design-kit"

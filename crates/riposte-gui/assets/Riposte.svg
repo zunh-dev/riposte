@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64" aria-hidden="true">
+  <defs>
+    <linearGradient id="rp-foil-face" x1="0" x2=".85" y1="0" y2="1"><stop stop-color="#8786ff"/><stop offset=".48" stop-color="#5857d6"/><stop offset="1" stop-color="#37379e"/></linearGradient>
+    <linearGradient id="rp-metal" x1=".85" x2=".25" y1=".1" y2=".9"><stop stop-color="#ffffff"/><stop offset="1" stop-color="#dedfff"/></linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#rp-foil-face)" stroke="#8582ff"/>
+  <path d="M22 39 48 13l4-1-1 5-26 26Z" fill="url(#rp-metal)"/>
+  <path d="m23 41-9 9" stroke="#fcfcff" stroke-width="4" stroke-linecap="round"/>
+  <path d="M13 31c3 7 11 15 20 18" fill="none" stroke="#fcfcff" stroke-width="4.3" stroke-linecap="round"/>
+  <circle cx="14" cy="50" r="3.3" fill="#ffffff"/>
+</svg>

@@ -1,0 +1,377 @@
+use super::board::{ownership, title_parts};
+use super::*;
+use AttentionGroup::*;
+use Intent::*;
+use riposte_core::board::RowClauseTone;
+
+const GROUPS: [AttentionGroup; 4] = [NeedsYou, WithAgent, Waiting, DoneToday];
+
+pub(super) enum ListRow<'a> {
+    Header(AttentionGroup, usize),
+    Pr(&'a BoardItem),
+}
+
+impl Inbox {
+    pub(super) fn shown(&self, group: AttentionGroup) -> bool {
+        !self.query.is_empty()
+            || (self.category.is_none_or(|g| g == group) && !self.folded.contains(&group))
+    }
+
+    pub(super) fn reveal(&mut self, group: AttentionGroup) {
+        if self.category.is_some() {
+            self.category = Some(group);
+        }
+        self.folded.remove(&group);
+    }
+
+    pub(super) fn sidebar_key(&self, key: &str) -> Option<Intent> {
+        match key {
+            "up" | "down" => {
+                let i = GROUPS
+                    .iter()
+                    .position(|g| Some(*g) == self.category)
+                    .unwrap_or(GROUPS.len());
+                let n = GROUPS.len() + 1;
+                Some(Category(
+                    GROUPS
+                        .get((i + if key == "up" { n - 1 } else { 1 }) % n)
+                        .copied(),
+                ))
+            }
+            "left" | "right" if self.query.is_empty() => {
+                let group = self.category.or_else(|| {
+                    if key == "right" {
+                        self.last_fold.or_else(|| self.folded.first().copied())
+                    } else {
+                        self.item().map(|i| i.group)
+                    }
+                })?;
+                Some(Fold(group, key == "left"))
+            }
+            _ => None,
+        }
+    }
+
+    fn count(&self, category: Option<AttentionGroup>) -> usize {
+        self.snapshot
+            .board
+            .items
+            .iter()
+            .filter(|i| category.is_none_or(|g| i.group == g) && self.matches(i))
+            .count()
+    }
+
+    // The scroll handle indexes direct children, including collapsed headings.
+    pub(super) fn rows(&self) -> Vec<ListRow<'_>> {
+        let visible = self.visible();
+        let mut rows = vec![];
+        for group in GROUPS {
+            let count = self.count(Some(group));
+            if (self.query.is_empty() && self.category.is_some_and(|g| g != group))
+                || (!self.query.is_empty() && count == 0)
+            {
+                continue;
+            }
+            rows.push(ListRow::Header(group, count));
+            rows.extend(
+                visible
+                    .iter()
+                    .copied()
+                    .filter(|i| i.group == group)
+                    .map(ListRow::Pr),
+            );
+        }
+        rows
+    }
+
+    pub(super) fn sidebar(&self, compact: bool, cx: &Context<Self>) -> impl IntoElement {
+        let c = self.colors;
+        let mut rail = col()
+            .id("sidebar")
+            .h_full()
+            .overflow_y_scroll()
+            .w(relative(0.165))
+            .min_w(px(155.))
+            .max_w(px(220.))
+            .flex_shrink_0()
+            .bg(rgb(c.chrome))
+            .border_r_1()
+            .border_color(rgb(c.cut))
+            .px(px(if compact { 6. } else { 10. }))
+            .py(px(17.))
+            .gap(px(3.))
+            .child(bold("Inbox", 12., c.sub).pl(px(10.)).mb(px(5.)));
+        let entry = || {
+            row()
+                .h(px(36.))
+                .flex_shrink_0()
+                .rounded(px(7.))
+                .px(px(if compact { 7. } else { 10. }))
+                .gap(px(if compact { 6. } else { 9. }))
+                .hover(|e| e.bg(rgb(c.hover)))
+        };
+        for (group, icon) in [
+            (Some(NeedsYou), Glyph::Inbox),
+            (Some(WithAgent), Glyph::Terminal),
+            (Some(Waiting), Glyph::Clock),
+            (Some(DoneToday), Glyph::Approved),
+            (None, Glyph::All),
+        ] {
+            let title = group.map_or("All PRs", AttentionGroup::label);
+            let active = group
+                == if self.query.is_empty() {
+                    self.category
+                } else {
+                    None
+                };
+            let count = self.count(group);
+            let fg = if active { c.accent } else { c.second };
+            let item = entry()
+                .when(active, |e| e.bg(rgb(c.tint)))
+                .child(icon.draw(16., fg))
+                .child(bold(title, 13., fg).flex_1().whitespace_nowrap())
+                .child(if group == Some(NeedsYou) && count > 0 {
+                    chip(count.to_string(), c.need, c.gold)
+                } else {
+                    label(count.to_string(), 12., if active { fg } else { c.sub }).px(px(4.))
+                });
+            rail = rail.child(self.control(format!("category-{title}"), item, Category(group), cx));
+        }
+        rail = rail.child(bold("Teams", 12., c.sub).pl(px(10.)).mt(px(22.)).mb(px(5.)));
+        let board = &self.snapshot.board;
+        for (team, count) in std::iter::once((None, board.all_needs_you_count)).chain(
+            board
+                .team_counts
+                .iter()
+                .map(|t| (Some(t.key.clone()), t.needs_you_count)),
+        ) {
+            let active = self.team == team;
+            let name = team.as_deref().unwrap_or("All teams");
+            let mut initial = row()
+                .size(px(19.))
+                .justify_center()
+                .rounded(px(5.))
+                .bg(rgb(if active { c.paper } else { c.hover }))
+                .flex_shrink_0();
+            initial = if let Some(ch) = team.as_ref().and_then(|s| s.chars().next()) {
+                initial.child(bold(ch.to_string(), 11., c.second))
+            } else {
+                initial.child(Glyph::All.draw(12., c.sub))
+            };
+            let item = entry()
+                .when(active, |e| e.bg(rgb(c.hover)))
+                .child(initial)
+                .child(
+                    bold(name, 13., if active { c.ink } else { c.second })
+                        .flex_1()
+                        .truncate(),
+                )
+                .when(count > 0, |e| {
+                    e.child(label(count.to_string(), 12., c.need).px(px(4.)))
+                });
+            rail = rail.child(self.control(
+                format!("team-{}", team.as_deref().unwrap_or("All")),
+                item,
+                Team(team),
+                cx,
+            ));
+        }
+        rail
+    }
+
+    fn heading(&self, group: AttentionGroup, n: usize, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let expanded = self.shown(group);
+        let urgent = group == NeedsYou && n > 0;
+        let grouped = self.category.is_none() || !self.query.is_empty();
+        let title = row()
+            .h(px(38.))
+            .gap(px(7.))
+            .px(px(9.))
+            .flex_1()
+            .when(self.query.is_empty(), |e| {
+                e.child(if expanded { Glyph::Down } else { Glyph::Right }.draw(14., c.sub))
+            })
+            .child(bold(group.label(), 14.5, c.ink))
+            .child(if urgent {
+                chip(n.to_string(), c.need, c.gold)
+            } else {
+                chip(n.to_string(), c.second, c.hover)
+            });
+        let mut head = row()
+            .flex_shrink_0()
+            .pr(px(6.))
+            .mb(px(5.))
+            .when(grouped, |e| {
+                e.mt(px(10.))
+                    .bg(rgb(if urgent { c.gold } else { c.chrome }))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(c.cut))
+            });
+        head = if self.query.is_empty() {
+            head.child(self.control(
+                format!("fold-{}", group.label()),
+                title,
+                Fold(group, expanded),
+                cx,
+            ))
+        } else {
+            head.child(title)
+        };
+        head.when(urgent && expanded && self.query.is_empty(), |e| {
+            e.child(self.link("Next ↓", Next, cx))
+        })
+        .when(
+            group == DoneToday && n > 5 && self.query.is_empty() && expanded,
+            |e| {
+                e.child(self.link(
+                    if self.show_done {
+                        "Show five"
+                    } else {
+                        "Show all"
+                    },
+                    Done,
+                    cx,
+                ))
+            },
+        )
+    }
+
+    fn card(&self, item: &BoardItem) -> Div {
+        let c = self.colors;
+        let selected = Some(&item.key) == self.selected.as_ref();
+        let (_, title) = title_parts(item);
+        let primary = &item.row_status.primary;
+        let fg = match primary.tone {
+            RowClauseTone::Bad => c.bad,
+            RowClauseTone::Good => c.good,
+            _ => c.second,
+        };
+        let mut status = if primary.text.is_empty() {
+            item.status_sentence.clone()
+        } else {
+            primary.text.clone()
+        };
+        if let Some(a) = &item.row_status.activity {
+            status.push_str(&format!("  ·  {}", a.display_text()));
+        }
+        let (icon, workflow, color) = match item.eligible_workflows.first() {
+            Some(WorkflowKind::Defend) => (Glyph::Shield, "Defend", c.accent),
+            Some(WorkflowKind::Attack) => (Glyph::Review, "Attack", c.second),
+            Some(WorkflowKind::Fleche) => (Glyph::Package, "Flèche", c.good),
+            None => (Glyph::Approved, "Merged", c.good),
+        };
+        let author = match item.role {
+            riposte_core::agent::Role::Author => "By you".into(),
+            riposte_core::agent::Role::Lander => {
+                format!("{} · Bot", item.author.trim_end_matches("[bot]"))
+            }
+            _ => ownership(item).to_owned(),
+        };
+        let age = if item.overdue {
+            format!("Overdue · {}", item.display_age)
+        } else {
+            item.display_age.clone()
+        };
+        col()
+            .flex_shrink_0()
+            .mb(px(3.))
+            .gap(px(3.))
+            .border_1()
+            .px(px(12.))
+            .py(px(10.))
+            .relative()
+            .rounded(px(9.))
+            // Paint changes must not move this row's text or any following row.
+            .border_color(rgba(0))
+            .when(selected, |e| e.bg(rgb(c.tint)).border_color(rgb(c.rim)))
+            .when(!selected, |e| e.hover(|e| e.bg(rgb(c.chrome))).child(
+                div().absolute().left(px(11.)).right(px(11.)).bottom(px(-3.)).h(px(1.)).bg(rgb(c.cut))
+            ))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .child(
+                        mono(
+                            format!("{} #{}", item.key.repo(), item.key.number()),
+                            11.5,
+                            if selected { c.accent } else { c.sub },
+                        )
+                        .truncate()
+                        .flex_1(),
+                    )
+                    .child(
+                        label(age, 11.5, if item.overdue { c.bad } else { c.sub }).flex_shrink_0(),
+                    ),
+            )
+            .child(bold(title, 15., c.ink).truncate())
+            .child(label(status, 13., fg).truncate())
+            .child(
+                row()
+                    .mt(px(5.))
+                    .gap(px(6.))
+                    .child(icon.draw(14., color))
+                    .child(bold(workflow, 12., color))
+                    .child(space())
+                    .child(label(author, 12., c.sub).truncate()),
+            )
+    }
+
+    pub(super) fn board(&self, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let mut list = col()
+            .id("board")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .px(px(9.))
+            .pb(px(14.));
+        let rows = self.rows();
+        if rows.is_empty() {
+            list = list.child(label("No matches. Try a different search.", 13., c.sub).p(px(12.)));
+        }
+        for row in rows {
+            list = match row {
+                ListRow::Header(group, n) => list.child(self.heading(group, n, cx)),
+                ListRow::Pr(item) => list.child(self.control(
+                    item.key.slug(),
+                    self.card(item),
+                    Select(item.key.clone()),
+                    cx,
+                )),
+            };
+        }
+        let field = Input::new(&self.search)
+            .id("search")
+            .prefix(Glyph::Search.draw(16., c.sub))
+            .cleanable(false);
+        let field = if self.search.read(cx).value().is_empty() {
+            field.suffix(mono(self.hint(Binding::Find), 13., c.sub))
+        } else {
+            field.suffix(
+                self.control(
+                    "clear-search",
+                    row()
+                        .size(px(22.))
+                        .justify_center()
+                        .child(Glyph::Clear.draw(17., c.second)),
+                    ClearSearch,
+                    cx,
+                ),
+            )
+        };
+        col()
+            .h_full()
+            .w(relative(0.306))
+            .min_w(px(270.))
+            .max_w(px(475.))
+            .flex_shrink_0()
+            .bg(rgb(c.side))
+            .border_r_1()
+            .border_color(rgb(c.cut))
+            .child(div().px(px(14.)).pt(px(14.)).pb(px(6.)).child(field))
+            .child(list)
+    }
+}
