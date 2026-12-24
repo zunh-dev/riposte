@@ -215,6 +215,16 @@ impl Inbox {
                 .border_color(rgb(c.rim))
                 .child(bold(msg, 13., c.second).flex_1())
         };
+        let warning = |msg: String| {
+            row()
+                .px(px(18.))
+                .py(px(6.))
+                .gap(px(12.))
+                .bg(rgb(c.gold))
+                .border_b_1()
+                .border_color(rgb(c.need))
+                .child(bold(msg, 13., c.need).flex_1())
+        };
         if let Some(a) = &s.config.auto_exposure {
             let list = a
                 .newly_exposed_teams
@@ -224,7 +234,7 @@ impl Inbox {
                 .collect::<Vec<_>>()
                 .join(", ");
             notices = notices.child(
-                banner(format!(
+                warning(format!(
                     "Auto is on for {list}. Agents can approve or merge without asking."
                 ))
                 .child(self.button(
