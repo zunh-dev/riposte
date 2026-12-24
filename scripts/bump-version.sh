@@ -1,5 +1,5 @@
 #!/bin/sh
-# Bumps Riposte's version across Cargo.toml, Cargo.lock, bundled skills, and scripts/install.sh.
+# Bumps Riposte's version across Cargo.toml, Cargo.lock, riposte-gui, bundled skills, and scripts/install.sh.
 # Usage: scripts/bump-version.sh <version> (for example: 0.4.0 or 0.5.0-rc.1)
 set -eu
 
@@ -30,7 +30,7 @@ committed=0
 
 restore_backups() {
   if [ "$backup_complete" -eq 1 ] && [ "$committed" -eq 0 ] && [ -n "$backup_dir" ] && [ -d "$backup_dir" ]; then
-    for rel in Cargo.toml Cargo.lock scripts/install.sh skills/attack/SKILL.md skills/defend/SKILL.md skills/fleche/SKILL.md skills/riposte/SKILL.md; do
+    for rel in Cargo.toml Cargo.lock crates/riposte-gui/Cargo.toml crates/riposte-gui/Cargo.lock crates/riposte-gui/assets/Info.plist scripts/install.sh skills/attack/SKILL.md skills/defend/SKILL.md skills/fleche/SKILL.md skills/riposte/SKILL.md; do
       if [ -f "$backup_dir/$rel" ]; then
         cp -p -- "$backup_dir/$rel" "$rel"
       fi
@@ -51,9 +51,9 @@ trap 'cleanup; exit 143' TERM
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/riposte-bump.XXXXXX")
 backup_dir="$tmp/backup"
-mkdir -p "$backup_dir/scripts" "$backup_dir/skills/attack" "$backup_dir/skills/defend" "$backup_dir/skills/fleche" "$backup_dir/skills/riposte"
+mkdir -p "$backup_dir/crates/riposte-gui/assets" "$backup_dir/scripts" "$backup_dir/skills/attack" "$backup_dir/skills/defend" "$backup_dir/skills/fleche" "$backup_dir/skills/riposte"
 
-for rel in Cargo.toml Cargo.lock scripts/install.sh skills/attack/SKILL.md skills/defend/SKILL.md skills/fleche/SKILL.md skills/riposte/SKILL.md; do
+for rel in Cargo.toml Cargo.lock crates/riposte-gui/Cargo.toml crates/riposte-gui/Cargo.lock crates/riposte-gui/assets/Info.plist scripts/install.sh skills/attack/SKILL.md skills/defend/SKILL.md skills/fleche/SKILL.md skills/riposte/SKILL.md; do
   [ -f "$rel" ] || stop "missing expected file: $rel"
   cp -p -- "$rel" "$backup_dir/$rel"
 done
@@ -102,7 +102,37 @@ awk -v ver="$version" '
 chmod 755 "$tmp/install.sh"
 mv "$tmp/install.sh" scripts/install.sh
 
+awk -v ver="$version" '
+  /^\[package\]$/ { in_pkg = 1; print; next }
+  /^\[/ { in_pkg = 0 }
+  in_pkg && /^version = ".*"$/ {
+    print "version = \"" ver "\""
+    updated = 1
+    next
+  }
+  { print }
+  END { if (!updated) exit 1 }
+' crates/riposte-gui/Cargo.toml > "$tmp/gui-Cargo.toml" || stop "failed to update [package] version in crates/riposte-gui/Cargo.toml"
+mv "$tmp/gui-Cargo.toml" crates/riposte-gui/Cargo.toml
+
+awk -v ver="$version" '
+  /<key>CFBundleShortVersionString<\/key><string>[^<]*<\/string>/ {
+    print "  <key>CFBundleShortVersionString</key><string>" ver "</string>"
+    short_updated = 1
+    next
+  }
+  /<key>CFBundleVersion<\/key><string>[^<]*<\/string>/ {
+    print "  <key>CFBundleVersion</key><string>" ver "</string>"
+    bundle_updated = 1
+    next
+  }
+  { print }
+  END { if (!short_updated || !bundle_updated) exit 1 }
+' crates/riposte-gui/assets/Info.plist > "$tmp/Info.plist" || stop "failed to update version in crates/riposte-gui/assets/Info.plist"
+mv "$tmp/Info.plist" crates/riposte-gui/assets/Info.plist
+
 cargo check --workspace --offline >/dev/null 2>&1 || cargo check --workspace
+cargo update --manifest-path crates/riposte-gui/Cargo.toml --workspace --offline >/dev/null 2>&1 || cargo update --manifest-path crates/riposte-gui/Cargo.toml --workspace
 
 committed=1
-printf 'Bumped Riposte version to %s across Cargo.toml, Cargo.lock, skills/*/SKILL.md, and scripts/install.sh.\n' "$version"
+printf 'Bumped Riposte version to %s across Cargo.toml, Cargo.lock, crates/riposte-gui, skills/*/SKILL.md, and scripts/install.sh.\n' "$version"

@@ -36,6 +36,28 @@ cargo_version=$(awk '
 ' Cargo.toml)
 [ "$cargo_version" = "$version" ] || stop "Cargo.toml workspace version is '${cargo_version:-unset}', expected '$version'. Run: mise run version $version"
 
+gui_version=$(awk '
+  /^\[package\]$/ { in_pkg = 1; next }
+  /^\[/ { in_pkg = 0 }
+  in_pkg && /^version = ".*"$/ {
+    sub(/^version = "/, "")
+    sub(/"$/, "")
+    print
+    exit
+  }
+' crates/riposte-gui/Cargo.toml)
+[ "$gui_version" = "$version" ] || stop "crates/riposte-gui/Cargo.toml version is '${gui_version:-unset}', expected '$version'. Run: mise run version $version"
+
+plist_short=$(awk '
+  /<key>CFBundleShortVersionString<\/key><string>[^<]*<\/string>/ {
+    sub(/^.*<string>/, "")
+    sub(/<\/string>.*$/, "")
+    print
+    exit
+  }
+' crates/riposte-gui/assets/Info.plist)
+[ "$plist_short" = "$version" ] || stop "crates/riposte-gui/assets/Info.plist CFBundleShortVersionString is '${plist_short:-unset}', expected '$version'. Run: mise run version $version"
+
 for skill in attack defend fleche riposte; do
   path="skills/$skill/SKILL.md"
   [ -f "$path" ] || stop "Missing bundled skill: $path"

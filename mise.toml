@@ -107,6 +107,7 @@ run = ["node site/build.mjs", "node site/test.mjs"]
 description = "Check Rust advisories, licenses, bans, secrets, shell scripts, and GitHub Actions security"
 run = [
   "cargo deny check",
+  "cargo deny --manifest-path crates/riposte-gui/Cargo.toml --config crates/riposte-gui/deny.toml check",
   "gitleaks git --no-banner --redact",
   "shellcheck scripts/*.sh",
   "actionlint",

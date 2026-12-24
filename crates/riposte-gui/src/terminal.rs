@@ -42,6 +42,11 @@ pub(crate) fn format_terminal_notification(
 }
 
 pub fn options(spec: ProgramSpec) -> LocalTerminalOptions {
+    options_with_path(spec, &crate::env::desktop_path())
+}
+
+pub(crate) fn options_with_path(spec: ProgramSpec, path: &std::ffi::OsStr) -> LocalTerminalOptions {
+    let spec = crate::env::augment_spec(spec, path);
     let mut options = LocalTerminalOptions::default()
         .with_program(spec.program, spec.args)
         .with_shell_integration(ShellIntegration::None)
