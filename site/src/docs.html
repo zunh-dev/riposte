@@ -90,6 +90,7 @@ cd riposte</code></pre>
           <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
         </div>
       </div>
+      <p>Use <code>mise run gui-dev -- --help</code> for window and theme options or <code>mise run gui-dev -- --version</code> to check the desktop build.</p>
       <p>For your own PRs, <a href="#install">install the CLI</a> and complete <a href="#first-run">setup</a> once. Then run <code>mise run gui-dev</code> from the same directory. To update the app, rebuild from an updated checkout.</p>
 
       <h3 id="desktop-launch" class="docs-subhead">
@@ -120,7 +121,8 @@ cd riposte</code></pre>
           </tbody>
         </table>
       </div>
-      <p>Switching PRs and hiding the pane keep the agent running. Confirming quit ends the embedded sessions this app started. Sessions hosted elsewhere, including in Rex, can outlive the window.</p>
+      <p>Switching PRs or hiding the pane keeps the agent running. Once the process exits, use <strong>Close</strong> to dismiss its output. To end a running session, press <kbd>x</kbd> on the board and confirm.</p>
+      <p>Quitting ends the embedded sessions this app started. Sessions hosted elsewhere, including in Rex, can outlive the window.</p>
 
       <h3 id="desktop-settings" class="docs-subhead">
         Settings

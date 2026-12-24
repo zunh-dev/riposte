@@ -15,6 +15,8 @@ mise run gui-check
 mise run check
 ```
 
+Use `mise run gui-dev -- --help` for launch options or `mise run gui-dev -- --version` for the desktop package version. Both exit before opening a window.
+
 On macOS, `gui-dev` builds a local `target/debug/Riposte.app` under the desktop package. The launcher renders the vector icon with AppKit using the Swift toolchain and packs the sizes with `iconutil`. The development bundle forwards all arguments and keeps terminal output attached.
 
 Live mode uses the CLI's configuration and SQLite paths. Run `riposte setup` first. The desktop checks run formatting, Clippy, GPUI tests, a locked build and Cargo Deny. Demo mode uses only `DemoBackend` and Ghostty fixtures. Its weekly report opens from memory. The live opener validates a saved local path.
