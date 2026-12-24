@@ -216,7 +216,7 @@ On the afternoon of your last working day (3 hours before `work_hours` ends), Ri
 
 A native desktop GUI client is planned as an independent workstream built on **GPUI (`gpui-cn`) + embedded `libghostty-vt`** (verified in `#21`; see [Future GUI client boundary](architecture.md#future-gui-client-boundary-separate-workstream)):
 
-- **Separate specs:** Desktop GUI product UX, visual design (backed by ChatGPT Astra 6.3 research in `#21`), and technical architecture will be authored in their own dedicated specs before creating `crates/riposte-gui`.
+- **Design-led GPUI implementation:** Desktop GUI UX, visual craft, and living design/architecture docs are authored directly in GPUI (`crates/riposte-gui`, isolated from the TUI workspace) with ChatGPT Astra 6.3 (`#21`).
 - **Universal embedded agents + optional Rex:** Coding agent sessions run inside embedded `libghostty-vt` terminal panes by default (zero external terminal or Rex lock-in), with an optional Rex host mode for users who also want Rex Server persistence and phone access.
 - **Shared core guarantee:** The GUI will consume the exact same pure domain rules (`riposte-core`), local SQLite event store, multi-agent adapters, read-only GitHub boundary, and workflow engine (`riposte-app`) so TUI and GUI can even run side by side against the same data without divergence.
 

@@ -55,7 +55,7 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 | **0.4 The Week & Reports** | Working-hours metrics, 8-week trends, GitHub history backfill, fact-checked multi-agent weekly reports | Week view + `riposte week` verified across DST and all configured agents |
 | **0.5 TUI Dogfooding & Polish** | Post-daily-use refinement pass based on real workflows across macOS, Linux, Rex desktop/phone, and all four coding agents | Real-world friction resolved and locked with updated golden snapshot tests |
 | **1.0 Public Release** | Cross-platform release packaging (macOS Apple Silicon & Linux x86_64/ARM64), checksums, docs polish, performance benchmark gates | Tagged signed release passing full `check`, `audit`, and clean install test |
-| **GUI (Future Workstream)** | Separate product, design (ChatGPT Astra 6.3 in `#21`), and tech specs on verified GPUI (`gpui-cn` + `libghostty-vt`) + desktop client | Independent spec approval prior to creating `crates/riposte-gui` |
+| **GUI (Future Workstream)** | Native desktop GUI designed and built directly in GPUI (`gpui-cn` + `libghostty-vt`, `#21`) as an isolated package (`crates/riposte-gui`) + living design/architecture docs | Runnable Dark/Light desktop GUI wired to `UiBackend` + embedded `libghostty-vt` passing headless tests while root TUI `mise run check` stays green |
 
 ## Initial issue backlog
 
@@ -100,4 +100,4 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 
 ### Future Workstream — Desktop GUI
 
-1. **`[Design] Desktop GUI UI/UX & architecture spec with ChatGPT Astra 6.3 (implementation-ready)`** (`#21`, `type:docs`, `area:gui`, `openspec`) — Author implementation-ready `docs/gui-design.md` and `docs/gui-architecture.md` on the verified GPUI (`gpui-cn`) + embedded `libghostty-vt` baseline (with optional Rex host parity) before introducing `crates/riposte-gui`.
+1. **`[Design & UI] Build native desktop GUI in GPUI (gpui-cn + libghostty-vt) with Astra 6.3`** (`#21`, `type:feature`, `area:gui`, `openspec`) — Design and implement the native desktop GUI directly in isolated `crates/riposte-gui` (wired to `UiBackend` with PR-anchored `libghostty-vt` terminals, Dark/Light themes, headless `#[gpui_kit::test]` suite, and living `docs/gui-design.md` / `docs/gui-architecture.md`).
