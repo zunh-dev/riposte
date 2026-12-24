@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{AgentEnvProbe, adapter_for};
 use crate::backend::ReportStatus;
 use crate::config::Config;
-use crate::host::HostPlatform;
+use crate::host::{HostEnv, HostPlatform, is_wsl_env, wsl_explorer_succeeded};
 use crate::program::{Clock, ProgramRunner, ProgramSpec};
 use crate::skills::sha256_hex;
 use crate::store::{SqliteStore, StoreError, StoredReport};
@@ -4525,7 +4525,34 @@ pub async fn open_saved_report(
     platform: HostPlatform,
 ) -> Result<PathBuf, ReportError> {
     let canon_target = validate_report_path_contained(reports_dir, requested_path)?;
+    open_contained_report_standard(&canon_target, runner, platform).await
+}
 
+/// Opens a saved local weekly report using the OS opener without a shell.
+///
+/// Includes automatic WSL 2 fallback (`wslview` -> `wslpath -w` + Windows `explorer.exe` ->
+/// `xdg-open`) strictly after canonical path containment verification.
+///
+/// # Errors
+/// Returns [`ReportError::UnsafePath`], [`ReportError::NotFound`], or [`ReportError::OpenFailed`].
+pub async fn open_saved_report_with_env(
+    reports_dir: &Path,
+    requested_path: &Path,
+    runner: &dyn ProgramRunner,
+    env: &dyn HostEnv,
+) -> Result<PathBuf, ReportError> {
+    let canon_target = validate_report_path_contained(reports_dir, requested_path)?;
+    if env.platform() == HostPlatform::Linux && is_wsl_env(env) {
+        return open_contained_report_wsl(&canon_target, runner, env).await;
+    }
+    open_contained_report_standard(&canon_target, runner, env.platform()).await
+}
+
+async fn open_contained_report_standard(
+    canon_target: &Path,
+    runner: &dyn ProgramRunner,
+    platform: HostPlatform,
+) -> Result<PathBuf, ReportError> {
     let launcher = match platform {
         HostPlatform::MacOs => "open",
         HostPlatform::Linux => "xdg-open",
@@ -4545,7 +4572,7 @@ pub async fn open_saved_report(
         .await
         .map_err(|err| ReportError::OpenFailed(clean_single_line(&err.to_string())))?;
     if output.success() {
-        Ok(canon_target)
+        Ok(canon_target.to_path_buf())
     } else {
         Err(ReportError::OpenFailed(format!(
             "`{launcher}` exited with status {} while opening {}.",
@@ -4553,6 +4580,67 @@ pub async fn open_saved_report(
             clean_single_line(&canon_target.to_string_lossy())
         )))
     }
+}
+
+async fn open_contained_report_wsl(
+    canon_target: &Path,
+    runner: &dyn ProgramRunner,
+    env: &dyn HostEnv,
+) -> Result<PathBuf, ReportError> {
+    let target_str = canon_target.to_string_lossy().into_owned();
+
+    // 1. Try wslview when installed.
+    if env.has_binary_on_path("wslview") {
+        let spec = ProgramSpec::new("wslview")
+            .arg(&target_str)
+            .timeout(Some(OPEN_REPORT_TIMEOUT));
+        if let Ok(output) = runner.run(&spec).await
+            && output.success()
+        {
+            return Ok(canon_target.to_path_buf());
+        }
+    }
+
+    // 2. Translate contained Linux path with `wslpath -w` and hand off to Windows explorer.exe.
+    if env.has_binary_on_path("wslpath")
+        && let Some(explorer) = env.resolve_wsl_explorer()
+    {
+        let wslpath_spec = ProgramSpec::new("wslpath")
+            .args(["-w", "--", &target_str])
+            .timeout(Some(OPEN_REPORT_TIMEOUT));
+        if let Ok(path_out) = runner.run(&wslpath_spec).await
+            && path_out.success()
+        {
+            let win_path = String::from_utf8_lossy(&path_out.stdout).trim().to_owned();
+            if !win_path.is_empty() && !win_path.contains(['\r', '\n', '\0']) {
+                let open_spec = ProgramSpec::new(explorer)
+                    .arg(&win_path)
+                    .timeout(Some(OPEN_REPORT_TIMEOUT));
+                if let Ok(open_out) = runner.run(&open_spec).await
+                    && wsl_explorer_succeeded(open_out.status_code)
+                {
+                    return Ok(canon_target.to_path_buf());
+                }
+            }
+        }
+    }
+
+    // 3. Final fallback to xdg-open if available (e.g., WSLg Linux viewer or custom BROWSER).
+    if env.has_binary_on_path("xdg-open") {
+        let spec = ProgramSpec::new("xdg-open")
+            .arg(&target_str)
+            .timeout(Some(OPEN_REPORT_TIMEOUT));
+        if let Ok(output) = runner.run(&spec).await
+            && output.success()
+        {
+            return Ok(canon_target.to_path_buf());
+        }
+    }
+
+    Err(ReportError::OpenFailed(format!(
+        "Could not open {} from WSL 2; open it manually.",
+        clean_single_line(&target_str)
+    )))
 }
 
 /// Validates strictly that `requested_path` exists as a non-symlink regular file strictly inside
@@ -5200,6 +5288,192 @@ mod tests {
         let _ = open_saved_report(&reports_dir, &inside, &linux_runner, HostPlatform::Linux)
             .await
             .expect("open valid linux");
+        assert_eq!(linux_runner.calls()[0].program, "xdg-open");
+    }
+
+    #[derive(Debug)]
+    struct DispatchReportRunner {
+        calls: Mutex<Vec<ProgramSpec>>,
+        responses: std::collections::BTreeMap<String, (i32, String)>,
+    }
+
+    impl DispatchReportRunner {
+        fn new(entries: &[(&str, i32, &str)]) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                responses: entries
+                    .iter()
+                    .map(|(prog, code, out)| ((*prog).to_owned(), (*code, (*out).to_owned())))
+                    .collect(),
+            }
+        }
+
+        fn calls(&self) -> Vec<ProgramSpec> {
+            self.calls.lock().map_or_else(|_| Vec::new(), |g| g.clone())
+        }
+    }
+
+    impl ProgramRunner for DispatchReportRunner {
+        fn run<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            Box::pin(async move {
+                if let Ok(mut g) = self.calls.lock() {
+                    g.push(spec.clone());
+                }
+                let (status_code, stdout) = self
+                    .responses
+                    .get(&spec.program)
+                    .cloned()
+                    .unwrap_or((1, String::new()));
+                Ok(ProgramOutput {
+                    status_code,
+                    stdout: stdout.into_bytes(),
+                    stderr: Vec::new(),
+                })
+            })
+        }
+
+        fn run_cancellable<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.run(spec)
+        }
+
+        fn spawn_stream(&self, spec: &ProgramSpec) -> Result<ProgramStream, ProgramError> {
+            Err(ProgramError::BinaryNotFound {
+                program: spec.program.clone(),
+            })
+        }
+
+        fn run_interactive_handoff<'a>(
+            &'a self,
+            _spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<i32, ProgramError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    #[tokio::test]
+    async fn open_saved_report_with_env_rejects_escapes_before_wsl_openers() {
+        use crate::host::{StubHostEnv, WSL_EXPLORER_FALLBACK_PATH};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reports_dir = dir.path().join("reports");
+        fs::create_dir_all(&reports_dir).expect("mkdir reports");
+        let outside = dir.path().join("secret.txt");
+        fs::write(&outside, "secret").expect("write outside");
+
+        let wsl_env = StubHostEnv::default()
+            .with_platform(HostPlatform::Linux)
+            .with_var("WSL_DISTRO_NAME", "Ubuntu-26.04")
+            .with_binaries(["wslpath", "xdg-open"])
+            .with_wsl_explorer(WSL_EXPLORER_FALLBACK_PATH);
+        let safe_runner = DispatchReportRunner::new(&[
+            (
+                "wslpath",
+                0,
+                r"\\wsl.localhost\Ubuntu-26.04\tmp\2026-W51.md\n",
+            ),
+            (WSL_EXPLORER_FALLBACK_PATH, 1, ""),
+        ]);
+
+        let traversal = reports_dir.join("..").join("secret.txt");
+        let err = open_saved_report_with_env(&reports_dir, &traversal, &safe_runner, &wsl_env)
+            .await
+            .expect_err("traversal rejected");
+        assert!(matches!(err, ReportError::UnsafePath { .. }));
+        assert_eq!(safe_runner.calls(), Vec::new());
+
+        #[cfg(unix)]
+        {
+            let link = reports_dir.join("escape-wsl.md");
+            std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+            let err = open_saved_report_with_env(&reports_dir, &link, &safe_runner, &wsl_env)
+                .await
+                .expect_err("symlink rejected");
+            assert!(matches!(err, ReportError::UnsafePath { .. }));
+            assert_eq!(safe_runner.calls(), Vec::new());
+        }
+    }
+
+    #[tokio::test]
+    async fn open_saved_report_with_env_supports_wsl2_opener_chain() {
+        use crate::host::{StubHostEnv, WSL_EXPLORER_FALLBACK_PATH};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reports_dir = dir.path().join("reports");
+        fs::create_dir_all(&reports_dir).expect("mkdir reports");
+        let inside = reports_dir.join("2026-W51.md");
+        fs::write(&inside, "# Valid report\n").expect("write inside");
+        let canon_inside = fs::canonicalize(&inside).expect("canon inside");
+
+        let wsl_env = StubHostEnv::default()
+            .with_platform(HostPlatform::Linux)
+            .with_var("WSL_DISTRO_NAME", "Ubuntu-26.04")
+            .with_binaries(["wslpath", "xdg-open"])
+            .with_wsl_explorer(WSL_EXPLORER_FALLBACK_PATH);
+
+        // Fresh WSL 2 translates path via `wslpath -w -- <path>` and opens via explorer.exe (exit 1).
+        let win_path =
+            r"\\wsl.localhost\Ubuntu-26.04\home\mina\.local\share\riposte\reports\2026-W51.md";
+        let explorer_runner = DispatchReportRunner::new(&[
+            ("wslpath", 0, &format!("{win_path}\n")),
+            (WSL_EXPLORER_FALLBACK_PATH, 1, ""),
+        ]);
+        let opened = open_saved_report_with_env(&reports_dir, &inside, &explorer_runner, &wsl_env)
+            .await
+            .expect("wsl explorer open");
+        assert_eq!(opened, canon_inside);
+        let calls = explorer_runner.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].program, "wslpath");
+        assert_eq!(
+            calls[0].args,
+            vec!["-w", "--", &canon_inside.to_string_lossy()]
+        );
+        assert_eq!(calls[1].program, WSL_EXPLORER_FALLBACK_PATH);
+        assert_eq!(calls[1].args, vec![win_path]);
+
+        // WSL 2 with wslview installed uses wslview directly.
+        let wslview_env = StubHostEnv::default()
+            .with_platform(HostPlatform::Linux)
+            .with_var("WSL_INTEROP", "/run/WSL/42_interop")
+            .with_binaries(["wslview", "wslpath", "explorer.exe"]);
+        let wslview_runner = DispatchReportRunner::new(&[("wslview", 0, "")]);
+        let opened_wv =
+            open_saved_report_with_env(&reports_dir, &inside, &wslview_runner, &wslview_env)
+                .await
+                .expect("wslview open");
+        assert_eq!(opened_wv, canon_inside);
+        assert_eq!(wslview_runner.calls().len(), 1);
+        assert_eq!(wslview_runner.calls()[0].program, "wslview");
+
+        // WSL 2 when wslpath fails falls back to xdg-open.
+        let fallback_runner = DispatchReportRunner::new(&[("wslpath", 1, ""), ("xdg-open", 0, "")]);
+        let opened_fb =
+            open_saved_report_with_env(&reports_dir, &inside, &fallback_runner, &wsl_env)
+                .await
+                .expect("wsl xdg-open fallback");
+        assert_eq!(opened_fb, canon_inside);
+        assert_eq!(fallback_runner.calls().len(), 2);
+        assert_eq!(fallback_runner.calls()[0].program, "wslpath");
+        assert_eq!(fallback_runner.calls()[1].program, "xdg-open");
+
+        // Standard non-WSL Linux still calls xdg-open directly without wslpath or wslview.
+        let linux_env = StubHostEnv::default()
+            .with_platform(HostPlatform::Linux)
+            .with_binaries(["xdg-open", "wslview", "wslpath"]);
+        let linux_runner = DispatchReportRunner::new(&[("xdg-open", 0, "")]);
+        let opened_linux =
+            open_saved_report_with_env(&reports_dir, &inside, &linux_runner, &linux_env)
+                .await
+                .expect("standard linux open");
+        assert_eq!(opened_linux, canon_inside);
+        assert_eq!(linux_runner.calls().len(), 1);
         assert_eq!(linux_runner.calls()[0].program, "xdg-open");
     }
 
