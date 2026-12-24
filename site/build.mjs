@@ -44,7 +44,11 @@ const DOCS_TOC_GROUPS = [
   {
     label: "Start",
     items: [
-      { id: "install", title: "Install", children: [] },
+      {
+        id: "install",
+        title: "Install",
+        children: [{ id: "windows-wsl", title: "Windows (WSL 2)" }],
+      },
       { id: "demo", title: "Offline demo", children: [] },
       {
         id: "first-run",

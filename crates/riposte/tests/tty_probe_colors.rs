@@ -20,6 +20,7 @@ osc_reply = sys.argv[5].encode("latin1").decode("unicode_escape").encode("latin1
 delay_ms = int(sys.argv[6])
 inject_after_render = sys.argv[7] == "1"
 late_tail = sys.argv[8].encode("latin1").decode("unicode_escape").encode("latin1") if len(sys.argv) > 8 else b""
+wt_session = sys.argv[9] if len(sys.argv) > 9 else ""
 
 pid, master = pty.fork()
 if pid == 0:
@@ -32,8 +33,10 @@ if pid == 0:
         os.environ["NO_COLOR"] = no_color
     else:
         os.environ.pop("NO_COLOR", None)
-    for key in ("TMUX", "STY", "TERM_PROGRAM", "RIPOSTE_AMBIGUOUS_WIDE"):
+    for key in ("TMUX", "STY", "TERM_PROGRAM", "WT_SESSION", "RIPOSTE_AMBIGUOUS_WIDE"):
         os.environ.pop(key, None)
+    if wt_session:
+        os.environ["WT_SESSION"] = wt_session
     os.execv(bin_path, [bin_path, "--demo"])
 else:
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 120, 0, 0))
@@ -193,6 +196,30 @@ async fn run_pty_probe_split(
     inject_after_render: bool,
     late_tail_escaped: &str,
 ) -> Result<String, String> {
+    run_pty_probe_with_wt_session(
+        term,
+        colorterm,
+        no_color,
+        osc_reply_escaped,
+        delay_ms,
+        inject_after_render,
+        late_tail_escaped,
+        "",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pty_probe_with_wt_session(
+    term: &str,
+    colorterm: &str,
+    no_color: &str,
+    osc_reply_escaped: &str,
+    delay_ms: u32,
+    inject_after_render: bool,
+    late_tail_escaped: &str,
+    wt_session: &str,
+) -> Result<String, String> {
     let runner = SystemProgramRunner;
     let spec = ProgramSpec::new("python3")
         .args([
@@ -206,6 +233,7 @@ async fn run_pty_probe_split(
             &delay_ms.to_string(),
             if inject_after_render { "1" } else { "0" },
             late_tail_escaped,
+            wt_session,
         ])
         .timeout(Some(Duration::from_secs(15)));
     let output = runner
@@ -369,5 +397,39 @@ async fn real_pty_probes_light_rgba_and_honors_no_color() {
             && no_color_summary.contains("bg_rgb=0")
             && no_color_summary.contains("idx=0"),
         "NO_COLOR=1 must render cleanly, exit 0, and emit zero color sequences, got: {no_color_summary}"
+    );
+}
+
+#[tokio::test]
+async fn real_pty_probes_dark_truecolor_under_windows_terminal_wt_session() {
+    // Windows Terminal (including WSL 2) sets TERM=xterm-256color and WT_SESSION without COLORTERM.
+    let summary = run_pty_probe_with_wt_session(
+        "xterm-256color",
+        "",
+        "",
+        r"\x1b]11;rgb:1e1e/1e1e/2e2e\x07\x1b[?61;6;7;21;22;23;24;28;32;42c",
+        15,
+        false,
+        "",
+        "00000000-0000-0000-0000-000000000001",
+    )
+    .await
+    .expect("WT_SESSION PTY probe");
+
+    assert!(
+        summary.contains("replied=1") && summary.contains("quit=1") && summary.contains("exit=0"),
+        "expected clean render and exit=0 for WT_SESSION, got: {summary}"
+    );
+    assert!(
+        summary.contains("dark_ny=1")
+            && summary.contains("dark_good=1")
+            && summary.contains("dark_tint=1"),
+        "expected dark TrueColor roles and selected-row tint under WT_SESSION, got: {summary}"
+    );
+    assert!(
+        summary.contains("confirm=0")
+            && summary.contains("find=0")
+            && summary.contains("no_hold=0"),
+        "WT_SESSION probe reply must never trigger dialogs or shortcuts, got: {summary}"
     );
 }
