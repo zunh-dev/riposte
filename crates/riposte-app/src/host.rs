@@ -126,7 +126,8 @@ impl TerminalAppearance {
     }
 }
 
-/// Terminal color capability detected from environment variables (`NO_COLOR`, `COLORTERM`, `TERM`).
+/// Terminal color capability detected from environment variables (`NO_COLOR`, `COLORTERM`, `TERM`,
+/// `TERM_PROGRAM`, `WT_SESSION`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorDepth {
@@ -697,8 +698,8 @@ fn is_known_truecolor_terminal(term: &str, term_program: &str) -> bool {
 }
 
 /// Derives baseline [`HostCapabilities`] purely from environment variables (`NO_COLOR`,
-/// `COLORTERM`, `TERM`, `TERM_PROGRAM`, `REX_BLOCK`, `REX_CLIENT`, `OSC7577_TOKEN`, `SSH_*`,
-/// `TMUX`, `STY`).
+/// `COLORTERM`, `TERM`, `TERM_PROGRAM`, `WT_SESSION`, `REX_BLOCK`, `REX_CLIENT`, `OSC7577_TOKEN`,
+/// `SSH_*`, `TMUX`, `STY`).
 pub fn detect_env_capabilities(env: &dyn HostEnv) -> HostCapabilities {
     let non_empty = |key: &str| env.env_var(key).is_some_and(|val| !val.is_empty());
     let clean_non_empty = |key: &str| {
@@ -716,11 +717,13 @@ pub fn detect_env_capabilities(env: &dyn HostEnv) -> HostCapabilities {
     let term_program = env
         .env_var("TERM_PROGRAM")
         .map_or_default(|p| clean_single_line(&p).to_ascii_lowercase());
+    let wt_session = clean_non_empty("WT_SESSION");
 
     let color_depth = if no_color || term == "dumb" {
         ColorDepth::NoColor
     } else if colorterm.contains("truecolor")
         || colorterm.contains("24bit")
+        || wt_session
         || is_known_truecolor_terminal(&term, &term_program)
     {
         ColorDepth::TrueColor
@@ -2238,6 +2241,34 @@ mod tests {
             );
         }
 
+        // Windows Terminal sets WT_SESSION (including inside WSL 2) without setting COLORTERM.
+        let windows_terminal = StubHostEnv::default()
+            .with_var("TERM", "xterm-256color")
+            .with_var("WT_SESSION", "00000000-0000-0000-0000-000000000001");
+        assert_eq!(
+            detect_env_capabilities(&windows_terminal).color_depth,
+            ColorDepth::TrueColor
+        );
+
+        let windows_terminal_native =
+            StubHostEnv::default().with_var("WT_SESSION", "00000000-0000-0000-0000-000000000001");
+        assert_eq!(
+            detect_env_capabilities(&windows_terminal_native).color_depth,
+            ColorDepth::TrueColor
+        );
+
+        // Empty or whitespace-only WT_SESSION must not promote color depth.
+        for empty_wt in ["", "   ", "\x1b[31m  "] {
+            let env = StubHostEnv::default()
+                .with_var("TERM", "xterm-256color")
+                .with_var("WT_SESSION", empty_wt);
+            assert_eq!(
+                detect_env_capabilities(&env).color_depth,
+                ColorDepth::Ansi256,
+                "empty/control-only WT_SESSION={empty_wt:?} must not force TrueColor"
+            );
+        }
+
         let apple_term = StubHostEnv::default()
             .with_var("TERM", "xterm")
             .with_var("TERM_PROGRAM", "Apple_Terminal");
@@ -2246,10 +2277,11 @@ mod tests {
             ColorDepth::Ansi256
         );
 
-        // NO_COLOR and TERM=dumb still override all terminal hints.
+        // NO_COLOR and TERM=dumb still override all terminal hints (including WT_SESSION).
         let no_color = StubHostEnv::default()
             .with_var("TERM", "xterm-ghostty")
             .with_var("TERM_PROGRAM", "ghostty")
+            .with_var("WT_SESSION", "00000000-0000-0000-0000-000000000001")
             .with_var("COLORTERM", "truecolor")
             .with_var("NO_COLOR", "1");
         assert_eq!(
@@ -2260,6 +2292,7 @@ mod tests {
         let dumb = StubHostEnv::default()
             .with_var("TERM", "dumb")
             .with_var("TERM_PROGRAM", "ghostty")
+            .with_var("WT_SESSION", "00000000-0000-0000-0000-000000000001")
             .with_var("COLORTERM", "truecolor");
         assert_eq!(
             detect_env_capabilities(&dumb).color_depth,

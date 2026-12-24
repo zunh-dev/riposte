@@ -1443,7 +1443,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
         Installation and PATH
         <a class="anchor-link" href="#installation-help" aria-label="Link to Installation troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
-      <p>Verify your CPU architecture and Linux glibc support against the <a href="#install">support matrix</a> (Windows is tracked in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a>). If <code>shasum</code> or <code>sha256sum</code> mismatches or reports missing files, stop, download <code>checksums.txt</code> and the matching archive into a fresh empty directory, and verify again. If <code>riposte</code> is not found, export <code>~/.local/bin</code> (installer/manual) or <code>~/.cargo/bin</code> (Cargo) on <code>PATH</code>—or ensure <code>mise activate</code> or its shims directory is active when using <code>mise</code>—and confirm <code>riposte --version</code> prints <code>riposte {{VERSION}}</code>.</p>
+      <p>Verify your CPU architecture and Linux glibc support against the <a href="#install">support matrix</a> (on Windows, use WSL 2 with Ubuntu 24.04+ inside Windows Terminal—see <a href="#windows-wsl">Windows via WSL 2</a>; native Windows is tracked in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a>). If <code>shasum</code> or <code>sha256sum</code> mismatches or reports missing files, stop, download <code>checksums.txt</code> and the matching archive into a fresh empty directory, and verify again. If <code>riposte</code> is not found, export <code>~/.local/bin</code> (installer/manual) or <code>~/.cargo/bin</code> (Cargo) on <code>PATH</code>—or ensure <code>mise activate</code> or its shims directory is active when using <code>mise</code>—and confirm <code>riposte --version</code> prints <code>riposte {{VERSION}}</code>.</p>
 
       <h3 id="missing-pr" class="docs-subhead">
         Missing PR or team tab
@@ -1467,7 +1467,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
         Terminal display, time zone, and phone
         <a class="anchor-link" href="#terminal-help" aria-label="Link to Terminal and phone troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
-      <p>Resize to at least 38×16. Check whether <code>NO_COLOR</code> is set or an unknown terminal background triggered native plain mode. If phone taps do not deliver, use the keyboard fallback. For Rex session focus or phone links, confirm a client is attached and Rex Remote Control is enabled. Check quiet hours, window focus, and terminal sound for missing alerts, and inspect <code>riposte doctor</code> if times fall back to UTC instead of your local time zone or <code>TZ</code>.</p>
+      <p>Resize to at least 38×16. Check whether <code>NO_COLOR</code> is set or an unknown terminal background triggered native plain mode (on Windows WSL 2, use <strong>Windows Terminal</strong> instead of the legacy Windows Console window, which renders monochrome and drops emoji icons). If phone taps do not deliver, use the keyboard fallback. For Rex session focus or phone links, confirm a client is attached and Rex Remote Control is enabled. Check quiet hours, window focus, and terminal sound for missing alerts, and inspect <code>riposte doctor</code> if times fall back to UTC instead of your local time zone or <code>TZ</code>.</p>
 
       <h3 id="report-help" class="docs-subhead">
         Week metrics and reports

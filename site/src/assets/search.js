@@ -5,11 +5,13 @@
   if (!article || document.body.getAttribute("data-page") !== "docs") return;
 
   var HEADING_ALIASES = {
-    upgrade: ["upgrade", "update", "updating", "mise upgrade"]
+    upgrade: ["upgrade", "update", "updating", "mise upgrade"],
+    "windows-wsl": ["windows", "wsl", "wsl2", "wsl 2", "windows terminal"]
   };
 
   var ALIASES = {
-    install: "macos arm64 apple silicon linux glibc mise cargo source windows #36 sha checksum shasum sha256sum",
+    install: "macos arm64 apple silicon linux glibc mise cargo source windows wsl wsl2 #36 sha checksum shasum sha256sum",
+    "windows-wsl": "windows wsl wsl2 ubuntu windows terminal wt_session colorterm conhost explorer xdg-open #36",
     installer: "curl sh script sha checksum local bin upgrade update",
     mise: "mise upgrade update bump github:zunh-dev/riposte minimum_release_age latest",
     manual: "checksums.txt shasum sha256sum tar archive download",
@@ -46,7 +48,7 @@
     "cli-doctor": "doctor diagnostics check auth timezone",
     "cli-files": "toml question hold plan schema",
     security: "permissions read-only branch protection sqlite 0600 0700 privacy telemetry",
-    troubleshooting: "windows missing pr doctor offline utc fallback checksum mismatch"
+    troubleshooting: "windows wsl wsl2 conhost missing pr doctor offline utc fallback checksum mismatch"
   };
 
   function fold(text) {

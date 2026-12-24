@@ -494,8 +494,10 @@ try {
       assert.ok(html.includes(phrase), `${label} missing required install/OS text: ${phrase}`);
     }
   }
-  assert.match(install, /Windows[\s\S]*Not yet supported/);
-  assert.ok(quickStart.includes("Windows isn’t supported yet"));
+  assert.match(install, /Windows[\s\S]*WSL 2 supported/);
+  assert.ok(install.includes('id="windows-wsl"'), "Docs missing #windows-wsl section");
+  assert.ok(quickStart.includes("Windows via WSL 2"), "Home missing WSL 2 support summary");
+  assert.ok(quickStart.includes("/docs/#windows-wsl"), "Home missing link to /docs/#windows-wsl");
   assert.ok(docsHtml.includes('id="upgrade"'), "Docs missing #upgrade section");
 
   assert.ok(
@@ -621,7 +623,9 @@ try {
   assert.equal(topIds("respond_within")[0], "cfg-me", `Expected 'respond_within' -> #cfg-me first, got ${topIds("respond_within")}`);
   assert.equal(topIds("fleche")[0], "board-keys", `Expected 'fleche' -> #board-keys first, got ${topIds("fleche")}`);
   assert.equal(topIds("fleche")[1], "fleche", `Expected 'fleche' -> #fleche second, got ${topIds("fleche")}`);
-  console.log("PASS 8: Docs search ranking regressions verified (12 queries including update/upgrade/mise)");
+  assert.equal(topIds("windows")[0], "windows-wsl", `Expected 'windows' -> #windows-wsl first, got ${topIds("windows")}`);
+  assert.equal(topIds("wsl2")[0], "windows-wsl", `Expected 'wsl2' -> #windows-wsl first, got ${topIds("wsl2")}`);
+  console.log("PASS 8: Docs search ranking regressions verified (14 queries including update/upgrade/mise/windows/wsl2)");
 
   // 9. The chapter rail, mobile label and outline must follow the same reading position.
   const chapters = document.querySelectorAll("section.chapter");
