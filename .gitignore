@@ -1,5 +1,6 @@
 # Rust / Cargo
 /target/
+/crates/riposte-gui/target/
 **/*.rs.bk
 *.pdb
 

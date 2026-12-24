@@ -212,13 +212,9 @@ On the afternoon of your last working day (3 hours before `work_hours` ends), Ri
 - **`riposte doctor`** checks `gh` sign-in, `git`, `rex`, installed agent CLIs, configuration validity, local repo folders, teams with `finish = "auto"`, and embedded skill version alignment.
 - Time from installation to a working dashboard should stay under two minutes.
 
-## Future GUI client (separate workstream)
+## Desktop Inbox
 
-A native desktop GUI client is planned as an independent workstream built on **GPUI (`gpui-cn`) + embedded `libghostty-vt`** (verified in `#21`; see [Future GUI client boundary](architecture.md#future-gui-client-boundary-separate-workstream)):
-
-- **Design-led GPUI implementation:** Desktop GUI UX, visual craft, and living design/architecture docs are authored directly in GPUI (`crates/riposte-gui`, isolated from the TUI workspace) with ChatGPT Astra 6.3 (`#21`).
-- **Universal embedded agents + optional Rex:** Coding agent sessions run inside embedded `libghostty-vt` terminal panes by default (zero external terminal or Rex lock-in), with an optional Rex host mode for users who also want Rex Server persistence and phone access.
-- **Shared core guarantee:** The GUI will consume the exact same pure domain rules (`riposte-core`), local SQLite event store, multi-agent adapters, read-only GitHub boundary, and workflow engine (`riposte-app`) so TUI and GUI can even run side by side against the same data without divergence.
+The [native client](gui-design.md) brings the same PRs, decisions and weekly reports into a desktop window. Choose a pull request to pair with its agent in an embedded terminal. Other agents keep running while you switch PRs. The [desktop architecture](gui-architecture.md) covers session lifetime and build requirements.
 
 ## Non-goals
 
@@ -246,4 +242,4 @@ Full issue tracking and OpenSpec workflow details live in [`docs/roadmap.md`](ro
 | **0.4** | The Week & Reports | Working-hours metrics, 8-week trends, and fact-checked multi-agent weekly reports |
 | **0.5** | TUI Dogfooding & Polish | Post-daily-use ergonomic refinements based on real multi-agent workflows |
 | **1.0** | Public Release | Hardened macOS/Linux (and Windows WSL 2) releases, performance benchmark gates, checksums, and install guides |
-| **Future** | Desktop GUI | Separate product, design, and tech specs plus native Rust GUI client |
+| **Desktop** | Inbox | Native GPUI client with an embedded terminal per PR |

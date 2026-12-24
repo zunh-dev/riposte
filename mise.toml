@@ -38,6 +38,22 @@ depends = ["lint", "test", "build", "spec", "docs", "site-test"]
 description = "Run Riposte locally"
 run = "cargo run --bin riposte"
 
+[tasks.gui-dev]
+description = "Run the native Inbox (pass --demo for offline fixtures)"
+dir = "crates/riposte-gui"
+run = "cargo run --locked --"
+
+[tasks.gui-check]
+description = "Check the isolated desktop package"
+dir = "crates/riposte-gui"
+run = [
+  "cargo fmt --check",
+  "cargo clippy --locked --all-targets -- -D warnings",
+  "cargo test --locked",
+  "cargo build --locked",
+  "cargo deny check",
+]
+
 [tasks.build]
 description = "Build all workspace crates"
 run = "cargo build --workspace --locked"

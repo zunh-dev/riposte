@@ -1,0 +1,287 @@
+use super::*;
+use gpui_cn::terminal::{TerminalColors, frame::Rgb};
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub paper: u32,
+    pub side: u32,
+    pub chrome: u32,
+    pub hover: u32,
+    pub cut: u32,
+    pub ink: u32,
+    pub second: u32,
+    pub sub: u32,
+    pub accent: u32,
+    pub fill: u32,
+    pub on_fill: u32,
+    pub tint: u32,
+    pub soft: u32,
+    pub rim: u32,
+    pub good: u32,
+    pub need: u32,
+    pub gold: u32,
+    pub bad: u32,
+    pub term: u32,
+    pub ansi: [u32; 16],
+}
+
+pub const LIGHT: Palette = Palette {
+    paper: 0xffffff,
+    side: 0xf6f7fa,
+    chrome: 0xfbfbfc,
+    hover: 0xeceef3,
+    cut: 0xe1e3e9,
+    ink: 0x1a1d27,
+    second: 0x424854,
+    sub: 0x555d6d,
+    accent: 0x454bb6,
+    fill: 0x5154ca,
+    on_fill: 0xffffff,
+    tint: 0xe9ebff,
+    soft: 0xf4f5ff,
+    rim: 0xc9cdf9,
+    good: 0x0d694d,
+    need: 0x784c07,
+    gold: 0xfff0cc,
+    bad: 0xaa3036,
+    term: 0xf7f8fb,
+    ansi: [
+        0x1a1d27, 0xaa3036, 0x0d694d, 0x785319, 0x454bb6, 0x803c9a, 0x116375, 0x535967, 0x5a6170,
+        0x9a3521, 0x196335, 0x774700, 0x3157aa, 0x883785, 0x106371, 0x282e38,
+    ],
+};
+pub const DARK: Palette = Palette {
+    paper: 0x1b1c21,
+    side: 0x15161a,
+    chrome: 0x1f2025,
+    hover: 0x292b33,
+    cut: 0x343640,
+    ink: 0xf2f3f7,
+    second: 0xd1d3df,
+    sub: 0xadb4c6,
+    accent: 0xb6baff,
+    fill: 0xaeb3ff,
+    on_fill: 0x151736,
+    tint: 0x2a2d49,
+    soft: 0x222436,
+    rim: 0x444a78,
+    good: 0x76dbb3,
+    need: 0xffd07a,
+    gold: 0x45341c,
+    bad: 0xff9c98,
+    term: 0x111217,
+    ansi: [
+        0xa0a5b1, 0xff9c98, 0x76dbb3, 0xeaca91, 0xb6baff, 0xd4a9ed, 0x80ccde, 0xd1d3df, 0xadb4c6,
+        0xffafa9, 0x93e2ac, 0xeed6aa, 0xa7c7ff, 0xe2bcff, 0x98e7e5, 0xf2f3f7,
+    ],
+};
+fn vt(c: u32) -> Rgb {
+    Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+impl Palette {
+    pub fn get(cx: &App) -> Self {
+        if Theme::global(cx).is_dark() {
+            DARK
+        } else {
+            LIGHT
+        }
+    }
+    pub fn terminal(self) -> TerminalColors {
+        let mut colors = TerminalColors::new(vt(self.ink), vt(self.term))
+            .with_cursor(vt(self.accent))
+            .with_selection(vt(self.fill), vt(self.on_fill));
+        for (i, c) in self.ansi.iter().enumerate() {
+            colors = colors.with_palette_entry(i as u8, vt(*c));
+        }
+        colors
+    }
+}
+
+pub fn row() -> Div {
+    div().flex().flex_row().items_center().min_w_0()
+}
+pub fn col() -> Div {
+    div().flex().flex_col().min_w_0()
+}
+pub fn space() -> Div {
+    div().flex_1()
+}
+pub fn label(s: impl AsRef<str>, size: f32, color: u32) -> Div {
+    div()
+        .text_size(px(size))
+        .line_height(px(size + 6.))
+        .text_color(rgb(color))
+        .child(clean(s.as_ref()))
+}
+pub fn bold(s: impl AsRef<str>, size: f32, color: u32) -> Div {
+    label(s, size, color).font_weight(FontWeight::SEMIBOLD)
+}
+pub fn mono(s: impl AsRef<str>, size: f32, color: u32) -> Div {
+    label(s, size, color).font_family("JetBrains Mono")
+}
+pub fn chip(s: impl AsRef<str>, fg: u32, bg: u32) -> Div {
+    bold(s, 11.5, fg)
+        .px(px(7.))
+        .py(px(1.))
+        .bg(rgb(bg))
+        .rounded(px(6.))
+        .flex_shrink_0()
+}
+pub fn line(c: Palette) -> Div {
+    div().h(px(1.)).bg(rgb(c.cut)).w_full().flex_shrink_0()
+}
+
+impl Inbox {
+    fn button_hint(&self, action: &Intent) -> Option<String> {
+        use Intent::*;
+        let key = match action {
+            Show(Dialog::Launch(_, kind, _)) => {
+                return Some(self.launch_hint(*kind, true)).filter(|k| !k.is_empty());
+            }
+            Send(UserAction::StartWorkflow {
+                workflow,
+                finish_override: Some(FinishMode::Hold),
+                ..
+            }) => return Some(self.launch_hint(*workflow, false)).filter(|k| !k.is_empty()),
+            Show(Dialog::Hold { defer: true, .. }) => Binding::NotYet,
+            Show(Dialog::Hold { .. }) => Binding::GoAhead,
+            Show(Dialog::Ask(..)) => Binding::Main,
+            Show(Dialog::Picker(..)) => Binding::PickAgent,
+            Send(UserAction::StopSession { .. }) => Binding::ConfirmStop,
+            Send(UserAction::DecideHold { request })
+                if matches!(request.decision, riposte_app::store::HoldDecision::Go) =>
+            {
+                Binding::Confirm
+            }
+            Send(UserAction::StartWorkflow {
+                finish_override: Some(FinishMode::Auto),
+                ..
+            })
+            | ConfirmQuit => Binding::Confirm,
+            Send(UserAction::AnswerQuestion { request })
+                if matches!(
+                    request.answer,
+                    riposte_core::agent::QuestionAnswer::Delegated
+                ) =>
+            {
+                Binding::Delegate
+            }
+            Send(UserAction::OpenReport { .. }) => Binding::OpenReport,
+            Send(UserAction::WriteReport { .. }) => Binding::WriteReport,
+            Pick(_, None) => Binding::ResetAgent,
+            Week => Binding::Week,
+            _ => return None,
+        };
+        Some(self.hint(key))
+    }
+
+    pub fn control(
+        &self,
+        id: impl Into<SharedString>,
+        body: Div,
+        action: Intent,
+        cx: &Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        body.id(id.into())
+            .test_support()
+            .cursor_pointer()
+            .hover(|e| e.opacity(0.82))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                cx.stop_propagation();
+                this.act(action.clone(), w, cx);
+            }))
+    }
+    pub fn button(
+        &self,
+        title: impl AsRef<str>,
+        action: Intent,
+        cx: &Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        let c = self.colors;
+        let title = clean(title.as_ref());
+        let id = match &action {
+            Intent::Send(UserAction::StartWorkflow { workflow, .. }) => {
+                format!("{title}-{workflow:?}")
+            }
+            _ => title.clone(),
+        };
+        self.control(
+            id,
+            row()
+                .h(px(30.))
+                .flex_shrink_0()
+                .bg(rgb(c.paper))
+                .border_1()
+                .border_color(rgb(c.cut))
+                .px(px(11.))
+                .rounded(px(7.))
+                .gap(px(9.))
+                .child(bold(title, 13., c.second).whitespace_nowrap())
+                .when_some(self.button_hint(&action), |e, key| {
+                    e.child(chip(key, c.second, c.hover))
+                }),
+            action,
+            cx,
+        )
+    }
+    pub fn primary(
+        &self,
+        title: &str,
+        action: Intent,
+        cx: &Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        let c = self.colors;
+        self.control(
+            title.to_owned(),
+            row()
+                .h(px(32.))
+                .flex_shrink_0()
+                .bg(rgb(c.fill))
+                .px(px(14.))
+                .rounded(px(7.))
+                .gap(px(9.))
+                .child(bold(title, 13., c.on_fill))
+                .when_some(self.button_hint(&action), |e, key| {
+                    e.child(
+                        bold(key, 11.5, c.on_fill)
+                            .border_1()
+                            .border_color(rgb(c.on_fill))
+                            .rounded(px(4.))
+                            .px(px(4.)),
+                    )
+                }),
+            action,
+            cx,
+        )
+    }
+    pub fn link(
+        &self,
+        title: impl AsRef<str>,
+        action: Intent,
+        cx: &Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        let title = clean(title.as_ref());
+        let id = match &action {
+            Intent::Show(Dialog::Launch(_, kind, _)) => format!("{title}-{kind:?}"),
+            _ => title.clone(),
+        };
+        self.control(
+            id,
+            bold(
+                if let Some(hint) = self.button_hint(&action) {
+                    format!("{title}   {hint}")
+                } else {
+                    title
+                },
+                12.5,
+                self.colors.accent,
+            )
+            .flex_shrink_0()
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(5.)),
+            action,
+            cx,
+        )
+    }
+}
