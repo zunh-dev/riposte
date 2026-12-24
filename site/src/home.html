@@ -9,6 +9,7 @@
           <noscript><a class="btn secondary" href="#board-transcript">Read demo</a></noscript>
           <button class="btn secondary" data-watch><svg aria-hidden="true"><use href="#play"/></svg>Watch demo <span>12s</span></button>
         </div>
+        <div class="hero-platforms">macOS (Apple Silicon) · Linux · <a href="/docs/#windows-wsl">Windows (WSL 2)</a></div>
       </div>
       <div class="art"><img src="/assets/fencer-768.webp" srcset="/assets/fencer-384.webp 384w, /assets/fencer-768.webp 768w, /assets/fencer-1536.webp 1536w" sizes="(max-width: 44rem) min(80vw, 23rem), min(48vw, 40rem)" width="1536" height="1024" alt="" fetchpriority="high"></div>
     </section>
@@ -137,7 +138,7 @@
       <div class="eyebrow"><svg><use href="#prompt"/></svg>Quick start</div>
       <h2 id="install-heading">Install Riposte.</h2>
       <p>Prebuilt for macOS on Apple Silicon (ARM64), Linux (x86_64 and ARM64, glibc), and Windows via WSL 2.</p>
-      <p>On Windows, run the Linux build in WSL 2 (Ubuntu 24.04 or 26.04) inside Windows Terminal (<a href="/docs/#windows-wsl">WSL 2 guide</a>; <a href="{{WINDOWS_ISSUE_URL}}">native Windows in #36</a>). On Intel Macs and other Unix systems, try building from source with Cargo (untested).</p>
+      <p>On Windows, run the Linux build in WSL 2 (Ubuntu 24.04 or 26.04) inside Windows Terminal (<a href="/docs/#windows-wsl">WSL 2 guide</a>; <a href="{{WINDOWS_ISSUE_URL}}">native Windows deferred in #36</a>). On Intel Macs and other Unix systems, try building from source with Cargo (untested).</p>
       <a href="{{RELEASE_URL}}">Release notes for {{TAG}}</a>
       <p class="safety"><svg aria-hidden="true"><use href="#shield"/></svg><span>Riposte only reads GitHub. Agents can write with your permissions during a review. Keep branch protection enabled. <a href="#how-it-works">How it works</a></span></p>
     </div>
@@ -151,24 +152,24 @@
       <div id="installer" role="tabpanel">
         <noscript><h3>Installer</h3></noscript>
         <pre><code>{{INSTALL_COMMAND}}</code></pre>
-        <p>The <a href="{{INSTALLER_BLOB_URL}}">install script</a> checks the archive’s SHA-256 checksum and the binary’s version, then replaces <code>~/.local/bin/riposte</code>.</p>
+        <p>The <a href="{{INSTALLER_BLOB_URL}}">install script</a> checks the archive’s SHA-256 checksum and the binary’s version, then replaces <code>~/.local/bin/riposte</code>. Works on macOS (Apple Silicon), Linux (x86_64/ARM64), and Windows via WSL 2 (Ubuntu 24.04+ in Windows Terminal).</p>
       </div>
       <div id="mise" role="tabpanel">
         <noscript><h3>Mise</h3></noscript>
         <pre><code>{{MISE_COMMAND}}</code></pre>
-        <p><a href="https://mise.jdx.dev">mise</a> downloads the prebuilt archive and verifies it against <code>checksums.txt</code>. Use the pinned release above, or <code>@latest</code> subject to your minimum release age. Upgrade with <code>mise upgrade github:zunh-dev/riposte --bump</code>.</p>
+        <p><a href="https://mise.jdx.dev">mise</a> downloads the prebuilt archive for macOS (Apple Silicon), Linux, or Windows (WSL 2) and verifies it against <code>checksums.txt</code>. Use the pinned release above, or <code>@latest</code> subject to your minimum release age. Upgrade with <code>mise upgrade github:zunh-dev/riposte --bump</code>.</p>
       </div>
       <div id="manual" role="tabpanel">
         <noscript><h3>Manual</h3></noscript>
         <p>Download <a href="{{CHECKSUMS_URL}}">checksums.txt</a> and one archive into a new empty directory.</p>
         <div class="downloads">
           <a href="{{ARCHIVE_DARWIN_ARM64_URL}}">macOS ARM64</a>
-          <a href="{{ARCHIVE_LINUX_AMD64_URL}}">Linux x86_64</a>
-          <a href="{{ARCHIVE_LINUX_ARM64_URL}}">Linux ARM64</a>
+          <a href="{{ARCHIVE_LINUX_AMD64_URL}}">Linux / WSL 2 x86_64</a>
+          <a href="{{ARCHIVE_LINUX_ARM64_URL}}">Linux / WSL 2 ARM64</a>
         </div>
         <p>Verify on macOS</p>
         <pre><code>{{MAC_CHECK}}</code></pre>
-        <p>Verify on Linux</p>
+        <p>Verify on Linux / WSL 2</p>
         <pre><code>{{LINUX_CHECK}}</code></pre>
         <p><strong>Continue only if your archive prints OK.</strong> If it fails or is missing, stop and download both files again into a fresh directory.</p>
         <pre><code>{{EXTRACT_COMMAND}}</code></pre>
@@ -198,6 +199,10 @@
       <details open>
         <summary>Who can write to GitHub?</summary>
         <p>Riposte reads GitHub through <code>gh</code>. Your agent runs with your permissions and can write during a review, even before a hold. After a final read-only check, Riposte signals the agent to act. Holds rely on the agent’s cooperation, so keep branch protection enabled. <a href="/docs/#security">Security model</a></p>
+      </details>
+      <details>
+        <summary>Does Riposte work on Windows?</summary>
+        <p>Yes — via <strong>WSL 2</strong> using the prebuilt Linux binary (x86_64 or ARM64). Install Ubuntu 24.04 or 26.04 LTS (<code>wsl --install -d Ubuntu-26.04</code>), open your Ubuntu tab in <strong>Windows Terminal</strong> (not the legacy Windows Console window), and run the Linux installer above. Keep Git clones in Linux (such as <code>~/dev/…</code>) rather than <code>/mnt/c/…</code>. <a href="/docs/#windows-wsl">WSL 2 guide</a> · <a href="{{WINDOWS_ISSUE_URL}}">Native Windows (#36, deferred)</a></p>
       </details>
       <details>
         <summary>When will I get an alert?</summary>

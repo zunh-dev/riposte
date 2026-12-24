@@ -30,7 +30,7 @@
     <div id="mise" class="method-panel" data-tab-panel="mise">
 
       <div class="code-box" data-copy-scope>
-        <div class="code-box-head"><span class="code-lang">sh · install via mise (macOS ARM64 &amp; Linux)</span></div>
+        <div class="code-box-head"><span class="code-lang">sh · install via mise (macOS ARM64, Linux &amp; WSL 2)</span></div>
         <div class="code-box-row">
           <pre class="code-pre code-wrap"><code data-copy-text>{{MISE_COMMAND}}</code></pre>
           <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
@@ -68,11 +68,11 @@
                   <td><a href="{{ARCHIVE_DARWIN_ARM64_URL}}"><code>riposte-darwin-arm64.tar.gz</code></a></td>
                 </tr>
                 <tr>
-                  <th scope="row">Linux x86_64 glibc</th>
+                  <th scope="row">Linux / WSL 2 x86_64 glibc</th>
                   <td><a href="{{ARCHIVE_LINUX_AMD64_URL}}"><code>riposte-linux-amd64.tar.gz</code></a></td>
                 </tr>
                 <tr>
-                  <th scope="row">Linux ARM64 glibc</th>
+                  <th scope="row">Linux / WSL 2 ARM64 glibc</th>
                   <td><a href="{{ARCHIVE_LINUX_ARM64_URL}}"><code>riposte-linux-arm64.tar.gz</code></a></td>
                 </tr>
               </tbody>
@@ -89,7 +89,7 @@
             </div>
           </div>
           <div class="code-box" data-copy-scope>
-            <div class="code-box-head"><span class="code-lang">Linux</span></div>
+            <div class="code-box-head"><span class="code-lang">Linux / WSL 2</span></div>
             <div class="code-box-row">
               <pre class="code-pre code-wrap"><code data-copy-text>{{LINUX_CHECK}}</code></pre>
               <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
@@ -180,7 +180,7 @@
   <dl class="support-matrix">
     <div class="support-row">
       <dt>Prebuilt</dt>
-      <dd><strong>macOS</strong> Apple Silicon (ARM64) · <strong>Linux</strong> x86_64 and ARM64, glibc</dd>
+      <dd><strong>macOS</strong> Apple Silicon (ARM64) · <strong>Linux &amp; Windows (WSL 2)</strong> x86_64 and ARM64, glibc 2.39+</dd>
     </div>
     <div class="support-row">
       <dt>Source</dt>
@@ -188,12 +188,12 @@
     </div>
     <div class="support-row">
       <dt>Windows</dt>
-      <dd><strong>WSL 2 supported</strong> via the Linux prebuilt binary (Ubuntu 24.04 or 26.04, glibc 2.39+) inside <strong>Windows Terminal</strong> · <a href="#windows-wsl">WSL 2 guide</a> · native Windows tracked in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a></dd>
+      <dd><strong>WSL 2 supported</strong> via the Linux prebuilt binary (Ubuntu 24.04 or 26.04) inside <strong>Windows Terminal</strong> · <a href="#windows-wsl">WSL 2 guide</a> · native Windows deferred in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a></dd>
     </div>
   </dl>
   <h3 class="docs-subhead" id="windows-wsl">Windows via WSL 2<a class="anchor-link" href="#windows-wsl" aria-label="Link to Windows via WSL 2"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
   <p>
-    Riposte runs on Windows today using the prebuilt Linux binary (x86_64 or ARM64) inside <strong>WSL 2</strong>. Native Windows support is tracked in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a>.
+    Riposte runs on Windows today using the prebuilt Linux binary (x86_64 or ARM64) inside <strong>WSL 2</strong>. Native Windows support is deferred (demand-driven) in <a href="{{WINDOWS_ISSUE_URL}}">issue #36</a>.
   </p>
   <ul class="docs-list">
     <li><strong>Use Ubuntu 24.04 or 26.04 LTS on WSL 2:</strong> install from an elevated PowerShell with <code>wsl --install -d Ubuntu-26.04</code> (restart if prompted). Prebuilt Linux binaries target glibc 2.39+; older distributions such as Ubuntu 22.04 require building from source with Cargo.</li>
