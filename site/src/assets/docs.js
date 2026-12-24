@@ -355,7 +355,7 @@
 
   // The static article is indexed before decorative syntax and table labels are added.
   const index = window.__riposteDocsSearch;
-  const quick = ["install", "first-run", "workflows", "keymap", "configuration", "cli", "troubleshooting"];
+  const quick = ["install", "desktop", "first-run", "workflows", "keymap", "configuration", "cli", "troubleshooting"];
   let matches = [],
     cursor = 0;
   function chooseResult(i, scroll) {

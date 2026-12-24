@@ -1,7 +1,8 @@
 <section id="install" class="install-module chapter" aria-labelledby="install-heading">
   <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Getting started</span></div>
   <h2 id="install-heading">Install Riposte<a class="anchor-link" href="#install" aria-label="Link to installation"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h2>
-  <p class="lede">The installer supports Apple Silicon Macs, Linux on x86_64 or ARM64 with glibc, and Windows via WSL 2. <a href="#requirements">See all platforms</a>.</p>
+  <p class="lede">Choose the <a href="#desktop">desktop Inbox</a> for a native window with embedded agent terminals, or the <a href="#demo">terminal dashboard</a> for keyboard triage and <a href="#phone">phone access through Rex</a>. Both use the same local PRs, settings and decisions.</p>
+  <p>The four methods below install the <strong>terminal dashboard and CLI</strong>. Build the <a href="#desktop-build">desktop app from source</a>. For live PRs in either interface, install the CLI and <a href="#first-run">set up your teams</a> once.</p>
   <div class="install-tabs-root" data-install-tabs>
     <div class="method-nav" data-tab-list aria-label="Installation methods">
       <a class="method-tab" href="#installer" data-tab-for="installer">Installer</a>
@@ -159,10 +160,10 @@
       </details>
     </div>
   </div>
-  <div id="demo" class="demo-block" data-chapter-title="Offline demo">
+  <div id="demo" class="demo-block" data-chapter-title="Terminal demo">
     <div class="demo-row">
       <div class="demo-lead">
-        <h3 class="demo-title">Try the offline demo</h3>
+        <h3 class="demo-title">Try the terminal demo</h3>
         <p class="demo-sub">Explore the board with sample PRs. You don’t need a GitHub account, a network connection or a coding agent.</p>
       </div>
       <div class="code-box demo-code-box" data-copy-scope>
@@ -173,10 +174,10 @@
       </div>
     </div>
     <p class="demo-keys">
-      On a wide terminal, press <kbd>g</kbd> to inspect the first plan, <kbd>Esc</kbd> to go back, <kbd>?</kbd> for help, and <kbd>q</kbd> on the board to quit. On a narrow terminal, open the top card, choose <strong>Go ahead</strong> to inspect, then <strong>Back</strong>.
+      In a wide terminal, press <kbd>g</kbd> to inspect the first plan, <kbd>Esc</kbd> to go back, <kbd>?</kbd> for help, and <kbd>q</kbd> on the board to quit. In a narrow terminal, open the top card, choose <strong>Go ahead</strong> to inspect, then <strong>Back</strong>.
     </p>
   </div>
-  <h3 class="docs-subhead" id="requirements">System requirements<a class="anchor-link" href="#requirements" aria-label="Link to System requirements"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
+  <h3 class="docs-subhead" id="requirements">Terminal requirements<a class="anchor-link" href="#requirements" aria-label="Link to System requirements"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
   <dl class="support-matrix">
     <div class="support-row">
       <dt>Prebuilt</dt>
@@ -193,7 +194,7 @@
   </dl>
   <h3 class="docs-subhead" id="windows-wsl">Windows via WSL 2<a class="anchor-link" href="#windows-wsl" aria-label="Link to Windows via WSL 2"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
   <p>
-    Riposte runs on Windows using the prebuilt Linux binary (x86_64 or ARM64) inside <strong>WSL 2</strong>.
+    The terminal dashboard and CLI run on Windows using the prebuilt Linux binary (x86_64 or ARM64) inside <strong>WSL 2</strong>.
   </p>
   <ul class="docs-list">
     <li><strong>Use Ubuntu 24.04 or 26.04 LTS on WSL 2:</strong> install from an elevated PowerShell with <code>wsl --install -d Ubuntu-26.04</code> (restart if prompted). Prebuilt Linux binaries target glibc 2.39+; older distributions such as Ubuntu 22.04 require building from source with Cargo.</li>

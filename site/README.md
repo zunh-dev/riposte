@@ -1,6 +1,6 @@
 # Riposte website (`riposte.zunh.dev`)
 
-Zero-dependency static site for Riposte’s terminal dashboard and CLI, designed in [`docs/site-design.md`](../docs/site-design.md) (issues [#38](https://github.com/zunh-dev/riposte/issues/38), [#39](https://github.com/zunh-dev/riposte/issues/39), and [#41](https://github.com/zunh-dev/riposte/issues/41)).
+Zero-dependency static site for Riposte’s desktop Inbox, terminal dashboard and CLI, designed in [`docs/site-design.md`](../docs/site-design.md) (issues [#38](https://github.com/zunh-dev/riposte/issues/38), [#39](https://github.com/zunh-dev/riposte/issues/39), and [#41](https://github.com/zunh-dev/riposte/issues/41)).
 
 ## Local build and verification
 
@@ -12,6 +12,10 @@ node site/test.mjs
 ```
 
 Generated output lives in `site/dist/` (ignored by Git). Release version and minimum Rust version are read directly from [`Cargo.toml`](../Cargo.toml) and verified against [`scripts/install.sh`](../scripts/install.sh).
+
+The builder copies the [desktop mark](../crates/riposte-gui/assets/Riposte.svg) and [paired screenshots](../docs/assets/) from the repository. Capture the native Inbox with `mise run gui-dev -- --demo` at the default window size in each theme. Use sample PRs only. See the [shot list](../docs/site-design.md#shot-list) for filenames, dimensions and file limits.
+
+Check `/#desktop`, `/#terminal` and `/docs/#desktop` locally. Start with a fresh page on a phone and on a wide screen, then switch tabs, change themes and navigate back. Check that the release links install the CLI and the desktop guide builds from source.
 
 ## Cloudflare Workers Static Assets configuration
 

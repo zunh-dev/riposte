@@ -2,43 +2,59 @@
   <div class="intro">
     <section class="wrap hero" aria-labelledby="hero-heading">
       <div class="pitch">
-        <h1 id="hero-heading">Pull requests in<br>your <span>terminal.</span></h1>
-        <p>Riposte brings your GitHub PRs into one dashboard. See what needs you, hand off reviews to coding agents, and check the exact commit before you merge.</p>
+        <h1 id="hero-heading">One inbox for<br><span>pull requests.</span></h1>
+        <p>See which GitHub PRs need you. Review with a coding agent on your desktop or in your terminal, and answer from your phone through <a href="/docs/#rex">Rex</a>.</p>
         <div class="actions">
-          <a class="btn primary" href="#install"><svg aria-hidden="true"><use href="#prompt"/></svg>Install Riposte</a>
-          <noscript><a class="btn secondary" href="#board-transcript">Read demo</a></noscript>
-          <button class="btn secondary" data-watch><svg aria-hidden="true"><use href="#play"/></svg>Watch demo <span>12s</span></button>
+          <a class="btn primary" href="#install"><svg aria-hidden="true"><use href="#prompt"/></svg>Install CLI</a>
+          <a class="btn secondary" href="/docs/#desktop"><svg aria-hidden="true"><use href="#monitor"/></svg>Build desktop app</a>
         </div>
-        <div class="hero-platforms">macOS (Apple Silicon) · Linux · <a href="/docs/#windows-wsl">Windows (WSL 2)</a></div>
+        <div class="hero-platforms">CLI · macOS (Apple Silicon) · Linux <a href="/docs/#windows-wsl">Windows (WSL 2)</a></div>
       </div>
       <div class="art"><img src="/assets/fencer-768.webp" srcset="/assets/fencer-384.webp 384w, /assets/fencer-768.webp 768w, /assets/fencer-1536.webp 1536w" sizes="(max-width: 44rem) min(80vw, 23rem), min(48vw, 40rem)" width="1536" height="1024" alt="" fetchpriority="high"></div>
     </section>
   </div>
 
   <section class="wrap" id="board" aria-labelledby="board-heading">
-    <h2 class="sr" id="board-heading">Try the Riposte dashboard</h2>
-    <div class="terminal" role="region" aria-label="Interactive demo with sample pull requests" data-tone="dark">
-      <div class="chrome">
-        <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
-        <span class="window-title"><svg aria-hidden="true"><use href="#prompt"/></svg><span>Riposte — </span>Interactive preview</span>
-        <div class="term-tools">
-          <button class="icon" id="term-theme" title="Use light terminal" aria-label="Use light terminal"><svg><use href="#sun"/></svg></button>
-          <button class="icon" id="term-expand" aria-label="Expand demo" title="Expand demo"><svg><use href="#expand"/></svg></button>
-        </div>
+    <h2 class="sr" id="board-heading">Explore the desktop Inbox and terminal dashboard</h2>
+    <div class="preview-tools">
+      <div class="tabs" role="tablist" aria-label="Interface preview">
+        <button role="tab" aria-controls="desktop"><svg aria-hidden="true"><use href="#monitor"/></svg>Desktop</button>
+        <button role="tab" aria-controls="terminal"><svg aria-hidden="true"><use href="#prompt"/></svg>Terminal</button>
       </div>
-      <div id="demo-board">
-        <noscript>
+      <button class="link" data-watch aria-label="Watch the 12-second terminal demo"><svg aria-hidden="true"><use href="#play"/></svg>Watch demo <span>12s</span></button>
+      <noscript><a href="#board-transcript">Read demo</a></noscript>
+    </div>
+    <div id="desktop" role="tabpanel">
+      <h3 class="preview-label">Desktop Inbox</h3>
+      <figure>
+        <a class="capture" data-capture="desktop" href="/assets/desktop-light.png" aria-label="Enlarge the desktop Inbox">{{DESKTOP_SHOT}}</a>
+        <figcaption>Desktop demo · Check the plan and work with Claude in the same window. <a href="/docs/#desktop">Build from source</a></figcaption>
+      </figure>
+    </div>
+    <div id="terminal" role="tabpanel">
+      <h3 class="preview-label">Terminal dashboard</h3>
+      <div class="terminal" role="region" aria-label="Interactive terminal simulation with sample pull requests" data-tone="dark">
+        <div class="chrome">
+          <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+          <span class="window-title"><svg aria-hidden="true"><use href="#prompt"/></svg><span>Riposte — </span>Interactive preview</span>
+          <div class="term-tools">
+            <button class="icon" id="term-theme" title="Use light terminal" aria-label="Use light terminal"><svg><use href="#sun"/></svg></button>
+            <button class="icon" id="term-expand" aria-label="Expand demo" title="Expand demo"><svg><use href="#expand"/></svg></button>
+          </div>
+        </div>
+        <div id="demo-board">
           <a href="/assets/board-dark.png" aria-label="View full terminal board">
             <picture>
               <source media="(max-width: 720px) and (prefers-color-scheme: light)" srcset="/assets/phone-list-light.png">
               <source media="(max-width: 720px)" srcset="/assets/phone-list-dark.png">
               <source media="(prefers-color-scheme: light)" srcset="/assets/board-light.png">
-              <img src="/assets/board-dark.png" alt="Riposte demo showing three pull requests waiting on you.">
+              <img src="/assets/board-dark.png" loading="lazy" alt="Riposte demo showing three pull requests waiting on you.">
             </picture>
           </a>
-        </noscript>
+        </div>
+        <div class="sr" role="status" id="board-status"></div>
       </div>
-      <div class="sr" role="status" id="board-status"></div>
+      <p class="terminal-caption"><span>Select a sample PR to try a decision.</span> <a href="#phone">See the phone layout in Rex</a></p>
     </div>
   </section>
 
@@ -46,18 +62,18 @@
     <div>
       <div class="eyebrow"><svg aria-hidden="true"><use href="#bot"/></svg>Agent workflows</div>
       <h2 id="workflows-heading">One dashboard.<br><span>Many agents.</span></h2>
-      <p>Run <code>riposte</code> once. Pick a PR with&nbsp;<kbd>↑</kbd>&nbsp;<kbd>↓</kbd>.</p>
+      <p>Select a PR in either interface. Start a workflow from the desktop or use the same keys in both.</p>
       <ul class="workflow-keys">
         <li><kbd>a</kbd> <p><strong>Attack</strong> reviews a teammate’s PR. <span>They merge it.</span></p></li>
         <li><kbd>d</kbd> <p><strong>Defend</strong> addresses feedback on your PR.</p></li>
         <li><kbd>f</kbd> <p><strong>Flèche</strong> reviews a bot’s package update. <span>You approve and merge it.</span></p></li>
       </ul>
-      <p>Pick another PR and repeat. In Rex, each agent works in its own terminal tab and reports back to your dashboard.</p>
+      <p>The desktop app keeps an agent terminal with each PR. In Rex, agents open in separate tabs. Try starting two rounds in the example.</p>
     </div>
-    <figure class="rounds" aria-label="Interactive agent workflow example">
+    <figure class="rounds" aria-label="Interactive example of agent tabs in Rex">
       <div class="rounds-window">
         <div class="rounds-head">
-          <strong><svg aria-hidden="true"><use href="#sword"/></svg>Riposte</strong>
+          <strong><img src="/favicon.svg" width="32" height="32" alt="">Riposte</strong>
           <span id="session-count">0 agent tabs</span>
           <button type="button" class="rounds-reset"><svg aria-hidden="true"><use href="#retry"/></svg>Reset</button>
         </div>
@@ -136,8 +152,9 @@
   <section id="install" class="wrap split install">
     <div>
       <div class="eyebrow"><svg><use href="#prompt"/></svg>Quick start</div>
-      <h2 id="install-heading">Install Riposte.</h2>
-      <p>Prebuilt for macOS on Apple Silicon (ARM64), Linux (x86_64 and ARM64, glibc), and Windows via WSL 2.</p>
+      <h2 id="install-heading">Install the CLI.</h2>
+      <p>The CLI includes the terminal dashboard. Get the prebuilt binary for macOS on Apple Silicon (ARM64), Linux (x86_64 and ARM64, glibc), and Windows via WSL 2.</p>
+      <p>For the <a href="/docs/#desktop">desktop Inbox</a>, build from a checkout of <code>main</code>. Run <code>{{DESKTOP_DEMO}}</code> in that checkout to try the sample PRs.</p>
       <p>On Windows, run the Linux build in WSL 2 inside Windows Terminal (<a href="/docs/#windows-wsl">WSL 2 setup guide</a>). On Intel Macs and other Unix systems, try building from source with Cargo (untested).</p>
       <a href="{{RELEASE_URL}}">Release notes for {{TAG}}</a>
       <p class="safety"><svg aria-hidden="true"><use href="#shield"/></svg><span>Riposte only reads GitHub. Agents can write with your permissions during a review. Keep branch protection enabled. <a href="#how-it-works">How it works</a></span></p>
@@ -182,7 +199,7 @@
       </div>
       <p>Run <code>riposte --version</code> to verify you have <code>riposte {{VERSION}}</code>. <a href="/docs/#verify">PATH help</a> · <a href="/docs/#upgrade">Updating Riposte</a></p>
       <div id="demo">
-        <h3>Try it offline</h3>
+        <h3>Try the terminal offline</h3>
         <pre><code>riposte --demo</code></pre>
         <p>No sign-in, config, network, or agent required after installation. Press <kbd>g</kbd> to inspect the first plan, <kbd>Esc</kbd> to go back, <kbd>?</kbd> for help, or <kbd>q</kbd> to quit the board.</p>
         <p>For your own PRs, install Git and the GitHub CLI, then sign in with <code>gh auth login</code>. <a href="/docs/#first-run">Set up your board</a></p>
@@ -192,7 +209,7 @@
   <section id="how-it-works" class="wrap split faq" aria-labelledby="how-heading">
     <div>
       <h2 id="how-heading">How it works.</h2>
-      <p>One Rust binary runs the dashboard and CLI. Your board stays local. Coding agents and Rex are optional.</p>
+      <p>The desktop Inbox and terminal dashboard share your local settings, PR history and decisions. Coding agents and Rex are optional.</p>
       <div class="links" id="next"><a href="/docs/">Read the manual</a><a href="/docs/#cli">CLI reference</a></div>
     </div>
     <div>
@@ -202,7 +219,7 @@
       </details>
       <details>
         <summary>Does Riposte work on Windows?</summary>
-        <p>Yes — via <strong>WSL 2</strong> using the prebuilt Linux binary (x86_64 or ARM64). Install Ubuntu 24.04 or 26.04 LTS (<code>wsl --install -d Ubuntu-26.04</code>), open your Ubuntu tab in <strong>Windows Terminal</strong> (not the legacy Windows Console window), and run the Linux installer above. Keep Git clones in Linux (such as <code>~/dev/…</code>) rather than <code>/mnt/c/…</code>. <a href="/docs/#windows-wsl">WSL 2 setup guide</a></p>
+        <p>The terminal dashboard and CLI run through <strong>WSL 2</strong> using the prebuilt Linux binary (x86_64 or ARM64). Install Ubuntu 24.04 or 26.04 LTS (<code>wsl --install -d Ubuntu-26.04</code>), open your Ubuntu tab in <strong>Windows Terminal</strong> (not the legacy Windows Console window), and run the Linux installer above. Keep Git clones in Linux (such as <code>~/dev/…</code>) rather than <code>/mnt/c/…</code>. <a href="/docs/#windows-wsl">WSL 2 setup guide</a></p>
       </details>
       <details>
         <summary>When will I get an alert?</summary>
@@ -210,11 +227,11 @@
       </details>
       <details>
         <summary>Where does my data live?</summary>
-        <p>The dashboard and CLI share a local SQLite database in WAL mode with file permissions set to 0600. Riposte has no background daemon or telemetry. <a href="/docs/#configuration">Configuration</a></p>
+        <p>Both interfaces and the CLI share a local SQLite database in WAL mode with file permissions set to 0600. Riposte has no background daemon or telemetry. <a href="/docs/#configuration">Configuration</a></p>
       </details>
       <details>
         <summary>How do I change agent settings?</summary>
-        <p>Use <code>/riposte</code> inside your agent to edit <code>config.toml</code>. Validate the changes with <code>riposte config check</code>. Starting a round with Enter or <code>start</code> uses your team’s default unless you request automatic completion. <a href="/docs/#riposte-skill">Riposte skill</a></p>
+        <p>Open <a href="/docs/#desktop-settings">Settings</a> in the desktop app, edit <code>config.toml</code> or use <code>/riposte</code> inside your agent. The desktop Finish selector changes a single launch. <a href="/docs/#finish">Ask first and Auto</a></p>
       </details>
       <details>
         <summary>Why does my shell say “command not found”?</summary>
@@ -226,7 +243,7 @@
       </details>
       <details>
         <summary>How do I upgrade?</summary>
-        <p>Repeat the same installation method with the new release tag. For mise, use this command.</p>
+        <p>Rebuild the desktop app from an updated checkout. For the CLI, repeat your installation method with the new release tag. For mise, use this command.</p>
         <pre><code>mise upgrade github:zunh-dev/riposte --bump</code></pre>
         <p>Then run <code>riposte skills status</code> and, if bundled skills changed, <code>riposte skills install</code>. <a href="/docs/#upgrade">Upgrade guide</a></p>
       </details>

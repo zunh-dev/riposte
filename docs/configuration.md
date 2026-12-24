@@ -1,6 +1,6 @@
 # Configuration
 
-Everything personal to your setup lives in one file: `~/.config/riposte/config.toml` (or `$XDG_CONFIG_HOME/riposte/config.toml` when `XDG_CONFIG_HOME` is set). It is plain [TOML](https://toml.io), meant to be edited comfortably by hand.
+The [desktop Inbox](gui-design.md), [terminal dashboard](design.md) and CLI share `~/.config/riposte/config.toml` (or `$XDG_CONFIG_HOME/riposte/config.toml` when set). Edit the [TOML](https://toml.io) in Desktop Settings or with a text editor.
 
 ## Make it, change it, check it
 
@@ -119,13 +119,13 @@ Controls overdue thresholds and [weekly flow numbers](product.md#the-week).
 
 ### `[[team]]`: header tabs
 
-Defined in tab display order (`1`–`9` map in file order). Tabs are hidden when fewer than two teams are configured.
+Teams appear in file order in the desktop sidebar and the terminal tabs. Keys `1`–`9` follow that order. The terminal hides the tabs when fewer than two teams are configured.
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `key` | *(required)* | Issue key prefix matched in PR titles (for example, `WEB` matches `WEB-311 Mark months`). |
 | `repos` | `[]` | Repositories assigned to this team when the PR title has no recognized key. |
-| `finish` | `"hold"` | `"hold"` pauses before approval/merge; `"auto"` completes automatically. Lowercase keys (`a`, `d`, `f`) always hold; uppercase (`A`, `D`, `F`) always auto. |
+| `finish` | `"hold"` | Sets the terminal launch default and the initial desktop selection. **Ask first** (`"hold"`) pauses before approval or merge. **Auto** (`"auto"`) allows the agent to finish on its own. Changing the desktop selector for one launch leaves this setting unchanged. |
 | `agent` | inherits `[agent].default` | Optional default coding agent for this team. |
 
 ### `[[repo]]`: local clones
@@ -158,7 +158,7 @@ Required only for repositories where you want Riposte to launch coding agent ses
 
 ### `[keys]`: custom keybindings
 
-Use the action names and defaults in the [keymap](design.md#default-keymap). Bind an action to a single character (case sensitive) or a named key (`enter`, `space`, `tab`, `backtab`, `up`, `down`, `left`, `right`, `pageup`, `pagedown`, `esc`). Each override replaces that action's defaults. For example, `browser = "b"` frees `o` on the board.
+Both interfaces use the same board bindings. [Desktop shortcuts](gui-design.md#keyboard-and-decisions) also let you leave the embedded terminal and open Settings. Use the action names and defaults in the [keymap](design.md#default-keymap). Bind an action to a single character (case sensitive) or a named key (`enter`, `space`, `tab`, `backtab`, `up`, `down`, `left`, `right`, `pageup`, `pagedown`, `esc`). Each override replaces that action's defaults. For example, `browser = "b"` frees `o` on the board.
 
 Reject duplicate bindings within a focus context, including collisions with retained defaults. A shared key across mutually exclusive contexts is valid. Reserve physical Enter for `main`, `send`, `apply_filter` and `write_report`. In particular, reject it for `go_ahead`, `confirm`, `confirm_stop`, `start_auto` and `fleche_auto`.
 

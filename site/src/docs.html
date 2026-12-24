@@ -29,6 +29,7 @@
     <div id="contents" role="navigation" aria-label="Chapters">
     <div class="guide-group"><div class="guide-label">Getting started</div>
       <a href="#install"><svg aria-hidden="true"><use href="#download"/></svg>Installation</a>
+      <a href="#desktop"><svg aria-hidden="true"><use href="#monitor"/></svg>Desktop Inbox</a>
       <a href="#first-run"><svg aria-hidden="true"><use href="#flag"/></svg>First run</a>
     </div>
 
@@ -55,13 +56,88 @@
     <h1 class="sr">Riposte documentation</h1>
 
     {{PARTIAL_INSTALL}}
+    <section id="desktop" class="docs-chapter chapter" aria-labelledby="desktop-heading">
+      <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Getting started</span></div>
+      <h2 id="desktop-heading" class="docs-chapter-heading">
+        Desktop Inbox
+        <a class="anchor-link" href="#desktop" aria-label="Link to Desktop Inbox"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
+      </h2>
+      <p>Keep the agent’s terminal next to the PR, its checks and review history. Choose a queue or team in the sidebar. Switch between active sessions at the bottom of the window.</p>
+      <figure>
+        <a class="capture" data-fullsize-link href="/assets/desktop-light.png" aria-label="Open the full-size desktop Inbox screenshot">{{DESKTOP_SHOT}}</a>
+        <figcaption>Claude is waiting for a go-ahead on web-app #95. <a href="/#terminal">Compare the terminal view</a>.</figcaption>
+      </figure>
+
+      <h3 id="desktop-build" class="docs-subhead">
+        Build the desktop app
+        <a class="anchor-link" href="#desktop-build" aria-label="Link to desktop build"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
+      </h3>
+      <p>The native GUI is a development build from <code>main</code>. Release downloads contain the terminal dashboard and CLI. On Apple Silicon macOS, install Git, <a href="https://mise.jdx.dev">mise</a> and the Xcode command line tools. For other platforms or a cached build, see the <a href="{{REPO_URL}}/blob/main/docs/gui-architecture.md#build-and-verification">build requirements</a>.</p>
+      <div class="code-box" data-copy-scope>
+        <div class="code-box-head"><span class="code-lang">sh · get the source</span></div>
+        <div class="code-box-row">
+          <pre class="code-pre code-wrap"><code data-copy-text>git clone {{REPO_URL}}.git
+cd riposte</code></pre>
+          <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+        </div>
+      </div>
+      <p>Review <a href="{{REPO_URL}}/blob/main/mise.toml">mise.toml</a> before running <code>mise trust</code>. Then install the pinned tools and open the demo. The first build downloads dependencies. The demo itself uses sample data and needs no accounts or agents.</p>
+      <div class="code-box" data-copy-scope>
+        <div class="code-box-head"><span class="code-lang">sh · from the repository root</span></div>
+        <div class="code-box-row">
+          <pre class="code-pre code-wrap"><code data-copy-text>mise install
+{{DESKTOP_DEMO}}</code></pre>
+          <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+        </div>
+      </div>
+      <p>Use <code>mise run gui-dev -- --help</code> for window and theme options or <code>mise run gui-dev -- --version</code> to check the desktop build.</p>
+      <p>For your own PRs, <a href="#install">install the CLI</a> and complete <a href="#first-run">setup</a> once. Then run <code>mise run gui-dev</code> from the same directory. To update the app, rebuild from an updated checkout.</p>
+
+      <h3 id="desktop-launch" class="docs-subhead">
+        Start a round
+        <a class="anchor-link" href="#desktop-launch" aria-label="Link to starting a round"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
+      </h3>
+      <ol class="docs-list">
+        <li>In the demo, choose <strong>Waiting → Sidebar width</strong>. This is your PR, so the button says <strong>Start Defend</strong>. On a teammate’s PR, use Attack. On <strong>Update tokens to 4.2.1</strong>, choose Flèche or Attack.</li>
+        <li>Choose an agent with the picker or <kbd>p</kbd>. Under Finish, <strong>Ask first</strong> means hold before approval or merge. <strong>Auto</strong> lets the agent finish without a later go-ahead. The text below the selector spells out the permission.</li>
+        <li>Click <strong>Start</strong> or press <kbd>Enter</kbd>. Auto requires a separate launch confirmation. Switching PRs or workflows restores the configured finish mode. Refreshing or changing agents keeps your choice.</li>
+      </ol>
+      <p>For an existing session, press <kbd>t</kbd> to focus or attach. On a held PR, <kbd>g</kbd> opens the <a href="#hold">commit and plan</a> for review. On a question, <kbd>Enter</kbd> opens the <a href="#ask">reply options</a>.</p>
+
+      <h3 id="desktop-keys" class="docs-subhead">
+        Commands and terminal focus
+        <a class="anchor-link" href="#desktop-keys" aria-label="Link to desktop shortcuts"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
+      </h3>
+      <p>Press <kbd>?</kbd> on the board for your <a href="#keymap">configured keys</a>. Inside an embedded terminal, typing goes to the agent. Use the navigation shortcuts below to leave it without interrupting the session.</p>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Desktop shortcuts">
+        <table class="data-table">
+          <thead><tr><th scope="col">Action</th><th scope="col">macOS</th><th scope="col">Linux</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Back to Inbox</th><td><kbd>⌘B</kbd></td><td><kbd>Alt+B</kbd></td></tr>
+            <tr><th scope="row">Commands</th><td><kbd>⌘K</kbd></td><td><kbd>Ctrl+K</kbd></td></tr>
+            <tr><th scope="row">Find a PR</th><td><kbd>⌘F</kbd></td><td><kbd>Ctrl+F</kbd></td></tr>
+            <tr><th scope="row">Next PR that needs you</th><td><kbd>⌘J</kbd></td><td><kbd>Alt+J</kbd></td></tr>
+            <tr><th scope="row">Focus / expand / hide terminal</th><td><kbd>⌘L</kbd> / <kbd>⌘E</kbd> / <kbd>⌘T</kbd></td><td><kbd>Alt+L</kbd> / <kbd>Alt+E</kbd> / <kbd>Alt+T</kbd></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>Switching PRs or hiding the pane keeps the agent running. Once the process exits, use <strong>Close</strong> to dismiss its output. To end a running session, press <kbd>x</kbd> on the board and confirm.</p>
+      <p>Quitting ends the embedded sessions this app started. Sessions hosted elsewhere, including in Rex, can outlive the window.</p>
+
+      <h3 id="desktop-settings" class="docs-subhead">
+        Settings
+        <a class="anchor-link" href="#desktop-settings" aria-label="Link to desktop Settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
+      </h3>
+      <p>Open Settings with the gear icon, <kbd>⌘,</kbd> or <kbd>Ctrl+,</kbd>. Edit agents, working hours, teams, appearance and shortcuts. The <strong>config.toml</strong> tab edits the full <a href="#configuration">shared file</a>. Save with <kbd>⌘S</kbd> or <kbd>Ctrl+S</kbd>. If another editor changed the file, copy your draft before reopening Settings. Demo edits last until you quit.</p>
+    </section>
+
     <section id="first-run" class="docs-chapter chapter" aria-labelledby="first-run-heading">
       <div class="crumb"><svg aria-hidden="true"><use href="#book"/></svg>Docs<svg aria-hidden="true"><use href="#angle"/></svg><span>Getting started</span></div>
       <h2 id="first-run-heading" class="docs-chapter-heading">
         First run
         <a class="anchor-link" href="#first-run" aria-label="Link to First run"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
-      <p>Sign in to GitHub, generate a previewed configuration, verify your environment, and open your live board in under two minutes.</p>
+      <p>Set up your GitHub account, teams and local clones once with the CLI. The desktop Inbox and terminal dashboard share the same configuration and local database.</p>
 
       <h3 id="setup" class="docs-subhead">
         Discover teams and clones
@@ -103,7 +179,7 @@
         </div>
       </div>
       <p>
-        <code>riposte doctor</code> verifies <code>gh</code> authentication, <code>git</code>, detected time zone (warning if falling back to UTC), Rex availability, configuration validity, mapped local folders, teams with <code>finish = "auto"</code>, installed agent CLIs, and embedded skill versions. Run <code>riposte skills status</code> anytime to check skill alignment, then open your board with <code>riposte</code>. Press <kbd>?</kbd> for effective keybindings, <kbd>Esc</kbd> to step back, and <kbd>q</kbd> to quit cleanly. See <a href="#troubleshooting">Troubleshooting</a> if any check fails.
+        <code>riposte doctor</code> verifies <code>gh</code> authentication, <code>git</code>, detected time zone (warning if falling back to UTC), Rex availability, configuration validity, mapped local folders, teams with <code>finish = "auto"</code>, installed agent CLIs, and embedded skill versions. Run <code>riposte skills status</code> anytime to check skill alignment, then run <code>riposte</code> for the terminal dashboard or <code>mise run gui-dev</code> from your <a href="#desktop-build">desktop checkout</a>. Press <kbd>?</kbd> for effective keybindings, <kbd>Esc</kbd> to step back, and <kbd>q</kbd> to quit cleanly. See <a href="#troubleshooting">Troubleshooting</a> if any check fails.
       </p>
 
       <h3 id="upgrade" class="docs-subhead">
@@ -111,7 +187,7 @@
         <a class="anchor-link" href="#upgrade" aria-label="Link to Upgrade Riposte"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Use the same method you installed with, then refresh bundled agent skills when their version bumps:
+        For the desktop app, <a href="#desktop-build">rebuild from source</a>. For the terminal and CLI, use your original installation method and refresh the bundled skills.
       </p>
       <ul class="docs-list">
         <li><strong>mise:</strong> run <code>mise upgrade github:zunh-dev/riposte --bump</code> (or without <code>--bump</code> if tracking <code>@latest</code>). If <code>mise</code> enforces a <code>minimum_release_age</code> cooldown, pin a brand-new release explicitly with <code>mise use -g github:zunh-dev/riposte@&lt;new-version&gt;</code>.</li>
@@ -166,7 +242,7 @@
             </tr>
             <tr>
               <th scope="row">Delegated</th>
-              <td>An agent is working on the PR or watching for updates.</td>
+              <td>An agent is working on the PR or watching for updates. Some terminal releases call this group <strong>With agent</strong>.</td>
               <td><code>2 open threads · Codex fixing</code> · <code>Waiting for Aiko · Grok watching</code></td>
             </tr>
             <tr>
@@ -183,7 +259,7 @@
         </table>
       </div>
       <p>
-        Wait time exceeding <code>[me].respond_within</code> (default <code>8h</code> in working hours) adds an <span class="tone-bad">Overdue</span> label. Each desktop row anchors to a fixed repository and bold role-colored <code>#number</code> column with an explicit ownership byline (<code>by you</code>, <code>by @Mina</code>, <code>by bot</code>) beneath it, showing the immediate blocker or next step (such as <code>2 open threads</code>, <code>Review changes · Your 2 threads resolved</code>, or <code>Waiting for Aiko</code>) alongside a concise right-aligned agent activity label under <strong>Delegated</strong>. Complete readiness checklists, approvals, pending reviewers, and thread breakdowns stay in Details. Selection stays pinned to the PR identifier across reorders and refreshes. Press <kbd>Space</kbd> to focus details and scroll history, or <kbd>Enter</kbd> for the contextual main action.
+        Wait time exceeding <code>[me].respond_within</code> (default <code>8h</code> in working hours) adds an <span class="tone-bad">Overdue</span> label. Each wide terminal row anchors to a fixed repository and bold role-colored <code>#number</code> column with an explicit ownership byline (<code>by you</code>, <code>by @Mina</code>, <code>by bot</code>) beneath it, showing the immediate blocker or next step (such as <code>2 open threads</code>, <code>Review changes · Your 2 threads resolved</code>, or <code>Waiting for Aiko</code>) alongside a concise right-aligned agent activity label under <strong>Delegated</strong>. Complete readiness checklists, approvals, pending reviewers, and thread breakdowns stay in Details. Selection stays pinned to the PR identifier across reorders and refreshes. Press <kbd>Space</kbd> to focus details and scroll history, or <kbd>Enter</kbd> for the contextual main action.
       </p>
 
       <h3 id="find" class="docs-subhead">
@@ -191,7 +267,7 @@
         <a class="anchor-link" href="#find" aria-label="Link to Find on the board"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Press <kbd>/</kbd> to filter the active team locally. Queries split on whitespace and match case-insensitively: each term must appear as an ordered subsequence within one field (title, team, repository slug, <code>#number</code>, author, byline, provider, or status)—for example, <code>api fix</code> matches <code>API-402 Retry webhook</code> with status <code>Codex rechecking</code>. Preview matches with <kbd>↑</kbd>/<kbd>↓</kbd>, press <kbd>Enter</kbd> to apply, or <kbd>Esc</kbd> to restore or clear. Searching includes older <strong>Done today</strong> items while preserving unfiltered header counts.
+        Press <kbd>/</kbd> to filter the active team locally. On desktop, try <code>mine</code>, <code>attack</code> or <code>fleche</code> to find PRs by ownership or workflow. In the terminal, queries split on whitespace and match case-insensitively: each term must appear as an ordered subsequence within one field (title, team, repository slug, <code>#number</code>, author, byline, provider, or status)—for example, <code>api fix</code> matches <code>API-402 Retry webhook</code> with status <code>Codex rechecking</code>. Preview matches with <kbd>↑</kbd>/<kbd>↓</kbd>, press <kbd>Enter</kbd> to apply, or <kbd>Esc</kbd> to restore or clear. Searching includes older <strong>Done today</strong> items while preserving unfiltered header counts.
       </p>
 
       <h3 id="freshness" class="docs-subhead">
@@ -280,7 +356,7 @@
         <a class="anchor-link" href="#sessions" aria-label="Link to Linking, attaching, and stopping sessions"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Hand-started <code>/attack</code>, <code>/defend</code>, or <code>/fleche</code> sessions register automatically as soon as they call <code>riposte state</code>. At most one active session links to a PR: launching again focuses or attaches to it instead of spawning a duplicate. Press <kbd>t</kbd> (or run <code>riposte go</code>) to focus the Rex tab or perform a clean terminal suspend/resume attach outside Rex. Press <kbd>x</kbd> (and confirm with <kbd>y</kbd>) to stop a session: where a provider supports native stop, Riposte stops the remote process; otherwise it closes the local session record and any open holds or questions while leaving the pull request open. A fresh <code>riposte watch</code> heartbeat keeps a PR in <strong>Delegated</strong>; an idle session with no active watch or hold moves to <strong>Needs you</strong> as stopped.
+        Hand-started <code>/attack</code>, <code>/defend</code>, or <code>/fleche</code> sessions register automatically as soon as they call <code>riposte state</code>. Only one session can be active per PR. Launching again focuses or attaches to that session. In the desktop app, <kbd>t</kbd> opens the <a href="#desktop-keys">embedded terminal</a> when available. In the terminal dashboard, press <kbd>t</kbd> (or run <code>riposte go</code>) to focus the Rex tab or perform a clean terminal suspend/resume attach outside Rex. Press <kbd>x</kbd> (and confirm with <kbd>y</kbd>) to stop a session: where a provider supports native stop, Riposte stops the remote process; otherwise it closes the local session record and any open holds or questions while leaving the pull request open. A fresh <code>riposte watch</code> heartbeat keeps a PR in <strong>Delegated</strong>; an idle session with no active watch or hold moves to <strong>Needs you</strong> as stopped.
       </p>
 
     </section>
@@ -291,7 +367,7 @@
         Workflows and skills
         <a class="anchor-link" href="#workflows" aria-label="Link to Workflows and skills"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
-      <p>Run <code>riposte</code>, select a PR with&nbsp;<kbd>↑</kbd>&nbsp;<kbd>↓</kbd> and press its workflow key. In Rex, each agent opens in its own tab and reports back to your dashboard. Repeat for as many PRs as you like. <a href="/#workflows">Try the interactive example</a>.</p>
+      <p>In either interface, select a PR with <kbd>↑</kbd> or <kbd>↓</kbd> and press its workflow key. The <a href="#desktop-launch">desktop Inbox</a> also has a Start button. In Rex, each agent opens in its own tab and reports back to your dashboard. Repeat for as many PRs as you like. <a href="/#workflows">Try the interactive example</a>.</p>
 
       <h3 id="attack" class="docs-subhead role-heading"><svg aria-hidden="true"><use href="#sword"/></svg>Attack <code>/attack</code><a class="anchor-link" href="#attack" aria-label="Link to Attack"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
       <p class="role-summary">Review a teammate’s PR. The author merges it.</p>
@@ -360,7 +436,12 @@
               <td>Approves or merges automatically once checks, threads, and repo rules pass.</td>
             </tr>
             <tr>
-              <th scope="row"><kbd>Enter</kbd> or <code>riposte start</code> (no <code>--auto</code>)</th>
+              <th scope="row">Desktop Start or <kbd>Enter</kbd></th>
+              <td><a href="#desktop-launch">Finish selector</a></td>
+              <td>Starts with the team default. Ask first uses hold. Auto asks for confirmation before starting the agent.</td>
+            </tr>
+            <tr>
+              <th scope="row">Terminal <kbd>Enter</kbd> or <code>riposte start</code> (no <code>--auto</code>)</th>
               <td><strong>Team default</strong></td>
               <td>Uses <code>[[team]].finish</code>, which defaults to <code>"hold"</code>.</td>
             </tr>
@@ -512,7 +593,7 @@
         All settings live in one plain TOML file resolved in order: <code>--config &lt;PATH&gt;</code>, <code>$XDG_CONFIG_HOME/riposte/config.toml</code>, then <code>~/.config/riposte/config.toml</code>. Print the active path with <code>riposte config path</code>.
       </p>
       <p>
-        Create or extend the file with <code>riposte setup</code>, edit it in any editor, or use <code>/riposte</code> inside an agent. A running dashboard reloads valid edits within a second; invalid edits keep the last valid configuration and report the exact line number and suggested key. Run <code>riposte config check</code> to validate syntax, keys, folders, and binaries.
+        Create or extend the file with <code>riposte setup</code>. Edit it in <a href="#desktop-settings">desktop Settings</a> or a text editor, or use <code>/riposte</code> inside an agent. A running dashboard reloads valid edits within a second. Invalid edits keep the last valid configuration and report the exact line number and suggested key. Run <code>riposte config check</code> to validate syntax, keys, folders, and binaries.
       </p>
 
       <div class="code-box" data-copy-scope>
@@ -717,7 +798,7 @@ finish = "auto"</code></pre>
             <tr>
               <th scope="row"><code>team.finish</code></th>
               <td>string · <code>"hold"</code></td>
-              <td><code>"hold"</code> or explicit <code>"auto"</code>. Controls default finish for <kbd>Enter</kbd> and <code>riposte start</code>.</td>
+              <td><code>"hold"</code> or explicit <code>"auto"</code>. Sets the initial desktop selection and the default for terminal <kbd>Enter</kbd> and <code>riposte start</code>.</td>
             </tr>
             <tr>
               <th scope="row"><code>team.agent</code></th>
@@ -812,7 +893,7 @@ finish = "auto"</code></pre>
       </h3>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Appearance settings">
         <table class="data-table">
-          <caption>Terminal appearance toggles</caption>
+          <caption>Appearance in the terminal and desktop app</caption>
           <thead>
             <tr>
               <th scope="col">Setting</th>
@@ -824,12 +905,12 @@ finish = "auto"</code></pre>
             <tr>
               <th scope="row"><code>look.emoji</code></th>
               <td>bool · <code>true</code></td>
-              <td>Set <code>false</code> to omit all 13 UI emojis while keeping every plain-English label.</td>
+              <td>Set <code>false</code> to hide emojis on the terminal dashboard and in the desktop window title. Text labels stay visible.</td>
             </tr>
             <tr>
               <th scope="row"><code>look.motion</code></th>
               <td>bool · <code>true</code></td>
-              <td>Set <code>false</code> to disable the one-second highlight when a PR moves between groups.</td>
+              <td>Set <code>false</code> to reduce desktop motion and disable the terminal highlight when a PR moves between groups.</td>
             </tr>
             <tr>
               <th scope="row"><code>look.agent_tab_owner</code></th>
@@ -856,7 +937,7 @@ finish = "auto"</code></pre>
         Keyboard shortcuts
         <a class="anchor-link" href="#keymap" aria-label="Link to Keymap"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h2>
-      <p>Every action name below can be rebound under <a href="#cfg-keys"><code>[keys]</code></a>. Identical keys may appear across mutually exclusive focus contexts.</p>
+      <p>For the command palette and embedded terminal, see <a href="#desktop-keys">desktop shortcuts</a>. Board keys work in both interfaces. Every action name below can be rebound under <a href="#cfg-keys"><code>[keys]</code></a>. Identical keys may appear across mutually exclusive focus contexts.</p>
 
       <h3 id="board-keys" class="docs-subhead">
         Board navigation, workflows, and controls
@@ -980,7 +1061,7 @@ finish = "auto"</code></pre>
         </table>
       </div>
       <p>
-        <strong>How <kbd>Enter</kbd> resolves:</strong> in a narrow phone list it opens Details. On desktop List or in Details it opens a pending question, focuses an existing session for a permission/login prompt or stopped agent, inspects a hold or merged summary, attaches to active work, or starts the applicable workflow with the displayed effective finish (Flèche on bots). <kbd>Enter</kbd> never selects a picker item, question option, or confirmation.
+        <strong>How <kbd>Enter</kbd> resolves:</strong> in a narrow phone list it opens Details. On a wide terminal or in terminal Details it opens a pending question, focuses an existing session for a permission/login prompt or stopped agent, inspects a hold or merged summary, attaches to active work, or starts the applicable workflow with the displayed effective finish (Flèche on bots). <kbd>Enter</kbd> never selects a picker item, question option, or confirmation.
       </p>
       <p>
         <strong>How <kbd>Esc</kbd> resolves:</strong> cancels the innermost editor, closes the top modal/help/picker/question (one layer only), cancels Find editing, exits Week, returns from Details, clears an applied filter, and finally handles a pinned auto warning. On a fully visible single-line warning, last-priority Back acknowledges it; on a collapsed list, it opens the complete notice so you scroll every scope before pressing <kbd>y</kbd>.
@@ -1025,7 +1106,7 @@ riposte week --demo</code></pre>
         riposte [--demo]
         <a class="anchor-link" href="#cli-dashboard" aria-label="Link to riposte dashboard command"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
-      <p>Opens the interactive Ratatui dashboard. Pass <code>--demo</code> for the deterministic offline board; <code>--demo</code> applies only to commands that explicitly declare it, never as a global dry-run flag.</p>
+      <p>Opens the terminal dashboard (TUI). The <a href="#desktop">desktop Inbox</a> builds separately. Pass <code>--demo</code> for the deterministic offline board; <code>--demo</code> applies only to commands that explicitly declare it, never as a global dry-run flag.</p>
       <div class="code-box">
         <div class="code-box-head"><span class="code-lang">sh · example</span></div>
         <div class="code-box-row">

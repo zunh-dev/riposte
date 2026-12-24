@@ -17,7 +17,9 @@ Without mise, install Rust `1.100.0` (matching [`rust-toolchain.toml`](rust-tool
 
 | Command | Does |
 |---|---|
-| `mise run check` | Everything CI checks (`lint`, `test`, `build`, `spec`, `docs`) |
+| `mise run check` | Root workspace and site checks (`lint`, `test`, `build`, `spec`, `docs`, `site-test`) |
+| `mise run gui-check` | [Desktop package checks](docs/gui-architecture.md#build-and-verification), separate from the root workspace |
+| `mise run gui-dev -- --demo` | Open the native Inbox with sample PRs. Use `cargo run --bin riposte -- --demo` for the terminal dashboard. |
 | `mise run lint` | `rustfmt`, `clippy -D warnings`, `cargo shear`, and `taplo` |
 | `mise run test` | Workspace tests with `cargo-nextest` plus doc tests |
 | `mise run fmt` | Formats Rust and TOML files |

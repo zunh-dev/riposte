@@ -2,7 +2,7 @@
 
 At a glance, read **how many need me** in the header, **what is waiting** under the selected title, then **what I can do** beside it. Keep those three anchors still as data changes. The longest wait leads. Reserve yellow for Needs you. Give every fact words, including provider, overdue status and the consequence of a decision.
 
-This is the visual reference for #13–#15 and #17–#18. [Product](product.md) owns the rules, [configuration](configuration.md) the settings, and [architecture](architecture.md) the runtime boundaries. Native GUI design stays in #21. The next design review, #22, uses real daily workflows.
+This is the visual reference for #13–#15 and #17–#18. [Product](product.md) owns the rules, [configuration](configuration.md) the settings, and [architecture](architecture.md) the runtime boundaries. See [Desktop Inbox](gui-design.md) for the native window, commands and embedded terminal. The next design review, #22, uses real daily workflows.
 
 [Frames](#reference-frames) · [Decisions](#decisions-and-tools) · [Week](#week) · [Edge states](#empty-blocked-and-offline) · [Geometry](#layout-geometry) · [Theme](#theme-and-contrast) · [Input](#focus-and-input) · [Copy](#words-and-symbols) · [Data](#backend-handoff) · [Snapshots](#golden-snapshots)
 

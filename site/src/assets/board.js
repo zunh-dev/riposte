@@ -1,6 +1,7 @@
 "use strict";
 (() => {
   const terminal = one(".terminal");
+  const preview = terminal.parentElement;
   const board = one("#demo-board");
   const expanded = one("#expanded");
   const expand = one("#term-expand");
@@ -447,15 +448,15 @@
   }
   expand.onclick = () => {
     if (expanded.open) return expanded.close();
-    one("#board").style.minHeight = one("#board").offsetHeight + "px";
+    preview.style.minHeight = preview.offsetHeight + "px";
     expanded.append(terminal);
     expansion(true);
     expanded.showModal();
     expand.focus();
   };
   expanded.onclose = () => {
-    one("#board").append(terminal);
-    one("#board").style.minHeight = "";
+    preview.prepend(terminal);
+    preview.style.minHeight = "";
     expansion(false);
     expand.focus({ preventScroll: true });
   };

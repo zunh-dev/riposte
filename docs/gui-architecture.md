@@ -4,12 +4,18 @@ The [native Inbox](gui-design.md) is a separate Cargo package at [crates/riposte
 
 ## Build and verification
 
+Build from a checkout of `main`. The prebuilt `riposte` archives contain the terminal dashboard and CLI. The desktop app is a separate development build. On Apple Silicon macOS, install [mise](https://mise.jdx.dev) and the Xcode command line tools for Swift and the native build. Review the checkout before trusting its [tool configuration](../mise.toml). The first build needs network access unless dependencies are cached.
+
 ```sh
+mise trust
+mise install
 mise run gui-dev -- --demo
 mise run gui-dev
 mise run gui-check
 mise run check
 ```
+
+Use `mise run gui-dev -- --help` for launch options or `mise run gui-dev -- --version` for the desktop package version. Both exit before opening a window.
 
 On macOS, `gui-dev` builds a local `target/debug/Riposte.app` under the desktop package. The launcher renders the vector icon with AppKit using the Swift toolchain and packs the sizes with `iconutil`. The development bundle forwards all arguments and keeps terminal output attached.
 

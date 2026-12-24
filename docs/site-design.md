@@ -1,8 +1,8 @@
 # Riposte on the web
 
-[Riposte](https://riposte.zunh.dev/) is a free, open-source terminal dashboard and CLI. The homepage lets a visitor try a decision and see how agent sessions return work to the dashboard. The manual helps a returning reader land directly on a command, key or rule that stopped a merge.
+[Riposte](https://riposte.zunh.dev/) is a free, open-source GitHub PR inbox. The homepage shows a native desktop app and a terminal dashboard, including the phone layout in Rex. Visitors can compare the same PR, try a decision and choose how to get started. The manual helps readers find a command, key or rule that stopped a merge.
 
-Use the [shipped specifications](../openspec/specs/), [release README](../README.md) and [command parser](../crates/riposte/src/main.rs) as the release baseline. [Product](product.md) owns behavior, [terminal design](design.md) owns the interface, [configuration](configuration.md) owns settings, [architecture](architecture.md) owns integration limits and [security](security.md) owns the trust model. The instructions below define how to present them. Keep future clients and roadmap promises off both pages.
+Use the [shipped specifications](../openspec/specs/), [release README](../README.md) and [command parser](../crates/riposte/src/main.rs) as the release baseline. [Product](product.md) owns behavior, [desktop design](gui-design.md) and [terminal design](design.md) cover the two interfaces, [configuration](configuration.md) owns settings, [architecture](architecture.md) owns integration limits and [security](security.md) owns the trust model. The instructions below define how to present them. Keep future clients and roadmap promises off both pages.
 
 ## 1. Information architecture and routing decision
 
@@ -20,15 +20,15 @@ Use root-relative internal links with trailing directory slashes. The fragment o
 
 | Location | Contents and destinations |
 |---|---|
-| `/` | Intro, `#board`, `#workflows`, `#walkthrough` with `#question`, `#go-ahead`, `#phone` and `#week`, then `#install`, `#demo`, `#how-it-works` and `#next` |
-| `/docs/` | Title, `#contents`, `#install`, `#demo`, `#first-run`, `#board`, `#agents`, `#workflows`, `#decisions`, `#phone`, `#alerts`, `#week`, `#configuration`, `#keymap`, `#cli`, `#security`, `#troubleshooting`. Section 4 assigns the subordinate anchors. |
+| `/` | Intro, `#board` with `#desktop` and `#terminal`, `#workflows`, `#walkthrough` with `#question`, `#go-ahead`, `#phone` and `#week`, then `#install`, `#demo`, `#how-it-works` and `#next` |
+| `/docs/` | Title, `#contents`, `#install`, `#demo`, `#desktop`, `#first-run`, `#board`, `#agents`, `#workflows`, `#decisions`, `#phone`, `#alerts`, `#week`, `#configuration`, `#keymap`, `#cli`, `#security`, `#troubleshooting`. Section 4 assigns the subordinate anchors. |
 | Both install modules | `#installer`, `#mise`, `#manual`, `#cargo` select and reveal that method. Empty fragment or `#install` selects Installer; unrelated fragments retain the current selection. `#demo` is always outside the method panels. |
 | Unknown path | Root `404.html` with real 404 status, Home, Install and Docs links. Never rewrite missing paths to the homepage. |
 | Public files | `/robots.txt`, `/sitemap.xml`, `/favicon.svg`, `/og.png`, `/assets/…`. No app API, account, per-version routes or remote search. |
 
 ### Shared chrome
 
-The first link skips to the main content. Docs adds a shortcut to the CLI reference. Both pages use the same sword mark, current release link, navigation, appearance controls and license footer. On small screens the menu keeps navigation within reach.
+The first link skips to the main content. Docs adds a shortcut to the CLI reference. Both pages use the desktop app’s folded R, current release link, navigation, appearance controls and license footer. On small screens the menu keeps navigation within reach.
 
 [The builder](../site/build.mjs) assembles HTML partials, validates links and copies fonts, licenses, media and scripts into `site/dist`. Run `mise run site` to build and `mise run site-test` to rebuild and exercise release and layout invariants. [The site README](../site/README.md) covers hosting.
 
@@ -42,13 +42,17 @@ Use a transparent blue wireframe fencer in the opening spread. Keep the mask rim
 
 ## 3. Promo page blueprint
 
-### The dashboard
+### One inbox, two interfaces
 
-Lead with GitHub pull requests in your terminal, a direct install link and an optional 12-second demo. Label the keyboard and pointer example as an interactive preview. Keep the queue, selected PR, readiness, history and shortcuts in one terminal. The preview has its own theme and expand controls. It uses fictional examples, makes no requests to GitHub and resets locally. Show the transcript inside the viewer and keep the area below the board clear.
+Lead with GitHub pull requests and link directly to each setup path. The CLI includes the terminal dashboard. The native Inbox builds from the main branch. Make this distinction beside the download and in the manual.
+
+Use the Desktop and Terminal tabs to compare web-app #95. Start with the native demo on wide screens and the interactive terminal at 44 rem and below. Explicit links win over the default. Keep the chosen preview on resize. Allow keyboard selection and Back. Without JavaScript, show both captures and a link to the transcript.
+
+Label the keyboard and pointer example as an interactive preview. Keep the queue, selected PR, readiness, history and shortcuts in one terminal. The preview has its own theme and expand controls. It uses fictional examples, makes no requests to GitHub and resets locally. Offer the 12-second walkthrough and transcript in the viewer.
 
 ### Agent workflows
 
-Open `riposte` once and choose a PR with the arrows. Show three distinct outcomes.
+Choose a PR in either interface. Distinguish embedded desktop sessions from separate Rex tabs. Show three distinct outcomes.
 
 - **Attack** (`a`) reviews a teammate’s PR. After approval, the author merges it.
 - **Defend** (`d`) addresses feedback on your own PR and brings it to merge.
@@ -60,7 +64,7 @@ Each handoff opens its own agent tab in Rex. Visitors can start several rounds, 
 
 Group questions, merge checks, the phone layout and weekly reports into directly linkable tabs. Preserve full-size access to the demo captures. The illustrated combined plan comes from the offline demo. In the interactive author example, show a hold for merge only.
 
-Keep the homepage setup short. Offer Installer, mise, Manual and Cargo on both pages. Share each pinned command, archive URL and checksum command through the builder. Require a successful checksum before extraction. Include platform support and a credential-free `riposte --demo`. Put installation troubleshooting and upgrade guidance in the manual, with direct links from the homepage. Finish with common questions about GitHub access, alerts, storage and setup.
+Keep the homepage setup short. Offer Installer, mise, Manual and Cargo for the CLI on both pages. Share the desktop demo command and link to build prerequisites. Share each pinned command, archive URL and checksum command through the builder. Require a successful checksum before extraction. Include platform support and a credential-free `riposte --demo`. Put installation troubleshooting and upgrade guidance in the manual, with direct links from the homepage. Finish with common questions about GitHub access, alerts, storage and setup.
 
 ## 4. Documentation experience blueprint
 
@@ -76,12 +80,13 @@ Use one action-led summary (≤24 words), task steps or a table, then an observe
 
 | Chapter and anchors | Required coverage |
 |---|---|
-| `#install`, `#demo` | Full installation reference from section 3, including Manual verification and Cargo, with desktop and narrow demo instructions. Link to the current release using the workspace version. |
+| `#install`, `#demo` | Full installation reference from section 3, including Manual verification and Cargo, with wide and narrow terminal demo instructions. Link to the current release using the workspace version. |
+| `#desktop` · `#desktop-build`, `#desktop-launch`, `#desktop-keys`, `#desktop-settings` | Show the native app, link to build requirements and explain demo vs live setup. Cover choosing an agent and finish mode, keyboard focus, session lifetime and editing the shared config. |
 | `#first-run` · `#setup`, `#doctor` · 110–160 words | Ordered blocks for `gh auth login`, `riposte setup`, `riposte doctor`, `riposte`. Explain 90 days of recent PRs, clone, agent and Rex discovery, preview before save, optional skills and additive reruns through symlinks. Show how to decline, specify another scan directory, inspect skills, check installed versions, or run with no agent. End with `?`, `Esc`, `q` and link to troubleshooting. |
 | `#board` · `#scope`, `#groups`, `#find`, `#freshness` · 170–240 words | Owners plus involvement (author, direct or team review request, previously reviewed). Renovate, Dependabot and configured update bots appear unrequested only for mapped repos in team repos or repo entries. Explain requested, reviewed and active linked-session exceptions, including cached reads. Show four mutually exclusive groups with action, status and example each. Longest wait leads Needs you. Explain working-time overdue threshold, resolved/total, merged since local midnight, five shown and `m`. Team title key wins over repository fallback, unmatched stays under All. Tabs from two teams, counts unaffected by selection or Find. Explain selection, details/history, main action, search below and offline/retry. |
 | `#agents` · `#providers`, `#picker`, `#skills`, `#sessions` · 140–210 words | Matrix below. Require signed-in binary on PATH, installed matching skills and mapped local Git clone for dispatch. Show picker readiness, source, reset, override order and how to fix an unavailable winner. Explain hand-started skills, one active session per PR, return/attach, terminal handoff and confirmed stop, leaving the PR open. Distinguish stale status from an active watcher. |
 | `#workflows` · `#attack`, `#defend`, `#fleche`, `#riposte-skill` · 45–75 words per skill | For each PR workflow give eligible PR, default key, slash invocation inside the agent, CLI launch, changes the agent may make, hold point, and how it ends. Use the role rules below. Separate `/riposte` as a config editor. Never offer `riposte start riposte`. |
-| `#decisions` · `#finish`, `#ask`, `#hold`, `#not-yet` · 220–300 words | Compare lower/upper case, Enter and CLI in one table. Disclose auto scope before examples. Explain questions, permission prompts, commit review, stale cases, deferral and escalation below. Link to the pictured question and confirmation, CLI file formats and branch protection. |
+| `#decisions` · `#finish`, `#ask`, `#hold`, `#not-yet` · 220–300 words | Compare the Finish selector, lower/upper case, Enter and CLI in one table. Disclose auto scope before examples. Explain questions, permission prompts, commit review, stale cases, deferral and escalation below. Link to the pictured question and confirmation, CLI file formats and branch protection. |
 | `#phone` · `#narrow`, `#rex` · 100–160 words | Show P1–P3 as a worked example. Narrow terminal means 38–69 columns, minimum 38×16. At 70–109 list sits above details, at 110+ alongside. Describe thumb-sized cards, three-row buttons, Back, History, more, Find and Menu, launch and stop, browser and agent links, questions, presets and explicit confirmation. Mention the 500 ms stability guard and retry after layout change. Describe Rex tab focus, optional palette, Remote Control requirement for client actions, session-name and OS opener fallbacks. Keyboard remains available. Link [remaining host checks](https://github.com/zunh-dev/riposte/issues/12). Avoid promises about tap delivery, link routing or phone push on every device. |
 | `#alerts` · `#interruptions`, `#quiet` · 90–140 words | Three events only. New is another person's PR appearing. Needed includes question, hold, permission/sign-in or unexpected stop. Merged covers authored or reviewed. CI, comments and pushes update quietly. Explain focus suppression, deduplication across windows/restarts, simultaneous coalescing, quiet-hour summary of unresolved items, Rex status, OS fallback and terminal bell. Mention agent notification opt-in, dashboard-open lifetime and `riposte alert` preview. |
 | `#week` · `#metrics`, `#reports` · 200–300 words | Use the Week calculation, exact sample values and report rules below. Give one metrics command, one explicit draft command, output directory and what happens on editing. |
@@ -139,7 +144,7 @@ Give **every field** a row with literal name, type, default or required state, e
 | `#cfg-team` · `[[team]]` | `key` required unique title prefix. Config order sets tab order. `repos` fallback slug array, default `[]`. `finish` = `"hold"` or explicit `"auto"`. `agent` inherits global default. |
 | `#cfg-repo` · `[[repo]]` | `name` required unique owner/repo. `folder` required local clone path beginning `/` or `~/`. `rex_session` defaults to repository name. `agent` inherits team then global. Launch needs a mapped clone. |
 | `#cfg-alerts` · `[alerts]` | Booleans `notify` true, `sound` true, `phone` false. Rex controls its own sound. Phone allows agent notifications while the dashboard is open. Optional `quiet` string, e.g. `"18:00-08:30"`, may cross midnight. |
-| `#cfg-look` · `[look]` | Booleans `emoji` true and `motion` true. Plain labels survive, motion controls group-change highlights. These affect the terminal only. |
+| `#cfg-look` · `[look]` | Booleans `emoji` true and `motion` true. Plain labels survive, motion controls group-change highlights. On desktop explain the title emoji and reduced motion. |
 | `#cfg-keys` · `[keys]` | Action name to key string or array of key strings, replacing defaults. Show `browser = "b"` and `up = ["up", "k"]`. Link each context table. |
 
 Give each entry in [Default keymap](design.md#default-keymap) its context, visible key, action in words and configurable name. Expand ranges in the searchable content. These are all 57 names. The same key can mean different things in exclusive contexts.
@@ -155,7 +160,7 @@ Give each entry in [Default keymap](design.md#default-keymap) its context, visib
 | Editing and Find | Enter → `send` in editor or `apply_filter` in search, ↑ / ↓ → `previous_result` / `next_result` |
 | Scrolling and return | ↑ or k → `scroll_up`, ↓ or j → `scroll_down` on panels and Week. PgUp / PgDn → `page_up` / `page_down`. Esc → `back` one layer. |
 
-Explain Enter in order. A narrow list opens Details. On desktop inspect a pending question, terminal prompt, stopped session, hold or merged summary as applicable, attach to active work, otherwise start the eligible workflow with the displayed finish. Enter never accepts a picker, question option or confirmation. Esc backs out one layer, then clears a filter, then handles the auto warning. Mention the fully visible warning's final Back shortcut and the need to inspect a collapsed list.
+Explain Enter in order. A narrow list opens Details. In a wide terminal inspect a pending question, terminal prompt, stopped session, hold or merged summary as applicable, attach to active work, otherwise start the eligible workflow with the displayed finish. Enter never accepts a picker, question option or confirmation. Esc backs out one layer, then clears a filter, then handles the auto warning. Mention the fully visible warning's final Back shortcut and the need to inspect a collapsed list.
 
 Named keys are `enter`, `space`, `tab`, `backtab`, `up`, `down`, `left`, `right`, `pageup`, `pagedown`, `esc`. Allow single case-sensitive printable characters where applicable. Reject collisions in one focus context, including retained defaults. Physical Enter is reserved for `main`, `send`, `apply_filter` and `write_report`. Any action available in Editor or Search requires a named non-printable key to keep typing and paste safe.
 
@@ -221,13 +226,14 @@ Use a 3 px left rail, plain heading and one or two sentences for **Before you ru
 
 ### Shot list
 
-Use eight paired stills, one short paired film and one universal social card. The board and decisions stay still for inspection. The film answers a different question, how a reply moves work off your list. The phone sequence advances only when asked. No GIF, animation library or imitation terminal in HTML.
+Use nine paired stills, one short paired film and one universal social card. The board and decisions stay still for inspection. The film answers a different question, how a reply moves work off your list. The phone sequence advances only when asked. Keep the interactive simulation separate from the real captures.
 
 All paired filenames use `<stem>-dark` and `<stem>-light` with the extension shown. Dimensions include chrome. Grid measures the terminal or the isolated dialog in cells. Pixel dimensions and ratios reflect the PNG files inspected for this release. Limits are per file, per theme, in KiB. Publish copies under `/assets/`.
 
 | ID · stem | Source and format | Grid | Pixel dimensions · ratio | Cap | Placement and essential alt content |
 |---|---|---|---|---|---|
-| B · `board` | Reuse PNG | 120×36 | 2256×1436 · 564:359 | 285 | Home board from 768 px. Three PRs need you. Claude waits on web-app #95, Antigravity asks about archives and a bot update is ready. |
+| D · `desktop` | Native demo PNG | 1280×800 pt | 2560×1600 · 8:5 | 500 | Desktop preview and manual. Claude waits on web-app #95 above the embedded terminal. |
+| B · `board` | Reuse PNG | 120×36 | 2256×1436 · 564:359 | 285 | Wide terminal fallback and film poster. Three PRs need you. Claude waits on web-app #95, Antigravity asks about archives and a bot update is ready. |
 | Q · `question` | Reuse PNG | 64×19 panel | 1216×748 · 304:187 | 70 | Question. Antigravity recommends leaving archived items out while testing the export. Alternatives include adding an opt-in flag. |
 | H · `go-ahead` | Reuse PNG | 64×19 panel | 1216×748 · 304:187 | 85 | Go ahead. The sample plan shows the full commit, review, squash into main and deployment impact above separate confirm and cancel actions. |
 | P1 · `phone-list` | Reuse PNG | 42×24 | 816×924 · 68:77 | 65 | Narrow Home board and first phone step. Three cards under Needs you, #95 first, plus team counts, Find and Menu. |
@@ -236,7 +242,7 @@ All paired filenames use `<stem>-dark` and `<stem>-light` with the extension sho
 | W · `week` | Reuse PNG | 120×28 | 2256×1148 · 564:287 | 145 | Week from 768 px. Six PRs merged, nine reviews, median 4.2 working hours to merge, two stuck. |
 | WN · `phone-week` | New PNG | 42×24 | 816×924 · 68:77 | 90 | Narrow Week. Same Week 51 numbers and Write report. |
 | V · `answer` | New H.264 MP4 | 120×36 | 2256×1436 · 564:359 | 1536 | Optional 12-second Home walkthrough, B poster, text equivalent below. |
-| OG · `og.png` | New static PNG | B detail | 1200×630 · 40:21 | 220 | Shared social image, fixed dark palette. |
+| OG · `og.png` | Static PNG | D and B | 1200×630 · 40:21 | 220 | Shared social image, fixed dark palette. |
 
 Show full frames at up to half intrinsic width with automatic height. No second window frame, color filters, CSS text overlay, blur or cropped decision. For H also print the selectable example SHA `3f9c2ab49786adc0a21b56c0a556ea2193eb5d10` in the caption, wrapping without ellipsis. Give each still a labelled **Open full size** link to its current image. On small screens Q and H need the adjacent text explanation and this link even if the image appears to fit.
 
@@ -269,7 +275,7 @@ Play the paired recording in a dialog only after the visitor chooses the demo. O
 
 List, Details and Not yet are user-paced and default to List. Use the matching light or dark captures, descriptions and full-size links. The narrow Week screenshot has a separate aspect ratio. Preserve the original pixels for all terminal media.
 
-**Social card.** Render OG locally in sRGB. Fill with `--page` dark. Keep significant elements at least 64 px inside the canvas boundary. Place the 40 px light mark and 44 px mono wordmark at (72,64). Below at x=72, y=156 use a 56/62 bold sans heading “Which pull requests need you?” across up to two lines. At y=320 place a 1 px horizontal rule from x=72 to x=1128, then a 1060×118 detail from B starting at (70,368). Use the source rectangle x=64, y=164, w=1152, h=128, scaled proportionally to fit, left aligned. It shows Needs you, the selected row and its wait. Preserve complete words. Place `riposte.zunh.dev` in 20 px quiet mono at x=72 with baseline y=561. End the capture above the domain text. No version burned into the image. Alt text “Riposte’s terminal board shows three pull requests waiting on you, with Claude holding the oldest.”
+**Social card.** Render OG locally in sRGB on a dark background with the folded R and Riposte name. Pair the desktop Inbox and terminal dashboard with web-app #95 selected in both. Keep the release number out of the image. Describe the shared PR in the alt text.
 
 ## 6. Progressive enhancement and interaction matrix
 
@@ -310,8 +316,8 @@ Use a standalone same-origin favicon file. No `data:` URLs, embedded styles or i
 
 | Route | Title and description intent |
 |---|---|
-| `/` | “Riposte — GitHub pull requests in your terminal”. Describe triage, agent handoff, commit checks and offline demo. |
-| `/docs/` | “Riposte manual — Install, configure and use the CLI”. Mention macOS and Linux, workflows, keymap, configuration and troubleshooting. |
+| `/` | “Riposte — A GitHub PR inbox for desktop and terminal”. Mention coding agents and phone access via Rex. |
+| `/docs/` | “Riposte manual — Desktop Inbox, terminal dashboard and CLI”. Mention installation, desktop build, demos, settings and shortcuts. |
 | Missing | “Page not found — Riposte”. Use the shared header and theme, a 404 mono label, one plain sentence and **Home**, **Install** and **Docs**. Set `noindex`, omit canonical and social card. Never echo the failed path. |
 
 Set English language, UTF-8, responsive viewport without zoom restrictions, a distinct 120–155 character description, a local favicon and matching light/dark theme colors. Canonical and `og:url` are exactly `https://riposte.zunh.dev/` or `https://riposte.zunh.dev/docs/`, no query or fragment. Supply `og:type=website`, `og:site_name=Riposte`, title, description, `og:image=https://riposte.zunh.dev/og.png`, PNG type, width 1200, height 630 and alt from section 5. Mirror title, description, image and alt on the Twitter tags, with `twitter:card=summary_large_image`. No invented account. No client-side meta injection. Nonproduction previews get `noindex` and production canonicals.
@@ -337,7 +343,7 @@ Measure compressed transfer with a cold cache, one theme, no extensions and no p
 
 | Experience | Median of three cold mobile lab runs at 1.6 Mbps, 150 ms RTT and 4× CPU slowdown. LCP ≤2.5 s, CLS ≤0.1 and main-thread blocking ≤150 ms. Local interactions and search rendering within 100 ms before the optional announcement delay. |
 
-Discover the opening illustration in HTML. Defer scripts other than the early theme preference. Keep dashboard simulation code on the homepage and search code on the manual. The static dashboard capture loads only in the fallback or viewer. Measure both narrow and wide layouts. Avoid field telemetry.
+Discover the opening illustration in HTML. Defer scripts other than the early theme preference. Keep dashboard simulation code on the homepage and search code on the manual. Lazy-load the desktop capture. Load the static terminal board only in the fallback or viewer. Measure both narrow and wide layouts. Avoid field telemetry.
 
 ## 8. Acceptance and review checklist
 
@@ -347,6 +353,7 @@ Use two reviews. First verify the design against the tag and actual frames. Then
 
 - [ ] The Home visitor can answer what Riposte does, who acts next, who can write to GitHub and how to try it without credentials. A returning visitor can reach a setting, key or command by a stable Docs link.
 - [ ] Check Home and Docs independently for macOS Apple Silicon ARM64, Linux x86_64 and ARM64 glibc, source prerequisites, Windows status with #36, four methods, verification stop condition, PATH, offline demo, `git`, signed-in `gh`, four optional agent binaries and optional Rex.
+- [ ] Verify desktop and terminal preview defaults, direct links, switching, expansion, history and both theme variants. Search for GUI and TUI and try both demo commands.
 - [ ] Compare one-liner, manual filenames, checksum link, verification commands, extracted filename and Cargo command byte-for-byte with the tagged README and installer. Verify SHA-256 language applies to the archive and atomic replacement to the script installation.
 - [ ] Compare the four providers, three roles, `/riposte`, lowercase/uppercase, Enter, `--auto`, ask, stop, stale plan and deferral against the shipped skills. The illustrated combined demo plan never teaches self-approval. Enter never confirms. `riposte go` opens a session.
 - [ ] Cross-check all configuration fields and 57 binding names against the parser, including retained defaults and focus conflicts. Compare 18 user and skill commands, nested forms, global options and exit codes against `--help`. Verify demo JSON examples and test key sequences offline.

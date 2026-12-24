@@ -45,6 +45,7 @@ Riposte sends zero telemetry, zero analytics, zero crash dumps, and performs zer
 
 - **Coding agents run with your workstation permissions.** Riposte launches agents using your configured CLI permission defaults and never passes looser bypass flags automatically.
 - **Hold is cooperative, not a cryptographic lock.** Because agents hold access to your `gh` session, branch protection rules on GitHub remain the authoritative merge enforcement boundary.
+- **Desktop sessions.** An agent in the [embedded terminal](gui-architecture.md#ownership-and-failure-handling) runs with your local permissions. Switching PRs or hiding the pane leaves it running. Stop the session before leaving the machine unattended.
 - **Unlocked paired devices.** Anyone with access to an unlocked phone paired with Rex can interact with an open Riposte session.
 - **Local reports contain work metadata.** Weekly report Markdown files live on local disk (`0600`); review before sharing externally.
 
