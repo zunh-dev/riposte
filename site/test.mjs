@@ -496,6 +496,8 @@ try {
   }
   assert.match(install, /Windows[\s\S]*WSL 2 supported/);
   assert.ok(install.includes('id="windows-wsl"'), "Docs missing #windows-wsl section");
+  assert.ok(homeHtml.includes('class="hero-platforms"') && homeHtml.includes("Windows (WSL 2)"), "Home hero missing WSL 2 platform visibility");
+  assert.ok(homeHtml.includes("Does Riposte work on Windows?"), "Home FAQ missing Windows WSL 2 entry");
   assert.ok(quickStart.includes("Windows via WSL 2"), "Home missing WSL 2 support summary");
   assert.ok(quickStart.includes("/docs/#windows-wsl"), "Home missing link to /docs/#windows-wsl");
   assert.ok(docsHtml.includes('id="upgrade"'), "Docs missing #upgrade section");

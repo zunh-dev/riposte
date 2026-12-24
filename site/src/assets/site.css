@@ -429,6 +429,12 @@ h1 span {
 .actions {
   gap: 0.88rem;
 }
+.hero-platforms {
+  margin-top: 1.1rem;
+  color: var(--sub);
+  font: 500 0.85rem/1.45 var(--mono);
+  letter-spacing: -0.02em;
+}
 .btn {
   justify-content: center;
   gap: 0.63rem;

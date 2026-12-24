@@ -668,7 +668,7 @@ function build() {
   const homeHtml = assemblePage({
     title: "Riposte — GitHub pull requests in your terminal",
     description:
-      "See which GitHub pull requests need you, hand the next round to Claude, Antigravity, Codex, or Grok, check exact commits before acting, and try offline.",
+      "See which GitHub pull requests need you on macOS, Linux, and Windows (WSL 2), hand rounds to Claude, Antigravity, Codex, or Grok, and check exact commits before acting.",
     canonical: `${ORIGIN}/`,
     bodyClass: "page-home",
     pageId: "home",
@@ -683,7 +683,7 @@ function build() {
   const docsHtml = assemblePage({
     title: "Riposte manual — Install, configure and use the CLI",
     description:
-      "Complete Riposte manual for macOS and Linux: install and verify binaries, run multi-agent PR workflows, customize config.toml and keybindings, and use the CLI.",
+      "Complete Riposte manual for macOS, Linux, and Windows (WSL 2): install and verify binaries, run multi-agent PR workflows, customize config.toml and keybindings, and use the CLI.",
     canonical: `${ORIGIN}/docs/`,
     bodyClass: "page-docs manual",
     pageId: "docs",

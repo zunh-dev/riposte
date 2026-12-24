@@ -15,7 +15,7 @@
 
 ## Install
 
-**The CLI and dashboard are ready to use.** This pre-1.0 release includes binaries for macOS (Apple Silicon), Linux (x86_64 and ARM64, glibc), and Windows via WSL 2 ([native Windows is tracked in issue #36](https://github.com/zunh-dev/riposte/issues/36)).
+**The CLI and dashboard are ready to use.** Prebuilt binaries support **macOS (Apple Silicon)**, **Linux (x86_64 and ARM64, glibc)**, and **Windows via WSL 2** ([native Windows is deferred in issue #36](https://github.com/zunh-dev/riposte/issues/36)).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.6.3/scripts/install.sh | sh
@@ -32,14 +32,14 @@ Run the Linux installer inside **WSL 2** with **Ubuntu 24.04 or 26.04 LTS** (`ws
 - **Keep Git clones in Linux** (such as `~/dev/...`), not `/mnt/c/...`, for Git speed and Unix `0700`/`0600` file permissions.
 - **Open PRs in your Windows browser (`o`):** install `xdg-utils` inside Ubuntu and point `BROWSER` at a wrapper around `/mnt/c/Windows/explorer.exe` that normalizes exit code `1` to `0` (full snippet in the [WSL 2 manual guide](https://riposte.zunh.dev/docs/#windows-wsl)).
 
-Native Windows support is tracked in [issue #36](https://github.com/zunh-dev/riposte/issues/36).
+Native Windows support is deferred (demand-driven) in [issue #36](https://github.com/zunh-dev/riposte/issues/36).
 
 </details>
 
 <details>
 <summary>Install and upgrade with mise</summary>
 
-[mise](https://mise.jdx.dev) fetches the prebuilt release archive for macOS (Apple Silicon) or Linux and verifies `checksums.txt`.
+[mise](https://mise.jdx.dev) fetches the prebuilt release archive for macOS (Apple Silicon), Linux, or Windows (WSL 2) and verifies `checksums.txt`.
 
 ```sh
 mise use -g github:zunh-dev/riposte@0.6.3
@@ -63,10 +63,10 @@ Download `checksums.txt` and **one** archive from [Riposte v0.6.3](https://githu
 | Platform | Archive |
 |---|---|
 | macOS · Apple Silicon | `riposte-darwin-arm64.tar.gz` |
-| Linux · x86_64 | `riposte-linux-amd64.tar.gz` |
-| Linux · ARM64 | `riposte-linux-arm64.tar.gz` |
+| Linux / WSL 2 · x86_64 | `riposte-linux-amd64.tar.gz` |
+| Linux / WSL 2 · ARM64 | `riposte-linux-arm64.tar.gz` |
 
-In that directory, run `shasum -a 256 -c --ignore-missing checksums.txt` on macOS or `sha256sum -c --ignore-missing checksums.txt` on Linux. Continue only if your archive says `OK`.
+In that directory, run `shasum -a 256 -c --ignore-missing checksums.txt` on macOS or `sha256sum -c --ignore-missing checksums.txt` on Linux / WSL 2. Continue only if your archive says `OK`.
 
 ```sh
 tar -xzf riposte-*.tar.gz

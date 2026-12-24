@@ -225,7 +225,7 @@ A native desktop GUI client is planned as an independent workstream built on a m
 - Performing any GitHub or issue-tracker (Linear, Jira, etc.) mutations from Riposte's own code.
 - Showing unrelated team-wide PRs or comparative developer statistics.
 - Running a background daemon when closed.
-- Supporting GitLab, Bitbucket, GitHub Enterprise Server, or Windows in the initial 1.0 scope (macOS primary, Linux supported).
+- Supporting GitLab, Bitbucket, GitHub Enterprise Server, or native Windows in the initial 1.0 scope (macOS primary; Linux and Windows via WSL 2 supported; native Windows deferred until demand in `#36`).
 
 ## Success criteria
 
@@ -244,5 +244,5 @@ Full issue tracking and OpenSpec workflow details live in [`docs/roadmap.md`](ro
 | **0.3** | TUI Dashboard | Astra 6.3 TUI design overhaul (`#19`) + full responsive Ratatui dashboard (desktop & Rex phone), `--demo`, alerts, Rex integration, hold/question dialogs, `list` |
 | **0.4** | The Week & Reports | Working-hours metrics, 8-week trends, and fact-checked multi-agent weekly reports |
 | **0.5** | TUI Dogfooding & Polish | Post-daily-use ergonomic refinements based on real multi-agent workflows |
-| **1.0** | Public Release | Hardened macOS/Linux releases, performance benchmark gates, checksums, and install guides |
+| **1.0** | Public Release | Hardened macOS/Linux (and Windows WSL 2) releases, performance benchmark gates, checksums, and install guides |
 | **Future** | Desktop GUI | Separate product, design, and tech specs plus native Rust GUI client |
