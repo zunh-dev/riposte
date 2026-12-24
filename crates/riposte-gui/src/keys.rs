@@ -367,7 +367,8 @@ impl Inbox {
                 if session.is_some() || d.session.as_ref().is_some_and(|s| s.can_attach) {
                     return attach();
                 }
-                (kind, d.next_launch.effective_finish == FinishMode::Auto)
+                let (kind, finish) = self.launch_options(d, kind);
+                (kind, finish == FinishMode::Auto)
             }
             K::Start | K::StartAuto => {
                 let keys = self.snapshot.config.keymap.keys_for(action);
@@ -494,9 +495,9 @@ impl Inbox {
             (
                 "Workflows",
                 &[
-                    ("Attack / Defend", &[Start][..]),
-                    ("Attack / Defend with auto finish", &[StartAuto]),
-                    ("Flèche / Flèche with auto finish", &[Fleche, FlecheAuto]),
+                    ("Attack / Defend with Ask first", &[Start][..]),
+                    ("Attack / Defend with Auto", &[StartAuto]),
+                    ("Flèche · Ask first / Auto", &[Fleche, FlecheAuto]),
                     (
                         "Review plan / Not yet / Stop session",
                         &[GoAhead, NotYet, Stop],

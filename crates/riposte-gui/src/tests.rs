@@ -352,6 +352,11 @@ mod contrast {
             }
             check(c.need, c.gold, 5.);
             check(c.on_fill, c.fill, 5.);
+            for bg in [c.button, c.button_hover] {
+                for fg in [c.ink, c.second, c.sub] {
+                    check(fg, bg, 5.);
+                }
+            }
             for fg in c.ansi.into_iter().chain([c.ink, c.accent]) {
                 check(fg, c.term, 5.);
             }
@@ -508,6 +513,122 @@ fn compact_theme_switch_and_local_weekly_report(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn finish_selector_stages_auto_and_requires_confirmation(cx: &mut TestAppContext) {
+    use super::{AgentProvider, FinishMode, WorkflowKind};
+    let t = TestInbox::new(cx);
+    t.click(cx, "category-Waiting");
+    t.click(cx, "acme/web-app#99");
+    t.click(cx, "Auto");
+    t.update(cx, |v, w, _| {
+        assert!(w.try_find("workflow").is_none());
+        assert!(v.dialog.is_none() && v.current().unwrap().session.is_none());
+        assert_eq!(
+            v.current().unwrap().next_launch.effective_finish,
+            FinishMode::Hold
+        );
+    });
+    t.keys(cx, "p 3");
+    t.click(cx, "Start Defend");
+    t.keys(cx, "enter");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(&v.dialog, Some(Dialog::Launch(k, WorkflowKind::Defend, AgentProvider::Codex)) if k.number() == 99));
+        assert!(v.current().unwrap().session.is_none());
+    });
+    t.click(cx, "Cancel");
+    t.keys(cx, "enter");
+    t.click(cx, "Start with Auto");
+    t.wait(cx, |v, _| {
+        v.current().unwrap().session.as_ref().is_some_and(|s| {
+            s.session.finish_mode == FinishMode::Auto && s.session.provider == AgentProvider::Codex
+        })
+    });
+    t.update(cx, |_, w, _| assert!(w.try_find("Start Defend").is_none()));
+}
+
+#[gpui_kit::test]
+fn finish_follows_settings_until_overridden_for_the_current_pr(cx: &mut TestAppContext) {
+    use super::{Binding, FinishMode, Intent, UserAction, WorkflowKind};
+    let t = TestInbox::new(cx);
+    t.click(cx, "acme/design-kit#64");
+    t.update(cx, |v, w, cx| {
+        let mut snapshot = (*v.snapshot).clone();
+        let pr = snapshot
+            .pr_details
+            .get_mut(v.selected.as_ref().unwrap())
+            .unwrap();
+        pr.next_launch.effective_finish = FinishMode::Auto;
+        v.receive(Arc::new(snapshot), w, cx);
+        assert!(matches!(
+            v.pr_action(Binding::Main),
+            Intent::Show(Dialog::Launch(_, WorkflowKind::Fleche, _))
+        ));
+    });
+    t.click(cx, "Ask first");
+    t.update(cx, |v, w, cx| {
+        let mut refreshed = (*v.snapshot).clone();
+        refreshed.refresh.refreshing = !refreshed.refresh.refreshing;
+        v.receive(Arc::new(refreshed), w, cx);
+        assert!(matches!(
+            v.pr_action(Binding::Main),
+            Intent::Send(UserAction::StartWorkflow {
+                finish_override: Some(FinishMode::Hold),
+                ..
+            })
+        ));
+    });
+    t.keys(cx, "k j enter");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(&v.dialog, Some(Dialog::Launch(k, WorkflowKind::Fleche, _)) if k.number() == 64));
+        assert!(v.current().unwrap().session.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn reject_obsolete_or_unconfirmed_launches(cx: &mut TestAppContext) {
+    use super::{Binding, FinishMode, Intent, WorkflowKind};
+    let t = TestInbox::new(cx);
+    t.click(cx, "acme/design-kit#64");
+    t.update(cx, |v, w, cx| {
+        let Intent::Send(hold) = v.pr_action(Binding::Main) else {
+            panic!("expected hold");
+        };
+        let d = v.current().unwrap();
+        let Intent::Send(auto) = decisions::launch(
+            &d.pr_key,
+            WorkflowKind::Fleche,
+            Some(d.next_launch.provider),
+            FinishMode::Auto,
+        ) else {
+            panic!("expected auto");
+        };
+        assert!(!v.can_submit(&auto));
+        assert!(v.can_submit(&hold));
+        v.act(Intent::Next, w, cx);
+        assert!(!v.can_submit(&hold));
+    });
+}
+
+#[gpui_kit::test]
+fn bot_workflow_menu_resets_finish_without_launching(cx: &mut TestAppContext) {
+    use super::FinishMode;
+    let t = TestInbox::new(cx);
+    t.click(cx, "acme/design-kit#64");
+    t.click(cx, "Auto");
+    t.click(cx, "workflow");
+    t.keys(cx, "end enter");
+    t.update(cx, |v, _, _| {
+        assert!(v.dialog.is_none() && v.current().unwrap().session.is_none());
+    });
+    t.click(cx, "Start");
+    t.wait(cx, |v, _| {
+        v.current().unwrap().session.as_ref().is_some_and(|s| {
+            s.session.role == riposte_core::agent::Role::Reviewer
+                && s.session.finish_mode == FinishMode::Hold
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn keyboard_triage_and_workflow_labels(cx: &mut TestAppContext) {
     use super::{WorkflowKind::*, board::ownership};
     let t = TestInbox::new(cx);
@@ -555,7 +676,9 @@ fn keyboard_triage_and_workflow_labels(cx: &mut TestAppContext) {
         ));
         assert!(v.current().unwrap().session.is_none());
     });
-    t.keys(cx, "escape f");
+    t.keys(cx, "escape");
+    t.click(cx, "Auto");
+    t.keys(cx, "f");
     t.wait(cx, |v, _| {
         v.current().unwrap().session.as_ref().is_some_and(|s| {
             s.session.role == riposte_core::agent::Role::Lander
@@ -802,6 +925,65 @@ fn delegated_search_finds_watching_agents(cx: &mut TestAppContext) {
         let rows = v.visible();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key.number(), 98);
+    });
+}
+
+fn assert_action_row(w: &Window, ids: &[&'static str]) {
+    let top = w.find(ids[0]).bounds().origin.y;
+    for &id in ids {
+        let bounds = w.find(id).bounds();
+        assert_eq!(bounds.size.height, px(32.), "height of {id}");
+        assert_eq!(bounds.origin.y, top, "alignment of {id} with {}", ids[0]);
+    }
+}
+
+#[gpui_kit::test]
+fn adjacent_controls_align_across_inbox_and_dialogs(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Go ahead…", "Not yet"]);
+        assert_action_row(
+            w,
+            &[
+                "Refresh",
+                "Week",
+                "Commands",
+                "Keyboard shortcuts",
+                "Settings",
+            ],
+        );
+        assert_action_row(w, &["Open in browser", "Pick agent", "Session actions"]);
+        assert_action_row(w, &["fold-Needs you", "Next ↓"]);
+        assert_action_row(w, &["Focus", "Expand", "Hide ↓"]);
+    });
+    cx.update_window(t.window, |_, w, cx| w.hover("Not yet", cx))
+        .unwrap();
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Go ahead…", "Not yet"])
+    });
+    t.keys(cx, "j enter r");
+    cx.simulate_input(t.window, "Please include both");
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Let Antigravity decide", "Send reply"])
+    });
+    t.keys(cx, "escape escape j");
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["workflow", "finish-selector", "Start"])
+    });
+    t.click(cx, "category-Waiting");
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["finish-selector", "Start Defend"])
+    });
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Cancel", "Save changes"])
+    });
+    t.click(cx, "toggle-motion");
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Cancel", "Save changes"])
     });
 }
 

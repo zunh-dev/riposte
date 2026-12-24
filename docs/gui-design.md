@@ -8,10 +8,13 @@ The toolbar shares the app icon’s folded R. The 58 px toolbar holds the team b
 
 - **Inbox** opens on the first populated queue in [attention order](design.md). All PRs shows the groups together. Click any group heading to fold or expand it. Each open row pairs a workflow with ownership. **Defend** shows **By you**, **Attack** names the author and **Flèche** identifies the bot. Update bots also offer Attack in Details. Merged rows omit the launch label. Search temporarily opens matching groups across the selected team. Clearing it restores the prior selection and folds. It includes the original author, team, repository, title, status, queue, agent activity, ownership and primary workflow. Try `mine`, `attack` or `fleche`. Overdue waits include a word as well as color. Done today starts at five rows.
 - **Details** lead with the PR link, next agent, title and short commit. A decision sits above readiness and recent history. History pairs event icons and actors with relative times and abbreviated commits. View all reveals the remaining events. Hover over action buttons to see their shortcuts.
+- **Starting a session** uses one Start button. The Finish selector starts at the configured mode. **Ask first** requires your go-ahead before approval or merge. **Auto** describes the permission the agent will get and asks you to confirm before launch. Bot updates offer a choice of Flèche or Attack. Switching workflows or PRs restores the configured finish. Refreshing or picking an agent preserves your choice. Changing the selector never edits settings.
 - **Terminal** starts at 27% of the window height, or 24% below 730 px. Drag the hairline above the terminal to resize. Its 8 px hit area extends into the header. Expand gives the terminal all three columns. A tinted header, cursor and shortcut badge indicate terminal focus. Switching PRs, collapsing the pane or opening Week parks the terminal. The agent keeps running.
 - **Week** pairs eight weekly samples with team counts, agent shares and stuck PRs. Time medians use the configured work calendar. The final bar represents the selected week. Only an improving trend turns green. The report stays below the scrolling metrics.
 
 Standard windows start at 1280 × 800. `--compact` starts at 960 × 680 with tighter spacing and a one-event history preview. `--wide` starts at 1728 × 1080. The interface uses system sans at 13–15 px with 21–24 px titles. JetBrains Mono carries PR numbers, commits, paths, metrics and terminal text.
+
+Buttons, icon actions, links and pickers in the same row share a 32 px height. The Finish selector aligns by its outer edge. Primary and secondary buttons use the same frame and a solid fill that reaches each edge, including on hover.
 
 ## Appearance
 
@@ -23,6 +26,7 @@ Follow system appearance by default. Use the toolbar to switch or choose **Follo
 | Text / secondary / muted | `1a1d27 424854 555d6d` | `f2f3f7 d1d3df adb4c6` |
 | Accent / selected / callout | `454bb6 e9ebff f4f5ff` | `b6baff 2a2d49 222436` |
 | Ready / needs you / error | `0d694d 784c07 aa3036` | `76dbb3 ffd07a ff9c98` |
+| Secondary button / hover | `e7e9f1 dfe2ec` | `343743 3b3e4b` |
 | Button and terminal selection, background / text | `5154ca ffffff` | `aeb3ff 151736` |
 | Terminal / cursor | `f7f8fb 454bb6` | `111217 b6baff` |
 
@@ -48,7 +52,7 @@ Ctrl+Shift also works in place of Alt for navigation on Linux. The command palet
 
 - In [Settings](configuration.md#make-it-change-it-check-it), use ⌘1–6 (Ctrl+1–6 on Linux) to switch sections. Tab between fields. Use Space to toggle and left or right to cycle choices. Escape cancels.
 - Move with `j` and `k` or the arrows. Cycle teams with Tab and Shift+Tab or jump with digits. Space focuses Details. Search with `/`, preview with arrows and apply with Enter. Escape backs out one level.
-- Use `a`, `d` or `f` for Attack, Defend or Flèche with hold. Uppercase opens auto confirmation. Enter on an idle PR uses its configured finish. An existing session takes priority. Use `p` to pick a provider and `t` to focus or attach.
+- Use `a`, `d` or `f` for Attack, Defend or Flèche with Ask first (hold). Uppercase opens the Auto confirmation. Enter on an idle PR starts the displayed workflow or opens its Auto confirmation. An existing session takes priority. Use `p` to pick a provider and `t` to focus or attach.
 - Enter opens a pending question. Use the displayed number, `r` for a reply or `l` to delegate. While editing, letters and digits only enter text. Enter sends a nonempty reply or note.
 - Enter on a hold inspects Details. Press `g` to review the pinned commit, evidence, impact and proposed text. Scroll through the plan and press `y` or click the confirmation. Stale plans stay blocked. Use `n` to send a preset or custom note. The stop shortcut `x` and active-agent quit shortcut `q` also require confirmation.
 - Press `!` to inspect notices. Auto warnings stay pinned until acknowledged. In Week, use left and right for dates, `r` for a new draft and `o` for the report.

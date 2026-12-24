@@ -241,6 +241,12 @@ impl Inbox {
                 self.focus.focus(window, cx);
             }
             Dismiss => self.notice = None,
+            ConfigureLaunch(choice) => {
+                if self.can_launch(&choice.key, choice.workflow) {
+                    self.launch_choice = Some(choice);
+                    self.focus.focus(window, cx);
+                }
+            }
             Pick(key, provider) => {
                 if let Some(p) = provider {
                     self.overrides.insert(key, p);
