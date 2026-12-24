@@ -10,8 +10,8 @@
   };
 
   var ALIASES = {
-    install: "macos arm64 apple silicon linux glibc mise cargo source windows wsl wsl2 #36 sha checksum shasum sha256sum",
-    "windows-wsl": "windows wsl wsl2 ubuntu windows terminal wt_session colorterm conhost explorer xdg-open #36",
+    install: "macos arm64 apple silicon linux glibc mise cargo source windows wsl wsl2 sha checksum shasum sha256sum",
+    "windows-wsl": "windows wsl wsl2 ubuntu windows terminal wt_session colorterm conhost explorer xdg-open",
     installer: "curl sh script sha checksum local bin upgrade update",
     mise: "mise upgrade update bump github:zunh-dev/riposte minimum_release_age latest",
     manual: "checksums.txt shasum sha256sum tar archive download",

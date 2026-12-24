@@ -478,8 +478,6 @@ try {
     for (const phrase of [
       "Apple Silicon (ARM64)",
       "x86_64 and ARM64, glibc",
-
-      "issues/36",
       "shasum -a 256 -c --ignore-missing checksums.txt",
       "sha256sum -c --ignore-missing checksums.txt",
       "riposte --demo",
@@ -496,6 +494,8 @@ try {
   }
   assert.match(install, /Windows[\s\S]*WSL 2 supported/);
   assert.ok(install.includes('id="windows-wsl"'), "Docs missing #windows-wsl section");
+  assert.ok(!homeHtml.includes("issues/36"), "Promo homepage must not reference internal Windows tracking issues");
+  assert.ok(!docsHtml.includes("issues/36"), "Manual docs must not reference internal Windows tracking issues");
   assert.ok(homeHtml.includes('class="hero-platforms"') && homeHtml.includes("Windows (WSL 2)"), "Home hero missing WSL 2 platform visibility");
   assert.ok(homeHtml.includes("Does Riposte work on Windows?"), "Home FAQ missing Windows WSL 2 entry");
   assert.ok(quickStart.includes("Windows via WSL 2"), "Home missing WSL 2 support summary");

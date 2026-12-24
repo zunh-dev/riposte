@@ -604,7 +604,6 @@ function build() {
     LICENSE_APACHE_URL: `${REPO_URL}/blob/${tag}/LICENSE-APACHE`,
     SECURITY_MD_URL: `${REPO_URL}/blob/${tag}/SECURITY.md`,
     SKILL_CLI_SPEC_URL: `${REPO_URL}/blob/${tag}/openspec/specs/skill-workflow-cli/spec.md`,
-    WINDOWS_ISSUE_URL: `${REPO_URL}/issues/36`,
     HOST_CHECKS_ISSUE_URL: `${REPO_URL}/issues/12`,
   };
 

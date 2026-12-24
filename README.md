@@ -15,7 +15,7 @@
 
 ## Install
 
-**The CLI and dashboard are ready to use.** Prebuilt binaries support **macOS (Apple Silicon)**, **Linux (x86_64 and ARM64, glibc)**, and **Windows via WSL 2** ([native Windows is deferred in issue #36](https://github.com/zunh-dev/riposte/issues/36)).
+**The CLI and dashboard are ready to use.** Prebuilt binaries support **macOS (Apple Silicon)**, **Linux (x86_64 and ARM64, glibc)**, and **Windows via WSL 2**.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.6.3/scripts/install.sh | sh
@@ -31,8 +31,6 @@ Run the Linux installer inside **WSL 2** with **Ubuntu 24.04 or 26.04 LTS** (`ws
 - **Use Windows Terminal** (the tabbed **Terminal** app), not the legacy Windows Console / standalone PowerShell window, which renders monochrome and drops emoji icons. If your shell does not expose `WT_SESSION` or `COLORTERM`, add `export COLORTERM=truecolor` to `~/.bashrc`.
 - **Keep Git clones in Linux** (such as `~/dev/...`), not `/mnt/c/...`, for Git speed and Unix `0700`/`0600` file permissions.
 - **Open PRs in your Windows browser (`o`):** install `xdg-utils` inside Ubuntu and point `BROWSER` at a wrapper around `/mnt/c/Windows/explorer.exe` that normalizes exit code `1` to `0` (full snippet in the [WSL 2 manual guide](https://riposte.zunh.dev/docs/#windows-wsl)).
-
-Native Windows support is deferred (demand-driven) in [issue #36](https://github.com/zunh-dev/riposte/issues/36).
 
 </details>
 
