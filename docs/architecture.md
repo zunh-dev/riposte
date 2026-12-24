@@ -39,7 +39,7 @@ A four-crate Cargo workspace enforces architectural layering **at compile time**
 | `crates/riposte-tui` | Face (TUI) | `riposte-core`, `riposte-app` (via `UiBackend`), `ratatui`, `crossterm`. | RAII terminal lifecycle, panic safety, child-attach suspend/resume, accessible palettes, responsive views (110+ / 70–109 / 38–69 / phone / week), unified key/mouse/tap action dispatch. |
 | `crates/riposte` | Main binary | `riposte-core`, `riposte-app`, `riposte-tui`, `clap`. | CLI parsing, deterministic exit codes, wiring live or demo backends into TUI and subcommands. |
 | `skills/` | Embedded content | None | Markdown workflow skills (`/attack`, `/defend`, `/fleche`, `/riposte`) embedded into `riposte-app` via `include_str!`. |
-| `crates/riposte-gui` *(future)* | Face (GUI) | `riposte-core`, `riposte-app` (via `UiBackend` + `SessionHost`), GPUI (`gpui-cn` + `libghostty-vt`) in a separate binary/workspace. | Separate post-TUI workstream specced independently in `#21` (see [Future GUI client boundary](#future-gui-client-boundary-separate-workstream)). |
+| `crates/riposte-gui` *(isolated)* | Face (GUI) | Excluded from root workspace (`exclude = ["crates/riposte-gui"]`) with its own `Cargo.toml`/`Cargo.lock`/`deny.toml`; depends on `riposte-core`, `riposte-app` (via `UiBackend`), and `gpui-cn` (`libghostty-vt`). | Native desktop GUI designed and built directly in `#21` (see [Future GUI client boundary](#future-gui-client-boundary-separate-workstream)). |
 
 ### Workspace-enforced safety invariants
 
@@ -250,12 +250,11 @@ Every known and anticipated Rust-specific pitfall for a multi-process, terminal-
 
 ## Future GUI client boundary (separate workstream)
 
-A native desktop GUI client is scoped as a **separate future workstream** (`#21`) with its own dedicated ChatGPT Astra 6.3 design and architecture specifications:
+A native desktop GUI client is scoped as a **separate isolated workstream** (`#21`), designed and implemented directly in GPUI with ChatGPT Astra 6.3 alongside living design/architecture docs:
 
 - **Verified stack (`#21` spike):** **GPUI via `gpui-cn` + `ghostty-vt` (`libghostty-vt`)** — selected over `alacritty_terminal` (`gpui_xterm` / `gpui-terminal`) for turnkey desktop terminal fidelity across Claude, Antigravity, Codex, and Grok (`Shift+Enter`, Kitty keyboard protocol, macOS `Cmd-C`/`Cmd-V`, `Ctrl-C` passthrough, `Shift`+drag selection bypass, `OSC 8` links, `set_visible(false)` idle parking, `needs_confirm_close()`, and Unix full-session + Windows Job Object cleanup; see [Prove first](#prove-first)).
-- **Separate binary / dependency isolation:** The GUI builds as its own binary (`riposte-gui`, isolated from the TUI workspace lockfile and `deny.toml` allowlist) so the `riposte` CLI/TUI binary keeps its minimal ~161-crate graph, fast builds, and `< 40 MB` footprint.
-- **Zero premature GUI dependencies:** No windowing, GPU, or desktop toolkit crates enter the TUI workspace before the dedicated GUI OpenSpec change is approved.
-- **Guaranteed seam (`UiBackend` + `SessionHost`):** `crates/riposte-core` and `crates/riposte-app` expose dashboard state and actions through `UiBackend`. Before implementing `riposte-gui`, `riposte-app` will generalize session launch/focus/liveness/stop behind a `SessionHost` trait supporting **embedded `libghostty-vt` panes by default** (universal across macOS, Linux, and future Windows — menu-bar/tray hide + Quit confirmation + native provider `--resume` in v1, with `gpui-cn`'s `StreamSource` ready for detached PTY sockets later) plus **optional `RexHost`** for Rex Server persistence and iOS phone access.
+- **Isolated nested package (`exclude = ["crates/riposte-gui"]`):** `crates/riposte-gui` carries its own `Cargo.toml`, `Cargo.lock`, and `deny.toml` (depending on `riposte-core` and `riposte-app` by path) so zero windowing, GPU, or desktop toolkit crates ever enter the root TUI workspace. The `riposte` CLI/TUI binary keeps its minimal ~161-crate graph, fast `mise run check`, and `< 40 MB` footprint.
+- **Guaranteed seam (`UiBackend` + `SessionHost`):** `crates/riposte-core` and `crates/riposte-app` expose dashboard state and actions through `UiBackend`. The GUI runs **embedded `libghostty-vt` panes by default** (universal across macOS, Linux, and future Windows — menu-bar/tray hide + Quit confirmation + native provider `--resume` in v1, with `gpui-cn`'s `StreamSource` ready for detached PTY sockets later) while keeping a clean `SessionHost` seam for **optional `RexHost`** (Rex Server persistence and iOS phone access).
 
 ## Architectural choices
 
