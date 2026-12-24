@@ -67,7 +67,8 @@ use crate::host::{HostCapabilities, HostError, TerminalHost};
 use crate::program::{BoxFuture, Clock, ProgramRunner, ProgramSpec};
 use crate::report::{
     ReportError, SavedReport, build_weekly_report_facts, compute_weekly_metrics_from_store,
-    generate_weekly_report, open_saved_report, resolve_reports_dir, save_weekly_report_local,
+    generate_weekly_report, open_saved_report, open_saved_report_with_env, resolve_reports_dir,
+    save_weekly_report_local,
 };
 use crate::store::{
     HoldDecision, HoldDecisionOutcome, HoldDecisionRejection, HoldDecisionRequest,
@@ -2068,14 +2069,24 @@ impl LiveActor {
             UserAction::OpenReport { iso_week, path } => {
                 match resolve_reports_dir(self.reports_dir.as_deref()) {
                     Ok(reports_dir) => {
-                        match open_saved_report(
-                            &reports_dir,
-                            &path,
-                            self.runner.as_ref(),
-                            self.host.capabilities().platform,
-                        )
-                        .await
-                        {
+                        let open_result = if let Some(host_env) = self.host.host_env() {
+                            open_saved_report_with_env(
+                                &reports_dir,
+                                &path,
+                                self.runner.as_ref(),
+                                host_env,
+                            )
+                            .await
+                        } else {
+                            open_saved_report(
+                                &reports_dir,
+                                &path,
+                                self.runner.as_ref(),
+                                self.host.capabilities().platform,
+                            )
+                            .await
+                        };
+                        match open_result {
                             Ok(_) => Ok(ActionOutcome::FocusedExternal {
                                 message: format!("Opened {} report.", clean_single_line(&iso_week)),
                             }),

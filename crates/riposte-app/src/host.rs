@@ -45,6 +45,9 @@ const MACOS_NOTIFY_APPLESCRIPT: &str =
 /// Built-in macOS system alert sound played by `afplay` when `[alerts].sound = true`.
 const MACOS_SYSTEM_SOUND_PATH: &str = "/System/Library/Sounds/Glass.aiff";
 
+/// Fallback Windows Explorer path accessible from WSL 2 when Windows `PATH` interop is absent.
+pub const WSL_EXPLORER_FALLBACK_PATH: &str = "/mnt/c/Windows/explorer.exe";
+
 static NEXT_TEMP_WAV_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
@@ -206,6 +209,9 @@ pub struct HostCapabilities {
     pub interactive_tty: bool,
     /// Whether non-Rex interactive child attach handoff is supported on this terminal.
     pub can_attach_interactive: bool,
+    /// Whether Riposte is running on Linux inside Windows Subsystem for Linux (WSL).
+    #[serde(default)]
+    pub in_wsl: bool,
     /// Host operating system family.
     pub platform: HostPlatform,
 }
@@ -225,6 +231,7 @@ impl Default for HostCapabilities {
             in_multiplexer: false,
             interactive_tty: false,
             can_attach_interactive: false,
+            in_wsl: false,
             platform: HostPlatform::current(),
         }
     }
@@ -294,6 +301,13 @@ pub trait HostEnv: fmt::Debug + Send + Sync {
 
     /// Resolves `rex` on `PATH` first, then [`REX_BUNDLED_MACOS_PATH`] (spike `#12`).
     fn resolve_rex_binary(&self) -> Option<String>;
+
+    /// Resolves Windows `explorer.exe` for WSL 2 URL and local-file handoff (`explorer.exe` on
+    /// `PATH` first, then [`WSL_EXPLORER_FALLBACK_PATH`]).
+    fn resolve_wsl_explorer(&self) -> Option<String> {
+        self.has_binary_on_path("explorer.exe")
+            .then(|| "explorer.exe".to_owned())
+    }
 }
 
 /// Production [`HostEnv`] backed by the real process environment, stdio TTY checks, and `PATH`.
@@ -333,6 +347,16 @@ impl HostEnv for SystemHostEnv {
         }
         None
     }
+
+    fn resolve_wsl_explorer(&self) -> Option<String> {
+        if self.has_binary_on_path("explorer.exe") {
+            return Some("explorer.exe".to_owned());
+        }
+        if is_executable_file_fs(Path::new(WSL_EXPLORER_FALLBACK_PATH)) {
+            return Some(WSL_EXPLORER_FALLBACK_PATH.to_owned());
+        }
+        None
+    }
 }
 
 fn is_executable_file_fs(path: &Path) -> bool {
@@ -366,6 +390,8 @@ pub struct StubHostEnv {
     pub binaries: Vec<String>,
     /// Optional explicit `rex` binary path override.
     pub rex_binary: Option<String>,
+    /// Optional explicit WSL `explorer.exe` path override.
+    pub wsl_explorer: Option<String>,
 }
 
 impl fmt::Debug for StubHostEnv {
@@ -389,6 +415,7 @@ impl fmt::Debug for StubHostEnv {
             .field("platform", &self.platform)
             .field("binaries", &self.binaries)
             .field("rex_binary", &self.rex_binary)
+            .field("wsl_explorer", &self.wsl_explorer)
             .finish()
     }
 }
@@ -401,6 +428,7 @@ impl Default for StubHostEnv {
             platform: HostPlatform::MacOs,
             binaries: Vec::new(),
             rex_binary: None,
+            wsl_explorer: None,
         }
     }
 }
@@ -433,6 +461,13 @@ impl StubHostEnv {
         self.stdio_tty = is_tty;
         self
     }
+
+    /// Configures an explicit WSL `explorer.exe` executable path override.
+    #[must_use]
+    pub fn with_wsl_explorer(mut self, path: impl Into<String>) -> Self {
+        self.wsl_explorer = Some(path.into());
+        self
+    }
 }
 
 impl HostEnv for StubHostEnv {
@@ -457,6 +492,14 @@ impl HostEnv for StubHostEnv {
             return Some(explicit.clone());
         }
         self.has_binary_on_path("rex").then(|| "rex".to_owned())
+    }
+
+    fn resolve_wsl_explorer(&self) -> Option<String> {
+        if let Some(explicit) = &self.wsl_explorer {
+            return Some(explicit.clone());
+        }
+        self.has_binary_on_path("explorer.exe")
+            .then(|| "explorer.exe".to_owned())
     }
 }
 
@@ -697,9 +740,27 @@ fn is_known_truecolor_terminal(term: &str, term_program: &str) -> bool {
         )
 }
 
-/// Derives baseline [`HostCapabilities`] purely from environment variables (`NO_COLOR`,
-/// `COLORTERM`, `TERM`, `TERM_PROGRAM`, `WT_SESSION`, `REX_BLOCK`, `REX_CLIENT`, `OSC7577_TOKEN`,
-/// `SSH_*`, `TMUX`, `STY`).
+/// Returns `true` when running on Linux inside Windows Subsystem for Linux (WSL 2).
+pub fn is_wsl_env(env: &dyn HostEnv) -> bool {
+    env.platform() == HostPlatform::Linux
+        && (env
+            .env_var("WSL_DISTRO_NAME")
+            .is_some_and(|val| !clean_single_line(&val).is_empty())
+            || env
+                .env_var("WSL_INTEROP")
+                .is_some_and(|val| !clean_single_line(&val).is_empty()))
+}
+
+/// Windows `explorer.exe` commonly exits with status `1` even after handing off a URL or file path
+/// cleanly from WSL 2.
+pub(crate) const fn wsl_explorer_succeeded(status_code: i32) -> bool {
+    status_code == 0 || status_code == 1
+}
+
+/// Derives baseline [`HostCapabilities`] purely from environment variables.
+///
+/// Inspects `NO_COLOR`, `COLORTERM`, `TERM`, `TERM_PROGRAM`, `WT_SESSION`, `WSL_DISTRO_NAME`,
+/// `WSL_INTEROP`, `REX_BLOCK`, `REX_CLIENT`, `OSC7577_TOKEN`, `SSH_*`, `TMUX`, and `STY`.
 pub fn detect_env_capabilities(env: &dyn HostEnv) -> HostCapabilities {
     let non_empty = |key: &str| env.env_var(key).is_some_and(|val| !val.is_empty());
     let clean_non_empty = |key: &str| {
@@ -747,6 +808,7 @@ pub fn detect_env_capabilities(env: &dyn HostEnv) -> HostCapabilities {
         || term.starts_with("tmux")
         || term.starts_with("screen");
     let interactive_tty = env.is_stdio_tty();
+    let in_wsl = is_wsl_env(env);
 
     HostCapabilities {
         appearance: TerminalAppearance::Unknown,
@@ -761,6 +823,7 @@ pub fn detect_env_capabilities(env: &dyn HostEnv) -> HostCapabilities {
         in_multiplexer,
         interactive_tty,
         can_attach_interactive: interactive_tty,
+        in_wsl,
         platform: env.platform(),
     }
 }
@@ -1353,6 +1416,11 @@ pub trait TerminalHost: fmt::Debug + Send + Sync {
     /// Probed terminal and host capabilities.
     fn capabilities(&self) -> &HostCapabilities;
 
+    /// Optional host environment backing this terminal host (used by WSL-aware openers).
+    fn host_env(&self) -> Option<&dyn HostEnv> {
+        None
+    }
+
     /// Dispatches one coalesced alert through strictly ONE channel in priority order:
     /// `OSC 7501` -> OS native (`osascript`/`notify-send`) -> SSH/headless `BEL`.
     fn dispatch_alert<'a>(
@@ -1547,6 +1615,68 @@ impl SystemTerminalHost {
 
         Ok(Some(AlertDeliveryChannel::OsNative { with_sound }))
     }
+
+    async fn open_pr_url_in_wsl(&self, url: &str) -> Result<String, HostError> {
+        let has_browser_var = self
+            .env
+            .env_var("BROWSER")
+            .is_some_and(|val| !clean_single_line(&val).is_empty());
+        let has_xdg_open = self.env.has_binary_on_path("xdg-open");
+        let mut tried_xdg_open = false;
+
+        // 1. Honor an explicit BROWSER override via xdg-open first.
+        if has_browser_var && has_xdg_open {
+            tried_xdg_open = true;
+            let spec = ProgramSpec::new("xdg-open")
+                .arg(url)
+                .timeout(Some(HOST_COMMAND_TIMEOUT));
+            if let Ok(output) = self.runner.run(&spec).await
+                && output.success()
+            {
+                return Ok(url.to_owned());
+            }
+        }
+
+        // 2. Try wslview when available (for example wslu on older Ubuntu releases).
+        if self.env.has_binary_on_path("wslview") {
+            let spec = ProgramSpec::new("wslview")
+                .arg(url)
+                .timeout(Some(HOST_COMMAND_TIMEOUT));
+            if let Ok(output) = self.runner.run(&spec).await
+                && output.success()
+            {
+                return Ok(url.to_owned());
+            }
+        }
+
+        // 3. Hand off directly to Windows explorer.exe (argv-only; status 0 or 1 means success).
+        if let Some(explorer) = self.env.resolve_wsl_explorer() {
+            let spec = ProgramSpec::new(explorer)
+                .arg(url)
+                .timeout(Some(HOST_COMMAND_TIMEOUT));
+            if let Ok(output) = self.runner.run(&spec).await
+                && wsl_explorer_succeeded(output.status_code)
+            {
+                return Ok(url.to_owned());
+            }
+        }
+
+        // 4. Final fallback to xdg-open (for example WSLg with a Linux browser and interop off).
+        if has_xdg_open && !tried_xdg_open {
+            let spec = ProgramSpec::new("xdg-open")
+                .arg(url)
+                .timeout(Some(HOST_COMMAND_TIMEOUT));
+            if let Ok(output) = self.runner.run(&spec).await
+                && output.success()
+            {
+                return Ok(url.to_owned());
+            }
+        }
+
+        Err(HostError::BrowserFailed(format!(
+            "Could not open {url} from WSL 2; open {url} manually."
+        )))
+    }
 }
 
 struct TempWavFile {
@@ -1600,6 +1730,10 @@ impl Drop for TempWavFile {
 impl TerminalHost for SystemTerminalHost {
     fn capabilities(&self) -> &HostCapabilities {
         &self.capabilities
+    }
+
+    fn host_env(&self) -> Option<&dyn HostEnv> {
+        Some(self.env.as_ref())
     }
 
     fn dispatch_alert<'a>(
@@ -1706,6 +1840,12 @@ impl TerminalHost for SystemTerminalHost {
                 {
                     return Ok(url);
                 }
+            }
+
+            if self.capabilities.platform == HostPlatform::Linux
+                && (self.capabilities.in_wsl || is_wsl_env(self.env.as_ref()))
+            {
+                return self.open_pr_url_in_wsl(&url).await;
             }
 
             let launcher = match self.capabilities.platform {
@@ -1970,6 +2110,7 @@ mod tests {
         calls: Arc<Mutex<Vec<ProgramSpec>>>,
         fail_programs: Vec<String>,
         spawn_error_programs: Vec<String>,
+        exit_codes: BTreeMap<String, i32>,
     }
 
     impl FakeRunner {
@@ -1982,6 +2123,7 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 fail_programs: programs.iter().map(|s| (*s).to_owned()).collect(),
                 spawn_error_programs: Vec::new(),
+                exit_codes: BTreeMap::new(),
             }
         }
 
@@ -1990,7 +2132,13 @@ mod tests {
                 calls: Arc::new(Mutex::new(Vec::new())),
                 fail_programs: Vec::new(),
                 spawn_error_programs: programs.iter().map(|s| (*s).to_owned()).collect(),
+                exit_codes: BTreeMap::new(),
             }
+        }
+
+        fn with_exit_code(mut self, program: &str, code: i32) -> Self {
+            self.exit_codes.insert(program.to_owned(), code);
+            self
         }
 
         fn recorded(&self) -> Vec<ProgramSpec> {
@@ -2012,11 +2160,17 @@ mod tests {
                         program: spec.program.clone(),
                     });
                 }
-                let should_fail = self.fail_programs.iter().any(|p| p == &spec.program);
+                let status_code =
+                    self.exit_codes
+                        .get(&spec.program)
+                        .copied()
+                        .unwrap_or_else(|| {
+                            i32::from(self.fail_programs.iter().any(|p| p == &spec.program))
+                        });
                 Ok(ProgramOutput {
-                    status_code: i32::from(should_fail),
+                    status_code,
                     stdout: Vec::new(),
-                    stderr: if should_fail {
+                    stderr: if status_code != 0 {
                         b"simulated error".to_vec()
                     } else {
                         Vec::new()
@@ -2644,6 +2798,156 @@ mod tests {
         );
         assert_eq!(linux_runner.recorded()[0].program, "xdg-open");
         assert_eq!(linux_runner.recorded()[0].args, vec![expected_url]);
+    }
+
+    #[tokio::test]
+    async fn wsl2_browser_open_uses_explorer_and_wslview_cleanly() {
+        let pr = PrKey::parse("acme/web-app#95").expect("key");
+        let expected_url = "https://github.com/acme/web-app/pull/95";
+
+        // WSL detection requires Linux + non-empty WSL_DISTRO_NAME or WSL_INTEROP.
+        let mac_with_wsl_var = StubHostEnv::default()
+            .with_platform(HostPlatform::MacOs)
+            .with_var("WSL_DISTRO_NAME", "Ubuntu-26.04");
+        assert!(!detect_env_capabilities(&mac_with_wsl_var).in_wsl);
+        let linux_blank_wsl = StubHostEnv::default()
+            .with_platform(HostPlatform::Linux)
+            .with_var("WSL_DISTRO_NAME", "   ");
+        assert!(!detect_env_capabilities(&linux_blank_wsl).in_wsl);
+
+        // Fresh WSL 2 (no BROWSER, no wslview, no xdg-open): uses explorer.exe fallback path
+        // and treats Windows explorer.exe exit status 1 as success.
+        let fresh_wsl_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::Linux)
+                .with_var("WSL_DISTRO_NAME", "Ubuntu-26.04")
+                .with_wsl_explorer(WSL_EXPLORER_FALLBACK_PATH),
+        );
+        let fresh_caps = detect_env_capabilities(fresh_wsl_env.as_ref());
+        assert!(fresh_caps.in_wsl);
+        let fresh_runner =
+            Arc::new(FakeRunner::new().with_exit_code(WSL_EXPLORER_FALLBACK_PATH, 1));
+        let fresh_host = SystemTerminalHost::new(
+            fresh_caps,
+            fresh_wsl_env,
+            fresh_runner.clone(),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(SharedSink::default()),
+        );
+        assert_eq!(
+            fresh_host.open_pr_url(&pr).await.expect("wsl explorer"),
+            expected_url
+        );
+        let calls = fresh_runner.recorded();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, WSL_EXPLORER_FALLBACK_PATH);
+        assert_eq!(calls[0].args, vec![expected_url]);
+
+        // WSL 2 with wslview on PATH (no BROWSER): uses wslview directly.
+        let wslview_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::Linux)
+                .with_var("WSL_INTEROP", "/run/WSL/12_interop")
+                .with_binaries(["wslview", "explorer.exe"]),
+        );
+        let wslview_runner = Arc::new(FakeRunner::new());
+        let wslview_host = SystemTerminalHost::new(
+            detect_env_capabilities(wslview_env.as_ref()),
+            wslview_env,
+            wslview_runner.clone(),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(SharedSink::default()),
+        );
+        assert_eq!(
+            wslview_host.open_pr_url(&pr).await.expect("wslview"),
+            expected_url
+        );
+        assert_eq!(wslview_runner.recorded().len(), 1);
+        assert_eq!(wslview_runner.recorded()[0].program, "wslview");
+        assert_eq!(wslview_runner.recorded()[0].args, vec![expected_url]);
+    }
+
+    #[tokio::test]
+    async fn wsl2_browser_open_honors_browser_override_and_fallbacks() {
+        let pr = PrKey::parse("acme/web-app#95").expect("key");
+        let expected_url = "https://github.com/acme/web-app/pull/95";
+
+        // Explicit BROWSER + xdg-open falls back cleanly: xdg-open -> wslview -> explorer.exe (exit 1).
+        let chain_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::Linux)
+                .with_var("WSL_DISTRO_NAME", "Ubuntu-26.04")
+                .with_var("BROWSER", "custom-browser")
+                .with_binaries(["xdg-open", "wslview", "explorer.exe"]),
+        );
+        let chain_runner = Arc::new(
+            FakeRunner::failing(&["xdg-open", "wslview"]).with_exit_code("explorer.exe", 1),
+        );
+        let chain_host = SystemTerminalHost::new(
+            detect_env_capabilities(chain_env.as_ref()),
+            chain_env,
+            chain_runner.clone(),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(SharedSink::default()),
+        );
+        assert_eq!(
+            chain_host.open_pr_url(&pr).await.expect("chain fallback"),
+            expected_url
+        );
+        let chain_programs: Vec<String> = chain_runner
+            .recorded()
+            .into_iter()
+            .map(|c| c.program)
+            .collect();
+        assert_eq!(chain_programs, vec!["xdg-open", "wslview", "explorer.exe"]);
+
+        // explorer.exe returning non-0/1 failure falls back to xdg-open (WSLg browser).
+        let wslg_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::Linux)
+                .with_var("WSL_DISTRO_NAME", "Ubuntu-26.04")
+                .with_binaries(["explorer.exe", "xdg-open"]),
+        );
+        let wslg_runner = Arc::new(FakeRunner::new().with_exit_code("explorer.exe", 2));
+        let wslg_host = SystemTerminalHost::new(
+            detect_env_capabilities(wslg_env.as_ref()),
+            wslg_env,
+            wslg_runner.clone(),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(SharedSink::default()),
+        );
+        assert_eq!(
+            wslg_host.open_pr_url(&pr).await.expect("wslg xdg-open"),
+            expected_url
+        );
+        let wslg_programs: Vec<String> = wslg_runner
+            .recorded()
+            .into_iter()
+            .map(|c| c.program)
+            .collect();
+        assert_eq!(wslg_programs, vec!["explorer.exe", "xdg-open"]);
+
+        // No working opener fails cleanly with canonical URL.
+        let no_opener_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::Linux)
+                .with_var("WSL_DISTRO_NAME", "Ubuntu-26.04"),
+        );
+        let no_opener_host = SystemTerminalHost::new(
+            detect_env_capabilities(no_opener_env.as_ref()),
+            no_opener_env,
+            Arc::new(FakeRunner::new()),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(SharedSink::default()),
+        );
+        let err = no_opener_host
+            .open_pr_url(&pr)
+            .await
+            .expect_err("no opener");
+        assert!(
+            matches!(err, HostError::BrowserFailed(ref msg) if msg.contains(expected_url)),
+            "expected BrowserFailed containing canonical URL, got: {err:?}"
+        );
     }
 
     #[test]

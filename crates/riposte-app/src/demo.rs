@@ -1839,6 +1839,7 @@ fn build_initial_demo_state() -> DemoState {
         in_multiplexer: false,
         interactive_tty: true,
         can_attach_interactive: false,
+        in_wsl: false,
         platform: HostPlatform::MacOs,
     };
 

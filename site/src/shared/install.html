@@ -199,37 +199,8 @@
     <li><strong>Use Ubuntu 24.04 or 26.04 LTS on WSL 2:</strong> install from an elevated PowerShell with <code>wsl --install -d Ubuntu-26.04</code> (restart if prompted). Prebuilt Linux binaries target glibc 2.39+; older distributions such as Ubuntu 22.04 require building from source with Cargo.</li>
     <li><strong>Run inside Windows Terminal:</strong> open your Ubuntu profile in the tabbed <strong>Terminal</strong> app, not the legacy Windows Console / standalone PowerShell window (which lacks <code>OSC 11</code> background probing and emoji glyphs, causing monochrome fallback and missing icons). If your shell does not expose <code>WT_SESSION</code> or <code>COLORTERM</code>, add <code>export COLORTERM=truecolor</code> to <code>~/.bashrc</code> for 24-bit color.</li>
     <li><strong>Keep Git clones in Linux:</strong> clone repositories under your Linux home directory (such as <code>~/dev/…</code>), not <code>/mnt/c/…</code>, so Git stays fast and Unix <code>0700</code>/<code>0600</code> permissions work cleanly.</li>
+    <li><strong>Browser &amp; reports (<code>o</code>):</strong> Riposte automatically opens pull request links and saved weekly reports in your Windows browser/viewer via <code>wslview</code> or Windows <code>explorer.exe</code> (while honoring an explicit <code>BROWSER</code> + <code>xdg-open</code> override).</li>
     <li><strong>Alerts:</strong> without a Linux notification daemon inside WSL, Riposte falls back automatically to Windows Terminal’s bell/flash notification (<code>BEL</code>).</li>
   </ul>
-  <div class="post-install-disclosures">
-    <details class="path-help">
-      <summary>Open PRs in your Windows browser from WSL 2 (<code>o</code>)</summary>
-      <div class="path-help-body">
-        <p>On Linux, Riposte opens pull request URLs and saved weekly reports with <code>xdg-open</code>. Install <code>xdg-utils</code> and bridge <code>BROWSER</code> to Windows’ <code>explorer.exe</code> (normalizing its exit code <code>1</code> on URL handoff to <code>0</code> so Riposte and <code>gh auth login</code> succeed cleanly):</p>
-        <div class="code-box" data-copy-scope>
-          <div class="code-box-head"><span class="code-lang">sh · inside WSL 2 Ubuntu</span></div>
-          <div class="code-box-row">
-            <pre class="code-pre code-wrap"><code data-copy-text>sudo apt update &amp;&amp; sudo apt install -y xdg-utils
-mkdir -p "$HOME/.local/bin"
-cat &lt;&lt; 'EOF' &gt; "$HOME/.local/bin/wsl-open-browser"
-#!/bin/sh
-case "$1" in
-  http://*|https://*) target="$1" ;;
-  *) target=$(wslpath -w "$1" 2&gt;/dev/null || printf '%s' "$1") ;;
-esac
-/mnt/c/Windows/explorer.exe "$target"
-rc=$?
-[ "$rc" -eq 1 ] &amp;&amp; exit 0
-exit "$rc"
-EOF
-chmod +x "$HOME/.local/bin/wsl-open-browser"
-echo 'export BROWSER="$HOME/.local/bin/wsl-open-browser"' &gt;&gt; ~/.bashrc
-source ~/.bashrc</code></pre>
-            <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
-          </div>
-        </div>
-      </div>
-    </details>
-  </div>
   {{PARTIAL_LIVE_PREREQ}}
 </section>
