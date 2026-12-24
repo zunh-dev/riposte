@@ -1206,3 +1206,110 @@ fn terminal_notification_surfaces_without_stealing_focus(cx: &mut TestAppContext
         assert_eq!(v.notice.as_deref(), Some("Claude · Build: Tests passed"));
     });
 }
+
+#[test]
+fn desktop_path_deduplicates_and_resolves_executables() {
+    use super::env::{
+        DesktopAgentEnvProbe, augment_spec, build_desktop_path, resolve_program_on_path,
+    };
+    use riposte_app::{agent::AgentEnvProbe, program::ProgramSpec};
+    use std::ffi::OsStr;
+
+    let root = std::env::temp_dir().join(format!("riposte-gui-env-test-{}", std::process::id()));
+    let bin_dir = root.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let tool_path = bin_dir.join("demo-tool");
+    std::fs::write(&tool_path, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let built = build_desktop_path(
+        Some(OsStr::new("/usr/bin:/bin")),
+        [bin_dir.clone(), std::path::PathBuf::from("/usr/bin")],
+    );
+    let dirs: Vec<_> = std::env::split_paths(&built).collect();
+    assert_eq!(
+        dirs,
+        vec![
+            std::path::PathBuf::from("/usr/bin"),
+            std::path::PathBuf::from("/bin"),
+            bin_dir.clone(),
+        ]
+    );
+    assert_eq!(
+        resolve_program_on_path("demo-tool", &built),
+        tool_path.to_string_lossy()
+    );
+    assert_eq!(resolve_program_on_path("/abs/tool", &built), "/abs/tool");
+
+    let spec = augment_spec(ProgramSpec::new("demo-tool"), &built);
+    assert_eq!(spec.program, tool_path.to_string_lossy());
+    assert!(
+        spec.env_overrides
+            .iter()
+            .any(|(k, v)| k == "PATH" && v == &built.to_string_lossy())
+    );
+
+    let probe = DesktopAgentEnvProbe::new(Arc::new(built));
+    assert!(probe.has_binary_on_path("demo-tool"));
+    assert!(!probe.has_binary_on_path("missing-riposte-tool"));
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[gpui_kit::test]
+fn startup_recovery_screen_can_enter_demo_mode_and_menu_quit_respects_guard(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        initialize(cx);
+        super::register_menus(cx);
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    let mut shell = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let s = cx.new(|cx| {
+            super::AppShell::new(Err("config.toml not found".into()), handle.clone(), w, cx)
+        });
+        shell = Some(s.clone());
+        gpui_kit::base::Root::new(s, w, cx)
+    });
+    let shell = shell.unwrap();
+    let draw = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            runtime.block_on(tokio::task::yield_now());
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+    };
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        assert_action_row(w, &["Retry", "Try demo mode", "Quit"]);
+        assert!(w.try_find("Copy command").is_some());
+    })
+    .unwrap();
+    cx.update_window(window.into(), |_, w, cx| w.click("Try demo mode", cx))
+        .unwrap();
+    draw(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        shell.update(cx, |s, cx| s.menu_intent(super::Intent::Quit, w, cx));
+    })
+    .unwrap();
+    draw(cx);
+    let dialog_open = shell.read_with(cx, |s, cx| match &s.state {
+        super::ShellState::Ready { inbox, .. } => inbox.read(cx).dialog == Some(Dialog::Quit),
+        super::ShellState::Startup { .. } => false,
+    });
+    assert!(
+        dialog_open,
+        "Menu Quit must open Quit guard when an embedded pane is live"
+    );
+}

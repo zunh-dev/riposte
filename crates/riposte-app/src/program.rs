@@ -17,7 +17,7 @@ use jiff::{SignedDuration, Timestamp};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
-use tokio_util::sync::CancellationToken;
+pub use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 /// Default timeout for short request-response external commands (`30 s`).

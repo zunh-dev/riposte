@@ -8,7 +8,8 @@
   <key>CFBundleExecutable</key><string>Riposte</string>
   <key>CFBundleIconFile</key><string>Riposte.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.6.4</string>
+  <key>CFBundleVersion</key><string>0.6.4</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

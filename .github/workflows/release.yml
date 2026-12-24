@@ -122,6 +122,32 @@ jobs:
             echo "Tag '$TAG' does not match Cargo.toml workspace version 'v$cargo_version'" >&2
             exit 1
           fi
+          gui_version=$(awk '
+            /^\[package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version = ".*"$/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' crates/riposte-gui/Cargo.toml)
+          if [ "$gui_version" != "$expected" ]; then
+            echo "Tag '$TAG' does not match crates/riposte-gui/Cargo.toml version 'v$gui_version'" >&2
+            exit 1
+          fi
+          plist_short=$(awk '
+            /<key>CFBundleShortVersionString<\/key><string>[^<]*<\/string>/ {
+              sub(/^.*<string>/, "")
+              sub(/<\/string>.*$/, "")
+              print
+              exit
+            }
+          ' crates/riposte-gui/assets/Info.plist)
+          if [ "$plist_short" != "$expected" ]; then
+            echo "Tag '$TAG' does not match Info.plist CFBundleShortVersionString 'v$plist_short'" >&2
+            exit 1
+          fi
           for skill in attack defend fleche riposte; do
             path="skills/$skill/SKILL.md"
             skill_version=$(awk '

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod board;
 mod decisions;
+mod env;
 mod icons;
 mod intents;
 mod keys;
@@ -19,7 +20,7 @@ use gpui_kit::{prelude::*, *};
 use icons::Glyph;
 use riposte_app::config::KeyAction as Binding;
 use riposte_app::{
-    agent::{SessionHost, SessionTarget, SystemAgentEnvProbe},
+    agent::{SessionHost, SessionTarget},
     backend::{
         ActionOutcome, DashboardSnapshot, LiveBackend, LiveBackendConfig, PrDetailSnapshot,
         SessionSnapshot, UiBackend, UserAction,
@@ -28,7 +29,7 @@ use riposte_app::{
     demo::DemoBackend,
     github::GhCliReader,
     host::SystemTerminalHost,
-    program::{SystemClock, SystemProgramRunner},
+    program::{ProgramRunner, SystemClock},
     store::{SqliteStore, resolve_db_path},
 };
 use riposte_core::{
@@ -42,10 +43,29 @@ use style::*;
 use terminal::Pane;
 use tokio::runtime::{Handle, Runtime};
 
-async fn live() -> Result<LiveBackend, Box<dyn std::error::Error>> {
-    let config = ConfigReloader::load(&resolve_config_path(None)?)?;
-    let store = SqliteStore::open(resolve_db_path(None)?).await?;
-    let runner = Arc::new(SystemProgramRunner);
+gpui_kit::actions!(
+    riposte_gui,
+    [
+        MenuSettings,
+        MenuCommands,
+        MenuRefresh,
+        MenuHide,
+        MenuHideOthers,
+        MenuShowAll,
+        MenuQuit,
+    ]
+);
+
+async fn live() -> Result<LiveBackend, String> {
+    let config_path = resolve_config_path(None).map_err(|e| clean(&e.to_string()))?;
+    let config = ConfigReloader::load(&config_path).map_err(|e| clean(&e.to_string()))?;
+    let db_path = resolve_db_path(None).map_err(|e| clean(&e.to_string()))?;
+    let store = SqliteStore::open(db_path)
+        .await
+        .map_err(|e| clean(&e.to_string()))?;
+    let desktop_path = Arc::new(env::desktop_path());
+    let runner: Arc<dyn ProgramRunner> =
+        Arc::new(env::DesktopProgramRunner::new(desktop_path.clone()));
     let clock = Arc::new(SystemClock);
     let host = SystemTerminalHost::stdout(Default::default(), runner.clone(), clock.clone());
     let mut options = LiveBackendConfig::new(
@@ -53,14 +73,16 @@ async fn live() -> Result<LiveBackend, Box<dyn std::error::Error>> {
         config,
         Arc::new(GhCliReader::new(runner.clone())),
         runner,
-        Arc::new(SystemAgentEnvProbe),
+        Arc::new(env::DesktopAgentEnvProbe::new(desktop_path)),
         Arc::new(host),
         clock,
         jiff::tz::TimeZone::system(),
     );
     options.emit_terminal_escapes = false;
     options.session_host = SessionHost::Embedded;
-    Ok(LiveBackend::start(options).await?)
+    LiveBackend::start(options)
+        .await
+        .map_err(|e| clean(&e.to_string()))
 }
 
 const USAGE: &str =
@@ -130,19 +152,17 @@ fn main() -> Result<(), String> {
         } => (demo, mode, dimensions),
     };
     let runtime = Runtime::new().map_err(|e| clean(&e.to_string()))?;
-    let backend: Arc<dyn UiBackend> = if demo {
-        Arc::new(DemoBackend::new())
+    let initial: Result<Arc<dyn UiBackend>, String> = if demo {
+        Ok(Arc::new(DemoBackend::new()))
     } else {
-        Arc::new(runtime.block_on(live()).map_err(|e| {
-            format!(
-                "{} · Check riposte setup or try --demo.",
-                clean(&e.to_string())
-            )
-        })?)
+        runtime
+            .block_on(live())
+            .map(|backend| Arc::new(backend) as Arc<dyn UiBackend>)
     };
     let handle = runtime.handle().clone();
     gpui_kit::application().run(move |cx| {
         initialize(cx);
+        register_menus(cx);
         Theme::change(mode, cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -155,23 +175,26 @@ fn main() -> Result<(), String> {
             }),
             ..Default::default()
         };
-        let shutdown = backend.clone();
         let rt = handle.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| Inbox::new(backend, handle, window, cx))
+            cx.new(|cx| AppShell::new(initial, handle, window, cx))
         }) {
-            Ok((_, view)) => {
+            Ok((win, shell)) => {
+                bind_menu_actions(win, shell.clone(), cx);
                 // Native OS termination can bypass both the shortcut and the
                 // window close callback. Drain any panes that remain.
                 cx.on_app_quit(move |cx| {
-                    let targets = view.update(cx, |v, cx| v.close_panes(cx));
-                    let client = shutdown.clone();
-                    let task = rt.spawn(async move {
-                        Inbox::close_sessions(client.clone(), targets).await;
-                        client.shutdown().await;
+                    let closing = shell.update(cx, |s, cx| s.close_panes(cx));
+                    let task = closing.map(|(client, targets)| {
+                        rt.spawn(async move {
+                            Inbox::close_sessions(client.clone(), targets).await;
+                            client.shutdown().await;
+                        })
                     });
                     async move {
-                        let _ = task.await;
+                        if let Some(task) = task {
+                            let _ = task.await;
+                        }
                     }
                 })
                 .detach();
@@ -195,6 +218,323 @@ fn initialize(cx: &mut App) {
     gpui_kit::init(cx);
     gpui_cn::init(cx);
     cx.bind_keys(gpui_cn::terminal::default_key_bindings());
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-,", MenuSettings, None),
+        KeyBinding::new("cmd-k", MenuCommands, None),
+        KeyBinding::new("cmd-h", MenuHide, None),
+        KeyBinding::new("cmd-alt-h", MenuHideOthers, None),
+        KeyBinding::new("cmd-q", MenuQuit, None),
+    ]);
+}
+
+fn register_menus(cx: &mut App) {
+    cx.on_action(|_: &MenuHide, cx| cx.hide());
+    cx.on_action(|_: &MenuHideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &MenuShowAll, cx| cx.unhide_other_apps());
+    cx.set_menus(vec![
+        Menu {
+            name: "Riposte".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Settings…", MenuSettings),
+                MenuItem::separator(),
+                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide Riposte", MenuHide),
+                MenuItem::action("Hide Others", MenuHideOthers),
+                MenuItem::action("Show All", MenuShowAll),
+                MenuItem::separator(),
+                MenuItem::action("Quit Riposte", MenuQuit),
+            ],
+        },
+        Menu {
+            name: "Inbox".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Commands…", MenuCommands),
+                MenuItem::action("Refresh", MenuRefresh),
+            ],
+        },
+    ]);
+}
+
+fn bind_menu_actions(win: AnyWindowHandle, shell: Entity<AppShell>, cx: &mut App) {
+    let route = move |intent: Intent, cx: &mut App| {
+        let quit_fallback = matches!(intent, Intent::Quit);
+        let handled = win
+            .update(cx, |_, window, cx| {
+                shell.update(cx, |s, cx| s.menu_intent(intent, window, cx));
+            })
+            .is_ok();
+        if !handled && quit_fallback {
+            cx.quit();
+        }
+    };
+    let r = route.clone();
+    cx.on_action(move |_: &MenuSettings, cx| r(Intent::Show(Dialog::Settings), cx));
+    let r = route.clone();
+    cx.on_action(move |_: &MenuCommands, cx| r(Intent::Show(Dialog::Commands), cx));
+    let r = route.clone();
+    cx.on_action(move |_: &MenuRefresh, cx| {
+        r(Intent::Send(UserAction::Refresh { force_pr: None }), cx)
+    });
+    cx.on_action(move |_: &MenuQuit, cx| route(Intent::Quit, cx));
+}
+
+enum ShellState {
+    Ready {
+        inbox: Entity<Inbox>,
+        backend: Arc<dyn UiBackend>,
+    },
+    Startup {
+        error: String,
+        copied: bool,
+        retrying: bool,
+    },
+}
+
+struct AppShell {
+    state: ShellState,
+    runtime: Handle,
+    colors: Palette,
+}
+
+impl AppShell {
+    fn new(
+        initial: Result<Arc<dyn UiBackend>, String>,
+        runtime: Handle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Theme::sync_system_appearance(Some(window), cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+            this.colors = Palette::get(cx);
+            cx.notify();
+        })
+        .detach();
+        let state = match initial {
+            Ok(backend) => {
+                let inbox = cx.new(|cx| Inbox::new(backend.clone(), runtime.clone(), window, cx));
+                ShellState::Ready { inbox, backend }
+            }
+            Err(error) => {
+                window.set_window_title("Riposte · Setup");
+                window.on_window_should_close(cx, |_, cx| {
+                    cx.quit();
+                    true
+                });
+                ShellState::Startup {
+                    error: clean(&error),
+                    copied: false,
+                    retrying: false,
+                }
+            }
+        };
+        Self {
+            state,
+            runtime,
+            colors: Palette::get(cx),
+        }
+    }
+
+    fn enter_inbox(
+        &mut self,
+        backend: Arc<dyn UiBackend>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let inbox = cx.new(|cx| Inbox::new(backend.clone(), self.runtime.clone(), window, cx));
+        self.state = ShellState::Ready { inbox, backend };
+        cx.notify();
+    }
+
+    fn retry_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let ShellState::Startup { retrying, .. } = &mut self.state {
+            if *retrying {
+                return;
+            }
+            *retrying = true;
+            cx.notify();
+        } else {
+            return;
+        }
+        let task = self.runtime.spawn(live());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match task.await {
+                Ok(Ok(backend)) => Ok(Arc::new(backend) as Arc<dyn UiBackend>),
+                Ok(Err(err)) => Err(err),
+                Err(err) => Err(clean(&err.to_string())),
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(backend) => this.enter_inbox(backend, window, cx),
+                Err(err) => {
+                    if let ShellState::Startup {
+                        error, retrying, ..
+                    } = &mut this.state
+                    {
+                        *error = err;
+                        *retrying = false;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn menu_intent(&mut self, intent: Intent, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.state {
+            ShellState::Ready { inbox, .. } => {
+                inbox.update(cx, |v, cx| v.act(intent, window, cx));
+            }
+            ShellState::Startup { .. } if matches!(intent, Intent::Quit) => cx.quit(),
+            ShellState::Startup { .. } => {}
+        }
+    }
+
+    fn close_panes(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<dyn UiBackend>, Vec<SessionTarget>)> {
+        match &self.state {
+            ShellState::Ready { inbox, backend } => {
+                let targets = inbox.update(cx, |v, cx| v.close_panes(cx));
+                Some((backend.clone(), targets))
+            }
+            ShellState::Startup { .. } => None,
+        }
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        match &self.state {
+            ShellState::Ready { inbox, .. } => div().size_full().child(inbox.clone()),
+            ShellState::Startup {
+                error,
+                copied,
+                retrying,
+            } => {
+                let c = self.colors;
+                let missing = error.to_lowercase().contains("not found")
+                    || error.to_lowercase().contains("no such file");
+                let heading = if missing {
+                    "Finish Riposte setup"
+                } else {
+                    "Riposte couldn't start"
+                };
+                let copy_label = if *copied { "Copied" } else { "Copy command" };
+                let retry_label = if *retrying { "Checking…" } else { "Retry" };
+                div()
+                    .size_full()
+                    .bg(rgb(c.paper))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(28.))
+                    .child(
+                        col()
+                            .w(px(560.))
+                            .bg(rgb(c.side))
+                            .border_1()
+                            .border_color(rgb(c.cut))
+                            .rounded(px(14.))
+                            .p(px(24.))
+                            .gap(px(16.))
+                            .child(
+                                row()
+                                    .gap(px(12.))
+                                    .child(icons::toolbar_logo(window, cx))
+                                    .child(bold(heading, 20., c.ink)),
+                            )
+                            .child(label(
+                                "Run setup in your terminal to create config.toml and verify your GitHub and agent tools, then retry here — or explore Riposte with offline demo data.",
+                                14.,
+                                c.second,
+                            ))
+                            .child(
+                                col()
+                                    .gap(px(4.))
+                                    .p(px(12.))
+                                    .bg(rgb(c.paper))
+                                    .border_1()
+                                    .border_color(rgb(c.cut))
+                                    .rounded(px(8.))
+                                    .child(bold("Details", 12., c.sub))
+                                    .child(label(error, 13., c.bad)),
+                            )
+                            .child(
+                                row()
+                                    .p(px(10.))
+                                    .pl(px(14.))
+                                    .bg(rgb(c.paper))
+                                    .border_1()
+                                    .border_color(rgb(c.cut))
+                                    .rounded(px(8.))
+                                    .gap(px(12.))
+                                    .child(mono("riposte setup", 13.5, c.ink).flex_1())
+                                    .child(
+                                        action_body(c)
+                                            .id("Copy command")
+                                            .test_support()
+                                            .cursor_pointer()
+                                            .child(bold(copy_label, 13., c.second))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    "riposte setup".into(),
+                                                ));
+                                                if let ShellState::Startup { copied, .. } =
+                                                    &mut this.state
+                                                {
+                                                    *copied = true;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(10.))
+                                    .child(
+                                        primary_body(c)
+                                            .id("Retry")
+                                            .test_support()
+                                            .cursor_pointer()
+                                            .child(bold(retry_label, 13., c.on_fill))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.retry_live(w, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        action_body(c)
+                                            .id("Try demo mode")
+                                            .test_support()
+                                            .cursor_pointer()
+                                            .child(bold("Try demo mode", 13., c.second))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.enter_inbox(
+                                                    Arc::new(DemoBackend::new()),
+                                                    w,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(space())
+                                    .child(
+                                        action_body(c)
+                                            .id("Quit")
+                                            .test_support()
+                                            .cursor_pointer()
+                                            .child(bold("Quit", 13., c.second))
+                                            .on_click(|_, _, cx| cx.quit()),
+                                    ),
+                            ),
+                    )
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
