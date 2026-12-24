@@ -1,6 +1,6 @@
 # Product spec
 
-What Riposte is, who it is for, and how it behaves. Testable, requirement-level scenarios live in [`openspec/`](../openspec). Visual and interaction design lives in the [design spec](design.md); Rust workspace architecture and multi-agent internals live in the [tech spec](architecture.md); every setting lives in [configuration](configuration.md); security boundaries live in the [threat model](security.md).
+See the [testable requirements](../openspec/specs/), [desktop design](gui-design.md), [terminal design](design.md), [architecture](architecture.md), [configuration](configuration.md) and [security model](security.md).
 
 ## The problem
 
@@ -14,11 +14,13 @@ Three agent workflow skills already handle the mechanical rounds:
 
 A fourth skill, **`/riposte`**, lets you maintain Riposte's own configuration conversationally ("add this repo to riposte", "mark next week as days off") with strict safeguards around auto-merge settings.
 
-What is missing is the personal command center across all pull requests and coding agents: which PRs need you right now, which agent is already handling which PR, whether an agent paused to ask for your judgement or go-ahead, and how your review flow is trending week over week.
+Riposte brings those rounds together. Which PR needs you now? Which agent is working on it? How long have reviews been waiting?
 
 ## What Riposte is
 
-Riposte is a fast, local Rust terminal dashboard and CLI workflow engine that:
+Riposte is a local GitHub PR inbox. Open the [desktop app](gui-design.md) to work alongside an agent in its embedded terminal. Open the [terminal dashboard](design.md) to navigate by keyboard or check a review from a phone through Rex. Both use the same local configuration and database as the CLI.
+
+In either interface, Riposte does four things.
 
 1. Shows every pull request you participate in across your configured organizations and teams.
 2. Explains in one plain-English sentence what each PR is waiting for and for how long.
@@ -29,7 +31,7 @@ A *riposte* is a quick, clever reply — the same quality a good code review res
 
 ## Who it is for
 
-One software developer who works across multiple teams and repositories, uses one or more terminal coding agents throughout the day, and wants a calm, high-signal overview from a desktop terminal or a phone via [Rex](https://www.superlogical.com/rex).
+One developer working across teams and repositories who wants to keep track of their own PRs, teammates’ reviews and automated dependency updates in one place.
 
 Riposte is strictly a personal tool: no hosted server, no shared accounts, no team leaderboards, and no telemetry.
 
@@ -40,7 +42,7 @@ Riposte is strictly a personal tool: no hosted server, no shared accounts, no te
 3. **Multi-agent by default.** Claude Code, Antigravity, Codex, and Grok Build are first-class citizens sharing one uniform workflow contract.
 4. **Plain words over status codes.** Every status reads like a colleague talking to you, never raw API enums.
 5. **Color and emoji assist; words carry meaning.** Stripping all color and emoji loses zero information.
-6. **Best in Rex, reliable anywhere.** Rex receives native tab focus, notifications, mobile tap ergonomics, and command palette integration; every core workflow works in standard terminals too.
+6. **Choose where to work.** Both interfaces support keyboard triage. The desktop Inbox keeps agents next to the PR. The terminal works on its own and adds tabs, notifications and a phone layout in Rex.
 7. **Local-only and read-only toward GitHub.** Data stays in a user-only local SQLite database, and Riposte's own code never mutates GitHub.
 
 ## Which pull requests appear
@@ -146,7 +148,8 @@ Approvals and merges carry your name, so every launch explicitly picks a finish 
 |---|---|---|
 | Lowercase `a` / `d` / `f` (default) | **Hold** | Agent completes all work up to ready, writes the exact planned approval text and/or merge summary pinned to the full head commit SHA, and waits for your decision. |
 | Uppercase `A` / `D` / `F` | **Auto** | Agent approves and/or merges automatically once all checks, threads, and repo rules pass. |
-| `Enter` / `riposte start` (without `--auto`) | **Team default** | Follows `[[team]].finish` (default `"hold"`). |
+| Terminal `Enter` when starting work, or `riposte start` without `--auto` | **Team default** | Follows `[[team]].finish` (default `"hold"`). |
+| Desktop Start or `Enter` on an idle PR | **Displayed selection** | Ask first means hold. Auto requires launch confirmation. Changing PR or workflow restores the configured finish. |
 
 Hold guarantees:
 
@@ -214,7 +217,7 @@ On the afternoon of your last working day (3 hours before `work_hours` ends), Ri
 
 ## Desktop Inbox
 
-The [native client](gui-design.md) brings the same PRs, decisions and weekly reports into a desktop window. Choose a pull request to pair with its agent in an embedded terminal. Other agents keep running while you switch PRs. The [desktop architecture](gui-architecture.md) covers session lifetime and build requirements.
+The [native Inbox](gui-design.md) groups work by queue and team. PRs identify who owns the next round with Attack, Defend or Flèche. A keyboard command or a click opens the PR and its agent. Switching PRs keeps embedded sessions running. Quitting closes the agents the app started. The [desktop architecture](gui-architecture.md) covers session lifetime and build requirements.
 
 ## Non-goals
 

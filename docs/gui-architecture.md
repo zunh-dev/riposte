@@ -4,7 +4,11 @@ The [native Inbox](gui-design.md) is a separate Cargo package at [crates/riposte
 
 ## Build and verification
 
+Build from a checkout of `main`. The prebuilt `riposte` archives contain the terminal dashboard and CLI. The desktop app is a separate development build. On Apple Silicon macOS, install [mise](https://mise.jdx.dev) and the Xcode command line tools for Swift and the native build. Review the checkout before trusting its [tool configuration](../mise.toml). The first build needs network access unless dependencies are cached.
+
 ```sh
+mise trust
+mise install
 mise run gui-dev -- --demo
 mise run gui-dev
 mise run gui-check

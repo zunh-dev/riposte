@@ -25,6 +25,8 @@ function setTheme(choice) {
     button.setAttribute("aria-pressed", button.dataset.mode === (root.dataset.theme || "system")),
   );
   all("[data-shot]").forEach((image) => {
+    // A picture source follows the OS until the site's theme control takes over.
+    image.closest("picture")?.querySelector("source")?.remove();
     const id = image.dataset.shot;
     const smallWeek = id === "week" && narrow.matches;
     if (id === "week") {

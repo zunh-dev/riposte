@@ -4,10 +4,11 @@ const viewerContent = one(".viewer-content");
 const viewerFoot = one(".viewer-foot");
 const phone = one("#phone img");
 
-// Both tab sets support direct URLs, arrow keys and normal browser history.
+// Pick a starting view once. A resize must never hide an active demo.
+const initialPreview = one(narrow.matches ? '[aria-controls="terminal"]' : '[aria-controls="desktop"]');
 const tabs = all('[role="tab"]');
 function activate(tab) {
-  for (const other of all("[role=tab]", tab.parentElement)) {
+  for (const other of all('[role="tab"]', tab.parentElement)) {
     const panel = document.getElementById(other.getAttribute("aria-controls"));
     other.setAttribute("aria-selected", tab === other);
     other.tabIndex = tab === other ? 0 : -1;
@@ -20,8 +21,8 @@ function selectTab(tab) {
   const hash = "#" + tab.getAttribute("aria-controls");
   if (location.hash !== hash) history.pushState(null, "", hash);
 }
-all("[role=tablist]").forEach((list) => {
-  const group = all("[role=tab]", list);
+all('[role="tablist"]').forEach((list) => {
+  const group = all('[role="tab"]', list);
   group.forEach((tab, i) => {
     const id = tab.getAttribute("aria-controls");
     tab.id = "tab-" + id;
@@ -42,11 +43,12 @@ all("[role=tablist]").forEach((list) => {
       }
     };
   });
-  activate(group[0]);
+  activate(group.includes(initialPreview) ? initialPreview : group[0]);
 });
 function followHash() {
   const target = location.hash.slice(1);
   if (!target || target === "install") activate(one('[aria-controls="installer"]'));
+  if (!target || target === "board") activate(initialPreview);
   if (target === "board-transcript") return readWalkthrough();
   const tab = tabs.find((item) => item.getAttribute("aria-controls") === target.replace(/-heading$/, ""));
   if (tab) {
@@ -104,13 +106,14 @@ if (window.isSecureContext && navigator.clipboard)
   });
 
 const captureNames = {
+  desktop: "Desktop Inbox",
   board: "The full terminal board",
   "phone-list": "Phone · List",
   "phone-details": "Phone · Details",
   "phone-not-yet": "Phone · Not yet",
   "go-ahead": "Confirm approval and merge",
   question: "Include archives?",
-  week: "Week · Desktop",
+  week: "Week · Wide terminal",
   "phone-week": "Week · Mobile",
 };
 function showViewer(label, media) {

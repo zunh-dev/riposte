@@ -1,6 +1,6 @@
 # Desktop Inbox
 
-The Inbox keeps the decision, the evidence and the agent together. Run `mise run gui-dev -- --demo` to explore it without accounts or a repository. The [build notes](gui-architecture.md) cover the native dependencies.
+The Inbox keeps the decision, the evidence and the agent together. Run `mise run gui-dev -- --demo` from the Riposte checkout to explore sample PRs without signing in. The [build notes](gui-architecture.md) cover the native dependencies.
 
 ## Window and hierarchy
 

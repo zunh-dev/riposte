@@ -49,7 +49,17 @@ const DOCS_TOC_GROUPS = [
         title: "Install",
         children: [{ id: "windows-wsl", title: "Windows (WSL 2)" }],
       },
-      { id: "demo", title: "Offline demo", children: [] },
+      { id: "demo", title: "Terminal demo", children: [] },
+      {
+        id: "desktop",
+        title: "Desktop Inbox",
+        children: [
+          { id: "desktop-build", title: "Build from source" },
+          { id: "desktop-launch", title: "Start a round" },
+          { id: "desktop-keys", title: "Terminal focus" },
+          { id: "desktop-settings", title: "Settings" },
+        ],
+      },
       {
         id: "first-run",
         title: "First run",
@@ -236,6 +246,8 @@ const DESIGN_ASSETS = {
 };
 
 const REUSED_DOCS_ASSETS = [
+  { file: "desktop-dark.png", capKiB: 500 },
+  { file: "desktop-light.png", capKiB: 500 },
   { file: "board-dark.png", capKiB: 285 },
   { file: "board-light.png", capKiB: 285 },
   { file: "question-dark.png", capKiB: 70 },
@@ -257,11 +269,11 @@ const SITE_MEDIA_ASSETS = [
   { file: "phone-week-light.png", dest: "assets/phone-week-light.png", capKiB: 90 },
   { file: "answer-dark.mp4", dest: "assets/answer-dark.mp4", capKiB: 1536 },
   { file: "answer-light.mp4", dest: "assets/answer-light.mp4", capKiB: 1536 },
-  { file: "favicon.svg", dest: "favicon.svg", capKiB: 4 },
   { file: "og.png", dest: "og.png", capKiB: 220 },
 ];
 
 const PAIRED_MEDIA_STEMS = [
+  { stem: "desktop", ext: ".png" },
   { stem: "board", ext: ".png" },
   { stem: "question", ext: ".png" },
   { stem: "go-ahead", ext: ".png" },
@@ -365,7 +377,7 @@ function substitute(template, vars) {
 
 function socialTags(canonicalUrl, title, description) {
   const ogAlt =
-    "Riposte’s terminal board shows three pull requests waiting on you, with Claude holding the oldest.";
+    "Riposte’s desktop Inbox and terminal dashboard show the same GitHub pull request waiting for review.";
   return [
     `<link rel="canonical" href="${canonicalUrl}">`,
     `<meta property="og:type" content="website">`,
@@ -582,6 +594,8 @@ function build() {
   const { version, tag, rustVersion } = release;
 
   const commonVars = {
+    DESKTOP_DEMO: "mise run gui-dev -- --demo",
+    DESKTOP_SHOT: readUtf8(path.join(SITE_SRC, "shared", "desktop-shot.html")).trim(),
     INSTALL_COMMAND: `curl -fsSL ${RAW_BASE}/${tag}/scripts/install.sh | sh`,
     MISE_COMMAND: `mise use -g github:zunh-dev/riposte@${version}`,
     CARGO_COMMAND: `cargo install --git ${REPO_URL} --tag ${tag} --locked riposte`,
@@ -665,9 +679,9 @@ function build() {
   }
 
   const homeHtml = assemblePage({
-    title: "Riposte — GitHub pull requests in your terminal",
+    title: "Riposte — A GitHub PR inbox for desktop and terminal",
     description:
-      "See which GitHub pull requests need you on macOS, Linux, and Windows (WSL 2), hand rounds to Claude, Antigravity, Codex, or Grok, and check exact commits before acting.",
+      "Review GitHub pull requests in the native desktop Inbox or terminal dashboard. Work with coding agents and respond from your phone through Rex.",
     canonical: `${ORIGIN}/`,
     bodyClass: "page-home",
     pageId: "home",
@@ -680,9 +694,9 @@ function build() {
   });
 
   const docsHtml = assemblePage({
-    title: "Riposte manual — Install, configure and use the CLI",
+    title: "Riposte manual — Desktop Inbox, terminal dashboard and CLI",
     description:
-      "Complete Riposte manual for macOS, Linux, and Windows (WSL 2): install and verify binaries, run multi-agent PR workflows, customize config.toml and keybindings, and use the CLI.",
+      "Install the Riposte CLI, build the desktop Inbox, and try either demo. Learn shared settings, agent workflows, keyboard shortcuts and phone access via Rex.",
     canonical: `${ORIGIN}/docs/`,
     bodyClass: "page-docs manual",
     pageId: "docs",
@@ -749,6 +763,13 @@ function build() {
       item.capKiB
     );
   }
+
+  // One mark for the native app, website and browser tab.
+  copyBinaryChecked(
+    path.join(REPO_ROOT, "crates", "riposte-gui", "assets", "Riposte.svg"),
+    path.join(OUT_DIR, "favicon.svg"),
+    4
+  );
 
   // Copy newly manufactured media from site/src/media
   const siteMediaDir = path.join(SITE_SRC, "media");

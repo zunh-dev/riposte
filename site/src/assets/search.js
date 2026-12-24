@@ -5,6 +5,12 @@
   if (!article || document.body.getAttribute("data-page") !== "docs") return;
 
   var HEADING_ALIASES = {
+    desktop: ["desktop", "gui", "desktop app", "riposte-gui"],
+    "desktop-build": ["gui-dev"],
+    "desktop-launch": ["finish selector", "ask first"],
+    "desktop-keys": ["embedded terminal", "command palette"],
+    "desktop-settings": ["settings"],
+    board: ["tui", "terminal dashboard"],
     upgrade: ["upgrade", "update", "updating", "mise upgrade"],
     "windows-wsl": ["windows", "wsl", "wsl2", "wsl 2", "windows terminal"]
   };
@@ -16,7 +22,7 @@
     mise: "mise upgrade update bump github:zunh-dev/riposte minimum_release_age latest",
     manual: "checksums.txt shasum sha256sum tar archive download",
     cargo: "rust source intel macos unix locked",
-    demo: "offline try sample 10 seconds",
+    demo: "offline try sample terminal dashboard",
     "first-run": "setup doctor gh auth login onboarding start",
     upgrade: "upgrade update bump mise install.sh skills status new version latest",
     board: "groups needs you delegated waiting done today overdue teams tabs",

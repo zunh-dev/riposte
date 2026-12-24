@@ -89,7 +89,7 @@
   font-size: 0.96rem;
   font-weight: 650;
 }
-.rounds-head strong svg {
+.rounds-head strong img {
   color: var(--blue);
   width: 1.35rem;
   height: 1.35rem;
@@ -522,7 +522,7 @@
   }
 }
 @container (max-width:20.5rem) {
-  .rounds-head strong svg,
+  .rounds-head strong img,
   .rounds-sessions svg {
     display: none;
   }

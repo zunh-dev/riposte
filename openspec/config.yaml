@@ -2,13 +2,13 @@ schema: spec-driven
 skillsScope: project
 
 context: |
-  Riposte is a personal Rust terminal dashboard and CLI workflow engine for pull requests.
+  Riposte is a Rust pull request inbox with a desktop app, terminal dashboard and CLI.
   It shows which pull requests need you and launches /attack, /defend, and /fleche workflows
   across Claude Code, Antigravity, Codex, and Grok Build.
 
   One fact, one home:
   - openspec/ defines WHAT the system does as testable, observable behavior.
-  - docs/product.md explains why and for whom, docs/design.md how it looks and speaks,
+  - docs/product.md explains why and for whom, docs/design.md and docs/gui-design.md the interfaces,
     docs/configuration.md every setting, docs/architecture.md how the Rust workspace is built,
     docs/security.md what could go wrong, and docs/roadmap.md how milestones and issues are organized.
   Link between them instead of duplicating details.
@@ -23,8 +23,8 @@ context: |
   - crates/riposte-core stays pure (no I/O, no async, no wall clock; takes time explicitly).
   - crates/riposte-app owns frontend-agnostic workflows, SQLite WAL store, strictly read-only
     GitHub access, multi-agent adapters, and the single sanctioned subprocess runner.
-  - crates/riposte-tui owns the Ratatui terminal interface; a future GUI client is a separate
-    workstream specced independently later.
+  - crates/riposte-tui owns the Ratatui terminal dashboard.
+  - crates/riposte-gui owns the GPUI desktop Inbox and embedded terminals in a separate package.
 
   Privacy invariant:
   - Never include names of employers, customers, colleagues, private repositories, or real

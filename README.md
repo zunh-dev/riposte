@@ -1,21 +1,45 @@
 # 🤺 Riposte
 
-**See which pull requests need you and why.** Riposte is a terminal dashboard and CLI for GitHub. Track reviews across teams, hand the next round to a coding agent, and check the exact commit before giving the go-ahead.
+**One inbox for your GitHub pull requests.** See which PRs need you, hand a review to a coding agent, and check the exact commit before giving the go-ahead. Work in a native desktop window or in your terminal, including from a phone through Rex.
 
-[**Install**](#install) · [First run](#first-run) · [Phone](#on-a-phone) · [CLI](#cli) · [`v0.6.4`](https://github.com/zunh-dev/riposte/releases/tag/v0.6.4) [![CI on main](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml)
+[**Desktop**](#desktop-inbox) · [**Terminal**](#install) · [First run](#first-run) · [Phone](#on-a-phone) · [CLI](#cli) · [`v0.6.4`](https://github.com/zunh-dev/riposte/releases/tag/v0.6.4) [![CI on main](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml)
 
-**Try it offline in 10 seconds.** Run `riposte --demo` after installation. Press `g` to inspect Claude’s plan, then `Esc` to go back. No sign-in or agent needed.
+| Where you work | What you get | Try the demo |
+|---|---|---|
+| [Desktop Inbox](#desktop-inbox) (GUI) | A sidebar for teams and queues, PR details and an embedded terminal for each agent | `mise run gui-dev -- --demo` from a checkout |
+| [Terminal dashboard](#install) (TUI) | Keyboard navigation, agent tabs in Rex and a [phone layout](#on-a-phone) | `riposte --demo` after installing the CLI |
+
+Both demos use sample PRs. Try `g` on **Mark months held** to inspect Claude’s plan, then `Esc` to go back. Live mode shares your settings, PR history and decisions on the same machine.
+
+## Desktop Inbox
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/desktop-dark.png">
+  <img src="docs/assets/desktop-light.png" width="1128" alt="Desktop Inbox with Needs you selected, Claude’s plan for web-app #95, checks, review history and its embedded terminal.">
+</picture>
+
+The native app builds from the **main branch**. The release installer provides the terminal and CLI. On Apple Silicon macOS, install [mise](https://mise.jdx.dev) and the Xcode command line tools, then run these commands from a checkout you trust.
+
+```sh
+mise trust
+mise install
+mise run gui-dev -- --demo
+```
+
+The first build downloads dependencies. See [desktop build requirements](docs/gui-architecture.md#build-and-verification) for other platforms. For your own PRs, [install the CLI](#install) and [set up your teams](#first-run) once, then run `mise run gui-dev`.
+
+Open Commands with `⌘K` (Linux `Ctrl+K`). Use `⌘B` (Linux `Alt+B`) to return from an agent’s terminal to the Inbox. Switching PRs keeps agents running. Quitting ends sessions started in the app. [Desktop guide](https://riposte.zunh.dev/docs/#desktop) · [All desktop shortcuts](docs/gui-design.md#keyboard-and-decisions)
+
+## Install
+
+**Terminal dashboard and CLI.** The `riposte` binary runs in a terminal on **macOS (Apple Silicon)**, **Linux (x86_64 and ARM64, glibc)**, and **Windows via WSL 2**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/board-dark.png">
   <img src="docs/assets/board-light.png" width="1128" alt="Three PRs need you. Claude is waiting for a decision on web-app #95, Antigravity has a question, and a package update is ready.">
 </picture>
 
-*The longest wait comes first. While Claude waits for your decision, Codex is checking fixes and Grok is watching another PR.*
-
-## Install
-
-**The CLI and dashboard are ready to use.** Prebuilt binaries support **macOS (Apple Silicon)**, **Linux (x86_64 and ARM64, glibc)**, and **Windows via WSL 2**.
+*The terminal demo shows the same PRs. The screenshot shows the release label “With agent”, called **Delegated** in the current source.*
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.6.4/scripts/install.sh | sh
@@ -89,10 +113,10 @@ cargo install --git https://github.com/zunh-dev/riposte --tag v0.6.4 --locked ri
 
 For your own PRs, install Git and the [GitHub CLI](https://cli.github.com/). Sign in to GitHub.com with `gh auth login` if needed.
 
-1. `riposte --demo` opens the sample board. Press `?` for help, `Esc` to go back, and `q` to quit.
+1. `riposte --demo` opens the sample terminal board. Press `?` for help, `Esc` to go back, and `q` to quit.
 2. `riposte setup` previews your teams and local clones before saving. It also offers to install the bundled agent skills.
 3. `riposte doctor` checks sign-in, folders, and installed agents and suggests fixes.
-4. `riposte` opens your board.
+4. Run `riposte` for the terminal dashboard or `mise run gui-dev` in your checkout for the desktop Inbox.
 
 Use `↑` and `↓` to move, `Tab` to change teams, `/` to find a PR, and `Space` for details. **Needs you** comes first, followed by **Delegated**, **Waiting**, and **Done today**.
 
@@ -110,7 +134,9 @@ To start one, sign in to your agent CLI and make sure setup found the [local clo
 | `d` | Defend | Addresses feedback on your PR, resolves threads, and requests another review. |
 | `f` | Flèche | Checks a bot’s dependency update and prepares to approve and merge it. |
 
-With **lowercase** keys, the agent waits for you before approving or merging. Uppercase `A`, `D`, and `F` let it finish **automatically** when checks and repository rules allow. When `Enter` starts a workflow, it uses the team setting, which defaults to `hold`.
+On the desktop, choose **Ask first** (hold) or **Auto**, then click **Start**. For a bot update, choose **Flèche** or **Attack** first. Auto asks you to confirm the launch. The selector applies to this PR and workflow only.
+
+In either interface, lowercase `a`, `d` and `f` tell the agent to ask before approving or merging. Uppercase `A`, `D` and `F` request Auto. When `Enter` starts a workflow, it follows the desktop selector or the terminal’s configured finish mode (default `hold`).
 
 ### Give the go-ahead
 
@@ -128,7 +154,7 @@ On a held PR, press `g` to inspect the commit, checks, reviews, and proposed act
 <details>
 <summary>Answer a question while the agent keeps working</summary>
 
-In the desktop demo, select **Export history** and press `Enter`. Antigravity is testing the export and needs one decision. Should it include archived items?
+In either demo, select **Export history** and press `Enter`. Antigravity is testing the export and needs one decision. Should it include archived items?
 
 <p align="center">
   <picture>
@@ -162,7 +188,7 @@ In a narrow terminal, each PR gets a card. In [Rex](https://www.superlogical.com
 
 ## Your week
 
-Press `w` to see eight weeks of merge times, review waits, and agent activity. The clock follows your [working hours and days off](docs/configuration.md#me-working-time). On a weekday schedule of 09:00–17:00, Friday at 16:00 to Monday at 10:00 counts as **two hours**.
+Choose **Week** or press `w` to see eight weeks of merge times, review waits, and agent activity. The clock follows your [working hours and days off](docs/configuration.md#me-working-time). On a weekday schedule of 09:00–17:00, Friday at 16:00 to Monday at 10:00 counts as **two hours**.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/week-dark.png">
@@ -206,9 +232,9 @@ The `/attack`, `/defend`, and `/fleche` skills use `state`, `watch`, `hold`, `as
 
 ## Project
 
-The CLI and terminal dashboard share one Rust binary and a local SQLite database. There’s no background daemon or telemetry.
+The terminal dashboard and CLI share one Rust binary. The desktop app builds separately. All three use a local SQLite database. There’s no background daemon or telemetry.
 
-[Milestone 0.5](docs/roadmap.md) focuses on improvements from daily use. [Issue #12](https://github.com/zunh-dev/riposte/issues/12) tracks remaining checks on real terminals and phones running Rex. The [desktop Inbox](docs/gui-design.md) builds separately. Try `mise run gui-dev -- --demo` from a checkout. See the [native build instructions](docs/gui-architecture.md) for prerequisites.
+See the [roadmap](docs/roadmap.md) for remaining platform checks and the [desktop architecture](docs/gui-architecture.md) for session ownership and packaging.
 
 [Configuration](docs/configuration.md) · [Keymap](docs/design.md#default-keymap) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Contributing](CONTRIBUTING.md)
 

@@ -282,6 +282,44 @@ function parseMiniDom(html) {
   };
 }
 
+function checkPreviews(homeHtml, script, narrow) {
+  const document = parseMiniDom(homeHtml);
+  const one = (selector, root = document) => root.querySelector(selector);
+  const all = (selector, root = document) => root.querySelectorAll(selector);
+  const location = { hash: "" };
+  const events = {};
+  const media = { matches: narrow, addEventListener() {} };
+  for (const el of all("[data-capture]")) el.insertAdjacentHTML = () => {};
+  for (const el of all("section")) el.scrollIntoView = () => {};
+  for (const tab of all('[role="tab"]')) tab.focus = () => {};
+  vm.runInNewContext(script, {
+    document, one, all, location, narrow: media, scheme: media, matchMedia: () => media,
+    window: { addEventListener(name, fn) { events[name] = fn; } },
+    history: { pushState(_, title, hash) { location.hash = hash; } },
+    icon: () => "",
+  });
+  const selected = () => {
+    const active = one('.preview-tools [aria-selected="true"]').getAttribute("aria-controls");
+    assert.equal(one("#desktop").hidden, active !== "desktop");
+    assert.equal(one("#terminal").hidden, active !== "terminal");
+    return active;
+  };
+  const initial = narrow ? "terminal" : "desktop";
+  const other = narrow ? "desktop" : "terminal";
+  assert.equal(selected(), initial);
+  one('[aria-controls="' + other + '"]').onclick();
+  assert.equal(location.hash, "#" + other);
+  assert.equal(selected(), other);
+  location.hash = "#mise";
+  events.hashchange();
+  assert.equal(one("#mise").hidden, false);
+  assert.equal(selected(), other);
+  location.hash = "#" + initial;
+  events.hashchange();
+  assert.equal(selected(), initial);
+  assert.equal(one("#mise").hidden, false);
+}
+
 function runDocs(docsHtml, docsJs) {
   const document = parseMiniDom(docsHtml);
   const window = {};
@@ -527,6 +565,8 @@ try {
   fs.cpSync(path.join(REPO_ROOT, "docs", "assets"), path.join(fakeRepo, "docs", "assets"), {
     recursive: true,
   });
+  const iconPath = "crates/riposte-gui/assets/Riposte.svg";
+  fs.cpSync(path.join(REPO_ROOT, iconPath), path.join(fakeRepo, iconPath));
   const cargoOrig = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8");
   const installOrig = fs.readFileSync(path.join(REPO_ROOT, "scripts", "install.sh"), "utf8");
 
@@ -594,6 +634,22 @@ try {
   assert.doesNotMatch(homeHtml, /<article[^>]+role="tabpanel"/, "tab panels must use a supported role");
   assert.doesNotMatch(homeHtml, /<video\b|<link[^>]+\.mp4/);
   assert.ok(homeHtml.includes('id="demo-board"') && homeHtml.includes('id="workflows"'));
+  const homeJs = fs.readFileSync(path.join(outA, "assets", "site.js"), "utf8");
+  checkPreviews(homeHtml, homeJs, false);
+  checkPreviews(homeHtml, homeJs, true);
+  assert.ok(homeHtml.includes('href="/docs/#desktop"') && docsHtml.includes('href="#desktop"'));
+  for (const page of [homeHtml, docsHtml]) {
+    assert.ok(page.includes("mise run gui-dev -- --demo") && page.includes("riposte --demo"));
+    assert.match(page, /<img [^>]*data-shot="desktop"[^>]*loading="lazy"/);
+  }
+  for (const theme of ["light", "dark"]) {
+    const file = "desktop-" + theme + ".png";
+    const original = fs.readFileSync(path.join(REPO_ROOT, "docs/assets", file));
+    assert.ok(original.equals(fs.readFileSync(path.join(outA, "assets", file))));
+    assert.ok(homeHtml.includes("/assets/" + file) && docsHtml.includes("/assets/" + file));
+  }
+  const mark = fs.readFileSync(path.join(REPO_ROOT, "crates/riposte-gui/assets/Riposte.svg"));
+  assert.ok(mark.equals(fs.readFileSync(path.join(outA, "favicon.svg"))));
   const boardJs = fs.readFileSync(path.join(outA, "assets", "board.js"), "utf8");
   assert.doesNotMatch(boardJs, /Approve as you|asks to approve and merge/);
   assert.ok(homeHtml.includes("Flèche") && homeHtml.includes("You approve and merge it."));
@@ -605,6 +661,13 @@ try {
   const { search: docsSearch, document } = runDocs(docsHtml, docsJs);
   const topIds = (q, n = 3) => docsSearch.rank(q).slice(0, n).map((hit) => hit.entry.id);
 
+  for (const [query, target] of [
+    ["GUI", "desktop"], ["TUI", "board"], ["mise run gui-dev", "desktop-build"],
+    ["Ask first", "desktop-launch"], ["command palette", "desktop-keys"],
+    ["embedded terminal", "desktop-keys"], ["Settings", "desktop-settings"],
+  ]) {
+    assert.equal(topIds(query)[0], target, `Expected '${query}' -> #${target}, got ${topIds(query)}`);
+  }
   assert.equal(topIds("update")[0], "upgrade", `Expected 'update' -> #upgrade first, got ${topIds("update")}`);
   assert.equal(topIds("upgrade")[0], "upgrade", `Expected 'upgrade' -> #upgrade first, got ${topIds("upgrade")}`);
   assert.equal(topIds("updating")[0], "upgrade", `Expected 'updating' -> #upgrade first, got ${topIds("updating")}`);
@@ -627,12 +690,12 @@ try {
   assert.equal(topIds("fleche")[1], "fleche", `Expected 'fleche' -> #fleche second, got ${topIds("fleche")}`);
   assert.equal(topIds("windows")[0], "windows-wsl", `Expected 'windows' -> #windows-wsl first, got ${topIds("windows")}`);
   assert.equal(topIds("wsl2")[0], "windows-wsl", `Expected 'wsl2' -> #windows-wsl first, got ${topIds("wsl2")}`);
-  console.log("PASS 8: Docs search ranking regressions verified (14 queries including update/upgrade/mise/windows/wsl2)");
+  console.log("PASS 8: Docs search ranking regressions verified (desktop, terminal, configuration, install and upgrades)");
 
   // 9. The chapter rail, mobile label and outline must follow the same reading position.
   const chapters = document.querySelectorAll("section.chapter");
   const links = document.querySelectorAll("#contents a");
-  assert.equal(chapters.length, 14);
+  assert.equal(chapters.length, 15);
   assert.deepEqual(links.map(a => a.getAttribute("href")), chapters.map(ch => "#" + ch.id));
   assert.ok(document.querySelector("[data-open-index]"));
   assert.ok(document.querySelector("#chapters .drawer-body"));
@@ -648,6 +711,7 @@ try {
     });
   });
   for (const [heading, current] of [
+    ["desktop-build", "desktop"], ["desktop-settings", "desktop"],
     ["install", "install"], ["setup", "first-run"], ["doctor", "first-run"],
     ["first-run", "first-run"], ["demo", "install"], ["cli-hold", "cli"], ["fleche", "workflows"],
   ]) {

@@ -34,7 +34,7 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 | `area:agents` | `#7057FF` | Multi-agent adapters (`claude`, `agy`, `codex`, `grok`) and embedded skills |
 | `area:tui` | `#FBCA04` | `riposte-tui` terminal screens, theme, phone layout, UX overhaul |
 | `area:cli` | `#C5DEF5` | `riposte` CLI binary and subcommands |
-| `area:gui` | `#E99695` | Future desktop GUI workstream (separate spec track) |
+| `area:gui` | `#E99695` | Desktop Inbox, embedded terminals and packaging |
 | `area:security` | `#B60205` | Threat model, sanitization, read-only guards, supply chain |
 
 ### Special workflow flags
@@ -55,7 +55,7 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 | **0.4 The Week & Reports** | Working-hours metrics, 8-week trends, GitHub history backfill, fact-checked multi-agent weekly reports | Week view + `riposte week` verified across DST and all configured agents |
 | **0.5 TUI Dogfooding & Polish** | Post-daily-use refinement pass based on real workflows across macOS, Linux, Rex desktop/phone, and all four coding agents | Real-world friction resolved and locked with updated golden snapshot tests |
 | **1.0 Public Release** | Cross-platform release packaging (macOS Apple Silicon & Linux x86_64/ARM64), checksums, docs polish, performance benchmark gates | Tagged signed release passing full `check`, `audit`, and clean install test |
-| **GUI (Future Workstream)** | Native desktop GUI designed and built directly in GPUI (`gpui-cn` + `libghostty-vt`, `#21`) as an isolated package (`crates/riposte-gui`) + living design/architecture docs | Runnable Dark/Light desktop GUI wired to `UiBackend` + embedded `libghostty-vt` passing headless tests while root TUI `mise run check` stays green |
+| **Desktop Inbox** | [Native GPUI client](gui-design.md) with an embedded agent terminal per PR (#21) | Available from source. [Platform checks and signed bundles](gui-architecture.md#remaining-platform-work) remain release work. |
 
 ## Initial issue backlog
 
@@ -80,7 +80,7 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 
 1. **`[Design] TUI UI/UX overhaul with ChatGPT Astra 6.3 (implementation-ready spec)`** (`#19`, `type:docs`, `area:tui`, `openspec`) — Produce exact 120/80/42-col character-cell wireframes, Ratatui layout geometry, WCAG-verified theme tokens, focus/hitbox matrices, copy/emoji tables, and backend data deltas to update `docs/design.md` before implementing `riposte-tui`.
 2. **`[Spike] Prove OSC 11 terminal probing and Rex status, resume, palette, and phone tap protocols`** (`#12`, `type:spike`, `prove-first`, `area:tui`, `area:app`) — Verify non-blocking terminal background detection (< 100 ms) and Rex protocol behavior across desktop and mobile; record findings in `docs/architecture.md`.
-3. **`Implement UiBackend boundary, DemoBackend, and riposte list`** (`#13`, `type:feature`, `openspec`, `area:app`, `area:cli`) — Frontend-agnostic snapshot/action actor trait (ready for both TUI and future GUI), deterministic invented demo world, and `riposte list [--json] [--team] [--known]`.
+3. **`Implement UiBackend boundary, DemoBackend, and riposte list`** (`#13`, `type:feature`, `openspec`, `area:app`, `area:cli`) — Frontend-agnostic snapshot/action actor trait (shared by the TUI and GUI), deterministic invented demo world, and `riposte list [--json] [--team] [--known]`.
 4. **`Implement baseline Ratatui dashboard, RAII terminal lifecycle, and accessible themes`** (`#14`, `type:feature`, `openspec`, `area:tui`) — Built directly against the finalized `#19` Astra 6.3 spec: `TerminalGuard` + panic-safe restoration + child-attach suspend/resume, WCAG >= 5:1 dark/light/256/16/`NO_COLOR` palettes, responsive 110+/70–109/38–69 breakpoints, and golden snapshot tests.
 5. **`Implement interactive dialogs, no-accidents invariants, and phone layout`** (`#15`, `type:feature`, `openspec`, `area:tui`) — Built against `#19`: calling-you-in question modal, commit-pinned go-ahead confirmation dialog, `finish = "auto"` warning banner, tap-friendly mobile layout, and 500 ms tap stability guard.
 6. **`Implement alerts engine, quiet hours, and Rex/OS host integration`** (`#16`, `type:feature`, `openspec`, `area:core`, `area:app`, `area:tui`) — Three-reason alert rules, deduplication, coalescing, quiet hours, single-channel audio/notification routing, `riposte alert`, and `riposte palette`.
@@ -98,6 +98,6 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 
 1. **`Harden performance benchmarks, release archives, and documentation for 1.0`** (`type:chore`, `area:cli`, `area:security`) — Automated startup (< 100 ms) and frame (< 16 ms) benchmarks in CI, cross-platform macOS/Linux release verification, immutable signed releases, and install guides.
 
-### Future Workstream — Desktop GUI
+### Desktop Inbox
 
-1. **`[Design & UI] Build native desktop GUI in GPUI (gpui-cn + libghostty-vt) with Astra 6.3`** (`#21`, `type:feature`, `area:gui`, `openspec`) — Design and implement the native desktop GUI directly in isolated `crates/riposte-gui` (wired to `UiBackend` with PR-anchored `libghostty-vt` terminals, Dark/Light themes, headless `#[gpui_kit::test]` suite, and living `docs/gui-design.md` / `docs/gui-architecture.md`).
+1. [Native desktop Inbox (#21)](https://github.com/zunh-dev/riposte/issues/21) runs from a checkout. The [desktop package](../crates/riposte-gui) has its own lockfile and test suite. See [build and verification](gui-architecture.md#build-and-verification).
