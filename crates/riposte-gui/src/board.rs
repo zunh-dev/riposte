@@ -135,7 +135,7 @@ impl Inbox {
             self.control(
                 id,
                 row()
-                    .size(px(32.))
+                    .size(ACTION_HEIGHT)
                     .rounded(px(7.))
                     .justify_center()
                     .hover(|e| e.bg(rgb(c.hover)))
@@ -167,7 +167,7 @@ impl Inbox {
                     row()
                         .px(px(7.))
                         .gap(px(6.))
-                        .h(px(32.))
+                        .h(ACTION_HEIGHT)
                         .child(Glyph::Refresh.draw(15., c.sub))
                         .child(label(sync, 12.5, c.sub)),
                     Send(UserAction::Refresh { force_pr: None }),
@@ -346,6 +346,7 @@ impl Inbox {
                 self.control(
                     "Open in browser",
                     row()
+                        .h(ACTION_HEIGHT)
                         .gap(px(5.))
                         .flex_1()
                         .child(mono(d.pr_key.slug(), 12.5, c.accent).truncate())
@@ -547,7 +548,7 @@ impl Inbox {
                 c.sub
             };
             let body = row()
-                .h(px(31.))
+                .h(ACTION_HEIGHT)
                 .px(px(10.))
                 .gap(px(7.))
                 .flex_shrink_0()

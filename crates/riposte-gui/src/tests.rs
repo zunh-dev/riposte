@@ -352,6 +352,11 @@ mod contrast {
             }
             check(c.need, c.gold, 5.);
             check(c.on_fill, c.fill, 5.);
+            for bg in [c.button, c.button_hover] {
+                for fg in [c.ink, c.second, c.sub] {
+                    check(fg, bg, 5.);
+                }
+            }
             for fg in c.ansi.into_iter().chain([c.ink, c.accent]) {
                 check(fg, c.term, 5.);
             }
@@ -920,6 +925,65 @@ fn delegated_search_finds_watching_agents(cx: &mut TestAppContext) {
         let rows = v.visible();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].key.number(), 98);
+    });
+}
+
+fn assert_action_row(w: &Window, ids: &[&'static str]) {
+    let top = w.find(ids[0]).bounds().origin.y;
+    for &id in ids {
+        let bounds = w.find(id).bounds();
+        assert_eq!(bounds.size.height, px(32.), "height of {id}");
+        assert_eq!(bounds.origin.y, top, "alignment of {id} with {}", ids[0]);
+    }
+}
+
+#[gpui_kit::test]
+fn adjacent_controls_align_across_inbox_and_dialogs(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Go ahead…", "Not yet"]);
+        assert_action_row(
+            w,
+            &[
+                "Refresh",
+                "Week",
+                "Commands",
+                "Keyboard shortcuts",
+                "Settings",
+            ],
+        );
+        assert_action_row(w, &["Open in browser", "Pick agent", "Session actions"]);
+        assert_action_row(w, &["fold-Needs you", "Next ↓"]);
+        assert_action_row(w, &["Focus", "Expand", "Hide ↓"]);
+    });
+    cx.update_window(t.window, |_, w, cx| w.hover("Not yet", cx))
+        .unwrap();
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Go ahead…", "Not yet"])
+    });
+    t.keys(cx, "j enter r");
+    cx.simulate_input(t.window, "Please include both");
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Let Antigravity decide", "Send reply"])
+    });
+    t.keys(cx, "escape escape j");
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["workflow", "finish-selector", "Start"])
+    });
+    t.click(cx, "category-Waiting");
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["finish-selector", "Start Defend"])
+    });
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Cancel", "Save changes"])
+    });
+    t.click(cx, "toggle-motion");
+    t.update(cx, |_, w, _| {
+        assert_action_row(w, &["Cancel", "Save changes"])
     });
 }
 

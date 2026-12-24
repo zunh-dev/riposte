@@ -172,6 +172,12 @@ The macOS development app SHALL have a Dock icon with the folded Riposte R in in
 - **WHEN** the toolbar appears at 1× or 2× display scale
 - **THEN** the 29-point mark has smooth edges at 29 or 58 physical pixels respectively
 
+#### Scenario: Adjacent desktop actions
+
+- **WHEN** buttons, a workflow picker, a finish selector or a text action share an action row
+- **THEN** their outer controls align at the top and bottom at 32 logical pixels high
+- **AND** adjacent filled buttons visibly extend to the same edges at rest and on hover, including Go ahead and Not yet
+
 ### Requirement: Edit shared settings
 
 Settings SHALL offer guided changes and a full TOML editor. Only explicit Save of valid changes may replace the shared configuration. Guided edits SHALL retain unrelated content and comments. Demo changes MUST stay in memory. Typed shortcuts in Settings MUST NOT invoke PR actions.

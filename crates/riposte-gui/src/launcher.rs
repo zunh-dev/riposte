@@ -123,11 +123,18 @@ impl Inbox {
         DropdownMenu::new("workflow", &self.workflow_menu)
             .align(gpui_kit::base::Align::Start)
             .menu_width(px(145.))
+            .rounded(px(7.))
+            .bg(rgb(self.colors.button))
             .trigger(
                 Button::new("workflow-trigger")
-                    .outline()
+                    .ghost()
                     .size(ButtonSize::Lg)
-                    .h(px(34.))
+                    .h(ACTION_HEIGHT)
+                    .w(px(104.))
+                    .rounded(px(7.))
+                    .text_color(rgb(self.colors.second))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .label(workflow_name(selected))
                     .trailing_icon(Glyph::Down.draw(13., self.colors.sub)),
             )
@@ -155,15 +162,15 @@ impl Inbox {
         };
         let mut modes = row()
             .flex_shrink_0()
-            .h(px(34.))
-            .p(px(3.))
+            .h(ACTION_HEIGHT)
+            .p(px(2.))
             .gap(px(2.))
-            .rounded(px(8.))
+            .rounded(px(7.))
             .border_1()
             .border_color(rgb(c.cut))
             .bg(rgb(c.side));
         for (mode, title) in [(FinishMode::Hold, "Ask first"), (FinishMode::Auto, "Auto")] {
-            let segment = row().w(px(73.)).h(px(26.)).rounded(px(5.)).justify_center();
+            let segment = row().w(px(73.)).h_full().rounded(px(5.)).justify_center();
             let segment = if mode == finish {
                 segment
                     .bg(rgb(if Theme::global(cx).is_dark() {
@@ -198,23 +205,14 @@ impl Inbox {
         } else {
             format!("Start {}", workflow_name(workflow))
         };
-        let start = row()
-            .h(px(34.))
-            .flex_shrink_0()
+        let start = primary_body(c)
             .min_w(px(if multiple { 96. } else { 124. }))
-            .justify_center()
-            .gap(px(7.))
-            .px(px(13.))
-            .rounded(px(7.))
-            .bg(rgb(c.fill))
             .child(glyph.draw(16., c.on_fill))
             .child(bold(&title, 13., c.on_fill).whitespace_nowrap());
-        controls = controls.child(modes).child(space()).child(self.control(
-            title,
-            start,
-            self.pr_action(Binding::Main),
-            cx,
-        ));
+        controls = controls
+            .child(modes.id("finish-selector").test_support())
+            .child(space())
+            .child(self.control(title, start, self.pr_action(Binding::Main), cx));
         col()
             .gap(px(9.))
             .py(px(14.))

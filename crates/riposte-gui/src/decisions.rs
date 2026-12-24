@@ -575,7 +575,7 @@ impl Inbox {
         }
         out.child(
             row()
-                .child(self.link(
+                .child(self.button(
                     format!("Let {} decide", agent.display_name()),
                     answer(q, QuestionAnswer::Delegated),
                     cx,

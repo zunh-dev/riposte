@@ -7,6 +7,8 @@ pub struct Palette {
     pub side: u32,
     pub chrome: u32,
     pub hover: u32,
+    pub button: u32,
+    pub button_hover: u32,
     pub cut: u32,
     pub ink: u32,
     pub second: u32,
@@ -30,6 +32,8 @@ pub const LIGHT: Palette = Palette {
     side: 0xf6f7fa,
     chrome: 0xfbfbfc,
     hover: 0xeceef3,
+    button: 0xe7e9f1,
+    button_hover: 0xdfe2ec,
     cut: 0xe1e3e9,
     ink: 0x1a1d27,
     second: 0x424854,
@@ -55,6 +59,8 @@ pub const DARK: Palette = Palette {
     side: 0x15161a,
     chrome: 0x1f2025,
     hover: 0x292b33,
+    button: 0x343743,
+    button_hover: 0x3b3e4b,
     cut: 0x343640,
     ink: 0xf2f3f7,
     second: 0xd1d3df,
@@ -131,17 +137,27 @@ pub fn line(c: Palette) -> Div {
     div().h(px(1.)).bg(rgb(c.cut)).w_full().flex_shrink_0()
 }
 
-pub fn action_body(c: Palette) -> Div {
+pub const ACTION_HEIGHT: Pixels = px(32.);
+
+// An inset border makes one fill look shorter even when the hit areas match.
+fn button_frame() -> Div {
     row()
-        .h(px(32.))
+        .h(ACTION_HEIGHT)
         .flex_shrink_0()
-        .bg(rgb(c.paper))
-        .border_1()
-        .border_color(rgb(c.cut))
-        .px(px(11.))
+        .justify_center()
+        .px(px(12.))
         .rounded(px(7.))
         .gap(px(8.))
-        .hover(|e| e.bg(rgb(c.hover)))
+}
+
+pub fn action_body(c: Palette) -> Div {
+    button_frame()
+        .bg(rgb(c.button))
+        .hover(|e| e.bg(rgb(c.button_hover)))
+}
+
+pub fn primary_body(c: Palette) -> Div {
+    button_frame().bg(rgb(c.fill))
 }
 
 impl Inbox {
@@ -277,14 +293,7 @@ impl Inbox {
         let c = self.colors;
         self.control(
             title.to_owned(),
-            row()
-                .h(px(32.))
-                .flex_shrink_0()
-                .bg(rgb(c.fill))
-                .px(px(14.))
-                .rounded(px(7.))
-                .gap(px(9.))
-                .child(bold(title, 13., c.on_fill)),
+            primary_body(c).child(bold(title, 13., c.on_fill).whitespace_nowrap()),
             action,
             cx,
         )
@@ -298,11 +307,11 @@ impl Inbox {
         let title = clean(title.as_ref());
         self.control(
             title.clone(),
-            bold(title, 12.5, self.colors.accent)
+            row()
+                .h(ACTION_HEIGHT)
                 .flex_shrink_0()
                 .px(px(6.))
-                .py(px(4.))
-                .rounded(px(5.)),
+                .child(bold(title, 12.5, self.colors.accent).whitespace_nowrap()),
             action,
             cx,
         )

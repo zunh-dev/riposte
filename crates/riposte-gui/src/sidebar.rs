@@ -185,7 +185,7 @@ impl Inbox {
         let urgent = group == NeedsYou && n > 0;
         let grouped = self.category.is_none() || !self.query.is_empty();
         let title = row()
-            .h(px(38.))
+            .h(ACTION_HEIGHT)
             .gap(px(7.))
             .px(px(9.))
             .flex_1()
@@ -200,6 +200,7 @@ impl Inbox {
             });
         let mut head = row()
             .flex_shrink_0()
+            .py(px(3.))
             .pr(px(6.))
             .mb(px(5.))
             .when(grouped, |e| {

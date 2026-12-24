@@ -14,6 +14,8 @@ The toolbar shares the app icon’s folded R. The 58 px toolbar holds the team b
 
 Standard windows start at 1280 × 800. `--compact` starts at 960 × 680 with tighter spacing and a one-event history preview. `--wide` starts at 1728 × 1080. The interface uses system sans at 13–15 px with 21–24 px titles. JetBrains Mono carries PR numbers, commits, paths, metrics and terminal text.
 
+Buttons, icon actions, links and pickers in the same row share a 32 px height. The Finish selector aligns by its outer edge. Primary and secondary buttons use the same frame and a solid fill that reaches each edge, including on hover.
+
 ## Appearance
 
 Follow system appearance by default. Use the toolbar to switch or choose **Follow system theme** in Commands. The title uses the configured emoji preference. Reduced motion applies to GPUI controls. Neither the progress labels nor the terminal cursor needs an idle animation.
@@ -24,6 +26,7 @@ Follow system appearance by default. Use the toolbar to switch or choose **Follo
 | Text / secondary / muted | `1a1d27 424854 555d6d` | `f2f3f7 d1d3df adb4c6` |
 | Accent / selected / callout | `454bb6 e9ebff f4f5ff` | `b6baff 2a2d49 222436` |
 | Ready / needs you / error | `0d694d 784c07 aa3036` | `76dbb3 ffd07a ff9c98` |
+| Secondary button / hover | `e7e9f1 dfe2ec` | `343743 3b3e4b` |
 | Button and terminal selection, background / text | `5154ca ffffff` | `aeb3ff 151736` |
 | Terminal / cursor | `f7f8fb 454bb6` | `111217 b6baff` |
 

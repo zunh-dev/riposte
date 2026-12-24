@@ -447,7 +447,7 @@ impl Inbox {
                 format!("setting-{index}-{name}"),
                 row()
                     .rounded(px(6.))
-                    .h(px(30.))
+                    .h(ACTION_HEIGHT)
                     .px(px(8.))
                     .when(active, |e| e.bg(rgb(c.tint)))
                     .hover(|e| e.bg(rgb(c.hover)))
@@ -620,7 +620,7 @@ impl Inbox {
                         self.control(
                             "Close settings",
                             row()
-                                .size(px(30.))
+                                .size(ACTION_HEIGHT)
                                 .justify_center()
                                 .child(Glyph::Close.draw(18., c.sub)),
                             Intent::Cancel,
