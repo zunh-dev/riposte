@@ -1054,3 +1054,155 @@ fn terminal_divider_tracks_pointer_displacement(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[test]
+fn cli_args_support_version_and_help() {
+    use super::{CliOutcome, ThemeMode, parse_args};
+    let version = parse_args(["--version".to_owned()]).unwrap();
+    assert_eq!(
+        version,
+        CliOutcome::Print(format!("riposte-gui {}\n", env!("CARGO_PKG_VERSION")))
+    );
+    assert_eq!(parse_args(["-V".to_owned()]).unwrap(), version);
+    let CliOutcome::Print(help) = parse_args(["--help".to_owned()]).unwrap() else {
+        panic!("expected help output");
+    };
+    assert!(help.contains("--demo") && help.contains("--version"));
+    let CliOutcome::Run { demo, mode, .. } =
+        parse_args(["--demo".to_owned(), "--dark".to_owned()]).unwrap()
+    else {
+        panic!("expected run outcome");
+    };
+    assert!(demo && mode == ThemeMode::Dark);
+    assert!(parse_args(["--unknown".to_owned()]).is_err());
+}
+
+#[test]
+fn terminal_notifications_are_sanitized_and_bounded() {
+    use super::terminal::format_terminal_notification;
+    assert_eq!(format_terminal_notification("Claude", "", "   "), None);
+    assert_eq!(
+        format_terminal_notification("Claude", "Done\x1b[31m", "Ready\nfor review"),
+        Some("Claude · Done: Ready for review".to_owned())
+    );
+    assert_eq!(
+        format_terminal_notification("Codex", "Same", "Same"),
+        Some("Codex · Same".to_owned())
+    );
+    let long = "x".repeat(250);
+    let bounded = format_terminal_notification("Claude", "", &long).unwrap();
+    assert!(bounded.ends_with('…') && bounded.chars().count() == 181);
+}
+
+#[gpui_kit::test]
+fn exited_pane_can_be_dismissed_and_external_sessions_do_not_trigger_quit_guard(
+    cx: &mut TestAppContext,
+) {
+    let t = TestInbox::new(cx);
+    let (target, terminal) = t.update(cx, |v, _, _| {
+        let session = v.current().unwrap().session.as_ref().unwrap();
+        (
+            super::SessionTarget {
+                pr_key: session.session.pr_key.clone(),
+                session_id: session.session.session_id.clone(),
+            },
+            v.current_pane().unwrap().state.clone(),
+        )
+    });
+    t.update(cx, |v, w, cx| {
+        v.exited(&target, w, cx);
+    });
+    t.wait(cx, |v, _| v.pending.is_empty());
+    t.update(cx, |v, w, cx| {
+        assert!(v.current_pane().is_some_and(|p| p.ended));
+        assert!(w.try_find("Close").is_some());
+        // Other demo PRs still have active sessions in snapshot.pr_details,
+        // representing external hosts when no embedded pane is alive.
+        assert!(
+            v.snapshot
+                .pr_details
+                .values()
+                .any(|d| d.session.as_ref().is_some_and(|s| !s.session.stopped))
+        );
+        assert!(!v.needs_guard(cx));
+    });
+    t.click(cx, "Close");
+    t.update(cx, |v, _, cx| {
+        assert!(v.current_pane().is_none());
+        assert!(terminal.read(cx).is_closed());
+    });
+}
+
+#[gpui_kit::test]
+fn stop_session_closes_owned_pane_immediately(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    let (target, terminal) = t.update(cx, |v, _, _| {
+        let session = v.current().unwrap().session.as_ref().unwrap();
+        (
+            super::SessionTarget {
+                pr_key: session.session.pr_key.clone(),
+                session_id: session.session.session_id.clone(),
+            },
+            v.current_pane().unwrap().state.clone(),
+        )
+    });
+    t.click(cx, "Session actions");
+    t.update(cx, |v, w, cx| {
+        v.act(
+            super::Intent::Send(super::UserAction::StopSession { target }),
+            w,
+            cx,
+        );
+        assert!(v.current_pane().is_none());
+        assert!(terminal.read(cx).is_closed());
+    });
+    t.wait(cx, |v, _| v.pending.is_empty());
+}
+
+#[gpui_kit::test]
+fn confirm_shortcut_explains_when_plan_is_not_scrolled_to_bottom(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let hold = s
+            .pr_details
+            .get_mut(v.selected.as_ref().unwrap())
+            .unwrap()
+            .open_hold
+            .as_mut()
+            .unwrap();
+        hold.review_lines = (1..=40)
+            .map(|i| format!("Line {i}: verify idempotent handling"))
+            .collect();
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.click(cx, "Go ahead…");
+    t.keys(cx, "y");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(v.dialog, Some(Dialog::Hold { defer: false, .. })));
+        assert!(v.current().unwrap().open_hold.is_some());
+        assert!(
+            v.notice
+                .as_deref()
+                .is_some_and(|m| m.contains("Scroll to the bottom"))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn terminal_notification_surfaces_without_stealing_focus(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    let target = t.update(cx, |v, _, _| {
+        let session = v.current().unwrap().session.as_ref().unwrap();
+        super::SessionTarget {
+            pr_key: session.session.pr_key.clone(),
+            session_id: session.session.session_id.clone(),
+        }
+    });
+    t.update(cx, |v, w, cx| {
+        assert!(v.focus.is_focused(w));
+        v.terminal_notification(&target, "Build", "Tests passed\x1b[0m", cx);
+        assert!(v.focus.is_focused(w));
+        assert_eq!(v.notice.as_deref(), Some("Claude · Build: Tests passed"));
+    });
+}

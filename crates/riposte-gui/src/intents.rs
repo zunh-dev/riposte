@@ -257,11 +257,15 @@ impl Inbox {
             }
             Send(a) => {
                 if self.can_submit(&a) {
+                    if let UserAction::StopSession { target } = &a {
+                        self.close_owned_pane(target, window, cx);
+                    }
                     self.dispatch(a, window, cx);
                 } else {
                     self.notice = Some("The decision changed. Review the current request.".into());
                 }
             }
+            DismissTerminal => self.dismiss_terminal(window, cx),
             Collapse | Expand | Focus => {
                 self.week = false;
                 if self.current_pane().is_some() {

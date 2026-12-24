@@ -1,0 +1,8 @@
+msrv = "1.100.0"
+allow-unwrap-in-tests = false
+allow-expect-in-tests = true
+
+disallowed-types = [
+  { path = "std::process::Command", reason = "Use riposte_app::program to spawn external programs safely without a shell." },
+  { path = "tokio::process::Command", reason = "Use riposte_app::program to spawn external programs safely without a shell." },
+]

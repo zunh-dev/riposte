@@ -15,6 +15,32 @@ pub struct Pane {
     pub inputs: Option<Arc<std::sync::Mutex<Vec<gpui_cn::terminal::TerminalInput>>>>,
 }
 
+pub(crate) fn format_terminal_notification(
+    provider: &str,
+    title: &str,
+    body: &str,
+) -> Option<String> {
+    let title = clean(title);
+    let title = title.trim();
+    let body = clean(body);
+    let body = body.trim();
+    let text = match (title.is_empty(), body.is_empty()) {
+        (true, true) => return None,
+        (false, true) => title.to_owned(),
+        (true, false) => body.to_owned(),
+        (false, false) if title == body => title.to_owned(),
+        (false, false) => format!("{title}: {body}"),
+    };
+    let message = format!("{provider} · {text}");
+    let mut chars = message.chars();
+    let prefix: String = chars.by_ref().take(180).collect();
+    if chars.next().is_some() {
+        Some(format!("{prefix}…"))
+    } else {
+        Some(prefix)
+    }
+}
+
 pub fn options(spec: ProgramSpec) -> LocalTerminalOptions {
     let mut options = LocalTerminalOptions::default()
         .with_program(spec.program, spec.args)
@@ -143,6 +169,9 @@ impl Inbox {
             w,
             move |this, _, event: &TerminalEvent, w, cx| match event {
                 TerminalEvent::Exited(_) | TerminalEvent::Failed(_) => this.exited(&id, w, cx),
+                TerminalEvent::Notification { title, body } => {
+                    this.terminal_notification(&id, title, body, cx);
+                }
                 TerminalEvent::Focused
                 | TerminalEvent::ForegroundChanged
                 | TerminalEvent::TitleChanged => cx.notify(),
@@ -167,7 +196,7 @@ impl Inbox {
         }
     }
 
-    fn exited(&mut self, id: &SessionTarget, w: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn exited(&mut self, id: &SessionTarget, w: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.panes.get_mut(&id.pr_key)
             && p.target == *id
             && !p.ended
@@ -189,6 +218,80 @@ impl Inbox {
         }
     }
 
+    pub(crate) fn terminal_notification(
+        &mut self,
+        id: &SessionTarget,
+        title: &str,
+        body: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quitting
+            || !self
+                .panes
+                .get(&id.pr_key)
+                .is_some_and(|p| p.target == *id && !p.ended)
+        {
+            return;
+        }
+        let provider = self
+            .snapshot
+            .pr_details
+            .get(&id.pr_key)
+            .and_then(|d| d.session.as_ref())
+            .map_or("Agent", |s| s.session.provider.display_name());
+        if let Some(msg) = format_terminal_notification(provider, title, body) {
+            self.notice = Some(msg);
+            cx.notify();
+        }
+    }
+
+    pub fn close_owned_pane(
+        &mut self,
+        target: &SessionTarget,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .panes
+            .get(&target.pr_key)
+            .is_some_and(|p| p.target == *target)
+            && let Some(pane) = self.panes.remove(&target.pr_key)
+        {
+            if pane.state.read(cx).focus_handle().is_focused(w) {
+                self.focus.focus(w, cx);
+            }
+            pane.state.update(cx, |s, cx| s.close(cx));
+            if self.current_pane().is_none() {
+                self.expanded = false;
+            }
+        }
+    }
+
+    pub fn dismiss_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(key) = self.selected.clone()
+            && self.panes.get(&key).is_some_and(|p| p.ended)
+            && let Some(pane) = self.panes.remove(&key)
+        {
+            if pane.state.read(cx).focus_handle().is_focused(w) {
+                self.focus.focus(w, cx);
+            }
+            pane.state.update(cx, |s, cx| s.close(cx));
+            self.expanded = false;
+            self.collapsed = false;
+            self.focus.focus(w, cx);
+        }
+    }
+
+    fn stopping(&self, session: &StoredSession) -> bool {
+        self.pending.iter().any(|action| {
+            matches!(
+                action,
+                UserAction::StopSession { target }
+                    if target.pr_key == session.pr_key && target.session_id == session.session_id
+            )
+        })
+    }
+
     pub fn sync_panes(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.quitting {
             return;
@@ -197,11 +300,12 @@ impl Inbox {
             && let Some(s) = self
                 .current()
                 .and_then(|d| d.session.as_ref())
-                .filter(|s| !s.session.stopped)
+                .filter(|s| !s.session.stopped && !self.stopping(&s.session))
         {
             self.mount(&s.session.clone(), None, w, cx);
         }
         self.panes.retain(|key, p| {
+            let pr_present = self.snapshot.pr_details.contains_key(key);
             let same = self
                 .snapshot
                 .pr_details
@@ -213,10 +317,11 @@ impl Inbox {
                 self.focus.focus(w, cx);
             }
             if (!same && !p.ended)
+                || (p.ended && !pr_present)
                 || (p.ended
                     && same
                     && !self.pending.iter().any(
-                        |a| matches!(a,UserAction::EmbeddedClosed{target,..} if *target==p.target),
+                        |a| matches!(a, UserAction::EmbeddedClosed { target, .. } if *target == p.target),
                     ))
             {
                 p.state.update(cx, |s, cx| s.close(cx));
@@ -233,15 +338,10 @@ impl Inbox {
     }
 
     pub fn needs_guard(&self, cx: &App) -> bool {
-        self.snapshot
-            .pr_details
-            .values()
-            .any(|d| d.session.as_ref().is_some_and(|s| !s.session.stopped))
-            || self
-                .panes
-                .values()
-                .any(|p| !p.ended || p.state.read(cx).needs_confirm_close())
-            || self.busy()
+        self.panes.values().any(|p| {
+            let state = p.state.read(cx);
+            !p.ended && (!state.is_closed() || state.needs_confirm_close())
+        }) || self.busy()
     }
 
     pub fn busy(&self) -> bool {
@@ -347,6 +447,9 @@ impl Inbox {
             })
             .when(!focused && !pane.ended, |e| {
                 e.child(self.link("Focus", Intent::Focus, cx))
+            })
+            .when(pane.ended, |e| {
+                e.child(self.link("Close", Intent::DismissTerminal, cx))
             })
             .child(self.link(
                 if self.expanded { "Restore" } else { "Expand" },
