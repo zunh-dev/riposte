@@ -12,6 +12,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 
+#[gpui_kit::test]
+fn toolbar_icon_matches_display_scale(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        for (scale, side) in [(1., 29), (2., 58)] {
+            let frame = super::icons::render_logo(scale, cx).expect("valid embedded SVG");
+            let pixels = gpui_kit::DevicePixels(side);
+            assert_eq!(frame.size(0), size(pixels, pixels));
+            let rgba = frame.as_bytes(0).expect("logo pixels");
+            assert!(
+                rgba.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| (1..255).contains(&p[3])),
+                "the outer curve needs partial pixel coverage"
+            );
+        }
+    });
+}
+
 struct TestInbox {
     window: AnyWindowHandle,
     view: Entity<Inbox>,

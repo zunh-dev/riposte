@@ -1,13 +1,30 @@
 //! Local artwork remains available in offline builds and tests.
 use super::*;
-use std::sync::LazyLock;
 
-pub static APP_ICON: LazyLock<Arc<Image>> = LazyLock::new(|| {
-    Arc::new(Image::from_bytes(
-        ImageFormat::Svg,
-        include_bytes!("../assets/Riposte.svg").to_vec(),
-    ))
-});
+const LOGO_SIDE: Pixels = px(29.);
+
+pub fn render_logo(scale: f32, cx: &App) -> Option<Arc<RenderImage>> {
+    let renderer = cx.svg_renderer();
+    let svg = renderer
+        .parse_svg(include_bytes!("../assets/Riposte.svg"))
+        .ok()?;
+    // Sampling the full Dock texture at toolbar size loses the antialiased edge.
+    let pixels = size(LOGO_SIDE, LOGO_SIDE).to_device_pixels(scale);
+    renderer.render_parsed(&svg, SvgSize::Size(pixels)).ok()
+}
+
+pub fn toolbar_logo(window: &mut Window, cx: &mut App) -> Div {
+    let scale = window.scale_factor();
+    let logo = window.use_keyed_state(("toolbar-logo", scale.to_bits()), cx, |_, cx| {
+        render_logo(scale, cx)
+    });
+    div()
+        .size(LOGO_SIDE)
+        .flex_shrink_0()
+        .when_some(logo.read(cx).clone(), |e, frame| {
+            e.child(img(frame).size_full())
+        })
+}
 
 macro_rules! path {
     ($d:literal) => {

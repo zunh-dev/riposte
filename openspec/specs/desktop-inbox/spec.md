@@ -143,6 +143,16 @@ The macOS development app SHALL have a Dock icon with the folded Riposte R in in
 - **WHEN** a push appears in History
 - **THEN** the commit abbreviation is visually distinct from the actor and action
 
+#### Scenario: Relaunch after replacing the app artwork
+
+- **WHEN** the developer rebuilds and relaunches the same macOS bundle after changing the icon
+- **THEN** Finder and the running application show the current artwork without a global icon cache reset
+
+#### Scenario: Toolbar on standard and Retina displays
+
+- **WHEN** the toolbar appears at 1× or 2× display scale
+- **THEN** the 29-point mark has smooth edges at 29 or 58 physical pixels respectively
+
 ### Requirement: Edit shared settings
 
 Settings SHALL offer guided changes and a full TOML editor. Only explicit Save of valid changes may replace the shared configuration. Guided edits SHALL retain unrelated content and comments. Demo changes MUST stay in memory. Typed shortcuts in Settings MUST NOT invoke PR actions.
