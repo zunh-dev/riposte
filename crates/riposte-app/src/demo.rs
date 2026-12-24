@@ -74,7 +74,9 @@ struct DemoState {
     time_zone: TimeZone,
     viewer: Viewer,
     config: Config,
-    auto_exposure: Option<AutoExposureSnapshot>,
+    settings: String,
+    auto_exposure: Option<crate::config::AutoExposure>,
+    next_exposure_id: u64,
     prs: BTreeMap<PrKey, PullRequest>,
     sessions: BTreeMap<String, StoredSession>,
     questions: BTreeMap<String, QuestionRecord>,
@@ -125,7 +127,11 @@ impl DemoBackend {
     /// Configures a simulated newly exposed `finish = "auto"` banner (useful for TUI golden tests).
     pub fn set_auto_exposure(&self, exposure: Option<AutoExposureSnapshot>) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.auto_exposure = exposure;
+            guard.auto_exposure = exposure.map(|e| crate::config::AutoExposure {
+                exposure_id: e.exposure_id,
+                teams: e.newly_exposed_teams,
+                repos: e.newly_exposed_repos,
+            });
             let snap = Arc::new(guard.build_snapshot());
             drop(guard);
             let _ = self.snapshot_tx.send_replace(snap);
@@ -186,6 +192,38 @@ impl DemoBackend {
 }
 
 impl UiBackend for DemoBackend {
+    fn open_settings(&self) -> Result<crate::settings::SettingsDocument, String> {
+        let state = self.state.lock().map_err(|_| "Demo unavailable")?;
+        Ok(crate::settings::SettingsDocument::demo(
+            state.settings.clone(),
+        ))
+    }
+
+    fn save_settings(
+        &self,
+        original: &crate::settings::SettingsDocument,
+        text: &str,
+    ) -> Result<(), String> {
+        let config = crate::settings::validate(text)?;
+        let mut state = self.state.lock().map_err(|_| "Demo unavailable")?;
+        if state.settings != original.text() {
+            return Err("Demo settings changed. Reopen Settings.".into());
+        }
+        let DemoState {
+            config: previous,
+            auto_exposure,
+            next_exposure_id,
+            ..
+        } = &mut *state;
+        crate::config::update_exposure(previous, &config, auto_exposure, next_exposure_id);
+        state.config = config;
+        text.clone_into(&mut state.settings);
+        let snapshot = Arc::new(state.build_snapshot());
+        drop(state);
+        self.snapshot_tx.send_replace(snapshot);
+        Ok(())
+    }
+
     fn subscribe(&self) -> watch::Receiver<Arc<DashboardSnapshot>> {
         self.snapshot_tx.subscribe()
     }
@@ -832,7 +870,7 @@ impl DemoState {
                 respond_within_secs: self.config.me.respond_within_secs,
                 working_schedule: self.config.me.working_schedule(),
                 reload_error: None,
-                auto_exposure: self.auto_exposure.clone(),
+                auto_exposure: self.auto_exposure.as_ref().map(Into::into),
             },
             refresh: RefreshSnapshot {
                 has_cache: true,
@@ -913,61 +951,7 @@ fn build_initial_demo_state() -> DemoState {
     // - acme/api -> Codex (Repo) -> Antigravity (Team API) -> Claude (Default)
     // - acme/design-kit -> Grok (Team KIT) -> Claude (Default)
     // - acme/web-app -> Claude (Default)
-    let config = Config {
-        owners: vec!["acme".to_owned()],
-        update_bots: vec!["acme-renovate".to_owned()],
-        agent: AgentConfig {
-            default: AgentProvider::Claude,
-            report: AgentProvider::Claude,
-        },
-        me: MeConfig {
-            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
-            ..MeConfig::default()
-        },
-        teams: vec![
-            TeamConfig {
-                key: "WEB".to_owned(),
-                repos: vec!["acme/web-app".to_owned()],
-                finish: FinishMode::Hold,
-                agent: None,
-            },
-            TeamConfig {
-                key: "API".to_owned(),
-                repos: vec!["acme/api".to_owned()],
-                finish: FinishMode::Hold,
-                agent: Some(AgentProvider::Antigravity),
-            },
-            TeamConfig {
-                key: "KIT".to_owned(),
-                repos: vec!["acme/design-kit".to_owned()],
-                finish: FinishMode::Hold,
-                agent: Some(AgentProvider::Grok),
-            },
-        ],
-        repos: vec![
-            RepoConfig {
-                name: "acme/web-app".to_owned(),
-                folder: "/demo/acme/web-app".to_owned(),
-                rex_session: "web-app".to_owned(),
-                agent: None,
-            },
-            RepoConfig {
-                name: "acme/api".to_owned(),
-                folder: "/demo/acme/api".to_owned(),
-                rex_session: "backend".to_owned(),
-                agent: Some(AgentProvider::Codex),
-            },
-            RepoConfig {
-                name: "acme/design-kit".to_owned(),
-                folder: "/demo/acme/design-kit".to_owned(),
-                rex_session: "design-kit".to_owned(),
-                agent: None,
-            },
-        ],
-        alerts: AlertsConfig::default(),
-        look: LookConfig::default(),
-        keys: Keymap::default(),
-    };
+    let config = build_demo_config();
 
     let mut prs = BTreeMap::new();
     let mut sessions = BTreeMap::new();
@@ -1855,7 +1839,9 @@ fn build_initial_demo_state() -> DemoState {
         time_zone: TimeZone::UTC,
         viewer,
         config,
+        settings: include_str!("demo.toml").into(),
         auto_exposure: None,
+        next_exposure_id: 1,
         prs,
         sessions,
         questions,

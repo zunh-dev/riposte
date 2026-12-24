@@ -17,6 +17,7 @@ pub enum Dialog {
     Session(SessionTarget),
     Picker(PrKey),
     Commands,
+    Settings,
     Help,
     Notices,
     Report(Arc<str>),
@@ -651,7 +652,9 @@ impl Inbox {
                 .child(chip(self.hint(binding), c.second, c.hover))
                 .child(bold(provider.display_name(), 14., c.ink).w(px(115.)))
                 .child(label(info, 13., c.second).flex_1())
-                .when(winner == provider, |e| e.child(bold("✓", 15., c.accent)));
+                .when(winner == provider, |e| {
+                    e.child(Glyph::Approved.draw(16., c.accent))
+                });
             out =
                 out.child(self.control(provider.id(), body, Pick(key.clone(), Some(provider)), cx));
         }
@@ -750,6 +753,16 @@ impl Inbox {
                 Send(UserAction::Refresh { force_pr: None }),
             ),
             ("Notices", self.hint(K::Notices), Show(Dialog::Notices)),
+            (
+                "Settings",
+                if cfg!(target_os = "macos") {
+                    "⌘,"
+                } else {
+                    "Ctrl+,"
+                }
+                .into(),
+                Show(Dialog::Settings),
+            ),
             ("Keyboard shortcuts", self.hint(K::Help), Show(Dialog::Help)),
             ("Light theme", String::new(), Theme(ThemeMode::Light)),
             ("Dark theme", String::new(), Theme(ThemeMode::Dark)),
@@ -818,6 +831,7 @@ impl Inbox {
             ),
             Dialog::Ask(q, a) => ("Reply to agent", self.question(q, *a, cx)),
             Dialog::Picker(key) => ("Pick agent", self.picker(key, cx)),
+            Dialog::Settings => return self.settings_modal(w, cx),
             Dialog::Commands => ("Commands", self.commands(cx)),
             Dialog::Help => ("Keyboard shortcuts", self.help()),
             Dialog::Notices => ("Notices", self.notice_list(cx)),

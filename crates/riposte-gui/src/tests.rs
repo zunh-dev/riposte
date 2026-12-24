@@ -93,6 +93,7 @@ impl TestInbox {
 #[gpui_kit::test]
 fn board_search_teams_done_and_week(cx: &mut TestAppContext) {
     let t = TestInbox::new(cx);
+    t.click(cx, "category-All PRs");
     t.update(cx, |v, _, cx| {
         assert_eq!(v.selected.as_ref().unwrap().number(), 95);
         assert!(
@@ -442,13 +443,13 @@ fn palette_picker_and_stop_do_not_retarget_the_linked_agent(cx: &mut TestAppCont
         );
         v.current_pane().unwrap().state.clone()
     });
-    t.click(cx, "•••");
+    t.click(cx, "Session actions");
     t.keys(cx, "enter escape");
     t.update(cx, |v, _, cx| {
         assert!(v.dialog.is_none());
         assert!(!terminal.read(cx).is_closed());
     });
-    t.click(cx, "•••");
+    t.click(cx, "Session actions");
     t.click(cx, "Stop session");
     t.wait(cx, |v, cx| {
         v.dialog.is_none() && terminal.read(cx).is_closed()
@@ -684,4 +685,139 @@ fn keyboard_palette_and_workflow_search(cx: &mut TestAppContext) {
     });
     t.keys(cx, "escape shift-/ pagedown");
     t.update(cx, |v, _, _| assert!(v.dialog_scroll.offset().y < px(0.)));
+}
+
+#[gpui_kit::test]
+fn queues_fold_search_and_reveal(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.category, Some(AttentionGroup::NeedsYou));
+        assert_eq!(v.visible().len(), 3);
+    });
+    t.keys(cx, "alt-down 2");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.category, Some(AttentionGroup::WithAgent));
+        assert_eq!(v.visible().len(), 1);
+        assert_eq!(v.item().unwrap().key.number(), 118);
+    });
+    t.keys(cx, "alt-left");
+    t.update(cx, |v, _, _| assert!(v.selected.is_none()));
+    t.keys(cx, "/");
+    cx.simulate_input(t.window, "webhook");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.item().unwrap().key.number(), 118)
+    });
+    t.click(cx, "clear-search");
+    t.update(cx, |v, _, _| {
+        assert!(v.query.is_empty());
+        assert!(v.visible().is_empty());
+    });
+    t.keys(cx, "alt-right 0");
+    t.click(cx, "category-All PRs");
+    t.click(cx, "fold-Needs you");
+    t.update(cx, |v, _, _| {
+        assert!(
+            v.visible()
+                .iter()
+                .all(|i| i.group != AttentionGroup::NeedsYou)
+        );
+        assert_eq!(v.visible().len(), 9);
+    });
+    t.keys(cx, "alt-right");
+    t.update(cx, |v, _, _| assert_eq!(v.visible().len(), 12));
+    t.click(cx, "category-Done today");
+    t.click(cx, "Show all");
+    t.update(cx, |v, _, _| assert_eq!(v.visible().len(), 6));
+    t.click(cx, "fold-Done today");
+    t.click(cx, "session-acme/web-app#95");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.category, Some(AttentionGroup::NeedsYou));
+        assert_eq!(v.item().unwrap().key.number(), 95);
+        assert!(v.folded.contains(&AttentionGroup::DoneToday));
+    });
+}
+
+#[gpui_kit::test]
+fn settings_shortcuts_and_validation(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    let mac = cfg!(target_os = "macos");
+    let save = if mac { "cmd-s" } else { "ctrl-s" };
+    t.keys(cx, if mac { "cmd-," } else { "ctrl-," });
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.keys(cx, "tab tab tab space");
+    t.keys(cx, save);
+    t.wait(cx, |v, _| v.settings.is_none() && !v.snapshot.config.motion);
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.click(cx, "settings-config.toml");
+    t.keys(cx, if mac { "cmd-a" } else { "ctrl-a" });
+    cx.simulate_input(t.window, "a d f q 1");
+    t.keys(cx, save);
+    t.update(cx, |v, _, _| {
+        assert!(v.settings.is_some());
+        assert!(v.dialog == Some(Dialog::Settings));
+        assert_eq!(v.item().unwrap().key.number(), 95);
+        assert!(!v.snapshot.config.motion);
+    });
+    t.keys(cx, if mac { "cmd-a" } else { "ctrl-a" });
+    cx.simulate_input(t.window, "owners = [\"acme\"]\n[look]\nmotion = true\n");
+    t.keys(cx, save);
+    t.wait(cx, |v, _| v.settings.is_none() && v.snapshot.config.motion);
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.click(cx, "toggle-motion");
+    t.keys(cx, "escape");
+    t.update(cx, |v, _, _| {
+        assert!(v.dialog.is_none() && v.snapshot.config.motion)
+    });
+}
+
+#[gpui_kit::test]
+fn selection_keeps_inbox_geometry(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "category-All PRs");
+    let bounds = |cx: &mut TestAppContext| {
+        t.update(cx, |_, w, _| {
+            [
+                "acme/web-app#95",
+                "acme/api#121",
+                "acme/design-kit#64",
+                "fold-With agent",
+            ]
+            .map(|id| w.find(id).bounds())
+        })
+    };
+    let initial = bounds(cx);
+    cx.update_window(t.window, |_, w, cx| w.hover("acme/api#121", cx))
+        .unwrap();
+    assert_eq!(bounds(cx), initial);
+    t.click(cx, "acme/api#121");
+    assert_eq!(bounds(cx), initial);
+    t.keys(cx, "j");
+    assert_eq!(bounds(cx), initial);
+    t.keys(cx, "k k");
+    assert_eq!(bounds(cx), initial);
+}
+
+#[gpui_kit::test]
+fn terminal_divider_tracks_pointer_displacement(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    let initial = t.update(cx, |_, w, _| w.find("terminal-divider").bounds());
+    assert_eq!(initial.size.height, px(8.));
+    cx.update_window(t.window, |_, w, cx| {
+        let start = initial.center();
+        let mut end = start;
+        end.y -= px(27.);
+        w.drag(start, end, cx);
+    })
+    .unwrap();
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.resize_start.is_none());
+        assert_eq!(
+            w.find("terminal-divider").bounds().origin.y,
+            initial.origin.y - px(27.)
+        );
+    });
 }

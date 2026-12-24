@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 mod board;
 mod decisions;
+mod icons;
 mod intents;
 mod keys;
+mod settings;
+mod sidebar;
 mod style;
 mod terminal;
 #[cfg(test)]
@@ -12,6 +15,7 @@ mod week;
 use decisions::Dialog;
 use gpui_cn::{Input, InputEvent, InputState, Theme, ThemeMode};
 use gpui_kit::{prelude::*, *};
+use icons::Glyph;
 use riposte_app::config::KeyAction as Binding;
 use riposte_app::{
     agent::{SessionHost, SessionTarget, SystemAgentEnvProbe},
@@ -146,6 +150,10 @@ fn initialize(cx: &mut App) {
 
 #[derive(Clone)]
 enum Intent {
+    Preferences(settings::Action),
+    Category(Option<AttentionGroup>),
+    Fold(AttentionGroup, bool),
+    ClearSearch,
     Team(Option<String>),
     Select(PrKey),
     Next,
@@ -191,12 +199,17 @@ struct Inbox {
     command_scroll: ScrollHandle,
     highlight: usize,
     team: Option<String>,
+    category: Option<AttentionGroup>,
+    folded: std::collections::BTreeSet<AttentionGroup>,
+    last_fold: Option<AttentionGroup>,
+    before_search: Option<PrKey>,
     selected: Option<PrKey>,
     show_done: bool,
     all_history: bool,
     week: bool,
     dialog: Option<Dialog>,
     dialog_generation: u64,
+    settings: Option<settings::Editor>,
     notice: Option<String>,
     pending: Vec<UserAction>,
     overrides: BTreeMap<PrKey, AgentProvider>,
@@ -204,7 +217,7 @@ struct Inbox {
     expanded: bool,
     collapsed: bool,
     height: Option<Pixels>,
-    dragging: bool,
+    resize_start: Option<(Pixels, Pixels)>,
     detail_scroll: ScrollHandle,
     list_scroll: ScrollHandle,
     colors: Palette,
@@ -234,9 +247,7 @@ impl Inbox {
         });
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Find by title, repo, author or number")
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search pull requests"));
         let draft = cx.new(|cx| InputState::new(window, cx).placeholder("Type a reply…"));
         cx.subscribe_in(
             &search,
@@ -246,7 +257,17 @@ impl Inbox {
                     this.remember_search();
                 }
                 if matches!(event, InputEvent::Change) {
-                    this.query = input.read(cx).value().trim().to_lowercase();
+                    let query = input.read(cx).value().trim().to_lowercase();
+                    if this.query.is_empty() && !query.is_empty() {
+                        this.before_search = this
+                            .saved_search
+                            .as_ref()
+                            .and_then(|(_, key)| key.clone())
+                            .or_else(|| this.selected.clone());
+                    } else if !this.query.is_empty() && query.is_empty() {
+                        this.selected = this.before_search.take();
+                    }
+                    this.query = query;
                     this.reselect(window, cx);
                     this.list_scroll.set_offset(Point::default());
                     cx.notify();
@@ -295,6 +316,13 @@ impl Inbox {
         .detach();
         Theme::sync_system_appearance(Some(window), cx);
         Self::motion(&snapshot, cx);
+        let category = Some(
+            snapshot
+                .board
+                .items
+                .first()
+                .map_or(AttentionGroup::NeedsYou, |i| i.group),
+        );
         let mut inbox = Self {
             client,
             runtime,
@@ -311,12 +339,17 @@ impl Inbox {
             command_scroll: ScrollHandle::new(),
             highlight: 0,
             team: None,
+            category,
+            folded: Default::default(),
+            last_fold: None,
+            before_search: None,
             selected: None,
             show_done: false,
             all_history: false,
             week: false,
             dialog: None,
             dialog_generation: 0,
+            settings: None,
             notice: None,
             pending: vec![],
             overrides: BTreeMap::new(),
@@ -324,7 +357,7 @@ impl Inbox {
             expanded: false,
             collapsed: false,
             height: None,
-            dragging: false,
+            resize_start: None,
             detail_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
             colors: Palette::get(cx),
@@ -369,7 +402,22 @@ impl Inbox {
                 self.focus.focus(window, cx);
             }
         }
+        let pairing = self
+            .current_pane()
+            .is_some_and(|p| p.state.read(cx).focus_handle().is_focused(window));
         self.snapshot = fresh;
+        let changing_session = self.pending.iter().any(|action| match action {
+            UserAction::StartWorkflow { pr_key, .. } => Some(pr_key) == self.selected.as_ref(),
+            UserAction::StopSession { target, .. } => {
+                Some(&target.pr_key) == self.selected.as_ref()
+            }
+            _ => false,
+        });
+        if (pairing || changing_session)
+            && let Some(group) = self.item().map(|i| i.group)
+        {
+            self.reveal(group);
+        }
         if self
             .team
             .as_ref()
@@ -430,7 +478,7 @@ impl Inbox {
             .items
             .iter()
             .filter(|item| {
-                if !self.matches(item) {
+                if !self.shown(item.group) || !self.matches(item) {
                     return false;
                 }
                 if item.group == AttentionGroup::DoneToday {

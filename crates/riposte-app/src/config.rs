@@ -1269,6 +1269,47 @@ pub struct AutoExposure {
     pub repos: Vec<String>,
 }
 
+/// Keep unacknowledged auto scopes across file reloads and in-memory demo edits.
+pub(crate) fn update_exposure(
+    previous: &Config,
+    current: &Config,
+    pending: &mut Option<AutoExposure>,
+    next_id: &mut u64,
+) -> Option<AutoExposure> {
+    let before = previous.auto_scopes();
+    let after = current.auto_scopes();
+    let teams: Vec<_> = after.teams.difference(&before.teams).cloned().collect();
+    let repos: Vec<_> = after.repos.difference(&before.repos).cloned().collect();
+    if let Some(old) = pending {
+        old.teams.retain(|t| after.teams.contains(t));
+        old.repos.retain(|r| after.repos.contains(r));
+        if old.teams.is_empty() && old.repos.is_empty() {
+            *pending = None;
+        }
+    }
+    if teams.is_empty() && repos.is_empty() {
+        return None;
+    }
+    let exposure_id = *next_id;
+    *next_id = next_id.saturating_add(1);
+    let mut combined = pending.take().unwrap_or_else(|| AutoExposure {
+        exposure_id,
+        teams: vec![],
+        repos: vec![],
+    });
+    combined.exposure_id = exposure_id;
+    combined.teams.extend_from_slice(&teams);
+    combined.teams.sort();
+    combined.repos.extend_from_slice(&repos);
+    combined.repos.sort();
+    *pending = Some(combined);
+    Some(AutoExposure {
+        exposure_id,
+        teams,
+        repos,
+    })
+}
+
 /// Outcome of polling `config.toml` for live reload changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReloadOutcome {
@@ -1393,69 +1434,14 @@ impl ConfigReloader {
 
         match Config::parse_str(&raw, &self.path) {
             Ok(new_config) => {
-                let prev_scopes = self.active.auto_scopes();
-                let next_scopes = new_config.auto_scopes();
-
-                let new_teams: Vec<String> = next_scopes
-                    .teams
-                    .difference(&prev_scopes.teams)
-                    .cloned()
-                    .collect();
-                let new_repos: Vec<String> = next_scopes
-                    .repos
-                    .difference(&prev_scopes.repos)
-                    .cloned()
-                    .collect();
-
+                let newly_exposed = update_exposure(
+                    &self.active,
+                    &new_config,
+                    &mut self.pending_auto_exposure,
+                    &mut self.next_exposure_id,
+                );
                 self.active = new_config;
                 self.reload_error = None;
-
-                let newly_exposed = if new_teams.is_empty() && new_repos.is_empty() {
-                    // If a previously unacknowledged exposure had all its scopes turned back off,
-                    // keep it only for still-auto scopes or clear if none remain.
-                    if let Some(pending) = &mut self.pending_auto_exposure {
-                        pending.teams.retain(|t| next_scopes.teams.contains(t));
-                        pending.repos.retain(|r| next_scopes.repos.contains(r));
-                        if pending.teams.is_empty() && pending.repos.is_empty() {
-                            self.pending_auto_exposure = None;
-                        }
-                    }
-                    None
-                } else {
-                    let exposure_id = self.next_exposure_id;
-                    self.next_exposure_id = self.next_exposure_id.saturating_add(1);
-
-                    // Merge any still-unacknowledged auto scopes with newly exposed scopes under
-                    // the new monotonic exposure_id so older acknowledgements cannot clear it.
-                    let mut combined_teams: BTreeSet<String> = new_teams.iter().cloned().collect();
-                    let mut combined_repos: BTreeSet<String> = new_repos.iter().cloned().collect();
-                    if let Some(prev_pending) = &self.pending_auto_exposure {
-                        for t in &prev_pending.teams {
-                            if next_scopes.teams.contains(t) {
-                                combined_teams.insert(t.clone());
-                            }
-                        }
-                        for r in &prev_pending.repos {
-                            if next_scopes.repos.contains(r) {
-                                combined_repos.insert(r.clone());
-                            }
-                        }
-                    }
-
-                    let pending = AutoExposure {
-                        exposure_id,
-                        teams: combined_teams.into_iter().collect(),
-                        repos: combined_repos.into_iter().collect(),
-                    };
-                    self.pending_auto_exposure = Some(pending);
-
-                    Some(AutoExposure {
-                        exposure_id,
-                        teams: new_teams,
-                        repos: new_repos,
-                    })
-                };
-
                 ReloadOutcome::Reloaded { newly_exposed }
             }
             Err(ConfigError::Invalid(diag)) => {
