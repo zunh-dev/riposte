@@ -2,7 +2,7 @@
 name: attack
 description: Review a teammate's pull request in an isolated git worktree across review rounds, hold for approval (or auto-approve), re-approve base-only resets, and stay until merged or closed.
 metadata:
-  riposte-version: "0.6.3"
+  riposte-version: "0.6.4"
 ---
 
 # Attack: Review a Teammate's Pull Request

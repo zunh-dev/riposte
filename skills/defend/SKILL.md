@@ -2,7 +2,7 @@
 name: defend
 description: Drive your own pull request from review feedback to merge across rounds with draft and stacked-PR guardrails, commit-pinned holds, and SHA-verified merges.
 metadata:
-  riposte-version: "0.6.3"
+  riposte-version: "0.6.4"
 ---
 
 # Defend: Take Your Own Pull Request to Merge
