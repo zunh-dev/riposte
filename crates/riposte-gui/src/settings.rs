@@ -333,7 +333,10 @@ fn demo_health_snapshot() -> HealthSnapshot {
     HealthSnapshot { checks, skills }
 }
 
-fn provider_skill_summary(provider: AgentProvider, files: &[SkillFileStatus]) -> (String, bool) {
+pub(crate) fn provider_skill_summary(
+    provider: AgentProvider,
+    files: &[SkillFileStatus],
+) -> (String, bool) {
     let matching: Vec<_> = files
         .iter()
         .filter(|f| f.providers.contains(&provider))
@@ -341,11 +344,19 @@ fn provider_skill_summary(provider: AgentProvider, files: &[SkillFileStatus]) ->
     if matching.is_empty() {
         return ("Not inspected".into(), false);
     }
+    let dir_count = matching
+        .iter()
+        .filter_map(|f| f.target_path.parent().and_then(std::path::Path::parent))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        .max(1);
     let mut up_to_date = 0usize;
     let mut missing = 0usize;
     let mut outdated = 0usize;
     let mut hand_edited = 0usize;
+    let mut distinct_skills = std::collections::BTreeSet::new();
     for file in &matching {
+        distinct_skills.insert(file.skill);
         match &file.state {
             SkillInstallState::UpToDate { .. } => up_to_date += 1,
             SkillInstallState::NotInstalled => missing += 1,
@@ -353,23 +364,40 @@ fn provider_skill_summary(provider: AgentProvider, files: &[SkillFileStatus]) ->
             SkillInstallState::HandEdited { .. } => hand_edited += 1,
         }
     }
+    let total_skills = SkillName::ALL.len();
     if missing == 0 && outdated == 0 && hand_edited == 0 {
-        return (format!("Up to date ({up_to_date}/4)"), true);
+        let ok_skills = distinct_skills.len();
+        let summary = if dir_count > 1 {
+            format!("Up to date ({ok_skills}/{total_skills} · {dir_count} dirs)")
+        } else {
+            format!("Up to date ({ok_skills}/{total_skills})")
+        };
+        return (summary, ok_skills == total_skills);
     }
+    let multi_dir = dir_count > 1;
     let mut parts = Vec::new();
-    if up_to_date > 0 {
-        parts.push(format!("{up_to_date} up to date"));
-    }
-    if missing > 0 {
-        parts.push(format!("{missing} missing"));
-    }
-    if outdated > 0 {
-        parts.push(format!("{outdated} outdated"));
-    }
-    if hand_edited > 0 {
-        parts.push(format!("{hand_edited} hand-edited"));
-    }
-    (parts.join(" · "), false)
+    let mut push_part = |count: usize, status: &str| {
+        if count == 0 {
+            return;
+        }
+        if multi_dir && parts.is_empty() {
+            let unit = if count == 1 { "file" } else { "files" };
+            parts.push(format!("{count} {unit} {status}"));
+        } else {
+            parts.push(format!("{count} {status}"));
+        }
+    };
+    push_part(up_to_date, "up to date");
+    push_part(missing, "missing");
+    push_part(outdated, "outdated");
+    push_part(hand_edited, "hand-edited");
+    let joined = parts.join(" · ");
+    let summary = if multi_dir {
+        format!("{joined} ({dir_count} dirs)")
+    } else {
+        joined
+    };
+    (summary, false)
 }
 
 impl Inbox {
@@ -754,7 +782,12 @@ impl Inbox {
                     row()
                         .gap(px(8.))
                         .child(bold(provider.display_name(), 13., c.ink).w(px(110.)))
-                        .child(label(status_text, 12.5, if ok { c.good } else { c.need }).flex_1()),
+                        .child(
+                            label(status_text, 12.5, if ok { c.good } else { c.need })
+                                .id(format!("health-skill-{}", provider.id()))
+                                .test_support()
+                                .flex_1(),
+                        ),
                 );
             }
         } else {
