@@ -54,7 +54,7 @@ const DOCS_TOC_GROUPS = [
         id: "desktop",
         title: "Desktop Inbox",
         children: [
-          { id: "desktop-build", title: "Build from source" },
+          { id: "desktop-build", title: "Install desktop app" },
           { id: "desktop-launch", title: "Start a round" },
           { id: "desktop-keys", title: "Terminal focus" },
           { id: "desktop-settings", title: "Settings" },
@@ -696,7 +696,7 @@ function build() {
   const docsHtml = assemblePage({
     title: "Riposte manual — Desktop Inbox, terminal dashboard and CLI",
     description:
-      "Install the Riposte CLI, build the desktop Inbox, and try either demo. Learn shared settings, agent workflows, keyboard shortcuts and phone access via Rex.",
+      "Install the standalone Riposte desktop Inbox or terminal CLI, and try either demo. Learn shared settings, agent workflows, keyboard shortcuts and phone access via Rex.",
     canonical: `${ORIGIN}/docs/`,
     bodyClass: "page-docs manual",
     pageId: "docs",

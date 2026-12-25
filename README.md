@@ -6,7 +6,7 @@
 
 | Where you work | What you get | Try the demo |
 |---|---|---|
-| [Desktop Inbox](#desktop-inbox) (GUI) | A sidebar for teams and queues, PR details and an embedded terminal for each agent | `mise run gui-dev -- --demo` from a checkout |
+| [Desktop Inbox](#desktop-inbox) (GUI) | A sidebar for teams and queues, PR details and an embedded terminal for each agent | Launch `Riposte.app` / `riposte-gui --demo` (or `mise run gui-dev -- --demo`) |
 | [Terminal dashboard](#install) (TUI) | Keyboard navigation, agent tabs in Rex and a [phone layout](#on-a-phone) | `riposte --demo` after installing the CLI |
 
 Both demos use sample PRs. Try `g` on **Mark months held** to inspect Claude’s plan, then `Esc` to go back. Live mode shares your settings, PR history and decisions on the same machine.
@@ -133,7 +133,7 @@ For your own PRs, install Git and the [GitHub CLI](https://cli.github.com/). Sig
 1. `riposte --demo` opens the sample terminal board. Press `?` for help, `Esc` to go back, and `q` to quit.
 2. `riposte setup` previews your teams and local clones before saving. It also offers to install the bundled agent skills.
 3. `riposte doctor` checks sign-in, folders, and installed agents and suggests fixes.
-4. Run `riposte` for the terminal dashboard or `mise run gui-dev` in your checkout for the desktop Inbox.
+4. Run `riposte` for the terminal dashboard, or open the standalone [Desktop Inbox](#desktop-inbox) (which also runs `riposte setup` inside the app and includes Settings → **Health**).
 
 Use `↑` and `↓` to move, `Tab` to change teams, `/` to find a PR, and `Space` for details. **Needs you** comes first, followed by **Delegated**, **Waiting**, and **Done today**.
 

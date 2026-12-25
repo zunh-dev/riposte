@@ -55,7 +55,7 @@ Small bug fixes that preserve existing specification behavior only need a GitHub
 | **0.4 The Week & Reports** | Working-hours metrics, 8-week trends, GitHub history backfill, fact-checked multi-agent weekly reports | Week view + `riposte week` verified across DST and all configured agents |
 | **0.5 TUI Dogfooding & Polish** | Post-daily-use refinement pass based on real workflows across macOS, Linux, Rex desktop/phone, and all four coding agents | Real-world friction resolved and locked with updated golden snapshot tests |
 | **1.0 Public Release** | Cross-platform release packaging (macOS Apple Silicon & Linux x86_64/ARM64), checksums, docs polish, performance benchmark gates | Tagged signed release passing full `check`, `audit`, and clean install test |
-| **Desktop Inbox** | [Native GPUI client](gui-design.md) with an embedded agent terminal per PR (#21) | Available from source. [Platform checks and signed bundles](gui-architecture.md#remaining-platform-work) remain release work. |
+| **Desktop Inbox** | [Native GPUI client](gui-design.md) with an embedded agent terminal per PR (#21) | Standalone macOS `.dmg` and Linux `.AppImage`/`.deb` release packaging ready; [Apple notarization and Windows GUI](gui-architecture.md#remaining-platform-work) remain follow-ups. |
 
 ## Initial issue backlog
 
