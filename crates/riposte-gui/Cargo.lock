@@ -6928,7 +6928,7 @@ dependencies = [
 
 [[package]]
 name = "riposte-app"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "jiff",
  "riposte-core",
@@ -6945,7 +6945,7 @@ dependencies = [
 
 [[package]]
 name = "riposte-core"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "jiff",
  "serde",
@@ -6956,7 +6956,7 @@ dependencies = [
 
 [[package]]
 name = "riposte-gui"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "gpui-cn",
  "gpui-kit",

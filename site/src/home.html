@@ -166,20 +166,34 @@
       </div>
       <div id="desktop-dmg" role="tabpanel">
         <noscript><h3>macOS (.dmg)</h3></noscript>
-        <p>Download <code>Riposte-darwin-arm64.dmg</code> from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verify with <code>checksums.txt</code>, and drag <code>Riposte.app</code> into <code>/Applications</code>.</p>
+        <div class="downloads">
+          <a href="{{DESKTOP_DMG_URL}}">macOS ARM64 .dmg</a>
+          <a href="{{CHECKSUMS_URL}}">checksums.txt</a>
+        </div>
+        <p>Download <code>Riposte-darwin-arm64.dmg</code>, verify with <code>checksums.txt</code>, and drag <code>Riposte.app</code> into <code>/Applications</code>.</p>
         <p><strong>First launch (unsigned app):</strong> Release builds are ad-hoc signed without an Apple Developer ID yet, so clear macOS Gatekeeper quarantine once:</p>
         <pre><code>xattr -cr /Applications/Riposte.app</code></pre>
       </div>
       <div id="desktop-appimage-home" role="tabpanel">
         <noscript><h3>Linux AppImage</h3></noscript>
-        <p>Download <code>Riposte-linux-amd64.AppImage</code> or <code>Riposte-linux-arm64.AppImage</code> from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verify with <code>checksums.txt</code>, then run:</p>
+        <div class="downloads">
+          <a href="{{DESKTOP_APPIMAGE_AMD64_URL}}">Linux x86_64 AppImage</a>
+          <a href="{{DESKTOP_APPIMAGE_ARM64_URL}}">Linux ARM64 AppImage</a>
+          <a href="{{CHECKSUMS_URL}}">checksums.txt</a>
+        </div>
+        <p>Download <code>Riposte-linux-amd64.AppImage</code> or <code>Riposte-linux-arm64.AppImage</code>, verify with <code>checksums.txt</code>, then run:</p>
         <pre><code>chmod +x Riposte-linux-*.AppImage
 ./Riposte-linux-*.AppImage</code></pre>
         <p>Pass <code>--demo</code> for sample PRs offline, or <code>--appimage-extract-and-run</code> on systems without FUSE.</p>
       </div>
       <div id="desktop-deb-home" role="tabpanel">
         <noscript><h3>Linux .deb</h3></noscript>
-        <p>Download <code>Riposte-linux-amd64.deb</code> (or <code>arm64</code>) from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verify with <code>checksums.txt</code>, then install:</p>
+        <div class="downloads">
+          <a href="{{DESKTOP_DEB_AMD64_URL}}">Linux x86_64 .deb</a>
+          <a href="{{DESKTOP_DEB_ARM64_URL}}">Linux ARM64 .deb</a>
+          <a href="{{CHECKSUMS_URL}}">checksums.txt</a>
+        </div>
+        <p>Download <code>Riposte-linux-amd64.deb</code> (or <code>arm64</code>), verify with <code>checksums.txt</code>, then install:</p>
         <pre><code>sudo apt install ./Riposte-linux-amd64.deb</code></pre>
         <p>Registers the desktop launcher and <code>riposte-gui</code> without touching <code>/usr/bin/riposte</code>.</p>
       </div>

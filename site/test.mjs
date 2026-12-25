@@ -601,6 +601,9 @@ try {
   for (const html of [bumpedHome, bumpedDocs]) {
     assert.ok(html.includes(`https://raw.githubusercontent.com/zunh-dev/riposte/v${nextVersion}/scripts/install.sh`));
     assert.ok(html.includes(`https://github.com/zunh-dev/riposte/releases/download/v${nextVersion}/checksums.txt`));
+    assert.ok(html.includes(`https://github.com/zunh-dev/riposte/releases/download/v${nextVersion}/Riposte-darwin-arm64.dmg`));
+    assert.ok(html.includes(`https://github.com/zunh-dev/riposte/releases/download/v${nextVersion}/Riposte-linux-amd64.AppImage`));
+    assert.ok(html.includes(`https://github.com/zunh-dev/riposte/releases/download/v${nextVersion}/Riposte-linux-amd64.deb`));
     assert.ok(html.includes(`mise use -g github:zunh-dev/riposte@${nextVersion}`));
     assert.ok(html.includes(`cargo install --git https://github.com/zunh-dev/riposte --tag v${nextVersion} --locked riposte`));
   }
