@@ -67,11 +67,28 @@ const BUNDLED_CLI_NAME: &str = "riposte.exe";
 #[cfg(not(windows))]
 const BUNDLED_CLI_NAME: &str = "riposte";
 
-/// Returns the directory containing `exe_path` when a companion `riposte` executable sits next
-/// to it (for example `Riposte.app/Contents/MacOS/riposte`).
+/// Returns the directory containing the bundled companion `riposte` CLI executable for `exe_path`:
+/// - macOS app bundle: `Riposte.app/Contents/MacOS/Riposte` -> `Riposte.app/Contents/Helpers`
+///   (avoids `Riposte` vs `riposte` filename collisions on case-insensitive APFS)
+/// - Linux / Windows / flat bundle: sibling `riposte` beside `riposte-gui` (rejecting any
+///   case-insensitive self-match so a binary named `Riposte` never resolves to itself)
 pub(crate) fn bundled_cli_dir_for_exe(exe_path: Option<&Path>) -> Option<PathBuf> {
-    let dir = exe_path?.parent()?;
-    is_executable_file(&dir.join(BUNDLED_CLI_NAME)).then(|| dir.to_path_buf())
+    let exe = exe_path?;
+    let dir = exe.parent()?;
+    if let Some(contents) = dir.parent() {
+        let helpers = contents.join("Helpers");
+        if is_executable_file(&helpers.join(BUNDLED_CLI_NAME)) {
+            return Some(helpers);
+        }
+    }
+    let same_name = exe
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.eq_ignore_ascii_case(BUNDLED_CLI_NAME));
+    if !same_name && is_executable_file(&dir.join(BUNDLED_CLI_NAME)) {
+        return Some(dir.to_path_buf());
+    }
+    None
 }
 
 pub(crate) fn bundled_cli_dir() -> Option<PathBuf> {

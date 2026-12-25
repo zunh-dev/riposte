@@ -18,8 +18,15 @@ on:
       - mise.lock
       - rust-toolchain.toml
       - scripts/install.sh
+      - scripts/install-zig.sh
+      - scripts/gui-icon.swift
+      - scripts/package-macos-dmg.sh
+      - scripts/package-linux-desktop.sh
       - scripts/release.sh
       - scripts/bump-version.sh
+      - crates/riposte-gui/Cargo.toml
+      - crates/riposte-gui/Cargo.lock
+      - "crates/riposte-gui/assets/**"
       - "docs/releases/**"
 
 permissions: {}
@@ -51,6 +58,116 @@ jobs:
           ./target/release/riposte --version
           ./target/release/riposte list --demo --json | python3 -m json.tool >/dev/null
           ./target/release/riposte week --demo --json | python3 -m json.tool >/dev/null
+      - name: A release needs exactly what is committed
+        run: git diff --exit-code
+
+  try-desktop-macos:
+    name: Try Desktop (macOS)
+    if: github.event_name == 'pull_request'
+    runs-on: macos-15
+    timeout-minutes: 35
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+          install_args: rust
+      - name: Build release CLI and desktop binaries
+        run: |
+          cargo build --release --locked --bin riposte
+          cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --bin riposte-gui
+      - name: Package and verify macOS DMG (dry-run)
+        run: |
+          version=$(awk '
+            /^\[workspace\.package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version = ".*"$/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          scripts/package-macos-dmg.sh \
+            --version "$version" \
+            --gui-bin crates/riposte-gui/target/release/riposte-gui \
+            --cli-bin target/release/riposte \
+            --output dist/Riposte-darwin-arm64.dmg
+          ls -lh dist/Riposte-darwin-arm64.dmg
+      - name: A release needs exactly what is committed
+        run: git diff --exit-code
+
+  try-desktop-linux:
+    name: Try Desktop (Linux)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            file \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-xkb-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config \
+            xz-utils
+      - name: Install pinned Zig 0.17.1 for libghostty-vt
+        run: |
+          zig_bin="$(scripts/install-zig.sh)"
+          printf 'ZIG=%s\n' "$zig_bin" >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+          install_args: rust
+      - name: Build release CLI and desktop binaries
+        run: |
+          cargo build --release --locked --bin riposte
+          cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --bin riposte-gui
+      - name: Package and verify Linux AppImage and deb (dry-run)
+        run: |
+          version=$(awk '
+            /^\[workspace\.package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version = ".*"$/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          scripts/package-linux-desktop.sh \
+            --version "$version" \
+            --arch amd64 \
+            --gui-bin crates/riposte-gui/target/release/riposte-gui \
+            --cli-bin target/release/riposte \
+            --out-dir dist
+          ls -lh dist/
       - name: A release needs exactly what is committed
         run: git diff --exit-code
 
@@ -201,10 +318,162 @@ jobs:
           name: ${{ matrix.archive }}
           path: dist/${{ matrix.archive }}
 
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ${{ github.event_name == 'push' && vars.RIPOSTE_BLACKSMITH_MACOS == 'true' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
+            label: darwin-arm64
+            platform: macos
+            arch: arm64
+          - os: ubuntu-24.04
+            label: linux-amd64
+            platform: linux
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+            platform: linux
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      TAG: ${{ inputs.tag || github.ref_name }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select a verified release tag for a manual rebuild
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-rc[.][0-9]+)?$ ]]; then
+            echo "Expected a release tag such as v0.6.2" >&2
+            exit 1
+          fi
+          tag_oid=$(git rev-parse --verify "refs/tags/$TAG^{tag}")
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_oid" \
+            --jq 'select(.verification.verified and .object.type == "commit") | .object.sha')
+          test "$commit" = "$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          git merge-base --is-ancestor "$commit" origin/main
+          git checkout --detach "$commit"
+      - name: Only what is on main gets released
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Verify tag matches workspace and desktop versions
+        run: |
+          expected="${TAG#v}"
+          cargo_version=$(awk '
+            /^\[workspace\.package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version = ".*"$/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ "$cargo_version" != "$expected" ]; then
+            echo "Tag '$TAG' does not match Cargo.toml workspace version 'v$cargo_version'" >&2
+            exit 1
+          fi
+          gui_version=$(awk '
+            /^\[package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version = ".*"$/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' crates/riposte-gui/Cargo.toml)
+          if [ "$gui_version" != "$expected" ]; then
+            echo "Tag '$TAG' does not match crates/riposte-gui/Cargo.toml version 'v$gui_version'" >&2
+            exit 1
+          fi
+          plist_short=$(awk '
+            /<key>CFBundleShortVersionString<\/key><string>[^<]*<\/string>/ {
+              sub(/^.*<string>/, "")
+              sub(/<\/string>.*$/, "")
+              print
+              exit
+            }
+          ' crates/riposte-gui/assets/Info.plist)
+          if [ "$plist_short" != "$expected" ]; then
+            echo "Tag '$TAG' does not match Info.plist CFBundleShortVersionString 'v$plist_short'" >&2
+            exit 1
+          fi
+      - name: Install Linux desktop build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            file \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-xkb-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config \
+            xz-utils
+      - name: Install pinned Zig 0.17.1 for libghostty-vt
+        if: matrix.platform == 'linux'
+        run: |
+          zig_bin="$(scripts/install-zig.sh)"
+          printf 'ZIG=%s\n' "$zig_bin" >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+          install_args: rust
+      - name: Build release CLI and desktop binaries
+        run: |
+          cargo build --release --locked --bin riposte
+          cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --bin riposte-gui
+      - name: Package macOS DMG
+        if: matrix.platform == 'macos'
+        run: |
+          scripts/package-macos-dmg.sh \
+            --version "${TAG#v}" \
+            --gui-bin crates/riposte-gui/target/release/riposte-gui \
+            --cli-bin target/release/riposte \
+            --output dist/Riposte-darwin-arm64.dmg
+      - name: Package Linux AppImage and deb
+        if: matrix.platform == 'linux'
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          scripts/package-linux-desktop.sh \
+            --version "${TAG#v}" \
+            --arch "$ARCH" \
+            --gui-bin crates/riposte-gui/target/release/riposte-gui \
+            --cli-bin target/release/riposte \
+            --out-dir dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ matrix.label }}
+          path: dist/*
+
   publish:
     name: Publish
     if: github.event_name == 'push'
-    needs: [build]
+    needs: [build, build-desktop]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -222,10 +491,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          (cd dist && LC_ALL=C sha256sum riposte-*.tar.gz > checksums.txt)
+          (cd dist && LC_ALL=C sha256sum riposte-*.tar.gz Riposte-*.dmg Riposte-*.AppImage Riposte-*.deb > checksums.txt)
           count=$(wc -l < dist/checksums.txt | tr -d '[:space:]')
-          if [ "$count" -ne 3 ]; then
-            echo "Expected 3 checksums in dist/checksums.txt, got $count" >&2
+          if [ "$count" -ne 8 ]; then
+            echo "Expected 8 checksums in dist/checksums.txt, got $count" >&2
             cat dist/checksums.txt >&2
             exit 1
           fi

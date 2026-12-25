@@ -69,10 +69,32 @@
       </figure>
 
       <h3 id="desktop-build" class="docs-subhead">
-        Build the desktop app
-        <a class="anchor-link" href="#desktop-build" aria-label="Link to desktop build"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
+        Install or build the desktop app
+        <a class="anchor-link" href="#desktop-build" aria-label="Link to desktop installation"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
-      <p>The native GUI is a development build from <code>main</code>. Release downloads contain the terminal dashboard and CLI. On Apple Silicon macOS, install Git, <a href="https://mise.jdx.dev">mise</a> and the Xcode command line tools. For other platforms or a cached build, see the <a href="{{REPO_URL}}/blob/main/docs/gui-architecture.md#build-and-verification">build requirements</a>.</p>
+      <p>The desktop Inbox is <strong>standalone</strong>: every bundle embeds its own matching <code>riposte</code> CLI, interactive <code>riposte setup</code> onboarding, Settings <strong>Health</strong> diagnostics (Doctor + Skills), and a read-only release check—no separate CLI installation required. Desktop packages ship on <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verified in <code>checksums.txt</code>:</p>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Desktop release packages">
+        <table class="data-table compact-table">
+          <thead><tr><th scope="col">Platform</th><th scope="col">Package</th><th scope="col">Notes</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">macOS · Apple Silicon</th><td><code>Riposte-darwin-arm64.dmg</code></td><td>Drag <code>Riposte.app</code> into <code>/Applications</code>, then run <code>xattr -cr</code> once below.</td></tr>
+            <tr><th scope="row">Linux · portable</th><td><code>Riposte-linux-{amd64,arm64}.AppImage</code></td><td><code>chmod +x</code> and run directly on glibc 2.39+.</td></tr>
+            <tr><th scope="row">Linux · Debian / Ubuntu</th><td><code>Riposte-linux-{amd64,arm64}.deb</code></td><td>Exposes <code>riposte-gui</code> and a desktop launcher without touching <code>/usr/bin/riposte</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout callout-need">
+        <p class="callout-title"><svg aria-hidden="true"><use href="#warn"/></svg>macOS first launch (unsigned app)</p>
+        <p>Release <code>.dmg</code> bundles are ad-hoc signed without an Apple Developer ID yet, so macOS Gatekeeper warns that <code>Riposte.app</code> is damaged or from an unidentified developer. After dragging <code>Riposte.app</code> into <code>/Applications</code>, clear its quarantine attribute once:</p>
+      </div>
+      <div class="code-box" data-copy-scope>
+        <div class="code-box-head"><span class="code-lang">sh · macOS — run once after copying to /Applications</span></div>
+        <div class="code-box-row">
+          <pre class="code-pre code-wrap"><code data-copy-text>xattr -cr /Applications/Riposte.app</code></pre>
+          <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+        </div>
+      </div>
+      <p>To build or install directly from <code>main</code> on Apple Silicon macOS, install Git, <a href="https://mise.jdx.dev">mise</a> and the Xcode command line tools. For Linux source builds (including pinned Zig <code>0.17.1</code> via <code>scripts/install-zig.sh</code>) or offline builds, see the <a href="{{REPO_URL}}/blob/main/docs/gui-architecture.md#build-and-verification">build requirements</a>.</p>
       <div class="code-box" data-copy-scope>
         <div class="code-box-head"><span class="code-lang">sh · get the source</span></div>
         <div class="code-box-row">
@@ -81,7 +103,7 @@ cd riposte</code></pre>
           <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
         </div>
       </div>
-      <p>Review <a href="{{REPO_URL}}/blob/main/mise.toml">mise.toml</a> before running <code>mise trust</code>. Then install the pinned tools and open the demo. The first build downloads dependencies. The demo itself uses sample data and needs no accounts or agents.</p>
+      <p>Review <a href="{{REPO_URL}}/blob/main/mise.toml">mise.toml</a> before running <code>mise trust</code>. Then install the pinned tools and open the demo (or run <code>mise run gui-install</code> for a release <code>~/Applications/Riposte.app</code>). The demo uses sample data and needs no accounts or agents.</p>
       <div class="code-box" data-copy-scope>
         <div class="code-box-head"><span class="code-lang">sh · from the repository root</span></div>
         <div class="code-box-row">
@@ -90,8 +112,7 @@ cd riposte</code></pre>
           <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
         </div>
       </div>
-      <p>Use <code>mise run gui-dev -- --help</code> for window and theme options or <code>mise run gui-dev -- --version</code> to check the desktop build.</p>
-      <p>For your own PRs, <a href="#install">install the CLI</a> and complete <a href="#first-run">setup</a> once. Then run <code>mise run gui-dev</code> from the same directory. To update the app, rebuild from an updated checkout.</p>
+      <p>Use <code>mise run gui-dev -- --help</code> for window and theme options or <code>mise run gui-dev -- --version</code> to check the desktop build. For live PRs, launch the app and click <strong>Run setup</strong> inside the window if <code>config.toml</code> is not configured yet.</p>
 
       <h3 id="desktop-launch" class="docs-subhead">
         Start a round
@@ -128,7 +149,7 @@ cd riposte</code></pre>
         Settings
         <a class="anchor-link" href="#desktop-settings" aria-label="Link to desktop Settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
-      <p>Open Settings with the gear icon, <kbd>⌘,</kbd> or <kbd>Ctrl+,</kbd>. Edit agents, working hours, teams, appearance and shortcuts. The <strong>config.toml</strong> tab edits the full <a href="#configuration">shared file</a>. Save with <kbd>⌘S</kbd> or <kbd>Ctrl+S</kbd>. If another editor changed the file, copy your draft before reopening Settings. Demo edits last until you quit.</p>
+      <p>Open Settings with the gear icon, <kbd>⌘,</kbd> or <kbd>Ctrl+,</kbd>. Edit agents, working hours, teams, appearance and shortcuts, or open the <strong>Health</strong> tab to run Doctor checks, install bundled skills, and check for new releases. The <strong>config.toml</strong> tab edits the full <a href="#configuration">shared file</a>. Save with <kbd>⌘S</kbd> or <kbd>Ctrl+S</kbd>. If another editor changed the file, copy your draft before reopening Settings. Demo edits last until you quit.</p>
     </section>
 
     <section id="first-run" class="docs-chapter chapter" aria-labelledby="first-run-heading">
@@ -187,7 +208,7 @@ cd riposte</code></pre>
         <a class="anchor-link" href="#upgrade" aria-label="Link to Upgrade Riposte"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        For the desktop app, <a href="#desktop-build">rebuild from source</a>. For the terminal and CLI, use your original installation method and refresh the bundled skills.
+        For the desktop app, install the latest release package from <a href="#desktop-build">Desktop Inbox</a> (running <code>xattr -cr /Applications/Riposte.app</code> once on macOS) or run <code>mise run gui-install</code> from an updated checkout. For the terminal and CLI, use your original installation method and refresh the bundled skills.
       </p>
       <ul class="docs-list">
         <li><strong>mise:</strong> run <code>mise upgrade github:zunh-dev/riposte --bump</code> (or without <code>--bump</code> if tracking <code>@latest</code>). If <code>mise</code> enforces a <code>minimum_release_age</code> cooldown, pin a brand-new release explicitly with <code>mise use -g github:zunh-dev/riposte@&lt;new-version&gt;</code>.</li>

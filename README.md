@@ -18,15 +18,32 @@ Both demos use sample PRs. Try `g` on **Mark months held** to inspect Claude’s
   <img src="docs/assets/desktop-light.png" width="1128" alt="Desktop Inbox with Needs you selected, Claude’s plan for web-app #95, checks, review history and its embedded terminal.">
 </picture>
 
-The native app builds from the **main branch**. The release installer provides the terminal and CLI. On Apple Silicon macOS, install [mise](https://mise.jdx.dev) and the Xcode command line tools, then run these commands from a checkout you trust.
+The Desktop Inbox is **standalone** — each desktop bundle embeds its own matching `riposte` CLI, interactive setup onboarding, Settings **Health** diagnostics (Doctor + Skills), and an opt-out 24-hour release check, so you do not need a separate CLI install.
+
+Desktop release packages ship on [GitHub Releases](https://github.com/zunh-dev/riposte/releases), verified in `checksums.txt`:
+
+| Platform | Package | Notes |
+|---|---|---|
+| macOS · Apple Silicon | `Riposte-darwin-arm64.dmg` | Drag `Riposte.app` into `/Applications`, then clear Gatekeeper quarantine once (see below). |
+| Linux · x86_64 / ARM64 | `Riposte-linux-{amd64,arm64}.AppImage` | Portable single-file app (`chmod +x` and run; glibc 2.39+). |
+| Linux · Debian / Ubuntu | `Riposte-linux-{amd64,arm64}.deb` | Installs `riposte-gui` and a desktop launcher without overwriting `/usr/bin/riposte`. |
+
+> **macOS first launch (unsigned app):** Until Apple Developer ID notarization is added, `Riposte.app` is ad-hoc signed, so macOS Gatekeeper flags downloaded `.dmg` builds as damaged or from an unidentified developer. After dragging `Riposte.app` into `/Applications`, clear the quarantine attribute once:
+>
+> ```sh
+> xattr -cr /Applications/Riposte.app
+> ```
+
+**Build or install from `main`:** On Apple Silicon macOS, install [mise](https://mise.jdx.dev) and the Xcode command line tools, then run from a checkout you trust:
 
 ```sh
 mise trust
 mise install
 mise run gui-dev -- --demo
+mise run gui-install
 ```
 
-The first build downloads dependencies. See [desktop build requirements](docs/gui-architecture.md#build-and-verification) for other platforms. For your own PRs, [install the CLI](#install) and [set up your teams](#first-run) once, then run `mise run gui-dev`.
+`mise run gui-install` builds a release `~/Applications/Riposte.app` with its bundled CLI. See [desktop build requirements](docs/gui-architecture.md#build-and-verification) for Linux (including pinned Zig `0.17.1` via `scripts/install-zig.sh`) and offline builds.
 
 Open Commands with `⌘K` (Linux `Ctrl+K`). Use `⌘B` (Linux `Alt+B`) to return from an agent’s terminal to the Inbox. Switching PRs keeps agents running. Quitting ends sessions started in the app. [Desktop guide](https://riposte.zunh.dev/docs/#desktop) · [All desktop shortcuts](docs/gui-design.md#keyboard-and-decisions)
 
