@@ -440,40 +440,51 @@ impl Inbox {
             .child(self.actions(d, item, cx));
         let mut checklist = col().gap(px(7.)).child(bold("Readiness", 15., c.ink));
         let mut checks = vec![];
+        let mut push_check = |symbol: Glyph, color: u32, text: &str| {
+            let index = checks.len();
+            // Center the glyph inside the first text line's box so single-line
+            // and wrapped readiness labels align identically on line 1.
+            checks.push(
+                row()
+                    .gap(px(8.))
+                    .items_start()
+                    .flex_1()
+                    .child(
+                        row().h(line_height(13.)).flex_shrink_0().child(
+                            div()
+                                .id(format!("readiness-icon-{index}"))
+                                .test_support()
+                                .size(px(15.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(symbol.draw(15., color)),
+                        ),
+                    )
+                    .child(
+                        label(text, 13., c.second)
+                            .id(format!("readiness-label-{index}"))
+                            .test_support()
+                            .min_w_0()
+                            .flex_1(),
+                    ),
+            );
+        };
         for entry in &item.readiness {
             let (symbol, color) = match entry.state {
                 ReadinessState::Pass => (Glyph::Approved, c.good),
                 ReadinessState::Pending => (Glyph::Clock, c.sub),
                 ReadinessState::Fail => (Glyph::Clear, c.bad),
             };
-            checks.push(
-                row()
-                    .gap(px(8.))
-                    .items_start()
-                    .flex_1()
-                    .child(symbol.draw(15., color))
-                    .child(label(&entry.label, 13., c.second).flex_1()),
-            );
+            push_check(symbol, color, &entry.label);
         }
         if let Some(desc) = item.pending_reviews.details_label() {
-            checks.push(
-                row()
-                    .gap(px(7.))
-                    .flex_1()
-                    .child(Glyph::Clock.draw(15., c.sub))
-                    .child(
-                        label(
-                            format!(
-                                "{}  {}",
-                                desc,
-                                item.pending_reviews.display_names().join(", ")
-                            ),
-                            13.,
-                            c.second,
-                        )
-                        .flex_1(),
-                    ),
+            let pending = format!(
+                "{}  {}",
+                desc,
+                item.pending_reviews.display_names().join(", ")
             );
+            push_check(Glyph::Clock, c.sub, &pending);
         }
         let mut elements = checks.into_iter();
         while let Some(left) = elements.next() {

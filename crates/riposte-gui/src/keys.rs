@@ -345,23 +345,25 @@ impl Inbox {
                     });
             }
             K::GoAhead | K::NotYet => {
-                return d
-                    .open_hold
-                    .as_ref()
-                    .map_or(Explain("No go-ahead pending."), |plan| {
+                return decisions::active_hold(d, self.snapshot.captured_at).map_or(
+                    Explain("No go-ahead pending."),
+                    |plan| {
                         Show(Dialog::Hold {
                             plan: Box::new(plan.clone()),
                             agent: provider,
                             defer: action == K::NotYet,
                             stale: !decisions::same_plan(&self.snapshot, plan),
                         })
-                    });
+                    },
+                );
             }
             K::Main => {
                 if let Some(q) = &d.open_question {
                     return Show(Dialog::Ask(Box::new(q.clone()), provider));
                 }
-                let Some(kind) = primary.filter(|_| d.open_hold.is_none()) else {
+                let Some(kind) = primary
+                    .filter(|_| decisions::active_hold(d, self.snapshot.captured_at).is_none())
+                else {
                     return Details;
                 };
                 if session.is_some() || d.session.as_ref().is_some_and(|s| s.can_attach) {

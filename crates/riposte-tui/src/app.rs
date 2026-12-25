@@ -733,6 +733,11 @@ impl UiState {
                                 .to_owned(),
                                 latest_sha: Some(pr_sha),
                             }
+                        } else if !ga.hold.is_heartbeat_fresh(snapshot.captured_at) {
+                            FrozenHoldInfo {
+                                sentence: "Hold expired. Nothing sent.".to_owned(),
+                                latest_sha: None,
+                            }
                         } else {
                             FrozenHoldInfo {
                                 sentence: StaleReason::PlanChanged.sentence().to_owned(),
@@ -836,6 +841,8 @@ impl UiState {
                         self.dirty = true;
                         continue;
                     }
+
+                    ga.hold.heartbeat_at = live_hold.heartbeat_at;
 
                     // Same exact revision transitioning verification (e.g. CacheLag -> Verified).
                     if ga.verification != *live_ver

@@ -15,10 +15,11 @@ use crate::clean::clean_single_line;
 use crate::pull::{
     Blocker, CheckRollup, Mergeability, PendingReviewsCompleteness, PendingReviewsSummary,
     PrEventKind, PrKey, PrLifecycleState, PullRequest, ReadinessItem, Review, ReviewDecision,
-    ReviewProgress, ReviewRequest, ReviewSummary, ReviewVerdict, ThreadSummary, Viewer, blockers,
-    count_rounds, eligible_workflows, is_blocked_explained, is_merge_ready, is_stacked_base,
-    is_update_bot, primary_role, readiness_items_for_viewer, review_progress,
-    rollup_required_checks, summarize_pending_reviews, summarize_reviews, summarize_threads,
+    ReviewProgress, ReviewRequest, ReviewSummary, ReviewVerdict, ThreadSummary,
+    UnstableChecksState, Viewer, blockers, classify_unstable_checks, count_rounds,
+    eligible_workflows, is_blocked_explained, is_merge_ready, is_stacked_base, is_update_bot,
+    primary_role, readiness_items_for_viewer, review_progress, rollup_required_checks,
+    summarize_pending_reviews, summarize_reviews, summarize_threads,
 };
 pub use crate::week::{
     Weekday, WorkHours, WorkingCalendar, WorkingSchedule, format_compact_age, format_duration_words,
@@ -1020,15 +1021,31 @@ fn build_overview_facts(
                     });
                 }
             }
-            Mergeability::Unstable => {
-                if !matches!(check_rollup, CheckRollup::Failed(_)) {
-                    facts.push(OverviewFact {
-                        kind: OverviewFactKind::MergeObstacle,
-                        tone: OverviewFactTone::Bad,
-                        text: "Checks failing".to_owned(),
-                    });
+            Mergeability::Unstable => match classify_unstable_checks(pr) {
+                Some(UnstableChecksState::Pending(_)) => {
+                    if !consumes_checks
+                        && !matches!(
+                            check_rollup,
+                            CheckRollup::Failed(_) | CheckRollup::Running(_)
+                        )
+                    {
+                        facts.push(OverviewFact {
+                            kind: OverviewFactKind::MergeObstacle,
+                            tone: OverviewFactTone::Quiet,
+                            text: "Checks running".to_owned(),
+                        });
+                    }
                 }
-            }
+                Some(UnstableChecksState::Failing) | None => {
+                    if !matches!(check_rollup, CheckRollup::Failed(_)) {
+                        facts.push(OverviewFact {
+                            kind: OverviewFactKind::MergeObstacle,
+                            tone: OverviewFactTone::Bad,
+                            text: "Checks failing".to_owned(),
+                        });
+                    }
+                }
+            },
             Mergeability::Unknown => facts.push(OverviewFact {
                 kind: OverviewFactKind::MergeObstacle,
                 tone: OverviewFactTone::Quiet,
@@ -1285,6 +1302,14 @@ fn merge_conflicts_clause() -> RowClause {
     .urgent()
 }
 
+fn has_running_checks(pr: &PullRequest, check_rollup: &CheckRollup) -> bool {
+    matches!(check_rollup, CheckRollup::Running(_))
+        || matches!(
+            classify_unstable_checks(pr),
+            Some(UnstableChecksState::Pending(_))
+        )
+}
+
 fn checks_failed_clause(pr: &PullRequest, check_rollup: &CheckRollup) -> Option<RowClause> {
     if matches!(check_rollup, CheckRollup::Failed(_)) {
         Some(
@@ -1295,7 +1320,10 @@ fn checks_failed_clause(pr: &PullRequest, check_rollup: &CheckRollup) -> Option<
             )
             .urgent(),
         )
-    } else if pr.mergeability == Mergeability::Unstable {
+    } else if matches!(
+        classify_unstable_checks(pr),
+        Some(UnstableChecksState::Failing)
+    ) {
         Some(
             RowClause::new(
                 RowClauseKind::ChecksFailed,
@@ -1525,8 +1553,8 @@ fn classify_author_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
         };
     }
 
-    // 8. Required checks running
-    if matches!(check_rollup, CheckRollup::Running(_)) {
+    // 8. Required checks (or unstable pending checks) running
+    if has_running_checks(pr, &check_rollup) {
         return Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::ChecksRunning,
@@ -1785,7 +1813,7 @@ fn classify_lander_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
     }
 
     // 8. Running checks
-    if matches!(check_rollup, CheckRollup::Running(_)) {
+    if has_running_checks(pr, &check_rollup) {
         return Classification {
             group: AttentionGroup::Waiting,
             reason: AttentionReason::ChecksRunning,
@@ -2331,7 +2359,7 @@ fn reviewer_remaining_condition(
             Some(clean_author.to_owned()),
         );
     }
-    if matches!(check_rollup, CheckRollup::Running(_)) {
+    if has_running_checks(pr, check_rollup) {
         return (
             RowClause::new(
                 RowClauseKind::ChecksRunning,
@@ -4506,5 +4534,119 @@ mod tests {
                 item.readiness
             );
         }
+    }
+
+    #[test]
+    fn unstable_pending_optional_checks_route_to_waiting_not_urgent_failure() {
+        let now = parse_ts("2026-12-21T15:00:00Z");
+        let calendar = WorkingCalendar::new(WorkingSchedule::default(), TimeZone::UTC);
+        let viewer = Viewer::new("jonas");
+        let teams = vec![TeamRule {
+            key: "WEB".to_owned(),
+            repos: vec!["acme/web-app".to_owned()],
+            finish: FinishMode::Hold,
+            agent: None,
+        }];
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &teams,
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &calendar,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+
+        // Author PR with non-required check still running -> Waiting ("Checks running"), not NeedsYou.
+        let mut author_running = make_pr(
+            "acme/web-app#301",
+            "WEB-301 Optional CI running",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        author_running.mergeability = Mergeability::Unstable;
+        author_running.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Pending),
+        ]);
+
+        // Reviewer PR already approved by viewer with optional check still running -> Waiting.
+        let mut reviewer_approved = make_pr(
+            "acme/web-app#302",
+            "WEB-302 Approved with optional CI running",
+            "Mina",
+            "2026-12-21T14:30:00Z",
+        );
+        reviewer_approved.mergeability = Mergeability::Unstable;
+        reviewer_approved.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Pending),
+        ]);
+        reviewer_approved.reviews = vec![Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: parse_ts("2026-12-21T14:40:00Z"),
+            is_bot: false,
+            commit_sha: Some(reviewer_approved.head_sha.clone()),
+        }];
+
+        // Author PR with non-required check actually failing -> NeedsYou ("Checks failing").
+        let mut author_failing = make_pr(
+            "acme/web-app#303",
+            "WEB-303 Optional CI failed",
+            "jonas",
+            "2026-12-21T14:30:00Z",
+        );
+        author_failing.mergeability = Mergeability::Unstable;
+        author_failing.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Failing),
+        ]);
+
+        let board = classify_board(
+            &[author_running, reviewer_approved, author_failing],
+            &[],
+            &ctx,
+        );
+        let find = |slug: &str| {
+            board
+                .items
+                .iter()
+                .find(|i| i.key.slug() == slug)
+                .expect("item")
+        };
+
+        let i1 = find("acme/web-app#301");
+        assert_eq!(i1.group, AttentionGroup::Waiting);
+        assert_eq!(i1.reason, AttentionReason::ChecksRunning);
+        assert_eq!(i1.row_status.primary.text, "Checks running");
+        assert!(!i1.merge_ready);
+        assert!(i1.readiness.iter().any(|r| r.label == "Checks running"));
+        assert!(
+            !i1.readiness
+                .iter()
+                .any(|r| r.label == "Check failures reported")
+        );
+
+        let i2 = find("acme/web-app#302");
+        assert_eq!(i2.group, AttentionGroup::Waiting);
+        assert_eq!(i2.row_status.primary.text, "You approved");
+        assert!(!i2.merge_ready);
+        assert!(i2.readiness.iter().any(|r| r.label == "Checks running"));
+        assert!(
+            !i2.readiness
+                .iter()
+                .any(|r| r.label == "Check failures reported")
+        );
+
+        let i3 = find("acme/web-app#303");
+        assert_eq!(i3.group, AttentionGroup::NeedsYou);
+        assert_eq!(i3.row_status.primary.text, "Checks failing");
+        assert!(!i3.merge_ready);
+        assert!(
+            i3.readiness
+                .iter()
+                .any(|r| r.label == "Check failures reported")
+        );
     }
 }

@@ -26,9 +26,9 @@ use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{
     Blocker, CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey,
     PrLifecycleState, PrNews, PullRequest, ReadinessItem, ReadinessState, ReviewDecision,
-    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, Viewer, blockers,
-    condense_history_events, count_rounds, detect_news, is_stacked_base, readiness_items,
-    review_progress, summarize_pending_reviews,
+    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, UnstableChecksState, Viewer, blockers,
+    classify_unstable_checks, condense_history_events, count_rounds, detect_news, is_stacked_base,
+    readiness_items, review_progress, summarize_pending_reviews,
 };
 use riposte_core::week::{WorkingCalendar, format_duration_words};
 use thiserror::Error;
@@ -674,6 +674,16 @@ pub async fn run_state(
         now,
     )
     .await?;
+    // Clean up any expired open hold left behind by a previously terminated `riposte hold`.
+    let _ = store
+        .close_open_holds_for_session(
+            session.session_id.clone(),
+            request.pr_key.clone(),
+            Some("Hold expired".to_owned()),
+            true,
+            now,
+        )
+        .await;
 
     let (effective_viewer, viewer_budget_deferred) =
         match resolve_viewer_via_reader(reader, store, clock, &request.viewer).await? {
@@ -1075,6 +1085,16 @@ pub async fn run_watch(
         start_wall,
     )
     .await?;
+    // Entering `riposte watch` proves this session is no longer waiting in an earlier hold.
+    let _ = store
+        .close_open_holds_for_session(
+            session.session_id.clone(),
+            request.pr_key.clone(),
+            Some("Session moved on to watch".to_owned()),
+            false,
+            start_wall,
+        )
+        .await;
 
     let result = run_watch_inner(
         reader,
@@ -3184,13 +3204,20 @@ fn evaluate_pr_against_hold(
             }
         }
         Mergeability::Unstable => {
-            return Ok((
+            let ver = if matches!(
+                classify_unstable_checks(pr),
+                Some(UnstableChecksState::Pending(_))
+            ) && !was_ever_verified
+            {
+                // Optional checks are still in progress with zero failures; wait as missing
+                // evidence (matching pending required checks) rather than permanently killing it.
+                HoldVerification::MissingEvidence
+            } else {
                 HoldVerification::Superseded {
                     reason: StaleReason::ChecksChanged,
-                },
-                hold.readiness_evidence.clone(),
-                None,
-            ));
+                }
+            };
+            return Ok((ver, hold.readiness_evidence.clone(), None));
         }
         Mergeability::Blocked => {
             // Approve holds never merge (protected branches routinely report BLOCKED while

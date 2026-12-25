@@ -253,6 +253,72 @@ fn confirmation_stays_pinned_and_enter_never_approves(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn expired_and_abandoned_holds_do_not_advertise_go_ahead_and_open_dialogs_expire(
+    cx: &mut TestAppContext,
+) {
+    let t = TestInbox::new(cx);
+    let original = t.update(cx, |v, w, _| {
+        assert!(w.try_find("Go ahead…").is_some());
+        v.snapshot.clone()
+    });
+
+    // 1. Hold expires while Go-ahead dialog is already open -> confirmation blocks with exact copy.
+    t.click(cx, "Go ahead…");
+    t.update(cx, |v, w, cx| {
+        let Some(Dialog::Hold { plan, .. }) = v.dialog.clone() else {
+            panic!("missing hold dialog");
+        };
+        let mut expired = (*original).clone();
+        let d = expired.pr_details.get_mut(&plan.pr_key).unwrap();
+        let hold = d.open_hold.as_mut().unwrap();
+        hold.heartbeat_at =
+            Some(jiff::Timestamp::from_second(expired.captured_at.as_second() - 90).unwrap());
+        v.receive(Arc::new(expired), w, cx);
+        assert_eq!(
+            decisions::blocked(&v.snapshot, &plan).as_deref(),
+            Some("Hold expired. Nothing sent.")
+        );
+        assert!(matches!(v.dialog, Some(Dialog::Hold { stale: true, .. })));
+    });
+    t.click(cx, "Cancel");
+
+    // 2. With expired hold in Details, the go-ahead callout and shortcuts are hidden.
+    t.update(cx, |v, w, _| {
+        assert!(w.try_find("Go ahead…").is_none());
+        assert!(w.try_find("Not yet").is_none());
+        assert!(matches!(
+            v.pr_action(super::Binding::GoAhead),
+            super::Intent::Explain(_)
+        ));
+    });
+
+    // 3. A verified hold whose session moved on to watching or whose SHA mismatched is also hidden.
+    t.update(cx, |v, w, cx| {
+        let mut watching = (*original).clone();
+        let key = v.selected.clone().unwrap();
+        let d = watching.pr_details.get_mut(&key).unwrap();
+        d.session.as_mut().unwrap().session.watching = true;
+        v.receive(Arc::new(watching), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("Go ahead…").is_none());
+    });
+
+    t.update(cx, |v, w, cx| {
+        let mut mismatched = (*original).clone();
+        let key = v.selected.clone().unwrap();
+        let d = mismatched.pr_details.get_mut(&key).unwrap();
+        d.pull_request.head_sha = "b".repeat(40);
+        v.receive(Arc::new(mismatched), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("Go ahead…").is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn question_revision_and_quit_guard(cx: &mut TestAppContext) {
     let t = TestInbox::new(cx);
     t.click(cx, "acme/api#121");
@@ -984,6 +1050,141 @@ fn adjacent_controls_align_across_inbox_and_dialogs(cx: &mut TestAppContext) {
     t.click(cx, "toggle-motion");
     t.update(cx, |_, w, _| {
         assert_action_row(w, &["Cancel", "Save changes"])
+    });
+}
+
+#[gpui_kit::test]
+fn readiness_icons_align_with_first_line_of_text(cx: &mut TestAppContext) {
+    use riposte_core::pull::{
+        PendingReviewer, PendingReviewsCompleteness, PendingReviewsSummary, ReadinessItem,
+        ReadinessKind, ReadinessState,
+    };
+
+    let t = TestInbox::new(cx);
+    let line = super::style::line_height(13.);
+    let assert_aligned = |w: &Window, count: usize| {
+        for index in 0..count {
+            let icon = w.find(format!("readiness-icon-{index}")).bounds();
+            let text = w.find(format!("readiness-label-{index}")).bounds();
+            assert_eq!(icon.size, size(px(15.), px(15.)), "icon {index} size");
+            assert_eq!(
+                icon.origin.y + icon.size.height / 2.,
+                text.origin.y + line / 2.,
+                "icon {index} vertical center against first line"
+            );
+            assert_eq!(
+                text.origin.x - (icon.origin.x + icon.size.width),
+                px(8.),
+                "icon {index} horizontal gap"
+            );
+        }
+        for pair in (0..count).step_by(2) {
+            if pair + 1 < count {
+                let left_icon = w.find(format!("readiness-icon-{pair}")).bounds();
+                let right_icon = w.find(format!("readiness-icon-{}", pair + 1)).bounds();
+                let left_text = w.find(format!("readiness-label-{pair}")).bounds();
+                let right_text = w.find(format!("readiness-label-{}", pair + 1)).bounds();
+                assert_eq!(left_icon.origin.y, right_icon.origin.y);
+                assert_eq!(left_text.origin.y, right_text.origin.y);
+            }
+        }
+    };
+
+    // 1. Single-line readiness entries paired with pending reviews.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let selected = v.selected.clone().unwrap();
+        let item = s
+            .board
+            .items
+            .iter_mut()
+            .find(|i| i.key == selected)
+            .unwrap();
+        item.readiness = vec![
+            ReadinessItem::new(
+                ReadinessKind::Checks,
+                ReadinessState::Pass,
+                "No required checks",
+            ),
+            ReadinessItem::new(
+                ReadinessKind::Approvals,
+                ReadinessState::Pending,
+                "No approvals yet",
+            ),
+            ReadinessItem::new(
+                ReadinessKind::Mergeability,
+                ReadinessState::Pass,
+                "No merge conflicts",
+            ),
+        ];
+        item.pending_reviews = PendingReviewsSummary {
+            reviewers: vec![PendingReviewer::Direct {
+                login: "mina".to_owned(),
+                is_viewer: true,
+            }],
+            completeness: PendingReviewsCompleteness::Complete,
+        };
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert_aligned(w, 4);
+        for index in 0..4 {
+            assert_eq!(
+                w.find(format!("readiness-label-{index}"))
+                    .bounds()
+                    .size
+                    .height,
+                line
+            );
+        }
+    });
+
+    // 2. Wrapped multi-line readiness and pending review entries stay anchored to line 1.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let selected = v.selected.clone().unwrap();
+        let item = s
+            .board
+            .items
+            .iter_mut()
+            .find(|i| i.key == selected)
+            .unwrap();
+        item.readiness[0] = ReadinessItem::new(
+            ReadinessKind::Checks,
+            ReadinessState::Fail,
+            "Required integration checks failed across multiple matrix jobs in acme/web-app",
+        );
+        item.pending_reviews = PendingReviewsSummary {
+            reviewers: vec![
+                PendingReviewer::Direct {
+                    login: "mina".to_owned(),
+                    is_viewer: false,
+                },
+                PendingReviewer::Direct {
+                    login: "jonas".to_owned(),
+                    is_viewer: false,
+                },
+                PendingReviewer::Direct {
+                    login: "aiko".to_owned(),
+                    is_viewer: false,
+                },
+                PendingReviewer::Team {
+                    slug: "web".to_owned(),
+                },
+            ],
+            completeness: PendingReviewsCompleteness::Complete,
+        };
+        v.receive(Arc::new(s), w, cx);
+    });
+    cx.simulate_window_resize(t.window, size(px(900.), px(800.)));
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        let b0 = w.find("readiness-label-0").bounds();
+        let b3 = w.find("readiness-label-3").bounds();
+        assert!(b0.size.height > line, "b0={b0:?} line={line:?}");
+        assert!(b3.size.height > line, "b3={b3:?} line={line:?}");
+        assert_aligned(w, 4);
     });
 }
 

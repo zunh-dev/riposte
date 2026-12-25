@@ -79,6 +79,12 @@ The system MUST model mergeability (`Mergeable`, `Conflicting`, `Behind`, `Block
 - **THEN** `is_merge_ready` is false, board `RowStatus` explains `Waiting for 2 reviews` without mentioning `Checks pass` or `Merge status pending`, and Details omits redundant generic merge obstacle lines while showing checks, approvals, and `Pending reviews (2)  Aiko, team WEB`
 - **AND** when `Mergeability::Blocked` has no other active blocker, both board and Details surface `Blocked by repo rules`
 
+#### Scenario: Unstable merge state distinguishes pending optional checks from failures
+
+- **WHEN** an open pull request reports unstable mergeability with complete check evidence showing zero failing checks and at least one pending non-required check
+- **THEN** `is_merge_ready` stays false, readiness reports pending `Checks running` rather than failing `Check failures reported`, and board classification treats the checks as non-urgent `Checks running` (`Waiting` for author and lander roles) without duplicating `Checks running` when required checks are already running
+- **AND** when any loaded check is failing or check evidence is missing or contains no pending checks to explain unstable mergeability, readiness reports failing `Check failures reported` and board classification surfaces urgent `Checks failing`
+
 #### Scenario: Teammate pull request tracks viewer-initiated threads and effective verdicts accurately
 
 - **WHEN** a teammate pull request has viewer-initiated threads open, later resolved with new commits pushed, or an effective viewer approval followed by a comment-only review

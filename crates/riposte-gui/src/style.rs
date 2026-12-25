@@ -112,10 +112,13 @@ pub fn col() -> Div {
 pub fn space() -> Div {
     div().flex_1()
 }
+pub fn line_height(size: f32) -> Pixels {
+    px(size + 6.)
+}
 pub fn label(s: impl AsRef<str>, size: f32, color: u32) -> Div {
     div()
         .text_size(px(size))
-        .line_height(px(size + 6.))
+        .line_height(line_height(size))
         .text_color(rgb(color))
         .child(clean(s.as_ref()))
 }

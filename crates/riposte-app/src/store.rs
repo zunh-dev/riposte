@@ -1408,6 +1408,32 @@ impl SqliteStore {
         .await
     }
 
+    /// Atomically marks lingering open holds for `(session_id, pr_key)` as `Gone`.
+    ///
+    /// When `only_expired` is `true`, only open holds whose heartbeat is missing, older than or
+    /// equal to [`riposte_core::agent::HEARTBEAT_STALE_AFTER_SECS`], or in the future are closed.
+    ///
+    /// # Errors
+    /// Returns [`StoreError`] on SQLite or serialization failure.
+    pub async fn close_open_holds_for_session(
+        &self,
+        session_id: String,
+        pr_key: PrKey,
+        reason: Option<String>,
+        only_expired: bool,
+        now: Timestamp,
+    ) -> Result<usize, StoreError> {
+        self.call(|reply| StoreRequest::CloseOpenHoldsForSession {
+            session_id,
+            pr_key,
+            reason,
+            only_expired,
+            now,
+            reply,
+        })
+        .await
+    }
+
     /// Allocates the next strictly increasing monotonic refresh sequence number from SQLite inside
     /// `BEGIN IMMEDIATE` so refresh ordering is shared and linearizable across independent
     /// processes and verifiers.
@@ -2057,6 +2083,14 @@ enum StoreRequest {
         reason: Option<String>,
         now: Timestamp,
         reply: oneshot::Sender<Result<bool, StoreError>>,
+    },
+    CloseOpenHoldsForSession {
+        session_id: String,
+        pr_key: PrKey,
+        reason: Option<String>,
+        only_expired: bool,
+        now: Timestamp,
+        reply: oneshot::Sender<Result<usize, StoreError>>,
     },
     AllocateRefreshSeq {
         reply: oneshot::Sender<Result<u64, StoreError>>,
@@ -2920,6 +2954,26 @@ fn run_actor_loop(mut conn: Connection, db_path: &Path, mut rx: mpsc::Receiver<S
             } => {
                 let res =
                     handle_mark_hold_gone(&mut conn, &hold_id, revision, reason.as_deref(), now);
+                let ok = res.is_ok();
+                let _ = reply.send(res);
+                ok
+            }
+            StoreRequest::CloseOpenHoldsForSession {
+                session_id,
+                pr_key,
+                reason,
+                only_expired,
+                now,
+                reply,
+            } => {
+                let res = handle_close_open_holds_for_session(
+                    &mut conn,
+                    &session_id,
+                    &pr_key,
+                    reason.as_deref(),
+                    only_expired,
+                    now,
+                );
                 let ok = res.is_ok();
                 let _ = reply.send(res);
                 ok
@@ -4373,6 +4427,50 @@ fn handle_mark_hold_gone(
 ) -> Result<bool, StoreError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let updated = mark_hold_gone_in_tx(&tx, hold_id, revision, reason, now)?;
+    tx.commit()?;
+    Ok(updated)
+}
+
+fn handle_close_open_holds_for_session(
+    conn: &mut Connection,
+    session_id: &str,
+    pr_key: &PrKey,
+    reason: Option<&str>,
+    only_expired: bool,
+    now: Timestamp,
+) -> Result<usize, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let slug = pr_key.slug();
+    let now_nanos = ts_to_nanos(now)?;
+    let cleaned_reason = reason
+        .map(clean_single_line)
+        .filter(|text| !text.is_empty());
+    let gone_state = serde_json::to_string(&HoldState::Gone {
+        reason: cleaned_reason,
+    })?;
+    let updated = if only_expired {
+        // Matches `is_heartbeat_fresh` (< 90 s strictly): missing, >= 90 s old, or future.
+        let cutoff = now
+            .checked_sub(jiff::SignedDuration::from_secs(
+                riposte_core::agent::HEARTBEAT_STALE_AFTER_SECS,
+            ))
+            .map_err(|_| StoreError::CorruptData("timestamp underflow".to_owned()))?;
+        let stale_cutoff = ts_to_nanos(cutoff)?;
+        tx.execute(
+            "UPDATE holds
+             SET state_kind = 'gone', state_json = ?1, updated_at = ?2
+             WHERE session_id = ?3 AND pr_key = ?4 AND state_kind = 'open'
+                   AND (heartbeat_at IS NULL OR heartbeat_at <= ?5 OR heartbeat_at > ?2)",
+            params![gone_state, now_nanos, session_id, slug, stale_cutoff],
+        )?
+    } else {
+        tx.execute(
+            "UPDATE holds
+             SET state_kind = 'gone', state_json = ?1, updated_at = ?2
+             WHERE session_id = ?3 AND pr_key = ?4 AND state_kind = 'open'",
+            params![gone_state, now_nanos, session_id, slug],
+        )?
+    };
     tx.commit()?;
     Ok(updated)
 }

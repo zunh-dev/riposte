@@ -56,11 +56,36 @@ pub fn workflow_name(kind: WorkflowKind) -> &'static str {
         WorkflowKind::Fleche => "Flèche",
     }
 }
+pub fn active_hold(d: &PrDetailSnapshot, now: jiff::Timestamp) -> Option<&HoldRecord> {
+    let hold = d.open_hold.as_ref()?;
+    if !hold.is_open()
+        || !hold.is_heartbeat_fresh(now)
+        || hold.verification.is_superseded()
+        || matches!(
+            d.hold_verification,
+            Some(HoldVerification::Superseded { .. })
+        )
+        || d.pull_request.state != riposte_core::pull::PrLifecycleState::Open
+        || d.session
+            .as_ref()
+            .is_some_and(|s| s.session.stopped || s.session.watching)
+    {
+        return None;
+    }
+    if hold.verification.can_confirm()
+        && !d.pull_request.head_sha.is_empty()
+        && d.pull_request.head_sha != hold.head_sha
+    {
+        return None;
+    }
+    Some(hold)
+}
+
 pub fn same_plan(s: &DashboardSnapshot, h: &HoldRecord) -> bool {
     let Some(d) = s.pr_details.get(&h.pr_key) else {
         return false;
     };
-    let Some(current) = &d.open_hold else {
+    let Some(current) = active_hold(d, s.captured_at) else {
         return false;
     };
     current.id == h.id
@@ -72,12 +97,6 @@ pub fn same_plan(s: &DashboardSnapshot, h: &HoldRecord) -> bool {
         && current.merge_plan == h.merge_plan
         && current.review_lines == h.review_lines
         && current.impact == h.impact
-        && current.is_open()
-        && !matches!(
-            d.hold_verification,
-            Some(HoldVerification::Superseded { .. })
-        )
-        && !matches!(current.verification, HoldVerification::Superseded { .. })
         && (d.pull_request.head_sha == h.head_sha
             || matches!(
                 d.hold_verification,
@@ -89,6 +108,18 @@ pub fn same_plan(s: &DashboardSnapshot, h: &HoldRecord) -> bool {
             ))
 }
 pub(super) fn blocked(s: &DashboardSnapshot, h: &HoldRecord) -> Option<String> {
+    let expired = s
+        .pr_details
+        .get(&h.pr_key)
+        .and_then(|d| d.open_hold.as_ref())
+        .filter(|cur| cur.id == h.id && cur.revision == h.revision)
+        .map_or_else(
+            || !h.is_heartbeat_fresh(s.captured_at),
+            |cur| !cur.is_heartbeat_fresh(s.captured_at),
+        );
+    if expired {
+        return Some("Hold expired. Nothing sent.".into());
+    }
     if !same_plan(s, h) {
         return Some("This plan is out of date. Close it to review the latest version.".into());
     }
@@ -98,7 +129,7 @@ pub(super) fn blocked(s: &DashboardSnapshot, h: &HoldRecord) -> Option<String> {
     let d = s.pr_details.get(&h.pr_key)?;
     match d.hold_verification {
         Some(HoldVerification::Verified) => {
-            let current = d.open_hold.as_ref()?;
+            let current = active_hold(d, s.captured_at)?;
             current
                 .validate_for_go_at(&h.id, h.revision, &h.session_id, &h.head_sha, s.captured_at)
                 .err()
@@ -223,7 +254,18 @@ impl Inbox {
 
     pub fn check_dialog(&mut self) {
         if let Some(Dialog::Hold { plan, stale, .. }) = &mut self.dialog {
-            *stale |= !same_plan(&self.snapshot, plan);
+            if same_plan(&self.snapshot, plan) {
+                if let Some(current) = self
+                    .snapshot
+                    .pr_details
+                    .get(&plan.pr_key)
+                    .and_then(|d| active_hold(d, self.snapshot.captured_at))
+                {
+                    plan.heartbeat_at = current.heartbeat_at;
+                }
+            } else {
+                *stale = true;
+            }
         }
     }
 
@@ -249,7 +291,7 @@ impl Inbox {
                 )))
             },
         );
-        if let Some(plan) = &d.open_hold {
+        if let Some(plan) = active_hold(d, self.snapshot.captured_at) {
             let show = |defer| {
                 Show(Dialog::Hold {
                     plan: Box::new(plan.clone()),
@@ -488,8 +530,21 @@ impl Inbox {
                 }
             }
         }
+        let expired = !h.is_heartbeat_fresh(self.snapshot.captured_at)
+            || self
+                .snapshot
+                .pr_details
+                .get(&h.pr_key)
+                .and_then(|d| d.open_hold.as_ref())
+                .is_some_and(|cur| {
+                    cur.id == h.id
+                        && cur.revision == h.revision
+                        && !cur.is_heartbeat_fresh(self.snapshot.captured_at)
+                });
         form.child(bold(
-            if stale {
+            if expired {
+                "Hold expired. Nothing sent."
+            } else if stale {
                 "This plan is out of date. Close it to review the latest version."
             } else {
                 "Waiting for confirmation…"
