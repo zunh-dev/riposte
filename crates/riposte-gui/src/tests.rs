@@ -1722,3 +1722,220 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
         );
     });
 }
+
+#[test]
+fn provider_skill_summary_handles_single_and_multi_dir_providers() {
+    use riposte_app::skills::{
+        EMBEDDED_VERSION, SkillEnv, SkillFileStatus, SkillInstallState, SkillName, inspect_skills,
+        load_embedded_skills,
+    };
+    use riposte_core::agent::AgentProvider;
+    use std::path::PathBuf;
+
+    let env = SkillEnv::new(
+        Some(PathBuf::from("/nonexistent/riposte-test-home")),
+        None,
+        Some(PathBuf::from("/nonexistent/riposte-test-xdg")),
+    );
+    let assets = load_embedded_skills();
+    let missing_files = inspect_skills(&env, &AgentProvider::ALL, &assets).unwrap();
+
+    // Real provider layout: Claude has 1 skill dir (4 files); Antigravity, Codex, Grok have 2 (8 files).
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Claude, &missing_files),
+        ("4 missing".into(), false)
+    );
+    for provider in [
+        AgentProvider::Antigravity,
+        AgentProvider::Codex,
+        AgentProvider::Grok,
+    ] {
+        assert_eq!(
+            super::settings::provider_skill_summary(provider, &missing_files),
+            ("8 files missing (2 dirs)".into(), false)
+        );
+    }
+
+    // All files up to date across every provider directory must report 4/4 (not 8/4).
+    let up_to_date_files: Vec<SkillFileStatus> = missing_files
+        .iter()
+        .cloned()
+        .map(|mut status| {
+            status.state = SkillInstallState::UpToDate {
+                version: EMBEDDED_VERSION.to_owned(),
+            };
+            status
+        })
+        .collect();
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Claude, &up_to_date_files),
+        ("Up to date (4/4)".into(), true)
+    );
+    for provider in [
+        AgentProvider::Antigravity,
+        AgentProvider::Codex,
+        AgentProvider::Grok,
+    ] {
+        assert_eq!(
+            super::settings::provider_skill_summary(provider, &up_to_date_files),
+            ("Up to date (4/4 · 2 dirs)".into(), true)
+        );
+    }
+
+    // Mixed multi-dir states clarify file counts and directory count.
+    let mut mixed_antigravity = up_to_date_files.clone();
+    for status in &mut mixed_antigravity {
+        if status.target_path.to_string_lossy().contains(".gemini") {
+            status.state = SkillInstallState::NotInstalled;
+        }
+    }
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Antigravity, &mixed_antigravity),
+        ("4 files up to date · 4 missing (2 dirs)".into(), false)
+    );
+
+    let mut one_hand_edited = up_to_date_files.clone();
+    if let Some(first) = one_hand_edited
+        .iter_mut()
+        .find(|s| s.providers.contains(&AgentProvider::Codex))
+    {
+        first.state = SkillInstallState::HandEdited {
+            installed_version: Some("0.7.0".into()),
+            expected_version: EMBEDDED_VERSION.to_owned(),
+        };
+    }
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Codex, &one_hand_edited),
+        ("7 files up to date · 1 hand-edited (2 dirs)".into(), false)
+    );
+
+    // Singular "file" when exactly one file is in the first multi-dir status bucket.
+    let mut single_up_to_date = missing_files.clone();
+    if let Some(first) = single_up_to_date
+        .iter_mut()
+        .find(|s| s.providers.contains(&AgentProvider::Grok))
+    {
+        first.state = SkillInstallState::UpToDate {
+            version: EMBEDDED_VERSION.to_owned(),
+        };
+    }
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Grok, &single_up_to_date),
+        ("1 file up to date · 7 missing (2 dirs)".into(), false)
+    );
+
+    // Outdated across all files in two dirs.
+    let outdated_files: Vec<SkillFileStatus> = missing_files
+        .iter()
+        .cloned()
+        .map(|mut status| {
+            status.state = SkillInstallState::OutdatedManaged {
+                installed_version: Some("0.7.0".into()),
+                expected_version: EMBEDDED_VERSION.to_owned(),
+            };
+            status
+        })
+        .collect();
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Antigravity, &outdated_files),
+        ("8 files outdated (2 dirs)".into(), false)
+    );
+
+    // Single-dir mixed states stay concise without redundant "files"/"dirs" wording.
+    let mut mixed_claude = up_to_date_files.clone();
+    let mut claude_entries: Vec<_> = mixed_claude
+        .iter_mut()
+        .filter(|s| s.providers.contains(&AgentProvider::Claude))
+        .collect();
+    claude_entries[0].state = SkillInstallState::OutdatedManaged {
+        installed_version: Some("0.7.0".into()),
+        expected_version: EMBEDDED_VERSION.to_owned(),
+    };
+    claude_entries[1].state = SkillInstallState::HandEdited {
+        installed_version: Some("0.7.0".into()),
+        expected_version: EMBEDDED_VERSION.to_owned(),
+    };
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Claude, &mixed_claude),
+        ("2 up to date · 1 outdated · 1 hand-edited".into(), false)
+    );
+
+    // Uninspected and partial-skill edge cases.
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Claude, &[]),
+        ("Not inspected".into(), false)
+    );
+    let partial_claude: Vec<_> = up_to_date_files
+        .iter()
+        .filter(|s| s.providers.contains(&AgentProvider::Claude) && s.skill != SkillName::Riposte)
+        .cloned()
+        .collect();
+    assert_eq!(
+        super::settings::provider_skill_summary(AgentProvider::Claude, &partial_claude),
+        ("Up to date (3/4)".into(), false)
+    );
+}
+
+#[gpui_kit::test]
+fn settings_health_renders_multi_dir_skill_counts_without_overflow(cx: &mut TestAppContext) {
+    use riposte_app::skills::{
+        EMBEDDED_VERSION, SkillEnv, SkillInstallState, inspect_skills, load_embedded_skills,
+    };
+    use riposte_core::agent::AgentProvider;
+    use std::path::PathBuf;
+
+    let env = SkillEnv::new(
+        Some(PathBuf::from("/nonexistent/riposte-test-home")),
+        None,
+        Some(PathBuf::from("/nonexistent/riposte-test-xdg")),
+    );
+    let assets = load_embedded_skills();
+    let up_to_date_files: Vec<_> = inspect_skills(&env, &AgentProvider::ALL, &assets)
+        .unwrap()
+        .into_iter()
+        .map(|mut status| {
+            status.state = SkillInstallState::UpToDate {
+                version: EMBEDDED_VERSION.to_owned(),
+            };
+            status
+        })
+        .collect();
+
+    let t = TestInbox::new(cx);
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.click(cx, "settings-Health");
+    t.update(cx, |v, _, cx| {
+        if let Some(health) = v.settings.as_mut().and_then(|s| s.health.as_mut()) {
+            health.skills = up_to_date_files;
+        }
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        let health = v.settings.as_ref().unwrap().health.as_ref().unwrap();
+        assert_eq!(
+            super::settings::provider_skill_summary(AgentProvider::Claude, &health.skills),
+            ("Up to date (4/4)".into(), true)
+        );
+        let claude_height = w.find("health-skill-claude").bounds().size.height;
+        assert!(claude_height > px(0.));
+        for provider in [
+            AgentProvider::Antigravity,
+            AgentProvider::Codex,
+            AgentProvider::Grok,
+        ] {
+            assert_eq!(
+                super::settings::provider_skill_summary(provider, &health.skills),
+                ("Up to date (4/4 · 2 dirs)".into(), true)
+            );
+            assert_eq!(
+                w.find(format!("health-skill-{}", provider.id()))
+                    .bounds()
+                    .size
+                    .height,
+                claude_height
+            );
+        }
+    });
+}
