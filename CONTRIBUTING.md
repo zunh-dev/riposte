@@ -52,7 +52,7 @@ To refresh project-scoped OpenSpec skills after upgrading `@fission-ai/openspec`
 
 ## Release runners and recovery
 
-macOS builds use GitHub-hosted Apple Silicon by default. To use Blacksmith for tag pushes, connect its runners to this repository and set the Actions variable `RIPOSTE_BLACKSMITH_MACOS` to `true`.
+macOS builds use GitHub-hosted Apple Silicon by default. To use Blacksmith for macOS CI and release builds, connect its runners to this repository and set the Actions variable `RIPOSTE_BLACKSMITH_MACOS` to `true`.
 
 If a runner is unavailable after signing a release, run `gh workflow run release.yml --ref main -f tag=v0.6.2` with the affected version. This read-only rebuild uses GitHub-hosted runners and requires a verified annotated tag pointing to a commit on `main`. It produces all three archives and cannot publish. Verify the tag, workflow commit, smoke tests and archive digests before recovering a release. Keep the signed tag in place.
 
