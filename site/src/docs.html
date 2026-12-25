@@ -69,50 +69,157 @@
       </figure>
 
       <h3 id="desktop-build" class="docs-subhead">
-        Install or build the desktop app
+        Install the desktop app
         <a class="anchor-link" href="#desktop-build" aria-label="Link to desktop installation"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
-      <p>The desktop Inbox is <strong>standalone</strong>: every bundle embeds its own matching <code>riposte</code> CLI, interactive <code>riposte setup</code> onboarding, Settings <strong>Health</strong> diagnostics (Doctor + Skills), and a read-only release check—no separate CLI installation required. Desktop packages ship on <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verified in <code>checksums.txt</code>:</p>
-      <div class="table-scroll" tabindex="0" role="region" aria-label="Desktop release packages">
-        <table class="data-table compact-table">
-          <thead><tr><th scope="col">Platform</th><th scope="col">Package</th><th scope="col">Notes</th></tr></thead>
-          <tbody>
-            <tr><th scope="row">macOS · Apple Silicon</th><td><code>Riposte-darwin-arm64.dmg</code></td><td>Drag <code>Riposte.app</code> into <code>/Applications</code>, then run <code>xattr -cr</code> once below.</td></tr>
-            <tr><th scope="row">Linux · portable</th><td><code>Riposte-linux-{amd64,arm64}.AppImage</code></td><td><code>chmod +x</code> and run directly on glibc 2.39+.</td></tr>
-            <tr><th scope="row">Linux · Debian / Ubuntu</th><td><code>Riposte-linux-{amd64,arm64}.deb</code></td><td>Exposes <code>riposte-gui</code> and a desktop launcher without touching <code>/usr/bin/riposte</code>.</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="callout callout-need">
-        <p class="callout-title"><svg aria-hidden="true"><use href="#warn"/></svg>macOS first launch (unsigned app)</p>
-        <p>Release <code>.dmg</code> bundles are ad-hoc signed without an Apple Developer ID yet, so macOS Gatekeeper warns that <code>Riposte.app</code> is damaged or from an unidentified developer. After dragging <code>Riposte.app</code> into <code>/Applications</code>, clear its quarantine attribute once:</p>
-      </div>
-      <div class="code-box" data-copy-scope>
-        <div class="code-box-head"><span class="code-lang">sh · macOS — run once after copying to /Applications</span></div>
-        <div class="code-box-row">
-          <pre class="code-pre code-wrap"><code data-copy-text>xattr -cr /Applications/Riposte.app</code></pre>
-          <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+      <p>The desktop Inbox is <strong>standalone</strong>: every bundle embeds its own matching <code>riposte</code> CLI, interactive <strong>Run setup</strong> onboarding inside the window, Settings → <strong>Health</strong> (Doctor + Skills), and an opt-out 24-hour release check (<code>[updates].check</code>). You do not need a separate CLI install. Prebuilt packages ship on <a href="{{REPO_URL}}/releases">GitHub Releases</a> and are verified in <code>checksums.txt</code>.</p>
+      <div class="install-tabs-root">
+        <div class="desktop-nav" aria-label="Desktop installation platforms">
+          <a class="desktop-tab" href="#desktop-macos">macOS (.dmg)</a>
+          <a class="desktop-tab" href="#desktop-appimage">Linux (AppImage)</a>
+          <a class="desktop-tab" href="#desktop-deb">Linux (.deb)</a>
+          <a class="desktop-tab" href="#desktop-source">From source</a>
+        </div>
+
+        <div id="desktop-macos" class="desktop-panel">
+          <h4>macOS · Apple Silicon (ARM64)</h4>
+          <ol class="manual-steps">
+            <li>
+              <p>Download <code>Riposte-darwin-arm64.dmg</code> and <code>checksums.txt</code> from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, then verify the SHA-256 checksum (continue only if it prints <code>OK</code>):</p>
+              <div class="code-box" data-copy-scope>
+                <div class="code-box-head"><span class="code-lang">sh · verify macOS download</span></div>
+                <div class="code-box-row">
+                  <pre class="code-pre code-wrap"><code data-copy-text>{{MAC_CHECK}}</code></pre>
+                  <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+                </div>
+              </div>
+            </li>
+            <li>
+              <p>Open <code>Riposte-darwin-arm64.dmg</code> and drag <code>Riposte.app</code> into <code>/Applications</code>.</p>
+            </li>
+            <li>
+              <div class="callout callout-need">
+                <p class="callout-title"><svg aria-hidden="true"><use href="#warn"/></svg>Clear macOS quarantine once (unsigned app)</p>
+                <p>Release <code>.dmg</code> bundles are ad-hoc signed without an Apple Developer ID yet, so macOS Gatekeeper warns that <code>Riposte.app</code> is damaged or from an unidentified developer. Run this command once after copying to <code>/Applications</code> (and once again after replacing the app on upgrade):</p>
+              </div>
+              <div class="code-box" data-copy-scope>
+                <div class="code-box-head"><span class="code-lang">sh · macOS — run once after copying to /Applications</span></div>
+                <div class="code-box-row">
+                  <pre class="code-pre code-wrap"><code data-copy-text>xattr -cr /Applications/Riposte.app</code></pre>
+                  <button type="button" class="copy-btn copy-btn-primary" data-copy-btn hidden>Copy</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+          <p class="install-note">Launch <strong>Riposte</strong> from Applications or Spotlight. If <code>config.toml</code> is missing, click <strong>Run setup</strong> right inside the window. To explore sample PRs offline first, run <code>/Applications/Riposte.app/Contents/MacOS/Riposte --demo</code>.</p>
+        </div>
+
+        <div id="desktop-appimage" class="desktop-panel">
+          <h4>Linux · Portable AppImage (x86_64 &amp; ARM64, glibc 2.39+)</h4>
+          <ol class="manual-steps">
+            <li>
+              <p>Download <code>Riposte-linux-amd64.AppImage</code> (x86_64) or <code>Riposte-linux-arm64.AppImage</code> (ARM64) alongside <code>checksums.txt</code> from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, and verify SHA-256:</p>
+              <div class="code-box" data-copy-scope>
+                <div class="code-box-head"><span class="code-lang">sh · verify Linux download</span></div>
+                <div class="code-box-row">
+                  <pre class="code-pre code-wrap"><code data-copy-text>{{LINUX_CHECK}}</code></pre>
+                  <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+                </div>
+              </div>
+            </li>
+            <li>
+              <p>Mark the AppImage executable and run it (add <code>--demo</code> for sample PRs offline):</p>
+              <div class="code-box" data-copy-scope>
+                <div class="code-box-head"><span class="code-lang">sh · portable Linux launch</span></div>
+                <div class="code-box-row">
+                  <pre class="code-pre code-wrap"><code data-copy-text>chmod +x Riposte-linux-*.AppImage
+./Riposte-linux-*.AppImage</code></pre>
+                  <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+          <p class="install-note">On minimal Linux environments without FUSE (<code>libfuse2</code>), launch with <code>./Riposte-linux-*.AppImage --appimage-extract-and-run</code>. The companion <code>riposte</code> binary is bundled inside the AppImage and does not touch your system <code>PATH</code>.</p>
+        </div>
+
+        <div id="desktop-deb" class="desktop-panel">
+          <h4>Linux · Debian / Ubuntu .deb (x86_64 &amp; ARM64, glibc 2.39+)</h4>
+          <ol class="manual-steps">
+            <li>
+              <p>Download <code>Riposte-linux-amd64.deb</code> (x86_64) or <code>Riposte-linux-arm64.deb</code> (ARM64) alongside <code>checksums.txt</code> from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, and verify SHA-256:</p>
+              <div class="code-box" data-copy-scope>
+                <div class="code-box-head"><span class="code-lang">sh · verify Linux download</span></div>
+                <div class="code-box-row">
+                  <pre class="code-pre code-wrap"><code data-copy-text>{{LINUX_CHECK}}</code></pre>
+                  <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+                </div>
+              </div>
+            </li>
+            <li>
+              <p>Install with <code>apt</code> so runtime dependencies (<code>libfontconfig1</code>, <code>libfreetype6</code>, <code>libxkbcommon0</code>) and the desktop launcher are configured automatically (use <code>arm64</code> on ARM64 machines):</p>
+              <div class="code-box" data-copy-scope>
+                <div class="code-box-head"><span class="code-lang">sh · install .deb package</span></div>
+                <div class="code-box-row">
+                  <pre class="code-pre code-wrap"><code data-copy-text>sudo apt install ./Riposte-linux-amd64.deb</code></pre>
+                  <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+          <p class="install-note">Launch <strong>Riposte</strong> from your application menu or run <code>riposte-gui</code> (<code>riposte-gui --demo</code> for sample PRs). Binaries live in <code>/usr/lib/riposte/</code> and only <code>/usr/bin/riposte-gui</code> is linked onto <code>PATH</code>, so an independent <code>/usr/bin/riposte</code> CLI install is never overwritten. Uninstall anytime with <code>sudo apt remove riposte-desktop</code>.</p>
+        </div>
+
+        <div id="desktop-source" class="desktop-panel">
+          <h4>Build or install from source (macOS &amp; Linux)</h4>
+          <p><strong>macOS (Apple Silicon):</strong> Install Git, <a href="https://mise.jdx.dev">mise</a> and Xcode Command Line Tools. Review <a href="{{REPO_URL}}/blob/main/mise.toml">mise.toml</a> before running <code>mise trust</code>. Local builds need no Zig and no <code>xattr</code> step:</p>
+          <div class="code-box" data-copy-scope>
+            <div class="code-box-head"><span class="code-lang">sh · macOS — try demo or install ~/Applications/Riposte.app</span></div>
+            <div class="code-box-row">
+              <pre class="code-pre code-wrap"><code data-copy-text>git clone {{REPO_URL}}.git
+cd riposte
+mise trust
+mise install
+{{DESKTOP_DEMO}}
+mise run gui-install</code></pre>
+              <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+            </div>
+          </div>
+          <p><strong>Linux (x86_64 &amp; ARM64):</strong> Install the native Wayland/X11/Vulkan/FreeType/Fontconfig development headers, fetch SHA-256-verified Zig <code>0.17.1</code> via <code>scripts/install-zig.sh</code> for <code>libghostty-vt</code>, and build both release binaries:</p>
+          <div class="code-box" data-copy-scope>
+            <div class="code-box-head"><span class="code-lang">sh · Debian / Ubuntu — build from source</span></div>
+            <div class="code-box-row">
+              <pre class="code-pre code-wrap"><code data-copy-text>sudo apt-get install -y build-essential cmake curl pkg-config xz-utils \
+  libfontconfig1-dev libfreetype-dev libvulkan-dev libwayland-dev \
+  libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev
+export ZIG="$(scripts/install-zig.sh)"
+cargo build --release --locked --bin riposte
+cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --bin riposte-gui</code></pre>
+              <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+            </div>
+          </div>
+          <p class="install-note">Use <code>--help</code> for window and theme options or <code>--version</code> to verify the desktop build. For offline macOS builds (<code>GHOSTTY_RELEASE_DIR</code>), see <a href="{{REPO_URL}}/blob/main/docs/gui-architecture.md#build-and-verification">desktop build requirements</a>.</p>
         </div>
       </div>
-      <p>To build or install directly from <code>main</code> on Apple Silicon macOS, install Git, <a href="https://mise.jdx.dev">mise</a> and the Xcode command line tools. For Linux source builds (including pinned Zig <code>0.17.1</code> via <code>scripts/install-zig.sh</code>) or offline builds, see the <a href="{{REPO_URL}}/blob/main/docs/gui-architecture.md#build-and-verification">build requirements</a>.</p>
-      <div class="code-box" data-copy-scope>
-        <div class="code-box-head"><span class="code-lang">sh · get the source</span></div>
-        <div class="code-box-row">
-          <pre class="code-pre code-wrap"><code data-copy-text>git clone {{REPO_URL}}.git
-cd riposte</code></pre>
-          <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+
+      <dl class="support-matrix">
+        <div class="support-row">
+          <dt>macOS</dt>
+          <dd><strong>Apple Silicon (ARM64)</strong> · prebuilt <code>.dmg</code> (ad-hoc signed, one-time <code>xattr -cr</code>) or local <code>mise run gui-install</code></dd>
         </div>
-      </div>
-      <p>Review <a href="{{REPO_URL}}/blob/main/mise.toml">mise.toml</a> before running <code>mise trust</code>. Then install the pinned tools and open the demo (or run <code>mise run gui-install</code> for a release <code>~/Applications/Riposte.app</code>). The demo uses sample data and needs no accounts or agents.</p>
-      <div class="code-box" data-copy-scope>
-        <div class="code-box-head"><span class="code-lang">sh · from the repository root</span></div>
-        <div class="code-box-row">
-          <pre class="code-pre code-wrap"><code data-copy-text>mise install
-{{DESKTOP_DEMO}}</code></pre>
-          <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
+        <div class="support-row">
+          <dt>Linux</dt>
+          <dd><strong>x86_64 &amp; ARM64, glibc 2.39+</strong> (Wayland / X11 + Vulkan) · portable <code>.AppImage</code> or Debian/Ubuntu <code>.deb</code></dd>
         </div>
-      </div>
-      <p>Use <code>mise run gui-dev -- --help</code> for window and theme options or <code>mise run gui-dev -- --version</code> to check the desktop build. For live PRs, launch the app and click <strong>Run setup</strong> inside the window if <code>config.toml</code> is not configured yet.</p>
+        <div class="support-row">
+          <dt>Windows</dt>
+          <dd><strong>Native Windows desktop planned</strong> · today, run the terminal dashboard &amp; CLI in <a href="#windows-wsl">WSL 2</a></dd>
+        </div>
+        <div class="support-row">
+          <dt>Standalone</dt>
+          <dd>Every desktop bundle ships its own matching <code>riposte</code> CLI; installing the separate <a href="#install">terminal CLI</a> is optional</dd>
+        </div>
+      </dl>
 
       <h3 id="desktop-launch" class="docs-subhead">
         Start a round
@@ -1545,7 +1652,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
         Installation and PATH
         <a class="anchor-link" href="#installation-help" aria-label="Link to Installation troubleshooting"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
-      <p>Verify your CPU architecture and Linux glibc support against the <a href="#install">support matrix</a> (on Windows, use WSL 2 with Ubuntu 24.04+ inside Windows Terminal—see <a href="#windows-wsl">Windows via WSL 2</a>). If <code>shasum</code> or <code>sha256sum</code> mismatches or reports missing files, stop, download <code>checksums.txt</code> and the matching archive into a fresh empty directory, and verify again. If <code>riposte</code> is not found, export <code>~/.local/bin</code> (installer/manual) or <code>~/.cargo/bin</code> (Cargo) on <code>PATH</code>—or ensure <code>mise activate</code> or its shims directory is active when using <code>mise</code>—and confirm <code>riposte --version</code> prints <code>riposte {{VERSION}}</code>.</p>
+      <p>Verify your CPU architecture and Linux glibc support against the <a href="#desktop-build">desktop</a> and <a href="#install">CLI</a> support matrices (on Windows, use WSL 2 with Ubuntu 24.04+ inside Windows Terminal—see <a href="#windows-wsl">Windows via WSL 2</a>). On macOS, if Gatekeeper reports <code>Riposte.app</code> as damaged or from an unidentified developer after dragging from the <code>.dmg</code>, run <code>xattr -cr /Applications/Riposte.app</code> once. On minimal Linux systems without FUSE, run the AppImage with <code>--appimage-extract-and-run</code>. If <code>shasum</code> or <code>sha256sum</code> mismatches or reports missing files, stop, download <code>checksums.txt</code> and the matching file into a fresh empty directory, and verify again. If <code>riposte</code> is not found, export <code>~/.local/bin</code> (installer/manual) or <code>~/.cargo/bin</code> (Cargo) on <code>PATH</code>—or ensure <code>mise activate</code> or its shims directory is active when using <code>mise</code>—and confirm <code>riposte --version</code> prints <code>riposte {{VERSION}}</code>.</p>
 
       <h3 id="missing-pr" class="docs-subhead">
         Missing PR or team tab

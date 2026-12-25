@@ -22,19 +22,33 @@ The Desktop Inbox is **standalone** — each desktop bundle embeds its own match
 
 Desktop release packages ship on [GitHub Releases](https://github.com/zunh-dev/riposte/releases), verified in `checksums.txt`:
 
-| Platform | Package | Notes |
-|---|---|---|
-| macOS · Apple Silicon | `Riposte-darwin-arm64.dmg` | Drag `Riposte.app` into `/Applications`, then clear Gatekeeper quarantine once (see below). |
-| Linux · x86_64 / ARM64 | `Riposte-linux-{amd64,arm64}.AppImage` | Portable single-file app (`chmod +x` and run; glibc 2.39+). |
-| Linux · Debian / Ubuntu | `Riposte-linux-{amd64,arm64}.deb` | Installs `riposte-gui` and a desktop launcher without overwriting `/usr/bin/riposte`. |
+- **macOS (Apple Silicon — `.dmg`):** Download `Riposte-darwin-arm64.dmg` and `checksums.txt`, verify with `shasum -a 256 -c --ignore-missing checksums.txt`, open the `.dmg`, and drag `Riposte.app` into `/Applications`. Because release builds are ad-hoc signed without an Apple Developer ID yet, clear macOS Gatekeeper quarantine once after copying (and once again after upgrading):
 
-> **macOS first launch (unsigned app):** Until Apple Developer ID notarization is added, `Riposte.app` is ad-hoc signed, so macOS Gatekeeper flags downloaded `.dmg` builds as damaged or from an unidentified developer. After dragging `Riposte.app` into `/Applications`, clear the quarantine attribute once:
->
-> ```sh
-> xattr -cr /Applications/Riposte.app
-> ```
+  ```sh
+  xattr -cr /Applications/Riposte.app
+  ```
 
-**Build or install from `main`:** On Apple Silicon macOS, install [mise](https://mise.jdx.dev) and the Xcode command line tools, then run from a checkout you trust:
+  Try sample PRs offline with `/Applications/Riposte.app/Contents/MacOS/Riposte --demo`.
+
+- **Linux portable (`.AppImage`, x86_64 & ARM64, glibc 2.39+):** Download `Riposte-linux-amd64.AppImage` or `Riposte-linux-arm64.AppImage` with `checksums.txt`, verify with `sha256sum -c --ignore-missing checksums.txt`, then run (pass `--demo` for sample PRs or `--appimage-extract-and-run` without FUSE):
+
+  ```sh
+  chmod +x Riposte-linux-*.AppImage
+  ./Riposte-linux-*.AppImage
+  ```
+
+- **Linux Debian / Ubuntu (`.deb`, x86_64 & ARM64, glibc 2.39+):** Download `Riposte-linux-amd64.deb` (or `arm64`) with `checksums.txt`, verify SHA-256, then install (registers the desktop launcher and `riposte-gui` without overwriting `/usr/bin/riposte`; remove anytime with `sudo apt remove riposte-desktop`):
+
+  ```sh
+  sudo apt install ./Riposte-linux-amd64.deb
+  ```
+
+- **Windows:** Native Windows desktop app is planned. Today, use the terminal dashboard and CLI via [WSL 2](#install) inside Windows Terminal.
+
+<details>
+<summary>Build or install the desktop app from source (macOS & Linux)</summary>
+
+On **Apple Silicon macOS**, install [mise](https://mise.jdx.dev) and the Xcode command line tools, then run from a checkout you trust (`mise run gui-install` installs a release `~/Applications/Riposte.app` with its bundled CLI and needs no `xattr`):
 
 ```sh
 mise trust
@@ -43,7 +57,21 @@ mise run gui-dev -- --demo
 mise run gui-install
 ```
 
-`mise run gui-install` builds a release `~/Applications/Riposte.app` with its bundled CLI. See [desktop build requirements](docs/gui-architecture.md#build-and-verification) for Linux (including pinned Zig `0.17.1` via `scripts/install-zig.sh`) and offline builds.
+On **Linux (`x86_64` & `ARM64`)**, install the native Wayland/X11/Vulkan/FreeType/Fontconfig headers, fetch SHA-256-verified Zig `0.17.1` for `libghostty-vt`, and build both release binaries:
+
+```sh
+sudo apt-get install -y build-essential cmake curl pkg-config xz-utils \
+  libfontconfig1-dev libfreetype-dev libvulkan-dev libwayland-dev \
+  libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev
+export ZIG="$(scripts/install-zig.sh)"
+cargo build --release --locked --bin riposte
+cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --bin riposte-gui
+```
+
+See [desktop build requirements](docs/gui-architecture.md#build-and-verification) for offline macOS builds (`GHOSTTY_RELEASE_DIR`).
+
+</details>
 
 Open Commands with `⌘K` (Linux `Ctrl+K`). Use `⌘B` (Linux `Alt+B`) to return from an agent’s terminal to the Inbox. Switching PRs keeps agents running. Quitting ends sessions started in the app. [Desktop guide](https://riposte.zunh.dev/docs/#desktop) · [All desktop shortcuts](docs/gui-design.md#keyboard-and-decisions)
 

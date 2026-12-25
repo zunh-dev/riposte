@@ -687,7 +687,7 @@ function build() {
     pageId: "home",
     brandCurrent: true,
     docsCurrent: false,
-    installHref: "#install",
+    installHref: "#install-desktop",
     styles: HOME_STYLES,
     scripts: HOME_SCRIPTS,
     body: homeBody,
@@ -718,7 +718,7 @@ function build() {
     pageId: "error",
     brandCurrent: false,
     docsCurrent: false,
-    installHref: "/#install",
+    installHref: "/#install-desktop",
     body: errorBody,
   });
 

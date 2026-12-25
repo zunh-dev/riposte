@@ -11,10 +11,12 @@
   const query = one("#query");
   const results = one("#results");
   const methods = all(".method-tab");
+  const desktopTabs = all(".desktop-tab");
   const label = (node) => node.textContent.trim().replace(/\s+/g, " ");
   const jump = (id) => document.getElementById(id);
   const fragment = () => location.hash.slice(1);
   const methodForHash = () => methods.find((link) => link.hash === location.hash);
+  const desktopTabForHash = () => desktopTabs.find((link) => link.hash === location.hash);
   let chapter,
     selection,
     frame = 0;
@@ -70,6 +72,16 @@
     Math.max(0, methods.indexOf(methodForHash())),
     true,
   );
+  const desktopInstall = one(".desktop-nav")
+    ? tabset(
+        one(".desktop-nav"),
+        desktopTabs,
+        all(".desktop-panel"),
+        "desktop-install",
+        Math.max(0, desktopTabs.indexOf(desktopTabForHash())),
+        true,
+      )
+    : null;
   tabset(one(".phone-step-tabs"), all(".step-tab"), all("[data-step-panel]"), "phone", 0, false);
 
   // Highlight with text nodes only. The copy action always uses the untouched source.
@@ -335,10 +347,15 @@
   });
   function follow() {
     if (!fragment() || fragment() === "install") install(0);
+    if (desktopInstall && fragment() === "desktop-build") desktopInstall(0);
     const method = methodForHash();
+    const desktopTab = desktopTabForHash();
     if (method) {
       install(methods.indexOf(method));
       jump("install").scrollIntoView();
+    } else if (desktopInstall && desktopTab) {
+      desktopInstall(desktopTabs.indexOf(desktopTab));
+      jump("desktop-build").scrollIntoView();
     } else if (fragment() === "contents" && small.matches) openChapters();
     else {
       const target = jump(fragment());

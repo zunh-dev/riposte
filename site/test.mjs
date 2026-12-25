@@ -644,6 +644,19 @@ try {
       page.includes("xattr -cr /Applications/Riposte.app"),
       "Both Home and Docs must highlight the unsigned macOS xattr command"
     );
+    for (const desktopSnippet of [
+      "Riposte-darwin-arm64.dmg",
+      "Riposte-linux-amd64.AppImage",
+      "Riposte-linux-amd64.deb",
+      "chmod +x Riposte-linux-*.AppImage",
+      "sudo apt install ./Riposte-linux-amd64.deb",
+      "mise run gui-install",
+    ]) {
+      assert.ok(
+        page.includes(desktopSnippet),
+        `Both Home and Docs must cover desktop install snippet: ${desktopSnippet}`
+      );
+    }
     assert.match(page, /<img [^>]*data-shot="desktop"[^>]*loading="lazy"/);
   }
   for (const theme of ["light", "dark"]) {
@@ -667,6 +680,7 @@ try {
 
   for (const [query, target] of [
     ["GUI", "desktop"], ["TUI", "board"], ["mise run gui-dev", "desktop-build"],
+    ["xattr", "desktop-build"], ["AppImage", "desktop-build"], ["deb", "desktop-build"],
     ["Ask first", "desktop-launch"], ["command palette", "desktop-keys"],
     ["embedded terminal", "desktop-keys"], ["Settings", "desktop-settings"],
   ]) {

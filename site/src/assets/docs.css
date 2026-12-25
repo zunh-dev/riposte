@@ -58,8 +58,10 @@ html {
 .raise,
 .try-board,
 .method-nav,
+.desktop-nav,
 .phone-step-tabs,
 .method-tab,
+.desktop-tab,
 .step-tab,
 .code-box-head,
 .code-lang,
@@ -109,6 +111,7 @@ html {
 .guide-group > a:hover,
 .outline a:hover,
 .method-tab:hover,
+.desktop-tab:hover,
 .step-tab:hover {
   color: var(--ink);
   text-decoration: none;
@@ -441,6 +444,7 @@ html {
   opacity: 1;
 }
 .method-nav,
+.desktop-nav,
 .phone-step-tabs {
   border-bottom: 1px solid var(--line);
   gap: 1.65rem;
@@ -448,6 +452,7 @@ html {
   flex-wrap: wrap;
 }
 .method-tab,
+.desktop-tab,
 .step-tab {
   gap: 0.4rem;
   padding: 0.52rem 0.08rem 0.7rem;
@@ -462,11 +467,13 @@ html {
   letter-spacing: -0.014em;
 }
 .method-tab[aria-selected="true"],
+.desktop-tab[aria-selected="true"],
 .step-tab[aria-selected="true"] {
   border-color: var(--blue);
   color: var(--blue);
 }
-.doc .method-panel > h3 {
+.doc .method-panel > h3,
+.doc .desktop-panel > h4 {
   margin-top: 1.35rem;
   font-size: 1.19rem;
 }
@@ -1040,6 +1047,7 @@ html {
     width: min(94vw, 29rem);
   }
   .method-tab,
+  .desktop-tab,
   .step-tab {
     min-height: 2.8rem;
   }
@@ -1094,14 +1102,17 @@ html {
     gap: 0.22rem;
   }
   .method-nav,
+  .desktop-nav,
   .phone-step-tabs {
     gap: 1.4rem;
     margin-bottom: 1.02rem;
   }
-  .method-nav {
+  .method-nav,
+  .desktop-nav {
     justify-content: flex-start;
   }
   .method-tab,
+  .desktop-tab,
   .step-tab {
     font-size: 0.925rem;
     padding-inline: 0;
@@ -1189,10 +1200,12 @@ html {
   :root {
     --gutter: 1rem;
   }
-  .method-nav {
+  .method-nav,
+  .desktop-nav {
     gap: 0.97rem;
   }
-  .method-tab {
+  .method-tab,
+  .desktop-tab {
     font-size: 0.85rem;
   }
   .code-lang svg,
@@ -1294,6 +1307,7 @@ html {
   .try-board,
   .anchor-link,
   .method-nav,
+  .desktop-nav,
   .phone-step-tabs {
     display: none !important;
   }
@@ -1302,6 +1316,7 @@ html {
     width: auto;
   }
   .method-panel[hidden],
+  .desktop-panel[hidden],
   .phone-step-panel[hidden] {
     display: block !important;
   }
