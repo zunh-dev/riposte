@@ -43,6 +43,11 @@ Details SHALL include identity, blocker, commit, readiness, pending reviewers, t
 - **AND** changing PR or workflow restores the configured finish, while routine refreshes preserve the current choice
 - **AND** a PR with one eligible workflow names it on Start and omits the workflow picker
 
+#### Scenario: Readiness icons align with the first line of text
+
+- **WHEN** Details displays single-line or wrapped readiness entries alongside pending reviews
+- **THEN** every 15-pixel readiness icon centers vertically against the 19-pixel first line of its 13-pixel label with an 8-pixel horizontal gap, and paired columns share the same vertical baseline
+
 ### Requirement: Versioned questions and decisions
 
 The desktop client MUST bind each response to the displayed session, decision ID and revision. Questions SHALL show context, 2–4 options with recommendation first, independent work, reply and delegation. Not yet SHALL support presets and a custom note. Both hold decisions MUST identify the original full head.
@@ -61,6 +66,12 @@ Go ahead MUST open a separate confirmation showing the provider, PR, action, 40-
 - **WHEN** evidence is loading, offline, incomplete or superseded during confirmation
 - **THEN** confirmation is disabled with the reason and the original dialog stays open
 - **AND** a superseded plan can never be confirmed
+
+#### Scenario: Expired or abandoned holds do not advertise go-ahead
+
+- **WHEN** a stored hold has an expired heartbeat (>= 90 seconds old), is superseded, belongs to a closed PR or a stopped or watching session, or mismatches the current commit after verification
+- **THEN** Details hides the go-ahead callout instead of claiming the agent is waiting for go-ahead
+- **AND** if a hold expires while its confirmation dialog is already open, confirmation stays disabled with `Hold expired. Nothing sent.`
 
 ### Requirement: Embedded sessions and focus
 

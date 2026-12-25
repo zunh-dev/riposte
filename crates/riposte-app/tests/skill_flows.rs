@@ -4438,4 +4438,275 @@ mod tests {
         let outcome = hold_handle.await.expect("join").expect("exits GO");
         assert_eq!(format_hold_outcome(&outcome), format!("GO {head}\n"));
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn verify_hold_waits_for_unstable_pending_optional_checks_and_supersedes_on_failure() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_490_000);
+        let head = sha('b');
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+
+        let hold = HoldRecord {
+            id: "hold-opt-pending".to_owned(),
+            revision: 1,
+            session_id: "sess-opt-pending".to_owned(),
+            pr_key: pr_key.clone(),
+            head_sha: head.clone(),
+            action_kind: HoldActionKind::Approve,
+            review_lines: vec!["Looks good.".to_owned()],
+            merge_plan: None,
+            impact: Some("Posts approval.".to_owned()),
+            readiness_evidence: None,
+            state: HoldState::Open,
+            verification: HoldVerification::CacheLag,
+            created_at: t0,
+            heartbeat_at: Some(t0),
+        };
+        let saved = store
+            .upsert_hold_replacing_open(hold, t0)
+            .await
+            .expect("upsert");
+
+        // 1. Live GitHub shape: UNSTABLE with 4 passing + 1 IN_PROGRESS optional checks.
+        let mut pr_pending = make_pr("acme/web-app#95", "Mina", &head, t0);
+        pr_pending.mergeability = Mergeability::Unstable;
+        pr_pending.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Pending),
+        ]);
+        let seq1 = store.allocate_refresh_seq().await.expect("seq1");
+        let res1 = verify_hold_revision(
+            &store,
+            &saved,
+            HoldReadObservation {
+                refresh_seq: seq1,
+                read_started_at: ts(t0.as_second() + 5),
+                is_cached: false,
+                result: HoldReadResult::Detail(Some(Box::new(pr_pending.clone()))),
+            },
+            None,
+            ts(t0.as_second() + 5),
+        )
+        .await
+        .expect("verify pending");
+        assert_eq!(res1.verification, HoldVerification::MissingEvidence);
+
+        // 2. Optional check finishes green -> Clean/Mergeable -> transitions cleanly to Verified!
+        let mut pr_clean = pr_pending.clone();
+        pr_clean.mergeability = Mergeability::Mergeable;
+        pr_clean.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Passing),
+        ]);
+        let seq2 = store.allocate_refresh_seq().await.expect("seq2");
+        let res2 = verify_hold_revision(
+            &store,
+            &saved,
+            HoldReadObservation {
+                refresh_seq: seq2,
+                read_started_at: ts(t0.as_second() + 20),
+                is_cached: false,
+                result: HoldReadResult::Detail(Some(Box::new(pr_clean))),
+            },
+            None,
+            ts(t0.as_second() + 20),
+        )
+        .await
+        .expect("verify clean");
+        assert_eq!(res2.verification, HoldVerification::Verified);
+
+        // 3. After verification, transitioning back to UNSTABLE (even pending) supersedes!
+        let seq3 = store.allocate_refresh_seq().await.expect("seq3");
+        let res3 = verify_hold_revision(
+            &store,
+            &saved,
+            HoldReadObservation {
+                refresh_seq: seq3,
+                read_started_at: ts(t0.as_second() + 25),
+                is_cached: false,
+                result: HoldReadResult::Detail(Some(Box::new(pr_pending))),
+            },
+            None,
+            ts(t0.as_second() + 25),
+        )
+        .await
+        .expect("supersede after verified");
+        assert_eq!(
+            res3.verification,
+            HoldVerification::Superseded {
+                reason: StaleReason::ChecksChanged,
+            }
+        );
+
+        // 4. Separate unverified hold seeing an actual failing optional check supersedes at once.
+        let mut hold2 = saved.clone();
+        hold2.id = "hold-opt-fail".to_owned();
+        hold2.session_id = "sess-opt-fail".to_owned();
+        let saved2 = store
+            .upsert_hold_replacing_open(hold2, ts(t0.as_second() + 30))
+            .await
+            .expect("upsert2");
+        let mut pr_failing = make_pr("acme/web-app#95", "Mina", &head, t0);
+        pr_failing.mergeability = Mergeability::Unstable;
+        pr_failing.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Failing),
+        ]);
+        let seq4 = store.allocate_refresh_seq().await.expect("seq4");
+        let res4 = verify_hold_revision(
+            &store,
+            &saved2,
+            HoldReadObservation {
+                refresh_seq: seq4,
+                read_started_at: ts(t0.as_second() + 35),
+                is_cached: false,
+                result: HoldReadResult::Detail(Some(Box::new(pr_failing))),
+            },
+            None,
+            ts(t0.as_second() + 35),
+        )
+        .await
+        .expect("verify failing");
+        assert_eq!(
+            res4.verification,
+            HoldVerification::Superseded {
+                reason: StaleReason::ChecksChanged,
+            }
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn run_watch_closes_open_session_holds_and_run_state_closes_expired_holds() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_500_000);
+        let head = sha('c');
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        reader.set_detail(make_pr("acme/web-app#95", "Mina", &head, t0));
+
+        // 1. Fresh hold survives `run_state`, while expired hold is marked `Gone`.
+        let session_id = "sess-cleanup-1".to_owned();
+        let fresh_hold = HoldRecord {
+            id: "hold-fresh".to_owned(),
+            revision: 1,
+            session_id: session_id.clone(),
+            pr_key: pr_key.clone(),
+            head_sha: head.clone(),
+            action_kind: HoldActionKind::Approve,
+            review_lines: vec!["LGTM".to_owned()],
+            merge_plan: None,
+            impact: None,
+            readiness_evidence: None,
+            state: HoldState::Open,
+            verification: HoldVerification::Verified,
+            created_at: t0,
+            heartbeat_at: Some(t0),
+        };
+        store
+            .upsert_hold_replacing_open(fresh_hold.clone(), t0)
+            .await
+            .expect("upsert fresh");
+
+        let clock_fresh = TokioSyncedClock::new(ts(t0.as_second() + 30));
+        run_state(
+            &reader,
+            &store,
+            &clock_fresh,
+            StateRequest {
+                pr_key: pr_key.clone(),
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new("jonas"),
+                session_ctx: SessionContext {
+                    provider: Some(AgentProvider::Antigravity),
+                    session_id: Some(session_id.clone()),
+                    ..SessionContext::default()
+                },
+            },
+        )
+        .await
+        .expect("run_state fresh");
+        assert_eq!(
+            store
+                .load_hold("hold-fresh".to_owned())
+                .await
+                .expect("load")
+                .expect("exists")
+                .state,
+            HoldState::Open
+        );
+
+        // Once 90s elapse without heartbeat, `run_state` closes the expired hold as Gone.
+        let clock_expired = TokioSyncedClock::new(ts(t0.as_second() + 90));
+        run_state(
+            &reader,
+            &store,
+            &clock_expired,
+            StateRequest {
+                pr_key: pr_key.clone(),
+                role: Role::Reviewer,
+                all: false,
+                viewer: Viewer::new("jonas"),
+                session_ctx: SessionContext {
+                    provider: Some(AgentProvider::Antigravity),
+                    session_id: Some(session_id.clone()),
+                    ..SessionContext::default()
+                },
+            },
+        )
+        .await
+        .expect("run_state expired");
+        assert!(matches!(
+            store
+                .load_hold("hold-fresh".to_owned())
+                .await
+                .expect("load")
+                .expect("exists")
+                .state,
+            HoldState::Gone { .. }
+        ));
+
+        // 2. Starting `run_watch` immediately closes even a fresh open hold for that session.
+        let mut hold2 = fresh_hold;
+        hold2.id = "hold-before-watch".to_owned();
+        hold2.heartbeat_at = Some(ts(t0.as_second() + 100));
+        store
+            .upsert_hold_replacing_open(hold2, ts(t0.as_second() + 100))
+            .await
+            .expect("upsert before watch");
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let clock_watch = TokioSyncedClock::new(ts(t0.as_second() + 105));
+        let _ = run_watch(
+            &reader,
+            &store,
+            &clock_watch,
+            &cancel,
+            WatchRequest {
+                pr_key: pr_key.clone(),
+                role: Role::Reviewer,
+                watch_checks: false,
+                max_hours: Some(1),
+                viewer: Viewer::new("jonas"),
+                session_ctx: SessionContext {
+                    provider: Some(AgentProvider::Antigravity),
+                    session_id: Some(session_id),
+                    ..SessionContext::default()
+                },
+            },
+        )
+        .await;
+        assert!(matches!(
+            store
+                .load_hold("hold-before-watch".to_owned())
+                .await
+                .expect("load")
+                .expect("exists")
+                .state,
+            HoldState::Gone { .. }
+        ));
+    }
 }

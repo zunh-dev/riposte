@@ -55,8 +55,9 @@ use crate::config::{
     DEFAULT_RELOAD_POLL_INTERVAL, Keymap, ReloadOutcome, RepoConfig,
 };
 use crate::flows::{
-    FlowError, HoldVerificationTracker, fetch_and_verify_hold_revision,
-    fetch_pr_detail_for_workflow, resolve_viewer_budgeted,
+    FlowError, HoldReadObservation, HoldReadResult, HoldVerificationTracker,
+    fetch_and_verify_hold_revision, fetch_pr_detail_for_workflow, resolve_viewer_budgeted,
+    verify_hold_revision,
 };
 use crate::github::{
     BackfillOutcome, BackfillPrHistoryResponse, BackfillResponse, BackfillSearchPageRequest,
@@ -2267,6 +2268,7 @@ impl LiveActor {
         let viewer = self.viewer.clone();
         let focused = self.focused;
         let refresh_gate = self.refresh_gate.clone();
+        let hold_tracker = self.hold_tracker.clone();
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
 
@@ -2297,6 +2299,10 @@ impl LiveActor {
                 }
 
                 let configured_repos = config.configured_repos();
+                // Allocate the monotonic sequence before network reads so any hold registered
+                // while this refresh is in flight safely rejects it as pre-registration.
+                let refresh_started_at = clock.now();
+                let hold_refresh_seq = store.allocate_refresh_seq().await.ok();
                 let result = engine
                     .refresh(
                         &config.owners,
@@ -2306,6 +2312,42 @@ impl LiveActor {
                         focused,
                     )
                     .await;
+
+                if let Some(refresh_seq) = hold_refresh_seq
+                    && matches!(
+                        result,
+                        Ok(RefreshOutcome::Completed { .. } | RefreshOutcome::Partial { .. })
+                    )
+                    && let Ok(open_holds) = store.load_open_holds().await
+                {
+                    for hold in open_holds {
+                        if hold.verification.is_superseded() {
+                            continue;
+                        }
+                        if let Ok(Some(snap)) = store.load_snapshot(hold.pr_key.clone()).await
+                            && snap.pr.detail_loaded
+                            && snap
+                                .detail_refreshed_at
+                                .is_some_and(|t| t >= refresh_started_at)
+                        {
+                            let observed_at = clock.now();
+                            let obs = HoldReadObservation {
+                                refresh_seq,
+                                read_started_at: refresh_started_at,
+                                is_cached: false,
+                                result: HoldReadResult::Detail(Some(Box::new(snap.pr))),
+                            };
+                            let _ = verify_hold_revision(
+                                &store,
+                                &hold,
+                                obs,
+                                Some(hold_tracker.as_ref()),
+                                observed_at,
+                            )
+                            .await;
+                        }
+                    }
+                }
 
                 let next_delay_override = match &result {
                     Err(GitHubError::RateLimited {
@@ -3164,10 +3206,14 @@ impl LiveActor {
             .retain(|(id, rev), _| active_revisions.get(id.as_str()) == Some(rev));
 
         let now_instant = tokio::time::Instant::now();
+        let now_wall = self.clock.now();
         for hold in open_holds {
             let key = (hold.id.clone(), hold.revision);
             if hold.verification.can_confirm() || hold.verification.is_superseded() {
                 self.verified_hold_revisions.insert(key);
+                continue;
+            }
+            if !hold.is_heartbeat_fresh(now_wall) {
                 continue;
             }
             if !matches!(
@@ -3528,17 +3574,48 @@ impl LiveActor {
             self.viewer = restore_viewer_from_metadata(&self.viewer, &refresh_meta);
         }
 
-        // Scan every open hold on EVERY snapshot rebuild (including after unrelated UserActions)
-        // and schedule prioritized non-blocking background verification when still unverified.
+        let session_by_id: BTreeMap<&str, &StoredSession> = stored_sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s))
+            .collect();
+        let pr_by_key: BTreeMap<&PrKey, &PullRequest> = stored_snapshots
+            .iter()
+            .map(|s| (&s.pr.key, &s.pr))
+            .collect();
+
+        // Scan every live open hold on EVERY snapshot rebuild (including after unrelated
+        // UserActions) and schedule prioritized non-blocking background verification when needed.
         if let Some(tx) = bg_tx {
-            self.schedule_pending_hold_verifications(&open_holds, tx);
+            let live_holds: Vec<HoldRecord> = open_holds
+                .iter()
+                .filter(|hold| {
+                    is_live_open_hold(
+                        hold,
+                        pr_by_key.get(&hold.pr_key).copied(),
+                        session_by_id.get(hold.session_id.as_str()).copied(),
+                        now,
+                    )
+                })
+                .cloned()
+                .collect();
+            self.schedule_pending_hold_verifications(&live_holds, tx);
         }
 
         let mut open_hold_by_session: BTreeMap<String, HoldRecord> = BTreeMap::new();
         let mut open_hold_by_pr: BTreeMap<PrKey, HoldRecord> = BTreeMap::new();
         for hold in open_holds {
-            open_hold_by_session.insert(hold.session_id.clone(), hold.clone());
-            open_hold_by_pr.insert(hold.pr_key.clone(), hold);
+            let pr = pr_by_key.get(&hold.pr_key).copied();
+            let sess = session_by_id.get(hold.session_id.as_str()).copied();
+            let hold_still_relevant = hold.is_open()
+                && !hold.verification.is_superseded()
+                && pr.is_none_or(|p| p.state == PrLifecycleState::Open)
+                && sess.is_none_or(|s| !s.stopped && !s.watching);
+            if hold_still_relevant {
+                open_hold_by_session.insert(hold.session_id.clone(), hold.clone());
+            }
+            if is_live_open_hold(&hold, pr, sess, now) {
+                open_hold_by_pr.insert(hold.pr_key.clone(), hold);
+            }
         }
 
         let mut open_question_by_session: BTreeMap<String, QuestionRecord> = BTreeMap::new();
@@ -3948,6 +4025,29 @@ pub fn compute_observed_pr_counts(
         approval_resets,
         merged_elapsed_secs,
     }
+}
+
+fn is_live_open_hold(
+    hold: &HoldRecord,
+    pr: Option<&PullRequest>,
+    session: Option<&StoredSession>,
+    now: Timestamp,
+) -> bool {
+    if !hold.is_open() || !hold.is_heartbeat_fresh(now) || hold.verification.is_superseded() {
+        return false;
+    }
+    if pr.is_some_and(|p| {
+        p.state != PrLifecycleState::Open
+            || (hold.verification.can_confirm()
+                && !p.head_sha.is_empty()
+                && p.head_sha != hold.head_sha)
+    }) {
+        return false;
+    }
+    if session.is_some_and(|s| s.stopped || s.watching) {
+        return false;
+    }
+    true
 }
 
 fn classify_hold_rejection(
@@ -6483,6 +6583,18 @@ finish = "hold"
         let backend = LiveBackend::start(cfg).await.expect("start");
         let mut rx = backend.subscribe();
 
+        // Expired hold must NOT appear in `PrDetailSnapshot.open_hold`, while direct `DecideHold`
+        // still fails closed with exact expired copy.
+        assert!(
+            rx.borrow()
+                .pr_details
+                .get(&pr.key)
+                .expect("detail present")
+                .open_hold
+                .is_none(),
+            "expired hold must be hidden from detail open_hold"
+        );
+
         // Expired verified hold fails closed with exact copy.
         let dec = backend
             .dispatch(UserAction::DecideHold {
@@ -6553,6 +6665,202 @@ finish = "hold"
         assert!(sess_snap.session.unexpected_exit_at.is_some());
         assert!(!sess_snap.can_attach);
         assert!(sess_snap.can_stop);
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn routine_refresh_reverify_supersedes_verified_hold_on_manual_approval() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n\n[[team]]\nkey = \"WEB\"\nrepos = [\"acme/web-app\"]\n",
+        )
+        .expect("write config");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = Timestamp::from_second(1_766_300_000).expect("ts");
+        let head = "1111111111111111111111111111111111111111".to_owned();
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+
+        let mut pr = sample_pr("acme/web-app#95", "WEB-95 Review PR", "Mina", t0);
+        pr.head_sha = head.clone();
+        pr.reviews.clear();
+        pr.required_approvals = 1;
+        pr.mergeability = Mergeability::Mergeable;
+        pr.checks = Some(vec![riposte_core::pull::CheckStatus::required(
+            "ci/test",
+            riposte_core::pull::CheckConclusion::Passing,
+        )]);
+
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: pr.clone(),
+                overview_fingerprint: "fp-before".to_owned(),
+                detail_refreshed_at: Some(t0),
+                updated_at: t0,
+            })
+            .await
+            .expect("upsert pr");
+        store
+            .upsert_session(StoredSession {
+                session_id: "sess-agy-95".to_owned(),
+                pr_key: pr_key.clone(),
+                provider: AgentProvider::Antigravity,
+                role: Role::Reviewer,
+                finish_mode: FinishMode::Hold,
+                rex_block_id: None,
+                external_session_id: None,
+                watching: false,
+                activity: None,
+                terminal_prompt: None,
+                stopped: false,
+                launch_state: SessionLaunchState::Active,
+                unexpected_exit_at: None,
+                heartbeat_at: Some(t0),
+                state_changed_at: t0,
+                created_at: t0,
+                updated_at: t0,
+            })
+            .await
+            .expect("upsert session");
+
+        let hold = HoldRecord {
+            id: "hold-approve-95".to_owned(),
+            revision: 1,
+            session_id: "sess-agy-95".to_owned(),
+            pr_key: pr_key.clone(),
+            head_sha: head.clone(),
+            action_kind: HoldActionKind::Approve,
+            review_lines: vec!["Looks good.".to_owned()],
+            merge_plan: None,
+            impact: Some("Posts approval.".to_owned()),
+            readiness_evidence: None,
+            state: HoldState::Open,
+            verification: HoldVerification::CacheLag,
+            created_at: t0,
+            heartbeat_at: Some(t0),
+        };
+        let saved = store
+            .upsert_hold_replacing_open(hold, t0)
+            .await
+            .expect("upsert hold");
+
+        // Latch Verified before manual approval arrives.
+        let seq1 = store.allocate_refresh_seq().await.expect("seq1");
+        let verified = verify_hold_revision(
+            &store,
+            &saved,
+            HoldReadObservation {
+                refresh_seq: seq1,
+                read_started_at: Timestamp::from_second(t0.as_second() + 5).expect("ts"),
+                is_cached: false,
+                result: HoldReadResult::Detail(Some(Box::new(pr.clone()))),
+            },
+            None,
+            Timestamp::from_second(t0.as_second() + 5).expect("ts"),
+        )
+        .await
+        .expect("verify initial");
+        assert_eq!(verified.verification, HoldVerification::Verified);
+
+        // Now viewer manually approves on GitHub; routine Refresh fetches fresh detail.
+        let t1 = Timestamp::from_second(t0.as_second() + 20).expect("ts");
+        let mut pr_approved = pr.clone();
+        pr_approved.updated_at = t1;
+        pr_approved.reviews = vec![riposte_core::pull::Review {
+            author: "jonas".to_owned(),
+            verdict: riposte_core::pull::ReviewVerdict::Approved,
+            submitted_at: t1,
+            is_bot: false,
+            commit_sha: Some(head.clone()),
+        }];
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![OverviewItem {
+                key: pr_approved.key.clone(),
+                title: pr_approved.title.clone(),
+                author: pr_approved.author.clone(),
+                author_is_bot: false,
+                viewer_involved: true,
+                state: PrLifecycleState::Open,
+                created_at: pr_approved.created_at,
+                updated_at: pr_approved.updated_at,
+                merged_at: None,
+                base_branch: "main".to_owned(),
+                default_branch: "main".to_owned(),
+                head_sha: pr_approved.head_sha.clone(),
+                check_rollup_state: Some("SUCCESS".to_owned()),
+                review_decision: Some("APPROVED".to_owned()),
+                review_count: 1,
+                thread_count: 0,
+                comment_count: 0,
+            }],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+        reader.set_detail(pr_approved);
+
+        let clock = Arc::new(FakeClock::new(t1));
+        let mut cfg = LiveBackendConfig::new(
+            store.clone(),
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader,
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock,
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let rx = backend.subscribe();
+        assert!(
+            rx.borrow()
+                .pr_details
+                .get(&pr_key)
+                .expect("detail")
+                .open_hold
+                .is_some(),
+            "fresh verified hold should initially appear"
+        );
+
+        let out = backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("refresh");
+        assert!(matches!(out, ActionOutcome::Accepted { .. }));
+
+        let updated_hold = store
+            .load_hold("hold-approve-95".to_owned())
+            .await
+            .expect("load hold")
+            .expect("exists");
+        assert_eq!(
+            updated_hold.verification,
+            HoldVerification::Superseded {
+                reason: StaleReason::ReviewsChanged,
+            }
+        );
+        assert!(
+            rx.borrow()
+                .pr_details
+                .get(&pr_key)
+                .expect("detail")
+                .open_hold
+                .is_none(),
+            "superseded hold must disappear from detail open_hold immediately"
+        );
 
         backend.shutdown().await;
     }

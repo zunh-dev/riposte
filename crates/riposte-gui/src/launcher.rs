@@ -34,7 +34,7 @@ impl Inbox {
     fn idle_item(&self) -> Option<&BoardItem> {
         let d = self.current()?;
         if d.session.as_ref().is_some_and(|s| !s.session.stopped)
-            || d.open_hold.is_some()
+            || decisions::active_hold(d, self.snapshot.captured_at).is_some()
             || d.open_question.is_some()
         {
             return None;

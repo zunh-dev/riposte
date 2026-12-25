@@ -484,6 +484,15 @@ impl CheckStatus {
             conclusion,
         }
     }
+
+    /// Convenience constructor for a non-required (optional) check.
+    pub fn optional(name: impl Into<String>, conclusion: CheckConclusion) -> Self {
+        Self {
+            name: name.into(),
+            required: false,
+            conclusion,
+        }
+    }
 }
 
 /// Verdict of a submitted GitHub pull request review.
@@ -1422,6 +1431,46 @@ pub(crate) fn is_blocked_explained(pr: &PullRequest) -> bool {
     approval_count < pr.required_approvals
 }
 
+/// Classification of GitHub's [`Mergeability::Unstable`] (`mergeStateStatus = UNSTABLE`)
+/// refined by loaded commit check contexts (`pr.checks`).
+///
+/// GitHub defines `UNSTABLE` as "mergeable with non-passing commit status", which fires both
+/// when non-required checks fail and when non-required checks are still pending/in progress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnstableChecksState {
+    /// Complete loaded check evidence shows zero failing checks and at least one pending check.
+    Pending(Vec<String>),
+    /// Loaded checks report at least one failure, or check evidence is missing/unexplained.
+    Failing,
+}
+
+/// Refines [`Mergeability::Unstable`] using `pr.checks` to distinguish running optional checks
+/// from actual check failures while failing closed when check evidence is missing or unexplained.
+pub fn classify_unstable_checks(pr: &PullRequest) -> Option<UnstableChecksState> {
+    if pr.mergeability != Mergeability::Unstable {
+        return None;
+    }
+    let Some(checks) = &pr.checks else {
+        return Some(UnstableChecksState::Failing);
+    };
+    if checks
+        .iter()
+        .any(|c| c.conclusion == CheckConclusion::Failing)
+    {
+        return Some(UnstableChecksState::Failing);
+    }
+    let pending: Vec<String> = checks
+        .iter()
+        .filter(|c| c.conclusion == CheckConclusion::Pending)
+        .map(|c| clean_single_line(&c.name))
+        .collect();
+    if pending.is_empty() {
+        Some(UnstableChecksState::Failing)
+    } else {
+        Some(UnstableChecksState::Pending(pending))
+    }
+}
+
 /// Aggregated required-check state for a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CheckRollup {
@@ -1505,16 +1554,25 @@ pub fn blockers(pr: &PullRequest) -> Vec<Blocker> {
         Mergeability::Behind => out.push(Blocker::BranchBehind {
             base_branch: clean_single_line(&pr.base_branch),
         }),
-        Mergeability::Unstable if !matches!(check_rollup, CheckRollup::Failed(_)) => {
-            out.push(Blocker::ChecksUnstable);
-        }
+        Mergeability::Unstable => match classify_unstable_checks(pr) {
+            Some(UnstableChecksState::Pending(pending_checks)) => {
+                if !matches!(
+                    check_rollup,
+                    CheckRollup::Failed(_) | CheckRollup::Running(_)
+                ) {
+                    out.push(Blocker::ChecksRunning { pending_checks });
+                }
+            }
+            Some(UnstableChecksState::Failing) | None => {
+                if !matches!(check_rollup, CheckRollup::Failed(_)) {
+                    out.push(Blocker::ChecksUnstable);
+                }
+            }
+        },
         Mergeability::Blocked if pr.detail_loaded && !is_blocked_explained(pr) => {
             out.push(Blocker::BlockedByRules);
         }
-        Mergeability::Mergeable
-        | Mergeability::Blocked
-        | Mergeability::Unstable
-        | Mergeability::Unknown => {}
+        Mergeability::Mergeable | Mergeability::Blocked | Mergeability::Unknown => {}
     }
 
     let reviews = summarize_reviews(pr);
@@ -1710,15 +1768,29 @@ fn push_mergeability_readiness_item(
                 ));
             }
         }
-        Mergeability::Unstable => {
-            if !matches!(check_rollup, CheckRollup::Failed(_)) {
-                items.push(ReadinessItem::new(
-                    ReadinessKind::Mergeability,
-                    ReadinessState::Fail,
-                    "Check failures reported",
-                ));
+        Mergeability::Unstable => match classify_unstable_checks(pr) {
+            Some(UnstableChecksState::Pending(_)) => {
+                if !matches!(
+                    check_rollup,
+                    CheckRollup::Failed(_) | CheckRollup::Running(_)
+                ) {
+                    items.push(ReadinessItem::new(
+                        ReadinessKind::Mergeability,
+                        ReadinessState::Pending,
+                        "Checks running",
+                    ));
+                }
             }
-        }
+            Some(UnstableChecksState::Failing) | None => {
+                if !matches!(check_rollup, CheckRollup::Failed(_)) {
+                    items.push(ReadinessItem::new(
+                        ReadinessKind::Mergeability,
+                        ReadinessState::Fail,
+                        "Check failures reported",
+                    ));
+                }
+            }
+        },
         Mergeability::Unknown => items.push(ReadinessItem::new(
             ReadinessKind::Mergeability,
             ReadinessState::Pending,
@@ -3675,5 +3747,88 @@ mod tests {
             make_comment_review("e2", "2026-12-22T14:55:05Z", "", 1),
         ];
         assert_eq!(condense_history_events(&empty_authors, &utc).len(), 2);
+    }
+
+    #[test]
+    fn unstable_mergeability_distinguishes_pending_optional_checks_from_failures() {
+        // 1. Optional checks running (0 failing, >=1 pending) -> ChecksRunning, not Check failures.
+        let mut pending_opt = base_pr();
+        pending_opt.mergeability = Mergeability::Unstable;
+        pending_opt.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Pending),
+        ]);
+        assert_eq!(
+            classify_unstable_checks(&pending_opt),
+            Some(UnstableChecksState::Pending(vec!["e2e".to_owned()]))
+        );
+        assert!(!is_merge_ready(&pending_opt));
+        let b = blockers(&pending_opt);
+        assert!(b.contains(&Blocker::ChecksRunning {
+            pending_checks: vec!["e2e".to_owned()],
+        }));
+        assert!(!b.contains(&Blocker::ChecksUnstable));
+        let r = readiness_items(&pending_opt);
+        assert!(r.iter().any(|i| i.kind == ReadinessKind::Checks
+            && i.state == ReadinessState::Pass
+            && i.label == "No required checks"));
+        assert!(r.iter().any(|i| i.kind == ReadinessKind::Mergeability
+            && i.state == ReadinessState::Pending
+            && i.label == "Checks running"));
+        assert!(!r.iter().any(|i| i.label == "Check failures reported"));
+
+        // 2. Required check already running + optional check running -> no duplicate Checks running.
+        let mut both_running = base_pr();
+        both_running.mergeability = Mergeability::Unstable;
+        both_running.checks = Some(vec![
+            CheckStatus::required("ci/unit", CheckConclusion::Pending),
+            CheckStatus::optional("e2e", CheckConclusion::Pending),
+        ]);
+        let r_both = readiness_items(&both_running);
+        assert_eq!(
+            r_both
+                .iter()
+                .filter(|i| i.label == "Checks running")
+                .count(),
+            1
+        );
+        assert!(!r_both.iter().any(|i| i.label == "Check failures reported"));
+
+        // 3. Optional check actually failing (even alongside pending) -> Check failures reported.
+        let mut failing_opt = base_pr();
+        failing_opt.mergeability = Mergeability::Unstable;
+        failing_opt.checks = Some(vec![
+            CheckStatus::optional("fast", CheckConclusion::Failing),
+            CheckStatus::optional("e2e", CheckConclusion::Pending),
+        ]);
+        assert_eq!(
+            classify_unstable_checks(&failing_opt),
+            Some(UnstableChecksState::Failing)
+        );
+        assert!(blockers(&failing_opt).contains(&Blocker::ChecksUnstable));
+        let r_fail = readiness_items(&failing_opt);
+        assert!(r_fail.iter().any(|i| i.kind == ReadinessKind::Mergeability
+            && i.state == ReadinessState::Fail
+            && i.label == "Check failures reported"));
+
+        // 4. Missing or unexplained checks under Unstable -> fail closed as Failing.
+        let mut missing_checks = base_pr();
+        missing_checks.mergeability = Mergeability::Unstable;
+        missing_checks.checks = None;
+        assert_eq!(
+            classify_unstable_checks(&missing_checks),
+            Some(UnstableChecksState::Failing)
+        );
+
+        let mut unexplained = base_pr();
+        unexplained.mergeability = Mergeability::Unstable;
+        unexplained.checks = Some(vec![CheckStatus::optional(
+            "fast",
+            CheckConclusion::Passing,
+        )]);
+        assert_eq!(
+            classify_unstable_checks(&unexplained),
+            Some(UnstableChecksState::Failing)
+        );
     }
 }

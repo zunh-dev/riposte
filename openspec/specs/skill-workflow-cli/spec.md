@@ -127,6 +127,13 @@ Hold verification MUST treat cached snapshots and pre-hold reads as lagging cach
 - **THEN** fresh post-hold verification transitions the hold to `Verified` with `No required checks` readiness evidence and enables dashboard go-ahead confirmation
 - **AND** if any check later appears or fails before confirmation or during the final pre-`GO` re-check, the hold permanently supersedes as checks changed
 
+#### Scenario: Pending optional checks wait as missing evidence and routine refreshes supersede stale holds
+
+- **WHEN** an unverified hold observes unstable mergeability whose loaded checks show zero failures and at least one pending non-required check
+- **THEN** verification reports missing evidence rather than permanently superseding the hold, and transitions to `Verified` once a fresh read observes passing checks and clean mergeability
+- **AND** when a routine refresh fetches fresh details for a pull request with an open hold showing a new commit, new approval or review change, or check failure, the hold is immediately re-verified and permanently superseded without extra GitHub requests
+- **AND** starting `riposte watch` for a session closes any open hold belonging to that session as gone, while `riposte state` closes any expired open hold (>= 90 seconds without a heartbeat) for that session as gone
+
 ### Requirement: Hold decision polling, final GitHub re-check, and cancellation
 
 `riposte hold` MUST emit 30-second hold heartbeats, poll local decisions every 2 seconds, print `NOT YET` with any cleaned note on deferral, `STALE` with reason and updated state on invalidation, and `GONE` if ended, and on `SIGINT` or `SIGTERM` mark the hold gone and exit 130. Before printing `GO <40-char-sha>`, it MUST run a fresh prioritized read-only GitHub re-check and print `STALE` instead if the pull request changed.
