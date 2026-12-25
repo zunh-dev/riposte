@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use riposte_core::alert::{AlertConfig, CoalescedAlert, format_tab_title};
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::PrKey;
+use riposte_core::version::ReleaseVersion;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
@@ -1452,6 +1453,13 @@ pub trait TerminalHost: fmt::Debug + Send + Sync {
     /// Opens the validated canonical GitHub pull request URL (`PrKey::github_url()`) in the user's
     /// browser (`rex open` first inside Rex, falling back to `open` or `xdg-open`).
     fn open_pr_url<'a>(&'a self, pr_key: &'a PrKey) -> BoxFuture<'a, Result<String, HostError>>;
+
+    /// Opens the validated canonical GitHub release URL (`ReleaseVersion::github_release_url()`)
+    /// in the user's browser (`rex open` first inside Rex, falling back to `open` or `xdg-open`).
+    fn open_release_url<'a>(
+        &'a self,
+        version: &'a ReleaseVersion,
+    ) -> BoxFuture<'a, Result<String, HostError>>;
 }
 
 /// Production [`TerminalHost`] routing escape sequences to an injectable writer and external
@@ -1727,6 +1735,52 @@ impl Drop for TempWavFile {
     }
 }
 
+impl SystemTerminalHost {
+    async fn open_validated_url(&self, url: &str) -> Result<String, HostError> {
+        if self.capabilities.in_rex
+            && let Some(rex_bin) = self.env.resolve_rex_binary()
+        {
+            let rex_spec = ProgramSpec::new(rex_bin)
+                .args(["open", url])
+                .timeout(Some(HOST_COMMAND_TIMEOUT));
+            if let Ok(output) = self.runner.run(&rex_spec).await
+                && output.success()
+            {
+                return Ok(url.to_owned());
+            }
+        }
+
+        if self.capabilities.platform == HostPlatform::Linux
+            && (self.capabilities.in_wsl || is_wsl_env(self.env.as_ref()))
+        {
+            return self.open_pr_url_in_wsl(url).await;
+        }
+
+        let launcher = match self.capabilities.platform {
+            HostPlatform::MacOs => "open",
+            HostPlatform::Linux => "xdg-open",
+            HostPlatform::Other => {
+                return Err(HostError::BrowserFailed(format!(
+                    "No browser launcher available; open {url} manually."
+                )));
+            }
+        };
+
+        let spec = ProgramSpec::new(launcher)
+            .arg(url)
+            .timeout(Some(HOST_COMMAND_TIMEOUT));
+        let output = self.runner.run(&spec).await?;
+        if output.success() {
+            Ok(url.to_owned())
+        } else {
+            Err(HostError::BrowserFailed(format!(
+                "Browser launcher `{launcher}` exited with status {} while opening {url}.",
+                output.status_code
+            )))
+        }
+    }
+}
+
 impl TerminalHost for SystemTerminalHost {
     fn capabilities(&self) -> &HostCapabilities {
         &self.capabilities
@@ -1828,48 +1882,18 @@ impl TerminalHost for SystemTerminalHost {
         Box::pin(async move {
             // Security invariant: browser URLs are built EXCLUSIVELY via PrKey::github_url().
             let url = pr_key.github_url();
+            self.open_validated_url(&url).await
+        })
+    }
 
-            if self.capabilities.in_rex
-                && let Some(rex_bin) = self.env.resolve_rex_binary()
-            {
-                let rex_spec = ProgramSpec::new(rex_bin)
-                    .args(["open", &url])
-                    .timeout(Some(HOST_COMMAND_TIMEOUT));
-                if let Ok(output) = self.runner.run(&rex_spec).await
-                    && output.success()
-                {
-                    return Ok(url);
-                }
-            }
-
-            if self.capabilities.platform == HostPlatform::Linux
-                && (self.capabilities.in_wsl || is_wsl_env(self.env.as_ref()))
-            {
-                return self.open_pr_url_in_wsl(&url).await;
-            }
-
-            let launcher = match self.capabilities.platform {
-                HostPlatform::MacOs => "open",
-                HostPlatform::Linux => "xdg-open",
-                HostPlatform::Other => {
-                    return Err(HostError::BrowserFailed(format!(
-                        "No browser launcher available; open {url} manually."
-                    )));
-                }
-            };
-
-            let spec = ProgramSpec::new(launcher)
-                .arg(&url)
-                .timeout(Some(HOST_COMMAND_TIMEOUT));
-            let output = self.runner.run(&spec).await?;
-            if output.success() {
-                Ok(url)
-            } else {
-                Err(HostError::BrowserFailed(format!(
-                    "Browser launcher `{launcher}` exited with status {} while opening {url}.",
-                    output.status_code
-                )))
-            }
+    fn open_release_url<'a>(
+        &'a self,
+        version: &'a ReleaseVersion,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move {
+            // Security invariant: release URLs are built EXCLUSIVELY via ReleaseVersion::github_release_url().
+            let url = version.github_release_url();
+            self.open_validated_url(&url).await
         })
     }
 }
@@ -1896,6 +1920,7 @@ struct RecordingHostState {
     resume_emissions: Vec<(u32, Vec<String>, Option<PathBuf>)>,
     clear_resume_count: usize,
     opened_prs: Vec<PrKey>,
+    opened_releases: Vec<ReleaseVersion>,
 }
 
 /// Deterministic recording [`TerminalHost`] for unit and integration tests.
@@ -1933,6 +1958,13 @@ impl RecordingHost {
         self.state
             .lock()
             .map_or_else(|_| Vec::new(), |g| g.opened_prs.clone())
+    }
+
+    /// Returns all release versions opened in the browser via [`TerminalHost::open_release_url`].
+    pub fn recorded_opened_releases(&self) -> Vec<ReleaseVersion> {
+        self.state
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.opened_releases.clone())
     }
 
     /// Returns the number of `clear_resume` calls recorded.
@@ -2041,6 +2073,18 @@ impl TerminalHost for RecordingHost {
             Ok(pr_key.github_url())
         })
     }
+
+    fn open_release_url<'a>(
+        &'a self,
+        version: &'a ReleaseVersion,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.opened_releases.push(*version);
+            }
+            Ok(version.github_release_url())
+        })
+    }
 }
 
 /// Silent no-op [`TerminalHost`] performing zero I/O or subprocesses (used by `DemoBackend`).
@@ -2092,6 +2136,13 @@ impl TerminalHost for NoopHost {
 
     fn open_pr_url<'a>(&'a self, pr_key: &'a PrKey) -> BoxFuture<'a, Result<String, HostError>> {
         Box::pin(async move { Ok(pr_key.github_url()) })
+    }
+
+    fn open_release_url<'a>(
+        &'a self,
+        version: &'a ReleaseVersion,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move { Ok(version.github_release_url()) })
     }
 }
 
@@ -3263,5 +3314,20 @@ mod tests {
             TempWavFile::write_guarded(TempWavFile { path: p2.clone() }, &mut FailOnFlush, b"RIFF");
         assert!(res2.is_err());
         assert!(!p2.exists(), "temp WAV must be unlinked when flush fails");
+    }
+
+    #[tokio::test]
+    async fn open_release_url_builds_validated_github_tag_url() {
+        let version = ReleaseVersion::parse("v0.7.0").expect("valid version");
+        let recording = RecordingHost::new(HostCapabilities::default());
+        let url = recording
+            .open_release_url(&version)
+            .await
+            .expect("recording host succeeds");
+        assert_eq!(
+            url,
+            "https://github.com/zunh-dev/riposte/releases/tag/v0.7.0"
+        );
+        assert_eq!(recording.recorded_opened_releases(), vec![version]);
     }
 }

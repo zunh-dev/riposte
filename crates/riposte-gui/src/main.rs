@@ -29,14 +29,16 @@ use riposte_app::{
     demo::DemoBackend,
     github::GhCliReader,
     host::SystemTerminalHost,
-    program::{ProgramRunner, SystemClock},
+    program::{ProgramRunner, ProgramSpec, SystemClock},
     store::{SqliteStore, resolve_db_path},
+    updates::{UpdateCheckOutcome, check_for_updates, resolve_update_cache_path},
 };
 use riposte_core::{
     agent::{AgentProvider, FinishMode, WorkflowKind},
     board::{AttentionGroup, BoardItem},
     clean::clean_single_line as clean,
     pull::PrKey,
+    version::ReleaseVersion,
 };
 use std::{collections::BTreeMap, sync::Arc};
 use style::*;
@@ -282,6 +284,13 @@ fn bind_menu_actions(win: AnyWindowHandle, shell: Entity<AppShell>, cx: &mut App
     cx.on_action(move |_: &MenuQuit, cx| route(Intent::Quit, cx));
 }
 
+struct SetupTerminal {
+    state: Entity<gpui_cn::terminal::TerminalState>,
+    ended: bool,
+    exit_code: Option<i32>,
+    failed: Option<String>,
+}
+
 enum ShellState {
     Ready {
         inbox: Entity<Inbox>,
@@ -291,13 +300,19 @@ enum ShellState {
         error: String,
         copied: bool,
         retrying: bool,
+        setup: Option<SetupTerminal>,
     },
 }
+
+#[cfg(test)]
+type RetryLoader = Arc<dyn Fn() -> Result<Arc<dyn UiBackend>, String> + Send + Sync>;
 
 struct AppShell {
     state: ShellState,
     runtime: Handle,
     colors: Palette,
+    #[cfg(test)]
+    retry_override: Option<RetryLoader>,
 }
 
 impl AppShell {
@@ -311,6 +326,13 @@ impl AppShell {
         cx.observe_window_appearance(window, |this, window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
             this.colors = Palette::get(cx);
+            if let ShellState::Startup {
+                setup: Some(term), ..
+            } = &this.state
+            {
+                term.state
+                    .update(cx, |s, cx| s.set_colors(this.colors.terminal(), cx));
+            }
             cx.notify();
         })
         .detach();
@@ -329,6 +351,7 @@ impl AppShell {
                     error: clean(&error),
                     copied: false,
                     retrying: false,
+                    setup: None,
                 }
             }
         };
@@ -336,6 +359,8 @@ impl AppShell {
             state,
             runtime,
             colors: Palette::get(cx),
+            #[cfg(test)]
+            retry_override: None,
         }
     }
 
@@ -345,9 +370,143 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let ShellState::Startup {
+            setup: Some(term), ..
+        } = &mut self.state
+        {
+            term.state.update(cx, |s, cx| s.close(cx));
+        }
         let inbox = cx.new(|cx| Inbox::new(backend.clone(), self.runtime.clone(), window, cx));
         self.state = ShellState::Ready { inbox, backend };
         cx.notify();
+    }
+
+    fn start_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(riposte_bin) = env::resolve_riposte_cli(&env::desktop_path()) else {
+            if let ShellState::Startup { error, .. } = &mut self.state {
+                *error = "Could not locate the bundled riposte CLI binary. Rebuild Riposte or install riposte on PATH.".into();
+                cx.notify();
+            }
+            return;
+        };
+        let spec = ProgramSpec::new(riposte_bin).arg("setup");
+        self.start_setup_with_spec(spec, window, cx);
+    }
+
+    fn start_setup_with_spec(
+        &mut self,
+        spec: ProgramSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_cn::terminal::{TerminalAppearance, TerminalConfig, TerminalState};
+        let appearance = TerminalAppearance::default()
+            .with_font_family("JetBrains Mono")
+            .with_font_size(px(13.))
+            .with_padding(px(14.))
+            .with_cursor_blink(Some(false));
+        let config = TerminalConfig::default()
+            .with_colors(self.colors.terminal())
+            .with_appearance(appearance);
+        let state = cx.new(|cx| TerminalState::local(terminal::options(spec), config, window, cx));
+        self.mount_setup_terminal(state, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_setup_fixture(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_cn::terminal::{FixtureSource, TerminalAppearance, TerminalConfig, TerminalState};
+        let appearance = TerminalAppearance::default()
+            .with_font_family("JetBrains Mono")
+            .with_font_size(px(13.))
+            .with_padding(px(14.))
+            .with_cursor_blink(Some(false));
+        let config = TerminalConfig::default()
+            .with_colors(self.colors.terminal())
+            .with_appearance(appearance);
+        let source = FixtureSource::new(text.to_owned());
+        let state = cx.new(|cx| TerminalState::new(source, config, window, cx));
+        self.mount_setup_terminal(state, window, cx);
+    }
+
+    fn mount_setup_terminal(
+        &mut self,
+        state: Entity<gpui_cn::terminal::TerminalState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_cn::terminal::{TerminalEvent, TerminalStatus};
+        if let ShellState::Startup {
+            setup: Some(prev), ..
+        } = &mut self.state
+        {
+            prev.state.update(cx, |s, cx| s.close(cx));
+        }
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(
+            &state,
+            window,
+            |this, _, event: &TerminalEvent, w, cx| match event {
+                TerminalEvent::Exited(exit) => this.handle_setup_exit(exit.code(), None, w, cx),
+                TerminalEvent::Failed(err) => this.handle_setup_exit(None, Some(clean(err)), w, cx),
+                _ => {}
+            },
+        )
+        .detach();
+        let initial_fail = match state.read(cx).status() {
+            TerminalStatus::Failed(err) => Some(clean(err)),
+            _ => None,
+        };
+        state.read(cx).focus_handle().clone().focus(window, cx);
+        if let ShellState::Startup { setup, .. } = &mut self.state {
+            *setup = Some(SetupTerminal {
+                state,
+                ended: false,
+                exit_code: None,
+                failed: None,
+            });
+        }
+        if let Some(err) = initial_fail {
+            self.handle_setup_exit(None, Some(err), window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_setup_exit(
+        &mut self,
+        code: Option<i32>,
+        failed: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let ShellState::Startup {
+            setup: Some(term), ..
+        } = &mut self.state
+        {
+            if term.ended {
+                return;
+            }
+            term.ended = true;
+            term.exit_code = code;
+            term.failed = failed;
+            cx.notify();
+            if code == Some(0) {
+                self.retry_live(window, cx);
+            }
+        }
+    }
+
+    fn leave_setup(&mut self, cx: &mut Context<Self>) {
+        if let ShellState::Startup { setup, .. } = &mut self.state
+            && let Some(term) = setup.take()
+        {
+            term.state.update(cx, |s, cx| s.close(cx));
+            cx.notify();
+        }
     }
 
     fn retry_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -358,6 +517,23 @@ impl AppShell {
             *retrying = true;
             cx.notify();
         } else {
+            return;
+        }
+        #[cfg(test)]
+        if let Some(loader) = self.retry_override.clone() {
+            match loader() {
+                Ok(backend) => self.enter_inbox(backend, window, cx),
+                Err(err) => {
+                    if let ShellState::Startup {
+                        error, retrying, ..
+                    } = &mut self.state
+                    {
+                        *error = err;
+                        *retrying = false;
+                        cx.notify();
+                    }
+                }
+            }
             return;
         }
         let task = self.runtime.spawn(live());
@@ -389,7 +565,10 @@ impl AppShell {
             ShellState::Ready { inbox, .. } => {
                 inbox.update(cx, |v, cx| v.act(intent, window, cx));
             }
-            ShellState::Startup { .. } if matches!(intent, Intent::Quit) => cx.quit(),
+            ShellState::Startup { .. } if matches!(intent, Intent::Quit) => {
+                let _ = self.close_panes(cx);
+                cx.quit();
+            }
             ShellState::Startup { .. } => {}
         }
     }
@@ -398,12 +577,17 @@ impl AppShell {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<(Arc<dyn UiBackend>, Vec<SessionTarget>)> {
-        match &self.state {
+        match &mut self.state {
             ShellState::Ready { inbox, backend } => {
                 let targets = inbox.update(cx, |v, cx| v.close_panes(cx));
                 Some((backend.clone(), targets))
             }
-            ShellState::Startup { .. } => None,
+            ShellState::Startup { setup, .. } => {
+                if let Some(term) = setup.take() {
+                    term.state.update(cx, |s, cx| s.close(cx));
+                }
+                None
+            }
         }
     }
 }
@@ -413,9 +597,98 @@ impl Render for AppShell {
         match &self.state {
             ShellState::Ready { inbox, .. } => div().size_full().child(inbox.clone()),
             ShellState::Startup {
+                setup: Some(term),
+                retrying,
+                ..
+            } => {
+                let c = self.colors;
+                let status = if *retrying {
+                    "Setup complete — loading Inbox…".to_owned()
+                } else if let Some(err) = &term.failed {
+                    format!("Could not start setup · {err}")
+                } else if term.ended {
+                    match term.exit_code {
+                        Some(0) => "Setup completed. Click Retry if Inbox did not open.".to_owned(),
+                        Some(code) => format!("Setup exited with status {code}."),
+                        None => "Setup ended.".to_owned(),
+                    }
+                } else {
+                    "Follow the prompts below. Riposte will open automatically when setup finishes."
+                        .to_owned()
+                };
+                let retry_label = if *retrying { "Checking…" } else { "Retry" };
+                col()
+                    .size_full()
+                    .bg(rgb(c.term))
+                    .child(
+                        row()
+                            .px(px(18.))
+                            .py(px(10.))
+                            .gap(px(10.))
+                            .bg(rgb(c.chrome))
+                            .border_b_1()
+                            .border_color(rgb(c.cut))
+                            .flex_shrink_0()
+                            .child(icons::toolbar_logo(window, cx))
+                            .child(
+                                col()
+                                    .flex_1()
+                                    .gap(px(2.))
+                                    .child(bold("Riposte setup", 15., c.ink))
+                                    .child(label(status, 12.5, c.sub).truncate()),
+                            )
+                            .when(term.ended, |e| {
+                                e.child(
+                                    primary_body(c)
+                                        .id("Run setup again")
+                                        .test_support()
+                                        .cursor_pointer()
+                                        .child(bold("Run setup again", 13., c.on_fill))
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.start_setup(w, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                action_body(c)
+                                    .id("Retry")
+                                    .test_support()
+                                    .cursor_pointer()
+                                    .child(bold(retry_label, 13., c.second))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.retry_live(w, cx);
+                                    })),
+                            )
+                            .child(
+                                action_body(c)
+                                    .id("Try demo mode")
+                                    .test_support()
+                                    .cursor_pointer()
+                                    .child(bold("Try demo mode", 13., c.second))
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.enter_inbox(Arc::new(DemoBackend::new()), w, cx);
+                                    })),
+                            )
+                            .child(
+                                action_body(c)
+                                    .id("Back")
+                                    .test_support()
+                                    .cursor_pointer()
+                                    .child(bold("Back", 13., c.second))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.leave_setup(cx);
+                                    })),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(
+                        gpui_cn::terminal::Terminal::new("setup-pty", &term.state).size_full(),
+                    ))
+            }
+            ShellState::Startup {
                 error,
                 copied,
                 retrying,
+                setup: None,
             } => {
                 let c = self.colors;
                 let missing = error.to_lowercase().contains("not found")
@@ -436,7 +709,7 @@ impl Render for AppShell {
                     .p(px(28.))
                     .child(
                         col()
-                            .w(px(560.))
+                            .w(px(580.))
                             .bg(rgb(c.side))
                             .border_1()
                             .border_color(rgb(c.cut))
@@ -450,7 +723,7 @@ impl Render for AppShell {
                                     .child(bold(heading, 20., c.ink)),
                             )
                             .child(label(
-                                "Run setup in your terminal to create config.toml and verify your GitHub and agent tools, then retry here — or explore Riposte with offline demo data.",
+                                "Run interactive setup right here to create config.toml and check your GitHub and agent tools — or explore Riposte with offline demo data.",
                                 14.,
                                 c.second,
                             ))
@@ -499,10 +772,20 @@ impl Render for AppShell {
                                     .gap(px(10.))
                                     .child(
                                         primary_body(c)
+                                            .id("Run setup")
+                                            .test_support()
+                                            .cursor_pointer()
+                                            .child(bold("Run setup", 13., c.on_fill))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.start_setup(w, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        action_body(c)
                                             .id("Retry")
                                             .test_support()
                                             .cursor_pointer()
-                                            .child(bold(retry_label, 13., c.on_fill))
+                                            .child(bold(retry_label, 13., c.second))
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.retry_live(w, cx);
                                             })),
@@ -563,6 +846,8 @@ enum Intent {
     Show(Dialog),
     Cancel,
     Dismiss,
+    DismissUpdate,
+    CheckUpdates,
     Send(UserAction),
     Pick(PrKey, Option<AgentProvider>),
     ConfigureLaunch(launcher::Choice),
@@ -602,6 +887,10 @@ struct Inbox {
     dialog_generation: u64,
     settings: Option<settings::Editor>,
     notice: Option<String>,
+    available_update: Option<ReleaseVersion>,
+    update_dismissed: bool,
+    update_status: Option<String>,
+    update_checking: bool,
     pending: Vec<UserAction>,
     overrides: BTreeMap<PrKey, AgentProvider>,
     launch_choice: Option<launcher::Choice>,
@@ -744,6 +1033,10 @@ impl Inbox {
             dialog_generation: 0,
             settings: None,
             notice: None,
+            available_update: None,
+            update_dismissed: false,
+            update_status: None,
+            update_checking: false,
             pending: vec![],
             overrides: BTreeMap::new(),
             launch_choice: None,
@@ -759,8 +1052,86 @@ impl Inbox {
             quitting: false,
         };
         inbox.reselect(window, cx);
+        if !inbox.snapshot.is_demo && inbox.snapshot.config.updates_check {
+            inbox.check_updates(false, window, cx);
+        }
 
         inbox
+    }
+
+    pub fn check_updates(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.is_demo {
+            if force {
+                let msg = "Demo mode does not check the network.".to_owned();
+                self.update_status = Some(msg.clone());
+                self.notice = Some(msg);
+                cx.notify();
+            }
+            return;
+        }
+        if self.update_checking {
+            return;
+        }
+        let Some(current) = ReleaseVersion::parse(env!("CARGO_PKG_VERSION")) else {
+            return;
+        };
+        self.update_checking = true;
+        let enabled = self.snapshot.config.updates_check;
+        let desktop_path = Arc::new(env::desktop_path());
+        let runner = env::DesktopProgramRunner::new(desktop_path);
+        let cache_path = resolve_update_cache_path();
+        let task = self.runtime.spawn(async move {
+            check_for_updates(
+                current,
+                enabled,
+                force,
+                cache_path.as_deref(),
+                &runner,
+                &SystemClock,
+            )
+            .await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await.ok();
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.update_checking = false;
+                if let Some(outcome) = outcome {
+                    this.apply_update_outcome(outcome, force);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_update_outcome(&mut self, outcome: UpdateCheckOutcome, force: bool) {
+        match outcome {
+            UpdateCheckOutcome::UpdateAvailable { latest, .. } => {
+                if self.available_update != Some(latest) || force {
+                    self.update_dismissed = false;
+                }
+                self.available_update = Some(latest);
+                self.update_status = Some(format!("Riposte {latest} is available."));
+            }
+            UpdateCheckOutcome::UpToDate { current, .. } => {
+                self.available_update = None;
+                let msg = format!("Riposte {current} is up to date.");
+                self.update_status = Some(msg.clone());
+                if force {
+                    self.notice = Some(msg);
+                }
+            }
+            UpdateCheckOutcome::Disabled => {
+                self.update_status = Some("Automatic update checks are off.".into());
+            }
+            UpdateCheckOutcome::Unavailable { reason } => {
+                let msg = clean(&reason);
+                self.update_status = Some(msg.clone());
+                if force {
+                    self.notice = Some(msg);
+                }
+            }
+        }
     }
 
     fn motion(s: &DashboardSnapshot, cx: &mut App) {

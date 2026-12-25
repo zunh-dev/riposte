@@ -193,6 +193,9 @@ pub struct Config {
     pub alerts: AlertsConfig,
     /// Visual presentation flags (`[look]`).
     pub look: LookConfig,
+    /// Desktop release update-check preferences (`[updates]`).
+    #[serde(default)]
+    pub updates: UpdatesConfig,
     /// Effective focus-context keybindings (`[keys]`).
     pub keys: Keymap,
 }
@@ -546,6 +549,20 @@ impl Default for LookConfig {
             motion: true,
             agent_tab_owner: true,
         }
+    }
+}
+
+/// `[updates]` desktop release-check preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatesConfig {
+    /// Allow the desktop app to check GitHub Releases at most once every 24 hours.
+    #[serde(default = "default_true")]
+    pub check: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { check: true }
     }
 }
 
@@ -1708,7 +1725,7 @@ pub fn check_config_environment(
 // Span-aware TOML parser and Levenshtein suggestion engine
 // ---------------------------------------------------------------------------
 
-const TOP_LEVEL_KEYS: [&str; 9] = [
+const TOP_LEVEL_KEYS: [&str; 10] = [
     "owners",
     "update_bots",
     "agent",
@@ -1717,6 +1734,7 @@ const TOP_LEVEL_KEYS: [&str; 9] = [
     "repo",
     "alerts",
     "look",
+    "updates",
     "keys",
 ];
 const AGENT_KEYS: [&str; 2] = ["default", "report"];
@@ -1725,6 +1743,7 @@ const TEAM_KEYS: [&str; 4] = ["key", "repos", "finish", "agent"];
 const REPO_KEYS: [&str; 4] = ["name", "folder", "rex_session", "agent"];
 const ALERTS_KEYS: [&str; 4] = ["notify", "sound", "phone", "quiet"];
 const LOOK_KEYS: [&str; 3] = ["emoji", "motion", "agent_tab_owner"];
+const UPDATES_KEYS: [&str; 1] = ["check"];
 
 fn line_number_at_offset(raw: &str, byte_offset: usize) -> usize {
     let clamped = byte_offset.min(raw.len());
@@ -1833,6 +1852,7 @@ fn parse_config_toml(raw: &str, file: &Path) -> Result<Config, ConfigError> {
     let repos = parse_repos_section(raw, file, root)?;
     let alerts = parse_alerts_section(raw, file, root)?;
     let look = parse_look_section(raw, file, root)?;
+    let updates = parse_updates_section(raw, file, root)?;
     let keys = parse_keys_section(raw, file, root)?;
 
     Ok(Config {
@@ -1844,6 +1864,7 @@ fn parse_config_toml(raw: &str, file: &Path) -> Result<Config, ConfigError> {
         repos,
         alerts,
         look,
+        updates,
         keys,
     })
 }
@@ -2661,6 +2682,35 @@ fn parse_look_section(
     Ok(cfg)
 }
 
+fn parse_updates_section(
+    raw: &str,
+    file: &Path,
+    root: &dyn TableLike,
+) -> Result<UpdatesConfig, ConfigError> {
+    let Some(table) = expect_table(raw, file, root, "updates")? else {
+        return Ok(UpdatesConfig::default());
+    };
+
+    for (k, _) in table.iter() {
+        if !UPDATES_KEYS.contains(&k) {
+            let key_span = table.key(k).and_then(toml_edit::Key::span);
+            return Err(unknown_key_error(
+                file,
+                span_line(raw, key_span),
+                Some("updates"),
+                k,
+                &UPDATES_KEYS,
+            ));
+        }
+    }
+
+    let mut cfg = UpdatesConfig::default();
+    if let Some(item) = table.get("check") {
+        cfg.check = parse_bool_item(raw, file, "updates.check", item)?;
+    }
+    Ok(cfg)
+}
+
 fn parse_keys_section(raw: &str, file: &Path, root: &dyn TableLike) -> Result<Keymap, ConfigError> {
     let Some(table) = expect_table(raw, file, root, "keys")? else {
         return Ok(Keymap::default());
@@ -3342,5 +3392,36 @@ folder = "~/dev/cli-helper"
         .expect_err("non-boolean must be rejected");
         let diag = invalid.diagnostic().expect("diagnostic");
         assert_eq!(diag.line, 4);
+    }
+
+    #[test]
+    fn updates_check_defaults_true_parses_false_and_validates_keys() {
+        let default_cfg =
+            Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml")).expect("default");
+        assert!(default_cfg.updates.check);
+
+        let disabled = Config::parse_str(
+            "owners = [\"acme\"]\n\n[updates]\ncheck = false\n",
+            Path::new("config.toml"),
+        )
+        .expect("valid false");
+        assert!(!disabled.updates.check);
+
+        let invalid = Config::parse_str(
+            "owners = [\"acme\"]\n\n[updates]\ncheck = \"never\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("non-boolean must be rejected");
+        let diag = invalid.diagnostic().expect("diagnostic");
+        assert_eq!(diag.line, 4);
+
+        let typo = Config::parse_str(
+            "owners = [\"acme\"]\n\n[updates]\nchek = false\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("typo must be rejected");
+        let diag = typo.diagnostic().expect("diagnostic");
+        assert_eq!(diag.line, 4);
+        assert_eq!(diag.suggestion.as_deref(), Some("Did you mean \"check\"?"));
     }
 }

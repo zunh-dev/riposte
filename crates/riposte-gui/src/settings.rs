@@ -2,8 +2,15 @@ use super::*;
 use Intent::Preferences;
 use gpui_cn::{Textarea, TextareaState};
 use riposte_app::{
-    config::Config,
+    agent::AgentEnvProbe,
+    config::{Config, resolve_config_path},
+    flows::{DoctorCheck, DoctorSeverity, run_doctor},
+    program::SystemClock,
     settings::{Edit, SettingsDocument, edit, field, validate},
+    skills::{
+        EMBEDDED_VERSION, SkillFileStatus, SkillInstallAction, SkillInstallState, SkillName,
+        inspect_skills, install_skills, load_embedded_skills,
+    },
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,16 +20,18 @@ pub enum Page {
     Hours,
     Teams,
     Shortcuts,
+    Health,
     File,
 }
 use Page::*;
 
-const PAGES: [(Page, &str, Glyph); 6] = [
+const PAGES: [(Page, &str, Glyph); 7] = [
     (General, "General", Glyph::Sliders),
     (Agents, "Agents", Glyph::Terminal),
     (Hours, "Working hours", Glyph::Clock),
     (Teams, "Teams", Glyph::Branch),
     (Shortcuts, "Shortcuts", Glyph::Keys),
+    (Health, "Health", Glyph::Approved),
     (File, "config.toml", Glyph::File),
 ];
 
@@ -31,7 +40,15 @@ pub enum Action {
     Page(Page),
     Change(Edit),
     Focus(usize),
+    RefreshHealth,
+    InstallSkills,
+    CheckUpdates,
     Save,
+}
+
+pub struct HealthSnapshot {
+    pub checks: Vec<DoctorCheck>,
+    pub skills: Vec<SkillFileStatus>,
 }
 
 enum Field {
@@ -57,6 +74,10 @@ pub struct Editor {
     raw: Option<Entity<TextareaState>>,
     cursor: Option<usize>,
     pub saving: bool,
+    pub health: Option<HealthSnapshot>,
+    pub health_loading: bool,
+    pub skills_installing: bool,
+    pub health_summary: Option<String>,
 }
 
 impl Editor {
@@ -72,6 +93,10 @@ impl Editor {
             raw: None,
             cursor: None,
             saving: false,
+            health: None,
+            health_loading: false,
+            skills_installing: false,
+            health_summary: None,
         }
     }
 
@@ -180,6 +205,11 @@ impl Editor {
                     "Include the fencer in the window title",
                     Field::Toggle("look", "emoji", cfg.look.emoji),
                 );
+                push(
+                    "Check for updates",
+                    "Check GitHub Releases at most once every 24 hours",
+                    Field::Toggle("updates", "check", cfg.updates.check),
+                );
             }
             Agents => {
                 push(
@@ -254,9 +284,92 @@ impl Editor {
                     }
                 }
             }
-            File => {}
+            Health | File => {}
         }
     }
+}
+
+fn demo_health_snapshot() -> HealthSnapshot {
+    let checks = vec![
+        DoctorCheck {
+            category: "gh".into(),
+            name: "GitHub CLI (gh)".into(),
+            severity: DoctorSeverity::Ok,
+            detail: "Demo mode (read-only offline fixtures)".into(),
+            remedy: None,
+        },
+        DoctorCheck {
+            category: "config".into(),
+            name: "Configuration".into(),
+            severity: DoctorSeverity::Ok,
+            detail: "In-memory demo config.toml".into(),
+            remedy: None,
+        },
+        DoctorCheck {
+            category: "skills".into(),
+            name: "Agent skills".into(),
+            severity: DoctorSeverity::Ok,
+            detail: format!("All 4 demo skills match v{EMBEDDED_VERSION}"),
+            remedy: None,
+        },
+    ];
+    let mut skills = Vec::new();
+    for provider in AgentProvider::ALL {
+        for skill in SkillName::ALL {
+            skills.push(SkillFileStatus {
+                skill,
+                target_path: std::path::PathBuf::from(format!(
+                    "/demo/{}/{}/SKILL.md",
+                    provider.id(),
+                    skill.as_str()
+                )),
+                providers: vec![provider],
+                state: SkillInstallState::UpToDate {
+                    version: EMBEDDED_VERSION.to_owned(),
+                },
+            });
+        }
+    }
+    HealthSnapshot { checks, skills }
+}
+
+fn provider_skill_summary(provider: AgentProvider, files: &[SkillFileStatus]) -> (String, bool) {
+    let matching: Vec<_> = files
+        .iter()
+        .filter(|f| f.providers.contains(&provider))
+        .collect();
+    if matching.is_empty() {
+        return ("Not inspected".into(), false);
+    }
+    let mut up_to_date = 0usize;
+    let mut missing = 0usize;
+    let mut outdated = 0usize;
+    let mut hand_edited = 0usize;
+    for file in &matching {
+        match &file.state {
+            SkillInstallState::UpToDate { .. } => up_to_date += 1,
+            SkillInstallState::NotInstalled => missing += 1,
+            SkillInstallState::OutdatedManaged { .. } => outdated += 1,
+            SkillInstallState::HandEdited { .. } => hand_edited += 1,
+        }
+    }
+    if missing == 0 && outdated == 0 && hand_edited == 0 {
+        return (format!("Up to date ({up_to_date}/4)"), true);
+    }
+    let mut parts = Vec::new();
+    if up_to_date > 0 {
+        parts.push(format!("{up_to_date} up to date"));
+    }
+    if missing > 0 {
+        parts.push(format!("{missing} missing"));
+    }
+    if outdated > 0 {
+        parts.push(format!("{outdated} outdated"));
+    }
+    if hand_edited > 0 {
+        parts.push(format!("{hand_edited} hand-edited"));
+    }
+    (parts.join(" · "), false)
 }
 
 impl Inbox {
@@ -369,12 +482,24 @@ impl Inbox {
                 self.dialog_scroll.scroll_to_item(index);
             }
             Action::Page(page) => {
-                if editor.config.is_err() && page != File {
+                if editor.config.is_err() && page != File && page != Health {
                     return;
                 }
                 self.focus.focus(w, cx);
                 self.dialog_scroll = ScrollHandle::new();
                 editor.show(page, w, cx);
+                if page == Health && editor.health.is_none() && !editor.health_loading {
+                    self.load_health(w, cx);
+                }
+            }
+            Action::RefreshHealth => {
+                self.load_health(w, cx);
+            }
+            Action::InstallSkills => {
+                self.install_desktop_skills(w, cx);
+            }
+            Action::CheckUpdates => {
+                self.check_updates(true, w, cx);
             }
             Action::Change(change) => {
                 let cursor = editor.cursor;
@@ -416,6 +541,278 @@ impl Inbox {
                 .detach();
             }
         }
+    }
+
+    pub fn load_health(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.is_demo {
+            if let Some(editor) = &mut self.settings {
+                editor.health = Some(demo_health_snapshot());
+                editor.health_loading = false;
+            }
+            cx.notify();
+            return;
+        }
+        let Some(editor) = &mut self.settings else {
+            return;
+        };
+        if editor.health_loading {
+            return;
+        }
+        editor.health_loading = true;
+        let generation = self.dialog_generation;
+        let desktop_path = Arc::new(env::desktop_path());
+        let runner = env::DesktopProgramRunner::new(desktop_path.clone());
+        let env_probe = env::DesktopAgentEnvProbe::new(desktop_path);
+        let task = self.runtime.spawn(async move {
+            let config_path = resolve_config_path(None).unwrap_or_default();
+            let report = run_doctor(&config_path, &runner, &env_probe).await;
+            let assets = load_embedded_skills();
+            let skills = inspect_skills(&env_probe.skill_env(), &AgentProvider::ALL, &assets)
+                .unwrap_or_default();
+            HealthSnapshot {
+                checks: report.checks,
+                skills,
+            }
+        });
+        cx.spawn_in(w, async move |view, cx| {
+            let result = task.await.ok();
+            let _ = view.update_in(cx, |v, _, cx| {
+                if v.dialog_generation != generation {
+                    return;
+                }
+                if let Some(editor) = &mut v.settings {
+                    editor.health_loading = false;
+                    if let Some(snapshot) = result {
+                        editor.health = Some(snapshot);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_desktop_skills(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.snapshot.is_demo {
+            if let Some(editor) = &mut self.settings {
+                editor.health_summary =
+                    Some("Demo mode keeps skill files untouched on disk.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let Some(editor) = &mut self.settings else {
+            return;
+        };
+        if editor.skills_installing {
+            return;
+        }
+        editor.skills_installing = true;
+        editor.health_summary = None;
+        let generation = self.dialog_generation;
+        let desktop_path = Arc::new(env::desktop_path());
+        let env_probe = env::DesktopAgentEnvProbe::new(desktop_path);
+        let task = self.runtime.spawn(async move {
+            let assets = load_embedded_skills();
+            install_skills(
+                &env_probe.skill_env(),
+                &AgentProvider::ALL,
+                &assets,
+                &SystemClock,
+                false,
+                |_, _| Ok(false),
+            )
+            .map_err(|err| clean(&err.to_string()))
+        });
+        cx.spawn_in(w, async move |view, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |v, w, cx| {
+                if v.dialog_generation != generation {
+                    return;
+                }
+                if let Some(editor) = &mut v.settings {
+                    editor.skills_installing = false;
+                    match result {
+                        Ok(Ok(report)) => {
+                            let mut installed = 0usize;
+                            let mut upgraded = 0usize;
+                            let mut preserved = 0usize;
+                            for outcome in &report.outcomes {
+                                match outcome.action {
+                                    SkillInstallAction::Installed => installed += 1,
+                                    SkillInstallAction::Upgraded { .. } => upgraded += 1,
+                                    SkillInstallAction::SkippedHandEdited => preserved += 1,
+                                    SkillInstallAction::Unchanged
+                                    | SkillInstallAction::OverwroteHandEdited { .. } => {}
+                                }
+                            }
+                            editor.health_summary = Some(if installed == 0 && upgraded == 0 && preserved == 0 {
+                                format!("All managed skills are up to date (v{EMBEDDED_VERSION}).")
+                            } else {
+                                format!(
+                                    "Installed {installed}, updated {upgraded}, preserved {preserved} hand-edited skill file(s)."
+                                )
+                            });
+                        }
+                        Ok(Err(err)) => editor.health_summary = Some(err),
+                        Err(err) => editor.health_summary = Some(clean(&err.to_string())),
+                    }
+                }
+                v.load_health(w, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn health_view(&self, s: &Editor, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let version = env!("CARGO_PKG_VERSION");
+        let update_detail = self.update_status.clone().unwrap_or_else(|| {
+            if self.snapshot.is_demo {
+                "Demo mode does not check the network.".into()
+            } else if self.snapshot.config.updates_check {
+                "Automatic checks run at most once every 24 hours.".into()
+            } else {
+                "Automatic checks are off. Use Check for updates anytime.".into()
+            }
+        });
+        let mut out = col().gap(px(14.)).pb(px(10.)).child(
+            col()
+                .gap(px(8.))
+                .p(px(12.))
+                .bg(rgb(c.side))
+                .border_1()
+                .border_color(rgb(c.cut))
+                .rounded(px(8.))
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .child(
+                            col()
+                                .flex_1()
+                                .gap(px(2.))
+                                .child(bold(format!("Riposte Desktop v{version}"), 14., c.ink))
+                                .child(label(update_detail, 12.5, c.sub)),
+                        )
+                        .when_some(self.available_update, |e, latest| {
+                            e.child(self.primary(
+                                "View release",
+                                Intent::Send(UserAction::OpenRelease { version: latest }),
+                                cx,
+                            ))
+                        })
+                        .child(self.button(
+                            if self.update_checking {
+                                "Checking…"
+                            } else {
+                                "Check for updates"
+                            },
+                            Preferences(Action::CheckUpdates),
+                            cx,
+                        )),
+                ),
+        );
+        let mut skills_card = col()
+            .gap(px(8.))
+            .p(px(12.))
+            .bg(rgb(c.side))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .rounded(px(8.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(bold("Agent skills", 14., c.ink))
+                            .child(label(
+                                "Bundled /attack, /defend, /fleche, and /riposte skills. Hand-edited files are preserved.",
+                                12.5,
+                                c.sub,
+                            )),
+                    )
+                    .child(self.button(
+                        if s.skills_installing {
+                            "Installing…"
+                        } else {
+                            "Install / update skills"
+                        },
+                        Preferences(Action::InstallSkills),
+                        cx,
+                    )),
+            );
+        if let Some(summary) = &s.health_summary {
+            skills_card = skills_card.child(bold(summary, 12.5, c.accent));
+        }
+        if let Some(health) = &s.health {
+            for provider in AgentProvider::ALL {
+                let (status_text, ok) = provider_skill_summary(provider, &health.skills);
+                skills_card = skills_card.child(
+                    row()
+                        .gap(px(8.))
+                        .child(bold(provider.display_name(), 13., c.ink).w(px(110.)))
+                        .child(label(status_text, 12.5, if ok { c.good } else { c.need }).flex_1()),
+                );
+            }
+        } else {
+            skills_card = skills_card.child(label("Inspecting agent skills…", 12.5, c.sub));
+        }
+        out = out.child(skills_card);
+
+        let mut doctor_card = col()
+            .gap(px(8.))
+            .p(px(12.))
+            .bg(rgb(c.side))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .rounded(px(8.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(bold("Doctor diagnostics", 14., c.ink).flex_1())
+                    .child(self.button(
+                        if s.health_loading {
+                            "Checking…"
+                        } else {
+                            "Refresh health"
+                        },
+                        Preferences(Action::RefreshHealth),
+                        cx,
+                    )),
+            );
+        if let Some(health) = &s.health {
+            for check in &health.checks {
+                let (tag, fg, bg) = match check.severity {
+                    DoctorSeverity::Ok => ("OK", c.good, c.paper),
+                    DoctorSeverity::Info => ("Info", c.accent, c.paper),
+                    DoctorSeverity::Warning => ("Warn", c.need, c.gold),
+                    DoctorSeverity::Blocking => ("Fix", c.bad, c.paper),
+                };
+                doctor_card = doctor_card.child(
+                    col()
+                        .gap(px(2.))
+                        .pt(px(6.))
+                        .border_t_1()
+                        .border_color(rgb(c.cut))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(chip(tag, fg, bg))
+                                .child(bold(&check.name, 13., c.ink).flex_1()),
+                        )
+                        .child(label(&check.detail, 12.5, c.second))
+                        .when_some(check.remedy.as_ref(), |e, remedy| {
+                            e.child(mono(remedy, 12., c.sub))
+                        }),
+                );
+            }
+        } else {
+            doctor_card = doctor_card.child(label("Running diagnostics…", 12.5, c.sub));
+        }
+        out.child(doctor_card)
     }
 }
 
@@ -564,7 +961,9 @@ impl Inbox {
         for (i, setting) in s.fields.iter().enumerate() {
             form = form.child(self.preference(i, setting, s.cursor == Some(i), cx));
         }
-        if let Some(raw) = &s.raw {
+        if s.page == Health {
+            form = form.child(self.health_view(s, cx));
+        } else if let Some(raw) = &s.raw {
             form = form.child(
                 Textarea::new(raw)
                     .id("toml")

@@ -785,6 +785,7 @@ impl Inbox {
                 Send(UserAction::Refresh { force_pr: None }),
             ),
             ("Notices", self.hint(K::Notices), Show(Dialog::Notices)),
+            ("Check for updates", String::new(), CheckUpdates),
             (
                 "Settings",
                 if cfg!(target_os = "macos") {

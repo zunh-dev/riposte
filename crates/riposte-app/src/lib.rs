@@ -17,3 +17,4 @@ pub mod settings;
 mod setup_doctor;
 pub mod skills;
 pub mod store;
+pub mod updates;

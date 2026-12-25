@@ -30,6 +30,7 @@ use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     PrEvent, PrEventKind, PrKey, PrLifecycleState, PullRequest, ReviewVerdict, Viewer, count_rounds,
 };
+use riposte_core::version::ReleaseVersion;
 pub use riposte_core::week::TrendDirection;
 use riposte_core::week::{
     IsoWeek, WeeklyMetricSeries, WeeklyMetrics, WorkingCalendar, WorkingSchedule,
@@ -155,6 +156,7 @@ impl From<&AutoExposure> for AutoExposureSnapshot {
 }
 
 /// Active configuration view exposed inside [`DashboardSnapshot`].
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
     /// Ordered configured team keys (`1`–`9` tab order).
@@ -170,6 +172,9 @@ pub struct ConfigSnapshot {
     /// Whether repository owner is included in new agent tab names (`[look].agent_tab_owner`).
     #[serde(default = "default_true")]
     pub agent_tab_owner: bool,
+    /// Whether automatic 24-hour desktop release checks are enabled (`[updates].check`).
+    #[serde(default = "default_true")]
+    pub updates_check: bool,
     /// Overdue threshold in working seconds (`[me].respond_within`).
     pub respond_within_secs: u64,
     /// Personal working schedule (`[me]`).
@@ -194,6 +199,7 @@ impl ConfigSnapshot {
             emoji: config.look.emoji,
             motion: config.look.motion,
             agent_tab_owner: config.look.agent_tab_owner,
+            updates_check: config.updates.check,
             respond_within_secs: config.me.respond_within_secs,
             working_schedule: config.me.working_schedule(),
             reload_error: reload_error.map(ConfigReloadErrorSnapshot::from),
@@ -672,6 +678,12 @@ pub enum UserAction {
     OpenBrowser {
         /// Validated pull request identifier.
         pr_key: PrKey,
+    },
+    /// Open a Riposte release page in the user's browser exclusively via
+    /// `ReleaseVersion::github_release_url()`.
+    OpenRelease {
+        /// Validated release version.
+        version: ReleaseVersion,
     },
     /// Answer an open calling-you-in question by exact `(question_id, revision, session_id)`.
     AnswerQuestion {
@@ -2096,6 +2108,17 @@ impl LiveActor {
                 }),
                 Err(err) => Err(BackendError::Host(err)),
             },
+            UserAction::OpenRelease { version } => {
+                match self.host.open_release_url(&version).await {
+                    Ok(url) => Ok(ActionOutcome::FocusedExternal {
+                        message: format!("Opened {url}"),
+                    }),
+                    Err(HostError::BrowserFailed(msg)) => Ok(ActionOutcome::Refused {
+                        message: clean_single_line(&msg),
+                    }),
+                    Err(err) => Err(BackendError::Host(err)),
+                }
+            }
             UserAction::AnswerQuestion { request } => self.dispatch_answer_question(request).await,
             UserAction::DecideHold { request } => self.dispatch_decide_hold(request).await,
             UserAction::LoadWeek { iso_week } => {
@@ -5401,6 +5424,14 @@ finish = "hold"
             pr_key: &'a PrKey,
         ) -> BoxFuture<'a, Result<String, HostError>> {
             let url = pr_key.github_url();
+            Box::pin(async move { Ok(url) })
+        }
+
+        fn open_release_url<'a>(
+            &'a self,
+            version: &'a ReleaseVersion,
+        ) -> BoxFuture<'a, Result<String, HostError>> {
+            let url = version.github_release_url();
             Box::pin(async move { Ok(url) })
         }
     }

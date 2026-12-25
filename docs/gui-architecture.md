@@ -11,15 +11,16 @@ mise trust
 mise install
 mise run gui-dev -- --demo
 mise run gui-dev
+mise run gui-install
 mise run gui-check
 mise run check
 ```
 
 Use `mise run gui-dev -- --help` for launch options or `mise run gui-dev -- --version` for the desktop package version. Both exit before opening a window.
 
-On macOS, `gui-dev` builds a local `target/debug/Riposte.app` under the desktop package. The launcher renders the vector icon with AppKit using the Swift toolchain and packs the sizes with `iconutil`. The development bundle forwards all arguments and keeps terminal output attached.
+On macOS, `gui-dev` builds a local `target/debug/Riposte.app` under the desktop package and `gui-install` installs a release `~/Applications/Riposte.app`. Both bundle the companion `riposte` CLI at `Contents/MacOS/riposte` ahead of external `PATH` entries, render the vector icon with AppKit using the Swift toolchain, and pack the sizes with `iconutil`. The development bundle forwards all arguments and keeps terminal output attached.
 
-Live mode uses the CLI's configuration and SQLite paths. Run `riposte setup` first. The desktop checks run formatting, Clippy, GPUI tests, a locked build and Cargo Deny. Demo mode uses only `DemoBackend` and Ghostty fixtures. Its weekly report opens from memory. The live opener validates a saved local path.
+Live mode shares the CLI's configuration and SQLite paths. When `config.toml` is missing or cannot be loaded, the desktop window offers **Run setup** inside an embedded Ghostty terminal using the bundled `riposte` CLI (automatically entering the live Inbox when setup exits `0`), **Health** diagnostics and skill installation inside Settings, and an opt-out 24-hour read-only release check (`[updates].check`). The desktop checks run formatting, Clippy, GPUI tests, a locked build and Cargo Deny. Demo mode uses only `DemoBackend` and Ghostty fixtures, makes no network update checks, and keeps Settings and Health strictly in memory. Its weekly report opens from memory. The live opener validates a saved local path.
 
 The [Prove-First entry](architecture.md#prove-first) records the platform dependencies. For offline macOS builds cache Cargo sources and set `GHOSTTY_RELEASE_DIR` to the absolute directory containing `ghostty-vt-1.0.1.xcframework.zip`. The pinned SHA-256 is `c0f9631277f726154c8f521954d17cdc41aac4626fc0df8cf925a19ee58e829b`. Use `CARGO_NET_OFFLINE=true` for the build once cached. The advisory database needs its own cache. macOS needs no Zig. Linux and Windows MSVC need the pinned source, Zig 0.17 and its system dependencies.
 

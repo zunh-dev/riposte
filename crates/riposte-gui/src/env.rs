@@ -61,8 +61,27 @@ fn system_extra_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     dirs.into_iter().filter(|dir| dir.is_dir()).collect()
 }
 
-/// Builds a deduplicated `PATH` keeping inherited entries first and appending `extras`.
-pub(crate) fn build_desktop_path(
+/// Filename of the companion `riposte` CLI binary bundled beside the desktop executable.
+#[cfg(windows)]
+const BUNDLED_CLI_NAME: &str = "riposte.exe";
+#[cfg(not(windows))]
+const BUNDLED_CLI_NAME: &str = "riposte";
+
+/// Returns the directory containing `exe_path` when a companion `riposte` executable sits next
+/// to it (for example `Riposte.app/Contents/MacOS/riposte`).
+pub(crate) fn bundled_cli_dir_for_exe(exe_path: Option<&Path>) -> Option<PathBuf> {
+    let dir = exe_path?.parent()?;
+    is_executable_file(&dir.join(BUNDLED_CLI_NAME)).then(|| dir.to_path_buf())
+}
+
+pub(crate) fn bundled_cli_dir() -> Option<PathBuf> {
+    bundled_cli_dir_for_exe(std::env::current_exe().ok().as_deref())
+}
+
+/// Builds a deduplicated `PATH` placing an optional `prefix` first (such as the bundled CLI
+/// directory), followed by inherited entries, then appending `extras`.
+pub(crate) fn build_desktop_path_with_prefix(
+    prefix: Option<PathBuf>,
     inherited: Option<&OsStr>,
     extras: impl IntoIterator<Item = PathBuf>,
 ) -> OsString {
@@ -72,6 +91,9 @@ pub(crate) fn build_desktop_path(
             ordered.push(dir);
         }
     };
+    if let Some(dir) = prefix {
+        push_unique(dir);
+    }
     if let Some(raw) = inherited {
         for dir in std::env::split_paths(raw) {
             push_unique(dir);
@@ -83,16 +105,33 @@ pub(crate) fn build_desktop_path(
     std::env::join_paths(&ordered).unwrap_or_else(|_| inherited.unwrap_or_default().to_os_string())
 }
 
-/// Returns the process `PATH` augmented with standard macOS/Unix developer bin directories.
+/// Builds a deduplicated `PATH` keeping inherited entries first and appending `extras`.
+#[cfg(test)]
+pub(crate) fn build_desktop_path(
+    inherited: Option<&OsStr>,
+    extras: impl IntoIterator<Item = PathBuf>,
+) -> OsString {
+    build_desktop_path_with_prefix(None, inherited, extras)
+}
+
+/// Returns the process `PATH` augmented with any bundled CLI directory and standard macOS/Unix
+/// developer bin directories.
 pub(crate) fn desktop_path() -> OsString {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(std::env::home_dir);
-    build_desktop_path(
+    build_desktop_path_with_prefix(
+        bundled_cli_dir(),
         std::env::var_os("PATH").as_deref(),
         system_extra_dirs(home.as_deref()),
     )
+}
+
+/// Resolves the companion `riposte` CLI binary from `path` (preferring any bundled executable).
+pub(crate) fn resolve_riposte_cli(path: &OsStr) -> Option<String> {
+    let resolved = resolve_program_on_path(BUNDLED_CLI_NAME, path);
+    is_executable_file(Path::new(&resolved)).then_some(resolved)
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {

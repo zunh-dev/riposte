@@ -1292,7 +1292,7 @@ fn startup_recovery_screen_can_enter_demo_mode_and_menu_quit_respects_guard(
     };
     draw(cx);
     cx.update_window(window.into(), |_, w, _| {
-        assert_action_row(w, &["Retry", "Try demo mode", "Quit"]);
+        assert_action_row(w, &["Run setup", "Retry", "Try demo mode", "Quit"]);
         assert!(w.try_find("Copy command").is_some());
     })
     .unwrap();
@@ -1312,4 +1312,182 @@ fn startup_recovery_screen_can_enter_demo_mode_and_menu_quit_respects_guard(
         dialog_open,
         "Menu Quit must open Quit guard when an embedded pane is live"
     );
+}
+
+#[test]
+fn bundled_cli_directory_prepends_ahead_of_inherited_path() {
+    use super::env::{
+        build_desktop_path_with_prefix, bundled_cli_dir_for_exe, resolve_riposte_cli,
+    };
+    use std::ffi::OsStr;
+
+    let root = std::env::temp_dir().join(format!("riposte-bundled-cli-{}", std::process::id()));
+    let bundle_dir = root.join("bundle");
+    let global_dir = root.join("global");
+    std::fs::create_dir_all(&bundle_dir).unwrap();
+    std::fs::create_dir_all(&global_dir).unwrap();
+    let bundled_cli = bundle_dir.join("riposte");
+    let global_cli = global_dir.join("riposte");
+    let gui_exe = bundle_dir.join("Riposte");
+    for path in [&bundled_cli, &global_cli, &gui_exe] {
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let prefix = bundled_cli_dir_for_exe(Some(&gui_exe));
+    assert_eq!(prefix.as_deref(), Some(bundle_dir.as_path()));
+    let path = build_desktop_path_with_prefix(
+        prefix,
+        Some(OsStr::new(global_dir.to_string_lossy().as_ref())),
+        [],
+    );
+    assert_eq!(
+        resolve_riposte_cli(&path).as_deref(),
+        Some(bundled_cli.to_string_lossy().as_ref())
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[gpui_kit::test]
+fn embedded_setup_enters_inbox_on_zero_exit_and_preserves_failure_output(cx: &mut TestAppContext) {
+    cx.update(initialize);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    let mut shell = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let s = cx.new(|cx| {
+            let mut shell =
+                super::AppShell::new(Err("config.toml not found".into()), handle.clone(), w, cx);
+            shell.retry_override = Some(Arc::new(|| {
+                Ok(Arc::new(DemoBackend::new()) as Arc<dyn super::UiBackend>)
+            }));
+            shell
+        });
+        shell = Some(s.clone());
+        gpui_kit::base::Root::new(s, w, cx)
+    });
+    let shell = shell.unwrap();
+    let draw = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            runtime.block_on(tokio::task::yield_now());
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+    };
+    draw(cx);
+    // Start setup with a failing exit: output stays visible and offers recovery controls.
+    cx.update_window(window.into(), |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            s.start_setup_fixture("riposte setup\r\nerror: gh not signed in\r\n", w, cx);
+            s.handle_setup_exit(Some(1), None, w, cx);
+        });
+    })
+    .unwrap();
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        assert!(w.try_find("Run setup again").is_some());
+        assert!(w.try_find("Back").is_some());
+    })
+    .unwrap();
+
+    // Exit 0 automatically invokes retry_live and enters the Inbox.
+    cx.update_window(window.into(), |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            if let super::ShellState::Startup {
+                setup: Some(term), ..
+            } = &mut s.state
+            {
+                term.ended = false;
+            }
+            s.handle_setup_exit(Some(0), None, w, cx);
+        });
+    })
+    .unwrap();
+    draw(cx);
+    let is_ready = shell.read_with(cx, |s, _| {
+        matches!(s.state, super::ShellState::Ready { .. })
+    });
+    assert!(
+        is_ready,
+        "exit 0 setup must automatically transition into Inbox"
+    );
+}
+
+#[gpui_kit::test]
+fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut TestAppContext) {
+    use riposte_app::updates::UpdateCheckOutcome;
+    use riposte_core::version::ReleaseVersion;
+
+    let t = TestInbox::new(cx);
+    // Demo mode never automatically starts a network update check.
+    t.update(cx, |v, _, _| {
+        assert!(!v.update_checking && v.available_update.is_none());
+    });
+
+    // Simulate discovering a newer version, verify banner + dismissal.
+    let current = ReleaseVersion::parse("0.6.4").unwrap();
+    let latest = ReleaseVersion::parse("0.7.0").unwrap();
+    t.update(cx, |v, _, cx| {
+        v.apply_update_outcome(
+            UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest,
+                cached: false,
+            },
+            false,
+        );
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("View release").is_some());
+        assert!(w.try_find("Hide").is_some());
+    });
+    t.click(cx, "View release");
+    t.wait(cx, |v, _| {
+        v.notice
+            .as_deref()
+            .is_some_and(|m| m.contains("https://github.com/zunh-dev/riposte/releases/tag/v0.7.0"))
+    });
+    t.click(cx, "Hide");
+    t.update(cx, |v, w, _| {
+        assert!(v.update_dismissed);
+        assert!(w.try_find("View release").is_none());
+    });
+
+    // Open Settings -> Health in demo mode: renders Doctor + Skills and keeps disk untouched.
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.click(cx, "settings-Health");
+    t.update(cx, |v, w, _| {
+        let s = v.settings.as_ref().unwrap();
+        assert!(s.health.is_some());
+        assert!(w.try_find("Install / update skills").is_some());
+        assert!(w.try_find("Check for updates").is_some());
+    });
+    t.click(cx, "Install / update skills");
+    t.update(cx, |v, _, _| {
+        let s = v.settings.as_ref().unwrap();
+        assert!(
+            s.health_summary
+                .as_deref()
+                .is_some_and(|m| m.contains("Demo mode"))
+        );
+    });
+    t.click(cx, "Check for updates");
+    t.update(cx, |v, _, _| {
+        assert!(
+            v.update_status
+                .as_deref()
+                .is_some_and(|m| m.contains("Demo mode"))
+        );
+    });
 }
