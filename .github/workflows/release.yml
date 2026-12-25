@@ -64,7 +64,7 @@ jobs:
   try-desktop-macos:
     name: Try Desktop (macOS)
     if: github.event_name == 'pull_request'
-    runs-on: macos-15
+    runs-on: ${{ vars.RIPOSTE_BLACKSMITH_MACOS == 'true' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
     timeout-minutes: 35
     env:
       MACOSX_DEPLOYMENT_TARGET: "15.0"

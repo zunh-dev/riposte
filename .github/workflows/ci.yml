@@ -37,7 +37,7 @@ jobs:
 
   gui-check:
     name: GUI Check (macOS)
-    runs-on: macos-15
+    runs-on: ${{ vars.RIPOSTE_BLACKSMITH_MACOS == 'true' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
     timeout-minutes: 25
     permissions:
       contents: read
