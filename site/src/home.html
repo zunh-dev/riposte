@@ -5,8 +5,8 @@
         <h1 id="hero-heading">One inbox for<br><span>pull requests.</span></h1>
         <p>See which GitHub PRs need you. Review with a coding agent on your desktop or in your terminal, and answer from your phone through <a href="/docs/#rex">Rex</a>.</p>
         <div class="actions">
-          <a class="btn primary" href="#install"><svg aria-hidden="true"><use href="#prompt"/></svg>Install CLI</a>
-          <a class="btn secondary" href="/docs/#desktop"><svg aria-hidden="true"><use href="#monitor"/></svg>Get desktop app</a>
+          <a class="btn primary" href="#install-desktop"><svg aria-hidden="true"><use href="#monitor"/></svg>Install desktop app</a>
+          <a class="btn secondary" href="#install"><svg aria-hidden="true"><use href="#prompt"/></svg>Install CLI</a>
         </div>
         <div class="hero-platforms">Desktop &amp; CLI · macOS (Apple Silicon) · Linux <a href="/docs/#windows-wsl">Windows (WSL 2)</a></div>
       </div>
@@ -149,13 +149,57 @@
     </section>
   </div>
 
+  <section id="install-desktop" class="wrap split install" aria-labelledby="install-desktop-heading">
+    <div>
+      <div class="eyebrow"><svg aria-hidden="true"><use href="#monitor"/></svg>Desktop Inbox</div>
+      <h2 id="install-desktop-heading">Install the desktop app.</h2>
+      <p>The native desktop window is <strong>standalone</strong>—it bundles its own matching <code>riposte</code> CLI, interactive setup, Settings <strong>Health</strong> (Doctor + Skills), and an opt-out release check. No separate CLI install required.</p>
+      <p>Prebuilt packages for <strong>macOS (Apple Silicon)</strong> and <strong>Linux (x86_64 and ARM64, glibc 2.39+)</strong> ship on <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verified in <code>checksums.txt</code>. On Windows, use the terminal dashboard in <a href="/docs/#windows-wsl">WSL 2</a> below (native Windows desktop planned).</p>
+      <a href="/docs/#desktop-build">Full desktop install guide</a>
+    </div>
+    <div class="setup">
+      <div class="tabs" role="tablist" aria-label="Desktop install method">
+        <button role="tab" aria-controls="desktop-dmg">macOS (.dmg)</button>
+        <button role="tab" aria-controls="desktop-appimage-home">Linux AppImage</button>
+        <button role="tab" aria-controls="desktop-deb-home">Linux .deb</button>
+        <button role="tab" aria-controls="desktop-source-home">From source</button>
+      </div>
+      <div id="desktop-dmg" role="tabpanel">
+        <noscript><h3>macOS (.dmg)</h3></noscript>
+        <p>Download <code>Riposte-darwin-arm64.dmg</code> from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verify with <code>checksums.txt</code>, and drag <code>Riposte.app</code> into <code>/Applications</code>.</p>
+        <p><strong>First launch (unsigned app):</strong> Release builds are ad-hoc signed without an Apple Developer ID yet, so clear macOS Gatekeeper quarantine once:</p>
+        <pre><code>xattr -cr /Applications/Riposte.app</code></pre>
+      </div>
+      <div id="desktop-appimage-home" role="tabpanel">
+        <noscript><h3>Linux AppImage</h3></noscript>
+        <p>Download <code>Riposte-linux-amd64.AppImage</code> or <code>Riposte-linux-arm64.AppImage</code> from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verify with <code>checksums.txt</code>, then run:</p>
+        <pre><code>chmod +x Riposte-linux-*.AppImage
+./Riposte-linux-*.AppImage</code></pre>
+        <p>Pass <code>--demo</code> for sample PRs offline, or <code>--appimage-extract-and-run</code> on systems without FUSE.</p>
+      </div>
+      <div id="desktop-deb-home" role="tabpanel">
+        <noscript><h3>Linux .deb</h3></noscript>
+        <p>Download <code>Riposte-linux-amd64.deb</code> (or <code>arm64</code>) from <a href="{{REPO_URL}}/releases">GitHub Releases</a>, verify with <code>checksums.txt</code>, then install:</p>
+        <pre><code>sudo apt install ./Riposte-linux-amd64.deb</code></pre>
+        <p>Registers the desktop launcher and <code>riposte-gui</code> without touching <code>/usr/bin/riposte</code>.</p>
+      </div>
+      <div id="desktop-source-home" role="tabpanel">
+        <noscript><h3>From source</h3></noscript>
+        <p>On Apple Silicon macOS with <a href="https://mise.jdx.dev">mise</a> and Xcode Command Line Tools (no <code>xattr</code> needed for local builds):</p>
+        <pre><code>mise trust &amp;&amp; mise install
+{{DESKTOP_DEMO}}</code></pre>
+        <p>Run <code>mise run gui-install</code> to install a release <code>~/Applications/Riposte.app</code>. <a href="/docs/#desktop-source">Linux source steps</a>.</p>
+      </div>
+      <p>First live launch offers <strong>Run setup</strong> right inside the window. <a href="/docs/#desktop">Explore desktop features</a></p>
+    </div>
+  </section>
+
   <section id="install" class="wrap split install">
     <div>
-      <div class="eyebrow"><svg><use href="#prompt"/></svg>Quick start</div>
+      <div class="eyebrow"><svg><use href="#prompt"/></svg>Terminal &amp; CLI</div>
       <h2 id="install-heading">Install the CLI.</h2>
-      <p>The CLI includes the terminal dashboard. Get the prebuilt binary for macOS on Apple Silicon (ARM64), Linux (x86_64 and ARM64, glibc), and Windows via WSL 2.</p>
-      <p>The <a href="/docs/#desktop">desktop Inbox</a> is standalone (bundles its own CLI, embedded setup, and Health tab) with macOS <code>.dmg</code> and Linux <code>.AppImage</code> / <code>.deb</code> packages on <a href="{{REPO_URL}}/releases">GitHub Releases</a>, or run <code>{{DESKTOP_DEMO}}</code> from <code>main</code>. On macOS, run <code>xattr -cr /Applications/Riposte.app</code> once after dragging from the <code>.dmg</code> (<a href="/docs/#desktop-build">why?</a>).</p>
-      <p>On Windows, run the Linux build in WSL 2 inside Windows Terminal (<a href="/docs/#windows-wsl">WSL 2 setup guide</a>). On Intel Macs and other Unix systems, try building from source with Cargo (untested).</p>
+      <p>The CLI includes the terminal dashboard and phone layout for Rex. Get the prebuilt binary for macOS on Apple Silicon (ARM64), Linux (x86_64 and ARM64, glibc), and Windows via WSL 2.</p>
+      <p>Completely independent of the <a href="#install-desktop">desktop app</a>—install either or both; they share your local settings and database. On Windows, run the Linux build in WSL 2 inside Windows Terminal (<a href="/docs/#windows-wsl">WSL 2 setup guide</a>). On Intel Macs and other Unix systems, try building from source with Cargo (untested).</p>
       <a href="{{RELEASE_URL}}">Release notes for {{TAG}}</a>
       <p class="safety"><svg aria-hidden="true"><use href="#shield"/></svg><span>Riposte only reads GitHub. Agents can write with your permissions during a review. Keep branch protection enabled. <a href="#how-it-works">How it works</a></span></p>
     </div>

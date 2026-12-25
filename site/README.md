@@ -15,7 +15,7 @@ Generated output lives in `site/dist/` (ignored by Git). Release version and min
 
 The builder copies the [desktop mark](../crates/riposte-gui/assets/Riposte.svg) and [paired screenshots](../docs/assets/) from the repository. Capture the native Inbox with `mise run gui-dev -- --demo` at the default window size in each theme. Use sample PRs only. See the [shot list](../docs/site-design.md#shot-list) for filenames, dimensions and file limits.
 
-Check `/#desktop`, `/#terminal` and `/docs/#desktop` locally. Start with a fresh page on a phone and on a wide screen, then switch tabs, change themes and navigate back. Check that the release links install the CLI and the desktop guide builds from source.
+Check `/#desktop`, `/#terminal` and `/docs/#desktop` locally. Start with a fresh page on a phone and on a wide screen, then switch tabs, change themes and navigate back. Check that the release links install the CLI and the desktop guide covers standalone packages, macOS `xattr`, and source builds.
 
 ## Cloudflare Workers Static Assets configuration
 

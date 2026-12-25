@@ -751,6 +751,9 @@ pre svg {
 .faq {
   scroll-margin-top: calc(-1 * var(--section) + 1.5rem);
 }
+.install + .install {
+  border-top: 1px solid var(--line);
+}
 .setup [role="tabpanel"] {
   margin: 1.35rem auto 0.7rem;
 }
