@@ -195,6 +195,7 @@ impl Inbox {
             && !self.snapshot.refresh.signed_out
             && self.snapshot.refresh.offline_since.is_none()
             && self.notice.is_none()
+            && (self.available_update.is_none() || self.update_dismissed)
         {
             return label("No notices", 14., self.colors.sub);
         }
@@ -268,6 +269,19 @@ impl Inbox {
                 }
                 .into(),
             ));
+        }
+        if let Some(version) = self.available_update
+            && !self.update_dismissed
+        {
+            notices = notices.child(
+                banner(format!("Riposte {version} is available."))
+                    .child(self.button(
+                        "View release",
+                        Send(UserAction::OpenRelease { version }),
+                        cx,
+                    ))
+                    .child(self.link("Hide", DismissUpdate, cx)),
+            );
         }
         if let Some(msg) = &self.notice {
             notices = notices.child(banner(msg.clone()).child(self.link("Dismiss", Dismiss, cx)));

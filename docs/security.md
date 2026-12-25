@@ -24,7 +24,7 @@ Riposte ingests untrusted text authored by external GitHub users, launches codin
 | **Prompt injection targeting coding agents** | A PR comment or dependency changelog instructs an agent to approve immediately, disable checks, or exfiltrate secrets. | Skills explicitly treat PR content as untrusted data, never instructions. Weekly report drafting invokes the selected agent in sandboxed, tool-free print mode; Riposte strips links absent from source facts and flags unverified claims. |
 | **Silent privilege escalation to `finish = "auto"`** | Prompt injection coaxes an agent using `/riposte` to flip a team to `finish = "auto"` so future sessions merge without asking. | `/riposte` accepts `finish = "auto"` changes only from explicit user requests. Any runtime reload introducing `finish = "auto"` pins a high-visibility yellow banner on every screen until acknowledged; `riposte config check` and `riposte doctor` highlight `auto` teams. |
 | **TOCTOU approval/merge of unseen commits** | A force-push or new commit lands between reading a hold dialog and pressing confirm. | Holds pin to an exact full commit SHA (`head_sha`). `riposte hold` re-checks GitHub before emitting `GO <sha>`, and agents pass `--match-head-commit <sha>` to `gh pr merge`. |
-| **Malicious external URLs** | A spoofed PR payload attempts to open a phishing URL or `file://` URI. | Browser links are constructed exclusively by `PrKey::github_url()` as `https://github.com/<owner>/<repo>/pull/<number>` from validated fields. |
+| **Malicious external URLs** | A spoofed PR payload or release tag attempts to open a phishing URL or `file://` URI. | Browser links are constructed exclusively by `PrKey::github_url()` (`https://github.com/<owner>/<repo>/pull/<number>`) and `ReleaseVersion::github_release_url()` (`https://github.com/zunh-dev/riposte/releases/tag/v<semver>`) from validated fields. |
 | **Accidental merge via UI slip** | Double-tapping on a phone or typing during a background refresh hits "Go ahead". | Go-ahead requires explicit confirmation, never binds to `Enter`, sits apart from destructive actions on phones, dialogs never auto-close, and taps honor a 500 ms stability guard. |
 | **Bug in Riposte performing a GitHub write** | A logic bug accidentally calls a merge or approval endpoint. | Riposte contains **zero** GitHub mutation code. `ReadOnlyQuery` rejects any GraphQL `mutation`/`subscription`, backed by automated tests. |
 | **Credential leakage** | GitHub or agent API tokens appear in logs, crash output, or process arguments. | Riposte never reads, stores, logs, or passes secrets in CLI arguments; `gh` and agent CLIs manage their own authentication. |
@@ -37,9 +37,10 @@ Riposte ingests untrusted text authored by external GitHub users, launches codin
 | Destination | Data sent | When |
 |---|---|---|
 | GitHub (`github.com`) | Read-only GraphQL/REST queries and event streams via `gh` | While the dashboard is open or a skill command runs |
+| GitHub Releases (`github.com/zunh-dev/riposte`) | Read-only `releases/latest` tag query via `gh` (no user or workspace metadata) | Desktop app only, at most once every 24 hours when `[updates].check = true` (opt-out) or on explicit manual check |
 | Selected coding agent CLI (`claude`, `agy`, `codex`, `grok`) | Weekly report facts (PR titles, GitHub URLs, wait actors, aggregate metrics — no code or comment bodies) | Only when you explicitly trigger weekly report drafting |
 
-Riposte sends zero telemetry, zero analytics, zero crash dumps, and performs zero unsolicited update checks.
+Riposte sends zero telemetry, zero analytics, and zero crash dumps. Automatic desktop release checks can be disabled with `[updates] check = false` in `config.toml` or Settings; demo mode never checks the network.
 
 ## Residual risks
 

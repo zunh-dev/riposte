@@ -9,4 +9,5 @@ pub mod alert;
 pub mod board;
 pub mod clean;
 pub mod pull;
+pub mod version;
 pub mod week;

@@ -80,6 +80,9 @@ emoji = true
 motion = true
 agent_tab_owner = true
 
+[updates]
+check = true
+
 [keys]
 browser = "b"
 ```
@@ -155,6 +158,12 @@ Required only for repositories where you want Riposte to launch coding agent ses
 | `emoji` | `true` | Set `false` to omit emojis while keeping all plain-English labels. |
 | `motion` | `true` | Set `false` to disable transition highlights when PRs move between groups. |
 | `agent_tab_owner` | `true` | Include the repository owner in new agent tab names. Set `false` for `/defend web-app#249` instead of `/defend acme/web-app#249`. |
+
+### `[updates]`: desktop release checks
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `check` | `true` | Allow the desktop app to check GitHub Releases at most once every 24 hours (read-only via `gh`, sends no user or repo metadata). Set `false` to disable automatic checks; manual checking remains available in Settings. |
 
 ### `[keys]`: custom keybindings
 

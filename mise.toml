@@ -43,6 +43,11 @@ description = "Run the native Inbox (pass --demo for offline fixtures)"
 dir = "crates/riposte-gui"
 run = "bash ../../scripts/gui-dev.sh"
 
+[tasks.gui-install]
+description = "Build and install release Riposte.app into ~/Applications"
+dir = "crates/riposte-gui"
+run = "bash ../../scripts/gui-install.sh"
+
 [tasks.gui-check]
 description = "Check the isolated desktop package"
 dir = "crates/riposte-gui"

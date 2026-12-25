@@ -42,6 +42,7 @@ use crate::backend::{
 };
 use crate::config::{
     AgentConfig, AlertsConfig, Config, Keymap, LookConfig, MeConfig, RepoConfig, TeamConfig,
+    UpdatesConfig,
 };
 use crate::host::{ColorDepth, HostCapabilities, HostPlatform, RgbColor, TerminalAppearance};
 use crate::program::BoxFuture;
@@ -332,6 +333,9 @@ impl DemoState {
             UserAction::AttachSession { target } => self.apply_attach_session(&target),
             UserAction::OpenBrowser { pr_key } => ActionOutcome::FocusedExternal {
                 message: format!("Opened {} (demo)", pr_key.github_url()),
+            },
+            UserAction::OpenRelease { version } => ActionOutcome::FocusedExternal {
+                message: format!("Opened {} (demo)", version.github_release_url()),
             },
             UserAction::AnswerQuestion { request } => self.apply_answer_question(request),
             UserAction::DecideHold { request } => self.apply_decide_hold(request),
@@ -867,6 +871,7 @@ impl DemoState {
                 emoji: self.config.look.emoji,
                 motion: self.config.look.motion,
                 agent_tab_owner: self.config.look.agent_tab_owner,
+                updates_check: self.config.updates.check,
                 respond_within_secs: self.config.me.respond_within_secs,
                 working_schedule: self.config.me.working_schedule(),
                 reload_error: None,
@@ -1921,6 +1926,7 @@ fn build_demo_config() -> Config {
         ],
         alerts: AlertsConfig::default(),
         look: LookConfig::default(),
+        updates: UpdatesConfig::default(),
         keys: Keymap::default(),
     }
 }

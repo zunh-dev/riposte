@@ -241,6 +241,8 @@ impl Inbox {
                 self.focus.focus(window, cx);
             }
             Dismiss => self.notice = None,
+            DismissUpdate => self.update_dismissed = true,
+            CheckUpdates => self.check_updates(true, window, cx),
             ConfigureLaunch(choice) => {
                 if self.can_launch(&choice.key, choice.workflow) {
                     self.launch_choice = Some(choice);
