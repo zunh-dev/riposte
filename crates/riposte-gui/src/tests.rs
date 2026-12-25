@@ -1322,33 +1322,63 @@ fn bundled_cli_directory_prepends_ahead_of_inherited_path() {
     use std::ffi::OsStr;
 
     let root = std::env::temp_dir().join(format!("riposte-bundled-cli-{}", std::process::id()));
-    let bundle_dir = root.join("bundle");
-    let global_dir = root.join("global");
-    std::fs::create_dir_all(&bundle_dir).unwrap();
-    std::fs::create_dir_all(&global_dir).unwrap();
-    let bundled_cli = bundle_dir.join("riposte");
-    let global_cli = global_dir.join("riposte");
-    let gui_exe = bundle_dir.join("Riposte");
-    for path in [&bundled_cli, &global_cli, &gui_exe] {
+    let _ = std::fs::remove_dir_all(&root);
+    let make_exec = |path: &std::path::Path| {
         std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-    }
+    };
 
-    let prefix = bundled_cli_dir_for_exe(Some(&gui_exe));
-    assert_eq!(prefix.as_deref(), Some(bundle_dir.as_path()));
-    let path = build_desktop_path_with_prefix(
-        prefix,
+    let global_dir = root.join("global");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    make_exec(&global_dir.join("riposte"));
+
+    // 1. macOS .app bundle: Contents/MacOS/Riposte must not self-match on case-insensitive APFS
+    //    and must resolve its companion CLI from Contents/Helpers/riposte.
+    let macos_dir = root.join("Riposte.app/Contents/MacOS");
+    let helpers_dir = root.join("Riposte.app/Contents/Helpers");
+    std::fs::create_dir_all(&macos_dir).unwrap();
+    let macos_gui = macos_dir.join("Riposte");
+    make_exec(&macos_gui);
+    assert_eq!(bundled_cli_dir_for_exe(Some(&macos_gui)), None);
+
+    std::fs::create_dir_all(&helpers_dir).unwrap();
+    let macos_cli = helpers_dir.join("riposte");
+    make_exec(&macos_cli);
+    let macos_prefix = bundled_cli_dir_for_exe(Some(&macos_gui));
+    assert_eq!(macos_prefix.as_deref(), Some(helpers_dir.as_path()));
+    let macos_path = build_desktop_path_with_prefix(
+        macos_prefix,
         Some(OsStr::new(global_dir.to_string_lossy().as_ref())),
         [],
     );
     assert_eq!(
-        resolve_riposte_cli(&path).as_deref(),
-        Some(bundled_cli.to_string_lossy().as_ref())
+        resolve_riposte_cli(&macos_path).as_deref(),
+        Some(macos_cli.to_string_lossy().as_ref())
     );
+
+    // 2. Flat Linux/Windows bundle: sibling riposte beside riposte-gui.
+    let flat_dir = root.join("usr/lib/riposte");
+    std::fs::create_dir_all(&flat_dir).unwrap();
+    let flat_gui = flat_dir.join("riposte-gui");
+    let flat_cli = flat_dir.join("riposte");
+    make_exec(&flat_gui);
+    make_exec(&flat_cli);
+    let flat_prefix = bundled_cli_dir_for_exe(Some(&flat_gui));
+    assert_eq!(flat_prefix.as_deref(), Some(flat_dir.as_path()));
+    let flat_path = build_desktop_path_with_prefix(
+        flat_prefix,
+        Some(OsStr::new(global_dir.to_string_lossy().as_ref())),
+        [],
+    );
+    assert_eq!(
+        resolve_riposte_cli(&flat_path).as_deref(),
+        Some(flat_cli.to_string_lossy().as_ref())
+    );
+
     std::fs::remove_dir_all(&root).unwrap();
 }
 

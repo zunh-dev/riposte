@@ -6,9 +6,9 @@
         <p>See which GitHub PRs need you. Review with a coding agent on your desktop or in your terminal, and answer from your phone through <a href="/docs/#rex">Rex</a>.</p>
         <div class="actions">
           <a class="btn primary" href="#install"><svg aria-hidden="true"><use href="#prompt"/></svg>Install CLI</a>
-          <a class="btn secondary" href="/docs/#desktop"><svg aria-hidden="true"><use href="#monitor"/></svg>Build desktop app</a>
+          <a class="btn secondary" href="/docs/#desktop"><svg aria-hidden="true"><use href="#monitor"/></svg>Get desktop app</a>
         </div>
-        <div class="hero-platforms">CLI · macOS (Apple Silicon) · Linux <a href="/docs/#windows-wsl">Windows (WSL 2)</a></div>
+        <div class="hero-platforms">Desktop &amp; CLI · macOS (Apple Silicon) · Linux <a href="/docs/#windows-wsl">Windows (WSL 2)</a></div>
       </div>
       <div class="art"><img src="/assets/fencer-768.webp" srcset="/assets/fencer-384.webp 384w, /assets/fencer-768.webp 768w, /assets/fencer-1536.webp 1536w" sizes="(max-width: 44rem) min(80vw, 23rem), min(48vw, 40rem)" width="1536" height="1024" alt="" fetchpriority="high"></div>
     </section>
@@ -28,7 +28,7 @@
       <h3 class="preview-label">Desktop Inbox</h3>
       <figure>
         <a class="capture" data-capture="desktop" href="/assets/desktop-light.png" aria-label="Enlarge the desktop Inbox">{{DESKTOP_SHOT}}</a>
-        <figcaption>Desktop demo · Check the plan and work with Claude in the same window. <a href="/docs/#desktop">Build from source</a></figcaption>
+        <figcaption>Desktop demo · Check the plan and work with Claude in the same window. <a href="/docs/#desktop-build">Desktop packages &amp; macOS setup</a></figcaption>
       </figure>
     </div>
     <div id="terminal" role="tabpanel">
@@ -154,7 +154,7 @@
       <div class="eyebrow"><svg><use href="#prompt"/></svg>Quick start</div>
       <h2 id="install-heading">Install the CLI.</h2>
       <p>The CLI includes the terminal dashboard. Get the prebuilt binary for macOS on Apple Silicon (ARM64), Linux (x86_64 and ARM64, glibc), and Windows via WSL 2.</p>
-      <p>For the <a href="/docs/#desktop">desktop Inbox</a>, build from a checkout of <code>main</code>. Run <code>{{DESKTOP_DEMO}}</code> in that checkout to try the sample PRs.</p>
+      <p>The <a href="/docs/#desktop">desktop Inbox</a> is standalone (bundles its own CLI, embedded setup, and Health tab) with macOS <code>.dmg</code> and Linux <code>.AppImage</code> / <code>.deb</code> packages on <a href="{{REPO_URL}}/releases">GitHub Releases</a>, or run <code>{{DESKTOP_DEMO}}</code> from <code>main</code>. On macOS, run <code>xattr -cr /Applications/Riposte.app</code> once after dragging from the <code>.dmg</code> (<a href="/docs/#desktop-build">why?</a>).</p>
       <p>On Windows, run the Linux build in WSL 2 inside Windows Terminal (<a href="/docs/#windows-wsl">WSL 2 setup guide</a>). On Intel Macs and other Unix systems, try building from source with Cargo (untested).</p>
       <a href="{{RELEASE_URL}}">Release notes for {{TAG}}</a>
       <p class="safety"><svg aria-hidden="true"><use href="#shield"/></svg><span>Riposte only reads GitHub. Agents can write with your permissions during a review. Keep branch protection enabled. <a href="#how-it-works">How it works</a></span></p>
@@ -218,6 +218,12 @@
         <p>Riposte reads GitHub through <code>gh</code>. Your agent runs with your permissions and can write during a review, even before a hold. After a final read-only check, Riposte signals the agent to act. Holds rely on the agent’s cooperation, so keep branch protection enabled. <a href="/docs/#security">Security model</a></p>
       </details>
       <details>
+        <summary>Why does macOS warn when I open Riposte.app?</summary>
+        <p>Desktop <code>.dmg</code> builds are ad-hoc signed rather than notarized with an Apple Developer ID yet, so Gatekeeper flags downloads from GitHub Releases. Drag <code>Riposte.app</code> into <code>/Applications</code>, then clear its quarantine flag once:</p>
+        <pre><code>xattr -cr /Applications/Riposte.app</code></pre>
+        <p>You can also install directly from source with <code>mise run gui-install</code>. <a href="/docs/#desktop-build">Desktop installation guide</a></p>
+      </details>
+      <details>
         <summary>Does Riposte work on Windows?</summary>
         <p>The terminal dashboard and CLI run through <strong>WSL 2</strong> using the prebuilt Linux binary (x86_64 or ARM64). Install Ubuntu 24.04 or 26.04 LTS (<code>wsl --install -d Ubuntu-26.04</code>), open your Ubuntu tab in <strong>Windows Terminal</strong> (not the legacy Windows Console window), and run the Linux installer above. Keep Git clones in Linux (such as <code>~/dev/…</code>) rather than <code>/mnt/c/…</code>. <a href="/docs/#windows-wsl">WSL 2 setup guide</a></p>
       </details>
@@ -243,7 +249,7 @@
       </details>
       <details>
         <summary>How do I upgrade?</summary>
-        <p>Rebuild the desktop app from an updated checkout. For the CLI, repeat your installation method with the new release tag. For mise, use this command.</p>
+        <p>Install the latest desktop package (or run <code>mise run gui-install</code> from an updated checkout). For the CLI, repeat your installation method with the new release tag. For mise, use this command.</p>
         <pre><code>mise upgrade github:zunh-dev/riposte --bump</code></pre>
         <p>Then run <code>riposte skills status</code> and, if bundled skills changed, <code>riposte skills install</code>. <a href="/docs/#upgrade">Upgrade guide</a></p>
       </details>

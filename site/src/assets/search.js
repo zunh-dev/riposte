@@ -6,7 +6,7 @@
 
   var HEADING_ALIASES = {
     desktop: ["desktop", "gui", "desktop app", "riposte-gui"],
-    "desktop-build": ["gui-dev"],
+    "desktop-build": ["gui-dev", "gui-install", "xattr", "dmg", "appimage", "deb", "gatekeeper"],
     "desktop-launch": ["finish selector", "ask first"],
     "desktop-keys": ["embedded terminal", "command palette"],
     "desktop-settings": ["settings"],

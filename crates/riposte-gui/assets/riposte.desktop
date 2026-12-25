@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Riposte
+Comment=Pull request inbox with embedded coding agents
+Exec=riposte-gui %U
+Icon=riposte
+Categories=Development;
+Terminal=false
+StartupWMClass=Riposte

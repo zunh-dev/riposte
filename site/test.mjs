@@ -640,6 +640,10 @@ try {
   assert.ok(homeHtml.includes('href="/docs/#desktop"') && docsHtml.includes('href="#desktop"'));
   for (const page of [homeHtml, docsHtml]) {
     assert.ok(page.includes("mise run gui-dev -- --demo") && page.includes("riposte --demo"));
+    assert.ok(
+      page.includes("xattr -cr /Applications/Riposte.app"),
+      "Both Home and Docs must highlight the unsigned macOS xattr command"
+    );
     assert.match(page, /<img [^>]*data-shot="desktop"[^>]*loading="lazy"/);
   }
   for (const theme of ["light", "dark"]) {
