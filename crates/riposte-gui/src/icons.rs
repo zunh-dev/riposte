@@ -56,6 +56,7 @@ pub enum Glyph {
     File,
     Branch,
     Sliders,
+    Bell,
     Refresh,
     More,
 }
@@ -95,6 +96,9 @@ impl Glyph {
             Self::Sliders => path!(
                 "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4h4v4H7ZM13 10h4v4h-4ZM7 16h4v4H7Z"
             ),
+            Self::Bell => {
+                path!("M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0")
+            }
             Self::Refresh => path!("M21 5v6h-6M3 19v-6h6M5 8a8 8 0 0 1 15 2M4 14a8 8 0 0 0 15 2"),
             Self::More => path!("M5 12h.2M12 12h.2M19 12h.2"),
         };

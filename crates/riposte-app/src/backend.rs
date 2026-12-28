@@ -51,7 +51,7 @@ use crate::agent::{
     start_workflow_session_on, stop_session_by_id,
 };
 use crate::config::{
-    AutoExposure, Config, ConfigDiagnostic, ConfigError, ConfigReloader,
+    AlertsConfig, AutoExposure, Config, ConfigDiagnostic, ConfigError, ConfigReloader,
     DEFAULT_REFRESH_FOCUSED_SECS, DEFAULT_REFRESH_UNFOCUSED_SECS, DEFAULT_RELOAD_POLL_INTERVAL,
     Keymap, ReloadOutcome, RepoConfig, WatchConfig,
 };
@@ -194,6 +194,9 @@ pub struct ConfigSnapshot {
     /// Watch polling and burst-settling configuration (`[watch]`).
     #[serde(default)]
     pub watch: WatchConfig,
+    /// Notification and alert preferences (`[alerts]`).
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     /// Overdue threshold in working seconds (`[me].respond_within`).
     pub respond_within_secs: u64,
     /// Personal working schedule (`[me]`).
@@ -222,6 +225,7 @@ impl ConfigSnapshot {
             refresh_focused_secs: config.refresh.focused_secs,
             refresh_unfocused_secs: config.refresh.unfocused_secs,
             watch: config.watch,
+            alerts: config.alerts,
             respond_within_secs: config.me.respond_within_secs,
             working_schedule: config.me.working_schedule(),
             reload_error: reload_error.map(ConfigReloadErrorSnapshot::from),
@@ -311,6 +315,38 @@ pub struct PrDetailSnapshot {
     pub repo_diagnostic: RepoFolderDiagnostic,
 }
 
+/// Maximum number of recent claimed PR alert events retained on [`AlertsSnapshot::alert_feed`].
+///
+/// Kept above the 50-item desktop Notification Center history capacity so a single refresh can
+/// surface a full window of alerts without dropping entries before publication.
+const MAX_SNAPSHOT_ALERT_FEED: usize = 64;
+
+/// One sequence-numbered alert event observed by the backend for synchronized in-app display.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertFeedItem {
+    /// Strictly monotonic backend alert sequence number.
+    pub seq: u64,
+    /// Monotonic backend claim batch identifier correlating OS delivery and in-app feed entries.
+    #[serde(default)]
+    pub batch_id: u64,
+    /// Sanitized alert event that triggered this entry.
+    pub event: AlertEvent,
+    /// Host timestamp when Riposte discovered and claimed this alert event.
+    pub recorded_at: Timestamp,
+}
+
+/// Explicit summary emitted when a single refresh claims more distinct PRs than fit in
+/// [`MAX_SNAPSHOT_ALERT_FEED`], ensuring lower-priority overflow is surfaced rather than dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertFeedOverflow {
+    /// Monotonic claim batch identifier of the overflowing refresh.
+    pub batch_id: u64,
+    /// Number of lower-priority PR alerts omitted beyond the retained highest-priority entries.
+    pub omitted_count: usize,
+    /// Host timestamp when the overflowing batch was claimed.
+    pub recorded_at: Timestamp,
+}
+
 /// Alert status and dynamic terminal title state carried in [`DashboardSnapshot`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertsSnapshot {
@@ -324,6 +360,12 @@ pub struct AlertsSnapshot {
     pub deferred_count: usize,
     /// Most recently emitted coalesced alert, if any.
     pub last_alert: Option<CoalescedAlert>,
+    /// Bounded monotonic feed of newly claimed PR alert events (both focused and unfocused).
+    #[serde(default)]
+    pub alert_feed: Vec<AlertFeedItem>,
+    /// Explicit overflow summary when a single batch exceeds [`MAX_SNAPSHOT_ALERT_FEED`].
+    #[serde(default)]
+    pub alert_feed_overflow: Option<AlertFeedOverflow>,
 }
 
 /// Category of a completed user action outcome.
@@ -1317,6 +1359,11 @@ impl LiveBackend {
             provider_readiness: initial_readiness,
             deferred_alerts: Vec::new(),
             last_alert: None,
+            next_alert_feed_seq: 1,
+            next_alert_batch_id: 1,
+            alert_feed: Vec::new(),
+            alert_feed_overflow: None,
+            startup_alerts_seeded: false,
             last_quiet_active: false,
             last_tab_title: None,
             selected_iso_week: initial_iso_week,
@@ -1513,6 +1560,11 @@ struct LiveActor {
     provider_readiness: Vec<ProviderReadiness>,
     deferred_alerts: Vec<AlertEvent>,
     last_alert: Option<CoalescedAlert>,
+    next_alert_feed_seq: u64,
+    next_alert_batch_id: u64,
+    alert_feed: Vec<AlertFeedItem>,
+    alert_feed_overflow: Option<AlertFeedOverflow>,
+    startup_alerts_seeded: bool,
     last_quiet_active: bool,
     last_tab_title: Option<(usize, bool)>,
     selected_iso_week: IsoWeek,
@@ -1550,6 +1602,62 @@ struct LiveActor {
 }
 
 impl LiveActor {
+    /// Records one claim batch into [`Self::alert_feed`], keeping the highest-priority event per
+    /// PR and never draining higher-priority entries from the front of an oversized batch.
+    fn record_alert_feed_events(&mut self, events: &[AlertEvent], now: Timestamp) -> u64 {
+        let batch_id = self.next_alert_batch_id;
+        self.next_alert_batch_id = self.next_alert_batch_id.saturating_add(1);
+
+        // Ensure highest-priority reasons (`PersonNeeded` > `New` > `Merged`) lead each batch and
+        // emit at most one highest-priority event per PR within the same claim batch.
+        let ordered =
+            riposte_core::alert::coalesce_alerts(events, false).map_or_default(|c| c.events);
+        let mut seen_prs = BTreeSet::new();
+        let mut deduped = Vec::new();
+        for event in ordered {
+            if seen_prs.insert(event.pr_key.clone()) {
+                deduped.push(event);
+            }
+        }
+
+        if deduped.len() > MAX_SNAPSHOT_ALERT_FEED {
+            let omitted_count = deduped.len() - MAX_SNAPSHOT_ALERT_FEED;
+            self.alert_feed.clear();
+            for event in deduped.into_iter().take(MAX_SNAPSHOT_ALERT_FEED) {
+                let seq = self.next_alert_feed_seq;
+                self.next_alert_feed_seq = self.next_alert_feed_seq.saturating_add(1);
+                self.alert_feed.push(AlertFeedItem {
+                    seq,
+                    batch_id,
+                    event,
+                    recorded_at: now,
+                });
+            }
+            self.alert_feed_overflow = Some(AlertFeedOverflow {
+                batch_id,
+                omitted_count,
+                recorded_at: now,
+            });
+            return batch_id;
+        }
+
+        for event in deduped {
+            let seq = self.next_alert_feed_seq;
+            self.next_alert_feed_seq = self.next_alert_feed_seq.saturating_add(1);
+            self.alert_feed.push(AlertFeedItem {
+                seq,
+                batch_id,
+                event,
+                recorded_at: now,
+            });
+        }
+        if self.alert_feed.len() > MAX_SNAPSHOT_ALERT_FEED {
+            let excess = self.alert_feed.len() - MAX_SNAPSHOT_ALERT_FEED;
+            self.alert_feed.drain(..excess);
+        }
+        batch_id
+    }
+
     const fn active_refresh_cadence(&self) -> RefreshCadence {
         let refresh = self.config_reloader.active_config().refresh;
         RefreshCadence {
@@ -3916,7 +4024,9 @@ impl LiveActor {
                             coalesced.from_quiet_summary,
                         )
                     };
-                    if let Some(final_alert) = to_send {
+                    if let Some(mut final_alert) = to_send {
+                        let batch_id = self.record_alert_feed_events(&final_alert.events, now);
+                        final_alert.claim_id = Some(batch_id);
                         if let Err(err) = self.alert_tx.try_send((final_alert.clone(), alert_cfg)) {
                             debug!(error = %err, "alert dispatcher queue full or closed");
                         }
@@ -3924,7 +4034,22 @@ impl LiveActor {
                     }
                 }
             } else if !eval.mark_seen_keys.is_empty() {
-                let _ = self.store.claim_alerts(eval.mark_seen_keys, now).await?;
+                let claimed = self.store.claim_alerts(eval.mark_seen_keys, now).await?;
+                if self.startup_alerts_seeded && !claimed.is_empty() {
+                    let claimed_set: BTreeSet<&str> = claimed.iter().map(String::as_str).collect();
+                    let newly_claimed: Vec<AlertEvent> = active_events
+                        .iter()
+                        .filter(|ev| claimed_set.contains(ev.dedup_key.as_str()))
+                        .cloned()
+                        .collect();
+                    let _ = self.record_alert_feed_events(&newly_claimed, now);
+                }
+            }
+
+            if !self.startup_alerts_seeded
+                && (!stored_snapshots.is_empty() || refresh_meta.last_complete_refresh_at.is_some())
+            {
+                self.startup_alerts_seeded = true;
             }
 
             if allow_prune_alerts
@@ -4047,6 +4172,8 @@ impl LiveActor {
                 quiet_active: self.last_quiet_active,
                 deferred_count: self.deferred_alerts.len(),
                 last_alert: self.last_alert.clone(),
+                alert_feed: self.alert_feed.clone(),
+                alert_feed_overflow: self.alert_feed_overflow.clone(),
             },
             action_state: ActionStateSnapshot {
                 pending_action_id: self.pending_action_id,
@@ -7372,6 +7499,388 @@ finish = "hold"
             reader.overview_calls() >= 2,
             "coalesced focus gain must schedule next refresh at 20s focused cadence, not 5m unfocused"
         );
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn alert_feed_records_focused_and_unfocused_claims_without_duplication() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let db_path = dir.path().join("state.db");
+        let store = SqliteStore::open(&db_path).await.expect("store");
+        let now = ts("2026-06-10T10:00:00Z");
+        let clock = Arc::new(FakeClock::new(now));
+
+        let overview_item = |pr: &PullRequest| OverviewItem {
+            key: pr.key.clone(),
+            title: pr.title.clone(),
+            author: pr.author.clone(),
+            author_is_bot: false,
+            viewer_involved: true,
+            state: PrLifecycleState::Open,
+            created_at: pr.created_at,
+            updated_at: pr.updated_at,
+            merged_at: None,
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: pr.head_sha.clone(),
+            check_rollup_state: Some("SUCCESS".to_owned()),
+            merge_state_status: Some("CLEAN".to_owned()),
+            review_decision: None,
+            review_count: 0,
+            thread_count: 0,
+            comment_count: 0,
+        };
+
+        // Pre-seed PR #1 so startup marks it seen silently (empty alert_feed).
+        let pr1 = sample_pr("acme/web-app#1", "WEB-1 Existing PR", "mina", now);
+        let pr1_key = pr1.key.clone();
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: pr1.clone(),
+                overview_fingerprint: "fp-1".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed pr1");
+
+        let pr2 = sample_pr("acme/web-app#2", "WEB-2 Focused PR", "mina", now);
+        let pr2_key = pr2.key.clone();
+        let pr3 = sample_pr("acme/web-app#3", "WEB-3 Unfocused PR", "mina", now);
+        let pr3_key = pr3.key.clone();
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![overview_item(&pr1), overview_item(&pr2)],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+        reader.set_detail(pr1.clone());
+        reader.set_detail(pr2.clone());
+        reader.set_detail(pr3.clone());
+        let host = Arc::new(RecordingHost::new(HostCapabilities::default()));
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            host.clone(),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.initial_focused = true;
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let rx = backend.subscribe();
+
+        // Startup snapshot seeds PR #1 silently without pushing to alert_feed.
+        assert_eq!(rx.borrow().alerts.alert_feed.len(), 0);
+
+        // Focused refresh discovers PR #2: recorded in alert_feed, NOT dispatched to OS host.
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("focused refresh");
+        {
+            let snap = rx.borrow();
+            assert_eq!(snap.alerts.alert_feed.len(), 1);
+            assert_eq!(snap.alerts.alert_feed[0].seq, 1);
+            assert_eq!(snap.alerts.alert_feed[0].event.pr_key, pr2_key);
+        }
+        assert_eq!(host.recorded_alerts(), Vec::new());
+
+        // Repeating refresh with identical PRs must NOT duplicate alert_feed.
+        clock.advance(Duration::from_secs(60));
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("repeat refresh");
+        assert_eq!(rx.borrow().alerts.alert_feed.len(), 1);
+
+        // Unfocus, add PR #3, and refresh: recorded in alert_feed AND dispatched to OS host.
+        backend
+            .dispatch(UserAction::SetFocused { focused: false })
+            .await
+            .expect("unfocus");
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![
+                overview_item(&pr1),
+                overview_item(&pr2),
+                overview_item(&pr3),
+            ],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_899,
+                reset_at: None,
+            },
+        });
+        clock.advance(Duration::from_secs(60));
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("unfocused refresh");
+        {
+            let snap = rx.borrow();
+            assert_eq!(snap.alerts.alert_feed.len(), 2);
+            assert_eq!(snap.alerts.alert_feed[1].seq, 2);
+            assert_eq!(snap.alerts.alert_feed[1].event.pr_key, pr3_key);
+        }
+        for _ in 0..40 {
+            if !host.recorded_alerts().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(host.recorded_alerts().len(), 1);
+        assert_eq!(host.recorded_alerts()[0].alert.pr_keys, vec![pr3_key]);
+        assert_ne!(pr1_key, pr2_key);
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cold_start_focused_first_refresh_seeds_baseline_without_flooding_alert_feed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let db_path = dir.path().join("cold.db");
+        let store = SqliteStore::open(&db_path).await.expect("store");
+        let now = ts("2026-06-10T10:00:00Z");
+        let clock = Arc::new(FakeClock::new(now));
+
+        let pr1 = sample_pr("acme/web-app#10", "WEB-10 Pre-existing PR", "mina", now);
+        let pr2 = sample_pr("acme/web-app#11", "WEB-11 Brand new PR", "mina", now);
+        let pr2_key = pr2.key.clone();
+        let overview_item = |pr: &PullRequest| OverviewItem {
+            key: pr.key.clone(),
+            title: pr.title.clone(),
+            author: pr.author.clone(),
+            author_is_bot: false,
+            viewer_involved: true,
+            state: PrLifecycleState::Open,
+            created_at: pr.created_at,
+            updated_at: pr.updated_at,
+            merged_at: None,
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: pr.head_sha.clone(),
+            check_rollup_state: Some("SUCCESS".to_owned()),
+            merge_state_status: Some("CLEAN".to_owned()),
+            review_decision: None,
+            review_count: 0,
+            thread_count: 0,
+            comment_count: 0,
+        };
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![overview_item(&pr1)],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+        reader.set_detail(pr1.clone());
+        reader.set_detail(pr2.clone());
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("");
+        cfg.initial_focused = true;
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let rx = backend.subscribe();
+        assert_eq!(rx.borrow().alerts.alert_feed.len(), 0);
+
+        // First network refresh resolves viewer and seeds PR #10 silently without flooding alert_feed.
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("first refresh");
+        assert_eq!(rx.borrow().alerts.alert_feed.len(), 0);
+
+        // Second refresh discovers genuinely new PR #11 -> populates alert_feed with recorded_at.
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![overview_item(&pr1), overview_item(&pr2)],
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_899,
+                reset_at: None,
+            },
+        });
+        clock.advance(Duration::from_secs(60));
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("second refresh");
+        let feed = rx.borrow().alerts.alert_feed.clone();
+        assert_eq!(feed.len(), 1);
+        assert_eq!(feed[0].event.pr_key, pr2_key);
+        assert_eq!(feed[0].recorded_at, ts("2026-06-10T10:01:00Z"));
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn single_refresh_preserves_50_plus_alerts_and_reports_priority_first_overflow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let db_path = dir.path().join("overflow.db");
+        let store = SqliteStore::open(&db_path).await.expect("store");
+        let now = ts("2026-06-10T10:00:00Z");
+        let clock = Arc::new(FakeClock::new(now));
+
+        let overview_item = |pr: &PullRequest| OverviewItem {
+            key: pr.key.clone(),
+            title: pr.title.clone(),
+            author: pr.author.clone(),
+            author_is_bot: false,
+            viewer_involved: true,
+            state: PrLifecycleState::Open,
+            created_at: pr.created_at,
+            updated_at: pr.updated_at,
+            merged_at: None,
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: pr.head_sha.clone(),
+            check_rollup_state: Some("SUCCESS".to_owned()),
+            merge_state_status: Some("CLEAN".to_owned()),
+            review_decision: None,
+            review_count: 0,
+            thread_count: 0,
+            comment_count: 0,
+        };
+
+        // Pre-seed 1 baseline PR so startup completes silently.
+        let baseline = sample_pr("acme/web-app#1", "WEB-1 Baseline", "mina", now);
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: baseline.clone(),
+                overview_fingerprint: "fp-1".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed baseline");
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_detail(baseline.clone());
+        let mut batch1_items = vec![overview_item(&baseline)];
+        for n in 2..=36 {
+            let pr = sample_pr(
+                &format!("acme/web-app#{n}"),
+                &format!("WEB-{n} Batch one"),
+                "mina",
+                now,
+            );
+            batch1_items.push(overview_item(&pr));
+            reader.set_detail(pr);
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: batch1_items.clone(),
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.initial_focused = true;
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let rx = backend.subscribe();
+
+        // 35 newly discovered PRs in one focused refresh: ALL 35 retained with zero gaps or drops.
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("batch 1 refresh");
+        {
+            let snap = rx.borrow();
+            assert_eq!(snap.alerts.alert_feed.len(), 35);
+            assert_eq!(snap.alerts.alert_feed[0].seq, 1);
+            assert_eq!(snap.alerts.alert_feed[34].seq, 35);
+            assert_eq!(snap.alerts.alert_feed_overflow, None);
+        }
+
+        // Next refresh adds 70 more PRs (> 64 buffer): retains top 64 + explicit overflow count 6.
+        let mut batch2_items = batch1_items;
+        for n in 100..170 {
+            let pr = sample_pr(
+                &format!("acme/web-app#{n}"),
+                &format!("WEB-{n} Burst PR"),
+                "mina",
+                now,
+            );
+            batch2_items.push(overview_item(&pr));
+            reader.set_detail(pr);
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: batch2_items,
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_899,
+                reset_at: None,
+            },
+        });
+        clock.advance(Duration::from_secs(60));
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("batch 2 refresh");
+        {
+            let snap = rx.borrow();
+            assert_eq!(snap.alerts.alert_feed.len(), MAX_SNAPSHOT_ALERT_FEED);
+            let omitted = snap
+                .alerts
+                .alert_feed_overflow
+                .as_ref()
+                .expect("overflow summary emitted")
+                .omitted_count;
+            drop(snap);
+            assert_eq!(omitted, 70 - MAX_SNAPSHOT_ALERT_FEED);
+        }
+
         backend.shutdown().await;
     }
 }

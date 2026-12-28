@@ -237,7 +237,7 @@ impl Inbox {
                 F::Search => RestoreSearch,
                 F::Board if self.details_focus || self.expanded => Board,
                 F::Board if !self.query.is_empty() => RestoreSearch,
-                F::Board if self.notice.is_some() => Dismiss,
+                F::Board if self.notifications.has_dismissible_toasts() => Dismiss,
                 F::Board if self.snapshot.config.auto_exposure.is_some() => Show(Dialog::Notices),
                 F::Board | F::Week => Board,
                 _ => Cancel,
@@ -470,7 +470,10 @@ impl Inbox {
             (Dialog::Quit, K::Confirm) if !self.busy() => ConfirmQuit,
             (Dialog::Notices, K::Acknowledge) => {
                 let exposure_id = self.snapshot.config.auto_exposure.as_ref()?.exposure_id;
-                if bottom() {
+                let auto_bottom = self.auto_notice_scroll.max_offset().y
+                    + self.auto_notice_scroll.offset().y
+                    <= px(1.);
+                if auto_bottom {
                     Send(UserAction::AcknowledgeAutoExposure { exposure_id })
                 } else {
                     Explain("Scroll to the bottom before acknowledging.")
@@ -495,7 +498,7 @@ impl Inbox {
                     ("All teams / jump to team", &TEAMS),
                     ("Open or focus details", &[Main, Details]),
                     ("Find a PR / show more merged PRs", &[Find, More]),
-                    ("Refresh / notices", &[Refresh, Notices]),
+                    ("Refresh / notifications", &[Refresh, Notices]),
                     (
                         "Pick agent / open agent / browser",
                         &[PickAgent, Agent, Browser],

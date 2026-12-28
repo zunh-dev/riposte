@@ -849,7 +849,11 @@ impl Inbox {
                 self.hint(K::Refresh),
                 Send(UserAction::Refresh { force_pr: None }),
             ),
-            ("Notices", self.hint(K::Notices), Show(Dialog::Notices)),
+            (
+                "Notifications",
+                self.hint(K::Notices),
+                Show(Dialog::Notices),
+            ),
             ("Check for updates", String::new(), CheckUpdates),
             (
                 "Settings",
@@ -932,7 +936,7 @@ impl Inbox {
             Dialog::Settings => return self.settings_modal(w, cx),
             Dialog::Commands => ("Commands", self.commands(cx)),
             Dialog::Help => ("Keyboard shortcuts", self.help()),
-            Dialog::Notices => ("Notices", self.notice_list(cx)),
+            Dialog::Notices => return self.notification_center_popover(w, cx),
             Dialog::Report(text) => (
                 "Weekly report",
                 div()
@@ -1005,6 +1009,20 @@ impl Inbox {
                             .child(space())
                             .child(self.button("Cancel", Cancel, cx)),
                     )
+                    .when_some(self.dialog_feedback.as_ref(), |e, msg| {
+                        e.child(
+                            row()
+                                .id("dialog-inline-feedback")
+                                .test_support()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(rgb(c.gold))
+                                .border_1()
+                                .border_color(rgb(c.need))
+                                .child(bold(msg, 13., c.need).flex_1()),
+                        )
+                    })
                     .child(
                         div()
                             .id("dialog-content")

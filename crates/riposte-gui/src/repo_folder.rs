@@ -404,11 +404,13 @@ impl Inbox {
             let _ = this.update_in(cx, |this, w, cx| {
                 match result {
                     Ok(changed) => {
-                        this.notice = Some(format!(
-                            "Linked {} to {}.",
-                            clean(&repo_slug),
-                            clean(&config_folder),
-                        ));
+                        this.push_app_notification(
+                            "Folder linked",
+                            format!("Linked {} to {}.", clean(&repo_slug), clean(&config_folder),),
+                            notifications::NotificationTone::Success,
+                            None,
+                            cx,
+                        );
                         let fresh = this.client.subscribe().borrow().clone();
                         this.receive(fresh, w, cx);
                         if !changed {

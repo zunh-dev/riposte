@@ -968,8 +968,14 @@ enum Intent {
     Week,
     Theme(ThemeMode),
     Show(Dialog),
+    OpenSettingsPage(settings::Page),
     Cancel,
     Dismiss,
+    DismissToast(u64),
+    RemoveNotification(u64),
+    ClearNotifications,
+    SetNotificationFilter(notifications::NotificationFilter),
+    OpenNotificationPr(u64, PrKey),
     DismissUpdate,
     CheckUpdates,
     FindRepoFolder(String),
@@ -998,6 +1004,7 @@ struct Inbox {
     saved_search: Option<(String, Option<PrKey>)>,
     details_focus: bool,
     dialog_scroll: ScrollHandle,
+    auto_notice_scroll: ScrollHandle,
     week_scroll: ScrollHandle,
     command_scroll: ScrollHandle,
     highlight: usize,
@@ -1013,7 +1020,8 @@ struct Inbox {
     dialog: Option<Dialog>,
     dialog_generation: u64,
     settings: Option<settings::Editor>,
-    notice: Option<String>,
+    notifications: notifications::NotificationCenter,
+    dialog_feedback: Option<String>,
     available_update: Option<ReleaseVersion>,
     update_dismissed: bool,
     update_status: Option<String>,
@@ -1108,6 +1116,7 @@ impl Inbox {
             this.window_active.store(active, Ordering::Release);
             if active {
                 this.dismiss_notifications_on_focus(cx);
+                cx.notify();
             }
             this.dispatch(UserAction::SetFocused { focused: active }, window, cx);
         })
@@ -1142,7 +1151,17 @@ impl Inbox {
                 .first()
                 .map_or(AttentionGroup::NeedsYou, |i| i.group),
         );
-        let allow_system_notifications = !snapshot.is_demo;
+        let allow_system_notifications =
+            !snapshot.is_demo && notifications::native_notifications_available();
+        let initial_alert_feed_seq = snapshot.alerts.alert_feed.last().map_or(0, |item| item.seq);
+        let initial_overflow_batch_id = snapshot
+            .alerts
+            .alert_feed_overflow
+            .as_ref()
+            .map_or(0, |o| o.batch_id);
+        let mut notifications = notifications::NotificationCenter::default();
+        notifications.last_alert_feed_seq = initial_alert_feed_seq;
+        notifications.last_overflow_batch_id = initial_overflow_batch_id;
         let mut inbox = Self {
             client,
             runtime,
@@ -1155,6 +1174,7 @@ impl Inbox {
             saved_search: None,
             details_focus: false,
             dialog_scroll: ScrollHandle::new(),
+            auto_notice_scroll: ScrollHandle::new(),
             week_scroll: ScrollHandle::new(),
             command_scroll: ScrollHandle::new(),
             highlight: 0,
@@ -1170,7 +1190,8 @@ impl Inbox {
             dialog: None,
             dialog_generation: 0,
             settings: None,
-            notice: None,
+            notifications,
+            dialog_feedback: None,
             available_update: None,
             update_dismissed: false,
             update_status: None,
@@ -1212,7 +1233,13 @@ impl Inbox {
             if force {
                 let msg = "Demo mode does not check the network.".to_owned();
                 self.update_status = Some(msg.clone());
-                self.notice = Some(msg);
+                self.push_app_notification(
+                    "Updates",
+                    msg,
+                    notifications::NotificationTone::Info,
+                    None,
+                    cx,
+                );
                 cx.notify();
             }
             return;
@@ -1244,7 +1271,7 @@ impl Inbox {
             let _ = this.update_in(cx, |this, _, cx| {
                 this.update_checking = false;
                 if let Some(outcome) = outcome {
-                    this.apply_update_outcome(outcome, force);
+                    this.apply_update_outcome(outcome, force, cx);
                 }
                 cx.notify();
             });
@@ -1252,7 +1279,12 @@ impl Inbox {
         .detach();
     }
 
-    pub(crate) fn apply_update_outcome(&mut self, outcome: UpdateCheckOutcome, force: bool) {
+    pub(crate) fn apply_update_outcome(
+        &mut self,
+        outcome: UpdateCheckOutcome,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         match outcome {
             UpdateCheckOutcome::UpdateAvailable { latest, .. } => {
                 if self.available_update != Some(latest) || force {
@@ -1260,13 +1292,23 @@ impl Inbox {
                 }
                 self.available_update = Some(latest);
                 self.update_status = Some(format!("Riposte {latest} is available."));
+                self.push_update_notification(latest, cx);
             }
             UpdateCheckOutcome::UpToDate { current, .. } => {
                 self.available_update = None;
+                let _ = self
+                    .notifications
+                    .remove_by_tag(notifications::UPDATE_NOTIFICATION_TAG);
                 let msg = format!("Riposte {current} is up to date.");
                 self.update_status = Some(msg.clone());
                 if force {
-                    self.notice = Some(msg);
+                    self.push_app_notification(
+                        "Updates",
+                        msg,
+                        notifications::NotificationTone::Success,
+                        None,
+                        cx,
+                    );
                 }
             }
             UpdateCheckOutcome::Disabled => {
@@ -1276,7 +1318,13 @@ impl Inbox {
                 let msg = clean(&reason);
                 self.update_status = Some(msg.clone());
                 if force {
-                    self.notice = Some(msg);
+                    self.push_app_notification(
+                        "Update check failed",
+                        msg,
+                        notifications::NotificationTone::Error,
+                        None,
+                        cx,
+                    );
                 }
             }
         }
@@ -1310,7 +1358,8 @@ impl Inbox {
         if self.dialog == Some(Dialog::Notices)
             && self.snapshot.config.auto_exposure != fresh.config.auto_exposure
         {
-            self.dialog_scroll = ScrollHandle::new();
+            self.auto_notice_scroll = ScrollHandle::new();
+            self.dialog_feedback = None;
             if fresh.config.auto_exposure.is_none() {
                 self.dialog = None;
                 self.focus.focus(window, cx);
@@ -1323,6 +1372,7 @@ impl Inbox {
         self.snapshot = fresh;
         self.sync_repo_discovery(&prev_repos);
         self.prune_resolved_notifications(cx);
+        self.ingest_alert_feed(window, cx);
         let changing_session = self.pending.iter().any(|action| match action {
             UserAction::StartWorkflow { pr_key, .. } => Some(pr_key) == self.selected.as_ref(),
             UserAction::StopSession { target, .. } => {

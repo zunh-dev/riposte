@@ -1592,6 +1592,34 @@ impl SystemTerminalHost {
         }
     }
 
+    /// Delivers a read-only OS notification via the platform fallback CLI (`osascript` on macOS,
+    /// `notify-send` on Linux) and optionally plays the alert audio cue when delivery succeeds.
+    ///
+    /// Used by unbundled desktop development runs (such as `cargo run` on macOS where
+    /// `UNUserNotificationCenter` is unavailable) so unfocused agent alerts still surface cleanly.
+    pub async fn dispatch_os_notification_fallback(
+        &self,
+        title: &str,
+        message: &str,
+        sound: bool,
+    ) -> bool {
+        let clean_title = clean_single_line(title);
+        let clean_message = clean_single_line(message);
+        match self.capabilities.platform {
+            HostPlatform::MacOs => matches!(
+                self.dispatch_macos_native(&clean_title, &clean_message, sound)
+                    .await,
+                Ok(Some(_))
+            ),
+            HostPlatform::Linux => matches!(
+                self.dispatch_linux_native(&clean_title, &clean_message, sound)
+                    .await,
+                Ok(Some(_))
+            ),
+            HostPlatform::Other => false,
+        }
+    }
+
     async fn dispatch_macos_native(
         &self,
         title: &str,
