@@ -3,7 +3,7 @@ use Intent::Preferences;
 use gpui_cn::{Textarea, TextareaState};
 use riposte_app::{
     agent::AgentEnvProbe,
-    config::{Config, resolve_config_path},
+    config::{Config, format_refresh_duration, resolve_config_path},
     flows::{DoctorCheck, DoctorSeverity, run_doctor},
     program::SystemClock,
     settings::{Edit, SettingsDocument, edit, field, validate},
@@ -209,6 +209,24 @@ impl Editor {
                     "Check for updates",
                     "Check GitHub Releases at most once every 24 hours",
                     Field::Toggle("updates", "check", cfg.updates.check),
+                );
+                push(
+                    "Refresh while active",
+                    "How often to check PRs while focused (15s–10m)",
+                    input(
+                        field(&self.text, "refresh", "focused")
+                            .unwrap_or_else(|| format_refresh_duration(cfg.refresh.focused_secs)),
+                        Edit::Text("refresh", "focused", String::new()),
+                    ),
+                );
+                push(
+                    "Refresh in background",
+                    "How often to check PRs while unfocused (30s–30m)",
+                    input(
+                        field(&self.text, "refresh", "unfocused")
+                            .unwrap_or_else(|| format_refresh_duration(cfg.refresh.unfocused_secs)),
+                        Edit::Text("refresh", "unfocused", String::new()),
+                    ),
                 );
             }
             Agents => {
@@ -587,6 +605,9 @@ impl Inbox {
             return;
         }
         editor.health_loading = true;
+        // Re-probe backend provider readiness alongside Health diagnostics so PR Details and
+        // the Agent Picker never retain stale skill or auth warnings.
+        self.dispatch(UserAction::RefreshProviderReadiness, w, cx);
         let generation = self.dialog_generation;
         let desktop_path = Arc::new(env::desktop_path());
         let runner = env::DesktopProgramRunner::new(desktop_path.clone());
@@ -655,6 +676,9 @@ impl Inbox {
         cx.spawn_in(w, async move |view, cx| {
             let result = task.await;
             let _ = view.update_in(cx, |v, w, cx| {
+                // Always refresh backend provider readiness after installing skills, even if the
+                // user closed Settings before the background install finished.
+                v.dispatch(UserAction::RefreshProviderReadiness, w, cx);
                 if v.dialog_generation != generation {
                     return;
                 }

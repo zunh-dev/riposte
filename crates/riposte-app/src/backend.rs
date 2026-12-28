@@ -52,7 +52,8 @@ use crate::agent::{
 };
 use crate::config::{
     AutoExposure, Config, ConfigDiagnostic, ConfigError, ConfigReloader,
-    DEFAULT_RELOAD_POLL_INTERVAL, Keymap, ReloadOutcome, RepoConfig,
+    DEFAULT_REFRESH_FOCUSED_SECS, DEFAULT_REFRESH_UNFOCUSED_SECS, DEFAULT_RELOAD_POLL_INTERVAL,
+    Keymap, ReloadOutcome, RepoConfig,
 };
 use crate::flows::{
     FlowError, HoldReadObservation, HoldReadResult, HoldVerificationTracker,
@@ -62,8 +63,8 @@ use crate::flows::{
 use crate::github::{
     BackfillOutcome, BackfillPrHistoryResponse, BackfillResponse, BackfillSearchPageRequest,
     DetailResponse, EventStreamSupport, GitHubError, GitHubReader, OverviewResponse,
-    RecentPrsResponse, RefreshEngine, RefreshOutcome, RefreshTrigger, ViewerResponse,
-    run_historical_backfill,
+    RecentPrsResponse, RefreshCadence, RefreshEngine, RefreshOutcome, RefreshTrigger,
+    ViewerResponse, run_historical_backfill,
 };
 use crate::host::{HostCapabilities, HostError, TerminalHost};
 use crate::program::{BoxFuture, Clock, ProgramRunner, ProgramSpec};
@@ -90,6 +91,14 @@ const REX_DISAPPEARANCE_CONFIRM_SECS: i64 = 30;
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_refresh_focused_secs() -> u64 {
+    DEFAULT_REFRESH_FOCUSED_SECS
+}
+
+const fn default_refresh_unfocused_secs() -> u64 {
+    DEFAULT_REFRESH_UNFOCUSED_SECS
 }
 
 /// Maximum permitted `PRAGMA data_version` polling interval enforcing `<= 500 ms` responsiveness.
@@ -176,6 +185,12 @@ pub struct ConfigSnapshot {
     /// Whether automatic 24-hour desktop release checks are enabled (`[updates].check`).
     #[serde(default = "default_true")]
     pub updates_check: bool,
+    /// Steady-state refresh interval in seconds while focused (`[refresh].focused`).
+    #[serde(default = "default_refresh_focused_secs")]
+    pub refresh_focused_secs: u64,
+    /// Steady-state refresh interval in seconds while unfocused (`[refresh].unfocused`).
+    #[serde(default = "default_refresh_unfocused_secs")]
+    pub refresh_unfocused_secs: u64,
     /// Overdue threshold in working seconds (`[me].respond_within`).
     pub respond_within_secs: u64,
     /// Personal working schedule (`[me]`).
@@ -201,6 +216,8 @@ impl ConfigSnapshot {
             motion: config.look.motion,
             agent_tab_owner: config.look.agent_tab_owner,
             updates_check: config.updates.check,
+            refresh_focused_secs: config.refresh.focused_secs,
+            refresh_unfocused_secs: config.refresh.unfocused_secs,
             respond_within_secs: config.me.respond_within_secs,
             working_schedule: config.me.working_schedule(),
             reload_error: reload_error.map(ConfigReloadErrorSnapshot::from),
@@ -636,6 +653,9 @@ pub enum UserAction {
         /// Optional specific pull request to refresh immediately.
         force_pr: Option<PrKey>,
     },
+    /// Re-probe coding agent binaries, authentication, and installed skill versions without
+    /// querying GitHub.
+    RefreshProviderReadiness,
     /// Notify backend whether the dashboard window currently has user focus.
     SetFocused {
         /// `true` when focused, `false` when unfocused.
@@ -1195,11 +1215,21 @@ impl LiveBackend {
         let emit_terminal_escapes = cfg.emit_terminal_escapes;
         let host_handle = cfg.host.clone();
 
-        let refresh_engine = RefreshEngine::new(
+        let initial_refresh = cfg.config_reloader.active_config().refresh;
+        let mut refresh_engine = RefreshEngine::new(
             DynReader(cfg.reader.clone()),
             cfg.store.clone(),
             DynClock(cfg.clock.clone()),
         );
+        refresh_engine.set_cadence(RefreshCadence {
+            focused: initial_refresh.focused_duration(),
+            unfocused: initial_refresh.unfocused_duration(),
+        });
+        let initial_scheduled_delay = if cfg.initial_focused {
+            initial_refresh.focused_duration()
+        } else {
+            initial_refresh.unfocused_duration()
+        };
 
         let initial_data_version = cfg.store.data_version().await?;
         let initial_meta = cfg.store.load_refresh_metadata().await?;
@@ -1314,7 +1344,8 @@ impl LiveBackend {
             liveness_polling_enabled,
             liveness_probe_in_flight: false,
             rex_missing_first_seen: BTreeMap::new(),
-            next_scheduled_delay: crate::github::FOCUSED_CADENCE,
+            next_scheduled_delay: initial_scheduled_delay,
+            last_rate_limit_remaining: initial_meta.rate_limit_remaining,
             scheduled_deadline: None,
         };
 
@@ -1510,10 +1541,50 @@ struct LiveActor {
     liveness_probe_in_flight: bool,
     rex_missing_first_seen: BTreeMap<String, (Timestamp, Option<Timestamp>)>,
     next_scheduled_delay: Duration,
+    last_rate_limit_remaining: Option<u32>,
     scheduled_deadline: Option<tokio::time::Instant>,
 }
 
 impl LiveActor {
+    const fn active_refresh_cadence(&self) -> RefreshCadence {
+        let refresh = self.config_reloader.active_config().refresh;
+        RefreshCadence {
+            focused: refresh.focused_duration(),
+            unfocused: refresh.unfocused_duration(),
+        }
+    }
+
+    const fn compute_scheduled_delay(&self, remaining_quota: Option<u32>) -> Duration {
+        let cadence = self.active_refresh_cadence();
+        let base = if self.focused {
+            cadence.focused
+        } else {
+            cadence.unfocused
+        };
+        match remaining_quota {
+            Some(rem) if rem < 100 => base.saturating_mul(4),
+            Some(rem) if rem < crate::github::LOW_QUOTA_BACKOFF_THRESHOLD => base.saturating_mul(2),
+            _ => base,
+        }
+    }
+
+    fn reschedule_if_sooner(&mut self) {
+        let cadence = self.active_refresh_cadence();
+        if let Some(engine) = self.refresh_engine.as_mut() {
+            engine.set_cadence(cadence);
+        }
+        let target_delay = self.compute_scheduled_delay(self.last_rate_limit_remaining);
+        self.next_scheduled_delay = target_delay;
+        if !self.auto_start_network_refresh {
+            return;
+        }
+        let target_deadline = tokio::time::Instant::now() + target_delay;
+        if let Some(existing) = self.scheduled_deadline
+            && target_deadline < existing
+        {
+            self.scheduled_deadline = Some(target_deadline);
+        }
+    }
     fn is_refreshing(&self) -> bool {
         self.refresh_engine.is_none() || !self.pending_force_pr_waiters.is_empty()
     }
@@ -1530,6 +1601,30 @@ impl LiveActor {
                     .map(|w| w.action_id)
             })
             .or_else(|| self.pending_report_waiter.as_ref().map(|w| w.action_id));
+    }
+
+    fn has_skill_readiness_issue(&self) -> bool {
+        self.provider_readiness.iter().any(|r| {
+            matches!(
+                r.state,
+                ProviderReadinessState::SkillsMismatch { .. }
+                    | ProviderReadinessState::SkillsMissing
+                    | ProviderReadinessState::SkillsCheckFailed { .. }
+            )
+        })
+    }
+
+    fn has_recoverable_readiness_issue(&self) -> bool {
+        self.provider_readiness.iter().any(|r| {
+            matches!(
+                r.state,
+                ProviderReadinessState::SkillsMismatch { .. }
+                    | ProviderReadinessState::SkillsMissing
+                    | ProviderReadinessState::SkillsCheckFailed { .. }
+                    | ProviderReadinessState::NotSignedIn
+                    | ProviderReadinessState::AuthCheckFailed { .. }
+            )
+        })
     }
 
     fn spawn_readiness_probe_bg(&self, bg_tx: &mpsc::Sender<ActorEvent>) {
@@ -1940,6 +2035,7 @@ impl LiveActor {
                     let outcome = self.config_reloader.poll_reload();
                     if !matches!(outcome, ReloadOutcome::Unchanged) {
                         if matches!(outcome, ReloadOutcome::Reloaded { .. }) {
+                            self.reschedule_if_sooner();
                             self.spawn_readiness_probe_bg(&bg_tx);
                         }
                         if let Ok(snap) = self
@@ -1957,9 +2053,10 @@ impl LiveActor {
 
                 () = scheduled_fut => {
                     self.scheduled_deadline = None;
+                    let probe_readiness = self.has_skill_readiness_issue();
                     self.spawn_background_refresh(
                         RefreshTrigger::Scheduled,
-                        false,
+                        probe_readiness,
                         None,
                         &snapshot_tx,
                         &bg_tx,
@@ -2041,21 +2138,36 @@ impl LiveActor {
                 // Handled above without blocking the actor loop.
                 Err(BackendError::ShuttingDown)
             }
+            UserAction::RefreshProviderReadiness => {
+                if let Some(tx) = bg_tx {
+                    self.spawn_readiness_probe_bg(tx);
+                }
+                Ok(ActionOutcome::Accepted {
+                    message: "Refreshed agent readiness.".to_owned(),
+                })
+            }
             UserAction::SetFocused { focused } => {
                 let became_focused = !self.focused && focused;
                 self.focused = focused;
-                if became_focused
-                    && self.auto_start_network_refresh
-                    && let Some(tx) = bg_tx
-                {
-                    self.spawn_background_refresh(
-                        RefreshTrigger::Immediate,
-                        false,
-                        None,
-                        snapshot_tx,
-                        tx,
-                    )
-                    .await;
+                if became_focused {
+                    self.reschedule_if_sooner();
+                    if self.has_recoverable_readiness_issue()
+                        && let Some(tx) = bg_tx
+                    {
+                        self.spawn_readiness_probe_bg(tx);
+                    }
+                    if self.auto_start_network_refresh
+                        && let Some(tx) = bg_tx
+                    {
+                        self.spawn_background_refresh(
+                            RefreshTrigger::Immediate,
+                            false,
+                            None,
+                            snapshot_tx,
+                            tx,
+                        )
+                        .await;
+                    }
                 }
                 Ok(ActionOutcome::Accepted {
                     message: if focused {
@@ -2082,8 +2194,20 @@ impl LiveActor {
                 provider_override,
                 finish_override,
             } => {
-                self.dispatch_start_workflow(pr_key, workflow, provider_override, finish_override)
-                    .await
+                let out = self
+                    .dispatch_start_workflow(pr_key, workflow, provider_override, finish_override)
+                    .await;
+                if matches!(
+                    out,
+                    Ok(ActionOutcome::Accepted { .. }
+                        | ActionOutcome::InteractiveHandoff { .. }
+                        | ActionOutcome::FocusedExternal { .. })
+                ) && self.has_recoverable_readiness_issue()
+                    && let Some(tx) = bg_tx
+                {
+                    self.spawn_readiness_probe_bg(tx);
+                }
+                out
             }
             UserAction::EmbeddedClosed { target, unexpected } => {
                 if self.owns_terminal(&target) {
@@ -2251,6 +2375,7 @@ impl LiveActor {
         let Some(mut engine) = self.refresh_engine.take() else {
             return;
         };
+        engine.set_cadence(self.active_refresh_cadence());
 
         self.refreshing = self.is_refreshing();
         self.scheduled_deadline = None;
@@ -2604,7 +2729,9 @@ impl LiveActor {
                 probed_readiness,
                 next_delay_override,
             } => {
-                self.refresh_engine = Some(*engine);
+                let mut engine = *engine;
+                engine.set_cadence(self.active_refresh_cadence());
+                self.refresh_engine = Some(engine);
                 if let Some(viewer) = resolved_viewer {
                     let login_changed = !clean_single_line(&viewer.login)
                         .eq_ignore_ascii_case(&clean_single_line(&self.viewer.login));
@@ -2619,31 +2746,37 @@ impl LiveActor {
 
                 match result {
                     Ok(
-                        RefreshOutcome::Completed { next_delay, .. }
-                        | RefreshOutcome::Partial { next_delay, .. },
+                        RefreshOutcome::Completed { rate_limit, .. }
+                        | RefreshOutcome::Partial { rate_limit, .. },
                     ) => {
                         self.signed_out = false;
                         self.rate_limited = false;
-                        self.next_scheduled_delay = next_delay;
+                        if let Some(rl) = rate_limit {
+                            self.last_rate_limit_remaining = Some(rl.remaining);
+                        }
                     }
                     Ok(RefreshOutcome::Coalesced { .. }) => {}
-                    Ok(RefreshOutcome::DeferredByBudget { next_delay, .. }) => {
+                    Ok(RefreshOutcome::DeferredByBudget { .. }) => {
                         self.rate_limited = true;
-                        self.next_scheduled_delay = next_delay;
                     }
                     Err(GitHubError::AuthRequired(_)) => {
                         self.signed_out = true;
                     }
-                    Err(GitHubError::RateLimited { .. }) => {
+                    Err(GitHubError::RateLimited { remaining, .. }) => {
                         self.rate_limited = true;
-                        if let Some(delay) = next_delay_override {
-                            self.next_scheduled_delay = delay;
-                        }
+                        self.last_rate_limit_remaining = Some(remaining);
                     }
                     Err(err) => {
                         debug!(error = %err, "refresh cycle failed; keeping cached snapshots");
                     }
                 }
+
+                // Always derive the next scheduled delay from the actor's CURRENT focus and
+                // active `[refresh]` config so coalesced focus-gain refreshes or focus/config
+                // changes during an in-flight refresh never retain a stale unfocused timer.
+                let _ = next_delay_override;
+                self.next_scheduled_delay =
+                    self.compute_scheduled_delay(self.last_rate_limit_remaining);
 
                 if let Some(readiness) = probed_readiness {
                     self.provider_readiness = readiness.to_vec();
@@ -4683,6 +4816,7 @@ quiet = "18:00-08:30"
                 default_branch: "main".to_owned(),
                 head_sha: teammate_pr.head_sha.clone(),
                 check_rollup_state: Some("SUCCESS".to_owned()),
+                merge_state_status: Some("CLEAN".to_owned()),
                 review_decision: None,
                 review_count: 0,
                 thread_count: 0,
@@ -5388,6 +5522,7 @@ finish = "hold"
                 default_branch: "main".to_owned(),
                 head_sha: mina_pr.head_sha.clone(),
                 check_rollup_state: Some("SUCCESS".to_owned()),
+                merge_state_status: Some("CLEAN".to_owned()),
                 review_decision: None,
                 review_count: 0,
                 thread_count: 0,
@@ -5713,6 +5848,7 @@ finish = "hold"
                 default_branch: "main".to_owned(),
                 head_sha: old_pr.head_sha.clone(),
                 check_rollup_state: Some("SUCCESS".to_owned()),
+                merge_state_status: Some("CLEAN".to_owned()),
                 review_decision: None,
                 review_count: 0,
                 thread_count: 0,
@@ -6535,6 +6671,7 @@ finish = "hold"
                 head_sha: pr.head_sha.clone(),
                 checks_summary: "Required checks passing".to_owned(),
                 checks_passing: true,
+                checks_pending: false,
                 approvers: vec!["mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
@@ -6796,6 +6933,7 @@ finish = "hold"
                 default_branch: "main".to_owned(),
                 head_sha: pr_approved.head_sha.clone(),
                 check_rollup_state: Some("SUCCESS".to_owned()),
+                merge_state_status: Some("CLEAN".to_owned()),
                 review_decision: Some("APPROVED".to_owned()),
                 review_count: 1,
                 thread_count: 0,
@@ -6862,6 +7000,374 @@ finish = "hold"
             "superseded hold must disappear from detail open_hold immediately"
         );
 
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn provider_readiness_refreshes_via_explicit_action_and_focus_regain() {
+        use crate::skills::{EMBEDDED_VERSION, SkillEnv, install_skills, load_embedded_skills};
+
+        #[derive(Debug)]
+        struct DiskSkillEnv {
+            home: PathBuf,
+            xdg_data: PathBuf,
+        }
+
+        impl AgentEnvProbe for DiskSkillEnv {
+            fn home_dir(&self) -> Option<PathBuf> {
+                Some(self.home.clone())
+            }
+            fn codex_home(&self) -> Option<PathBuf> {
+                None
+            }
+            fn xdg_data_home(&self) -> Option<PathBuf> {
+                Some(self.xdg_data.clone())
+            }
+            fn is_dir(&self, path: &std::path::Path) -> bool {
+                path.is_dir()
+            }
+            fn is_executable_file(&self, _path: &std::path::Path) -> bool {
+                false
+            }
+            fn has_binary_on_path(&self, binary: &str) -> bool {
+                binary == "claude"
+            }
+            fn env_var(&self, _name: &str) -> Option<String> {
+                None
+            }
+            fn skill_env(&self) -> SkillEnv {
+                SkillEnv::new(Some(self.home.clone()), None, Some(self.xdg_data.clone()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct SignedInClaudeRunner;
+
+        impl ProgramRunner for SignedInClaudeRunner {
+            fn run<'a>(
+                &'a self,
+                _spec: &'a ProgramSpec,
+            ) -> BoxFuture<'a, Result<crate::program::ProgramOutput, crate::program::ProgramError>>
+            {
+                Box::pin(async move {
+                    Ok(crate::program::ProgramOutput {
+                        status_code: 0,
+                        stdout: b"{\"loggedIn\":true}\n".to_vec(),
+                        stderr: Vec::new(),
+                    })
+                })
+            }
+
+            fn run_cancellable<'a>(
+                &'a self,
+                spec: &'a ProgramSpec,
+                _cancel: &'a CancellationToken,
+            ) -> BoxFuture<'a, Result<crate::program::ProgramOutput, crate::program::ProgramError>>
+            {
+                self.run(spec)
+            }
+
+            fn spawn_stream(
+                &self,
+                _spec: &ProgramSpec,
+            ) -> Result<crate::program::ProgramStream, crate::program::ProgramError> {
+                Err(crate::program::ProgramError::BinaryNotFound {
+                    program: "stub".to_owned(),
+                })
+            }
+
+            fn run_interactive_handoff<'a>(
+                &'a self,
+                _spec: &'a ProgramSpec,
+            ) -> BoxFuture<'a, Result<i32, crate::program::ProgramError>> {
+                Box::pin(async move { Ok(0) })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let xdg_data = dir.path().join("data");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&xdg_data).expect("xdg");
+
+        // Install an outdated managed skill version for Claude so startup probes SkillsMismatch.
+        let claude_skill_dir = home.join(".claude").join("skills");
+        for name in ["attack", "defend", "fleche", "riposte"] {
+            let skill_dir = claude_skill_dir.join(name);
+            std::fs::create_dir_all(&skill_dir).expect("skill dir");
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\nmetadata:\n  riposte-version: \"0.1.0\"\n---\n# {name}\n"
+                ),
+            )
+            .expect("write outdated skill");
+        }
+
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write cfg");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = Timestamp::from_second(1_766_510_000).expect("ts");
+        let clock = Arc::new(FakeClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let env = Arc::new(DiskSkillEnv {
+            home: home.clone(),
+            xdg_data: xdg_data.clone(),
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(SignedInClaudeRunner),
+            env.clone(),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+
+        // Wait for startup readiness probe to surface SkillsMismatch for Claude.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rx.borrow().provider_readiness.iter().any(|r| {
+                    r.provider == AgentProvider::Claude
+                        && matches!(r.state, ProviderReadinessState::SkillsMismatch { .. })
+                }) {
+                    break;
+                }
+                rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("startup SkillsMismatch");
+
+        // Now install matching embedded skills on disk (as Settings -> Health does) and dispatch
+        // UserAction::RefreshProviderReadiness without hitting GitHub.
+        let assets = load_embedded_skills();
+        install_skills(
+            &env.skill_env(),
+            &[AgentProvider::Claude],
+            &assets,
+            clock.as_ref(),
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install skills");
+
+        let out = backend
+            .dispatch(UserAction::RefreshProviderReadiness)
+            .await
+            .expect("refresh readiness");
+        assert!(matches!(out, ActionOutcome::Accepted { .. }));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rx
+                    .borrow()
+                    .provider_readiness
+                    .iter()
+                    .any(|r| r.provider == AgentProvider::Claude && r.is_ready())
+                {
+                    break;
+                }
+                rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("Claude must become Ready immediately after RefreshProviderReadiness");
+        assert_eq!(
+            reader.overview_calls(),
+            0,
+            "RefreshProviderReadiness must not query GitHub"
+        );
+
+        // Simulate external outdated downgrade -> RefreshProviderReadiness detects it -> external
+        // upgrade -> SetFocused(false) then SetFocused(true) clears it automatically!
+        std::fs::write(
+            claude_skill_dir.join("attack").join("SKILL.md"),
+            "---\nname: attack\nmetadata:\n  riposte-version: \"0.1.0\"\n---\n# attack\n",
+        )
+        .expect("downgrade");
+        let _ = backend.dispatch(UserAction::RefreshProviderReadiness).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rx.borrow().provider_readiness.iter().any(|r| {
+                    r.provider == AgentProvider::Claude
+                        && matches!(r.state, ProviderReadinessState::SkillsMismatch { .. })
+                }) {
+                    break;
+                }
+                rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("downgrade detected");
+
+        std::fs::write(
+            claude_skill_dir.join("attack").join("SKILL.md"),
+            format!(
+                "---\nname: attack\nmetadata:\n  riposte-version: \"{EMBEDDED_VERSION}\"\n---\n# attack\n"
+            ),
+        )
+        .expect("restore");
+        let _ = backend
+            .dispatch(UserAction::SetFocused { focused: false })
+            .await;
+        let _ = backend
+            .dispatch(UserAction::SetFocused { focused: true })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rx
+                    .borrow()
+                    .provider_readiness
+                    .iter()
+                    .any(|r| r.provider == AgentProvider::Claude && r.is_ready())
+                {
+                    break;
+                }
+                rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("focus regain must clear stale skill mismatch automatically");
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reload_updates_refresh_config_snapshot_and_cadence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write cfg");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = Timestamp::from_second(1_766_520_000).expect("ts");
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            Arc::new(FixtureReader::new(Viewer::new("jonas"))),
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            Arc::new(FakeClock::new(t0)),
+            TimeZone::UTC,
+        );
+        cfg.config_poll_interval = Duration::from_millis(50);
+        cfg.auto_start_network_refresh = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+        assert_eq!(rx.borrow().config.refresh_focused_secs, 30);
+        assert_eq!(rx.borrow().config.refresh_unfocused_secs, 120);
+
+        std::fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n\n[refresh]\nfocused = \"20s\"\nunfocused = \"1m\"\n",
+        )
+        .expect("update cfg");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if rx.borrow().config.refresh_focused_secs == 20
+                    && rx.borrow().config.refresh_unfocused_secs == 60
+                {
+                    break;
+                }
+                rx.changed().await.expect("watch");
+            }
+        })
+        .await
+        .expect("reloaded refresh cadence must publish promptly");
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coalesced_focus_gain_switches_next_refresh_to_focused_cadence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n\n[refresh]\nfocused = \"20s\"\nunfocused = \"5m\"\n",
+        )
+        .expect("write cfg");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = Timestamp::from_second(1_766_530_000).expect("ts");
+        let clock = Arc::new(FakeClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: Vec::new(),
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.initial_focused = false;
+        cfg.auto_start_network_refresh = true;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+
+        // Wait for initial unfocused refresh to finish (setting 5m unfocused schedule).
+        while reader.overview_calls() < 1 || rx.borrow().refresh.refreshing {
+            rx.changed().await.expect("watch initial refresh");
+        }
+        assert_eq!(reader.overview_calls(), 1);
+
+        // Focus the window within the 5s coalesce window: immediate refresh coalesces, yet the
+        // next scheduled refresh MUST run at the 20s focused cadence (not 5m!).
+        clock.advance(Duration::from_secs(2));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let _ = backend
+            .dispatch(UserAction::SetFocused { focused: true })
+            .await
+            .expect("focus");
+        while rx.borrow().refresh.refreshing {
+            rx.changed().await.expect("watch coalesced refresh");
+        }
+        assert_eq!(
+            reader.overview_calls(),
+            1,
+            "focus gain within 5s must coalesce"
+        );
+
+        // Advance 21s (far less than 5m unfocused): scheduled focused refresh MUST fire!
+        clock.advance(Duration::from_secs(21));
+        tokio::time::advance(Duration::from_secs(21)).await;
+        while reader.overview_calls() < 2 {
+            rx.changed().await.expect("watch focused scheduled refresh");
+        }
+        assert!(
+            reader.overview_calls() >= 2,
+            "coalesced focus gain must schedule next refresh at 20s focused cadence, not 5m unfocused"
+        );
         backend.shutdown().await;
     }
 }

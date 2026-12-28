@@ -46,7 +46,7 @@ use crate::store::{
     BudgetDecision, DoneCleanupSummary, HoldDispatchOutcome, HoldReadinessFingerprint,
     HoldVerificationUpdate, HoldVerificationUpdateOutcome, SettleQuestionOutcome, StoreError,
     StoreHandle, StoredHold, StoredSession, StoredSnapshot, StoredStoryEvent,
-    classify_readiness_fingerprint_diff,
+    classify_readiness_fingerprint_diff_for_action,
 };
 
 pub use crate::setup_doctor::{
@@ -3150,10 +3150,11 @@ fn evaluate_pr_against_hold(
     let was_ever_verified =
         hold.verification.can_confirm() || stored.verified_readiness_fingerprint.is_some();
 
-    let checks_summary = match evaluate_hold_checks(pr, was_ever_verified) {
-        Ok(summary) => summary,
-        Err(ver) => return Ok((ver, hold.readiness_evidence.clone(), None)),
-    };
+    let (mut checks_summary, mut checks_passing, mut checks_pending) =
+        match evaluate_hold_checks(hold.action_kind, pr, was_ever_verified) {
+            Ok(info) => info,
+            Err(ver) => return Ok((ver, hold.readiness_evidence.clone(), None)),
+        };
 
     // Unloaded details or truncated review/thread evidence MUST fail closed as MissingEvidence
     // before evaluating reviews so incomplete thread pages never falsely trigger `ReviewsChanged`.
@@ -3165,11 +3166,10 @@ fn evaluate_pr_against_hold(
         ));
     }
 
-    let (approvers, unresolved_points) =
-        match evaluate_hold_reviews(hold, pr, was_ever_verified, &checks_summary) {
-            Ok(pair) => pair,
-            Err(ver) => return Ok((ver, hold.readiness_evidence.clone(), None)),
-        };
+    let (approvers, unresolved_points) = match evaluate_hold_reviews(hold, pr, was_ever_verified) {
+        Ok(pair) => pair,
+        Err(ver) => return Ok((ver, hold.readiness_evidence.clone(), None)),
+    };
 
     // Unknown mergeability MUST fail closed as MissingEvidence.
     if pr.mergeability == Mergeability::Unknown {
@@ -3203,22 +3203,38 @@ fn evaluate_pr_against_hold(
                 ));
             }
         }
-        Mergeability::Unstable => {
-            let ver = if matches!(
-                classify_unstable_checks(pr),
-                Some(UnstableChecksState::Pending(_))
-            ) && !was_ever_verified
+        Mergeability::Unstable => match classify_unstable_checks(pr) {
+            Some(UnstableChecksState::Pending(pending_names))
+                if hold.action_kind == HoldActionKind::Approve =>
             {
-                // Optional checks are still in progress with zero failures; wait as missing
-                // evidence (matching pending required checks) rather than permanently killing it.
-                HoldVerification::MissingEvidence
-            } else {
-                HoldVerification::Superseded {
-                    reason: StaleReason::ChecksChanged,
+                // Approving does not merge; running optional checks with zero failures do not
+                // block approval. Once previously verified with passing checks, a regression back
+                // to pending is still caught by the latched fingerprint below.
+                checks_passing = false;
+                if !checks_pending {
+                    checks_pending = true;
+                    checks_summary = format_running_checks_summary(pending_names.len(), false);
                 }
-            };
-            return Ok((ver, hold.readiness_evidence.clone(), None));
-        }
+            }
+            Some(UnstableChecksState::Pending(_)) if !was_ever_verified => {
+                // Optional checks are still in progress with zero failures on a merge hold; wait
+                // as missing evidence (matching pending required checks) rather than superseding.
+                return Ok((
+                    HoldVerification::MissingEvidence,
+                    hold.readiness_evidence.clone(),
+                    None,
+                ));
+            }
+            _ => {
+                return Ok((
+                    HoldVerification::Superseded {
+                        reason: StaleReason::ChecksChanged,
+                    },
+                    hold.readiness_evidence.clone(),
+                    None,
+                ));
+            }
+        },
         Mergeability::Blocked => {
             // Approve holds never merge (protected branches routinely report BLOCKED while
             // awaiting approvals, CODEOWNERS, or other merge-only rules). Merge and
@@ -3242,8 +3258,11 @@ fn evaluate_pr_against_hold(
         .transpose()?;
 
     if let Some(latched_fp) = stored.verified_readiness_fingerprint.as_deref()
-        && let Some(reason) =
-            classify_readiness_fingerprint_diff(latched_fp, fresh_fp_json.as_deref())
+        && let Some(reason) = classify_readiness_fingerprint_diff_for_action(
+            latched_fp,
+            fresh_fp_json.as_deref(),
+            hold.action_kind,
+        )
     {
         return Ok((
             HoldVerification::Superseded { reason },
@@ -3252,10 +3271,29 @@ fn evaluate_pr_against_hold(
         ));
     }
 
+    if was_ever_verified
+        && let Some(prev_ev) = &hold.readiness_evidence
+        && prev_ev.checks_summary != checks_summary
+    {
+        let benign_approve_progress = hold.action_kind == HoldActionKind::Approve
+            && prev_ev.checks_pending
+            && (checks_passing || checks_pending);
+        if !benign_approve_progress {
+            return Ok((
+                HoldVerification::Superseded {
+                    reason: StaleReason::ChecksChanged,
+                },
+                hold.readiness_evidence.clone(),
+                fresh_fp_json,
+            ));
+        }
+    }
+
     let evidence = HoldReadinessEvidence {
         head_sha: pr.head_sha.clone(),
         checks_summary,
-        checks_passing: true,
+        checks_passing,
+        checks_pending,
         approvers,
         unresolved_points,
         mergeable_clean: pr.mergeability == Mergeability::Mergeable,
@@ -3327,7 +3365,24 @@ fn check_hold_lifecycle_head_and_base(
     None
 }
 
-fn evaluate_hold_checks(pr: &PullRequest, was_verified: bool) -> Result<String, HoldVerification> {
+fn format_running_checks_summary(pending_count: usize, required: bool) -> String {
+    let prefix = if required {
+        "Required checks running"
+    } else {
+        "Checks running"
+    };
+    if pending_count == 0 {
+        prefix.to_owned()
+    } else {
+        format!("{prefix} ({pending_count} pending)")
+    }
+}
+
+fn evaluate_hold_checks(
+    action_kind: HoldActionKind,
+    pr: &PullRequest,
+    was_verified: bool,
+) -> Result<(String, bool, bool), HoldVerification> {
     let Some(checks) = &pr.checks else {
         return Err(HoldVerification::MissingEvidence);
     };
@@ -3340,10 +3395,18 @@ fn evaluate_hold_checks(pr: &PullRequest, was_verified: bool) -> Result<String, 
             reason: StaleReason::ChecksChanged,
         });
     }
-    if required_checks
+    let pending_required = required_checks
         .iter()
-        .any(|c| c.conclusion == CheckConclusion::Pending)
-    {
+        .filter(|c| c.conclusion == CheckConclusion::Pending)
+        .count();
+    if pending_required > 0 {
+        if action_kind == HoldActionKind::Approve {
+            return Ok((
+                format_running_checks_summary(pending_required, true),
+                false,
+                true,
+            ));
+        }
         return Err(if was_verified {
             HoldVerification::Superseded {
                 reason: StaleReason::ChecksChanged,
@@ -3353,9 +3416,9 @@ fn evaluate_hold_checks(pr: &PullRequest, was_verified: bool) -> Result<String, 
         });
     }
     if required_checks.is_empty() {
-        Ok("No required checks".to_owned())
+        Ok(("No required checks".to_owned(), true, false))
     } else {
-        Ok("Required checks passing".to_owned())
+        Ok(("Required checks passing".to_owned(), true, false))
     }
 }
 
@@ -3363,7 +3426,6 @@ fn evaluate_hold_reviews(
     hold: &HoldRecord,
     pr: &PullRequest,
     was_verified: bool,
-    checks_summary: &str,
 ) -> Result<(Vec<String>, u32), HoldVerification> {
     let (approvers, changes_requested_by) = latest_non_author_review_verdicts(pr);
     let unresolved_points = review_progress(pr).map_or(0, ReviewProgress::unresolved);
@@ -3396,17 +3458,13 @@ fn evaluate_hold_reviews(
             reason: StaleReason::ReviewsChanged,
         });
     }
-    if was_verified && let Some(prev_ev) = &hold.readiness_evidence {
-        if prev_ev.approvers != approvers || prev_ev.unresolved_points != unresolved_points {
-            return Err(HoldVerification::Superseded {
-                reason: StaleReason::ReviewsChanged,
-            });
-        }
-        if prev_ev.checks_summary != checks_summary {
-            return Err(HoldVerification::Superseded {
-                reason: StaleReason::ChecksChanged,
-            });
-        }
+    if was_verified
+        && let Some(prev_ev) = &hold.readiness_evidence
+        && (prev_ev.approvers != approvers || prev_ev.unresolved_points != unresolved_points)
+    {
+        return Err(HoldVerification::Superseded {
+            reason: StaleReason::ReviewsChanged,
+        });
     }
     Ok((approvers, unresolved_points))
 }

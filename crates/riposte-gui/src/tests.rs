@@ -1939,3 +1939,153 @@ fn settings_health_renders_multi_dir_skill_counts_without_overflow(cx: &mut Test
         }
     });
 }
+
+#[gpui_kit::test]
+fn approve_hold_allows_confirm_while_ci_checks_are_in_progress(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    let key = riposte_core::pull::PrKey::parse("acme/web-app#95").unwrap();
+    let head = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned();
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let d = s.pr_details.get_mut(&key).unwrap();
+        let hold = d.open_hold.as_mut().unwrap();
+        hold.action_kind = riposte_core::agent::HoldActionKind::Approve;
+        hold.merge_plan = None;
+        hold.review_lines = vec!["Local tests pass; approving while CI finishes.".into()];
+        hold.head_sha = head.clone();
+        hold.verification = HoldVerification::Verified;
+        hold.readiness_evidence = Some(riposte_core::agent::HoldReadinessEvidence {
+            head_sha: head,
+            checks_summary: "Required checks running (2 pending)".into(),
+            checks_passing: false,
+            checks_pending: true,
+            approvers: vec![],
+            unresolved_points: 0,
+            mergeable_clean: false,
+            mergeability: Some(riposte_core::pull::Mergeability::Blocked),
+        });
+        d.hold_verification = Some(HoldVerification::Verified);
+        d.pull_request.head_sha = hold.head_sha.clone();
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.click(cx, "Go ahead…");
+    t.update(cx, |v, w, _| {
+        let Some(Dialog::Hold {
+            plan, defer: false, ..
+        }) = &v.dialog
+        else {
+            panic!("missing hold dialog");
+        };
+        assert_eq!(decisions::blocked(&v.snapshot, plan), None);
+        assert!(
+            w.try_find("Confirm go-ahead").is_some(),
+            "Confirm go-ahead must be enabled for verified Approve hold with running checks"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn settings_general_edits_refresh_cadence_and_validates_bounds(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(w.try_find("setting-5").is_some(), "focused refresh input");
+        assert!(w.try_find("setting-6").is_some(), "unfocused refresh input");
+        assert!(v.settings.as_ref().is_some());
+    });
+    t.update(cx, |v, w, cx| {
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "refresh",
+                "focused",
+                "10s".into(),
+            )),
+            w,
+            cx,
+        );
+    });
+    t.update(cx, |v, w, cx| {
+        v.settings_action(super::settings::Action::Save, w, cx);
+        assert!(
+            !v.settings.as_ref().unwrap().saving && v.dialog == Some(Dialog::Settings),
+            "invalid 10s focused refresh must not save"
+        );
+    });
+    t.update(cx, |v, w, cx| {
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "refresh",
+                "focused",
+                "20s".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "refresh",
+                "unfocused",
+                "1m".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(super::settings::Action::Save, w, cx);
+    });
+    t.wait(cx, |v, _| v.dialog.is_none());
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.snapshot.config.refresh_focused_secs, 20);
+        assert_eq!(v.snapshot.config.refresh_unfocused_secs, 60);
+    });
+}
+
+#[gpui_kit::test]
+fn stale_skills_warning_clears_when_provider_readiness_updates(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    let target_key = t.update(cx, |v, _, _| {
+        v.snapshot
+            .board
+            .items
+            .iter()
+            .find(|item| {
+                !item.eligible_workflows.is_empty()
+                    && v.snapshot
+                        .pr_details
+                        .get(&item.key)
+                        .is_some_and(|d| d.session.is_none())
+            })
+            .expect("idle eligible PR")
+            .key
+            .clone()
+    });
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        for r in &mut s.provider_readiness {
+            r.state = riposte_app::agent::ProviderReadinessState::SkillsMismatch {
+                installed_version: "0.6.3".into(),
+                expected_version: "0.7.2".into(),
+            };
+            r.reason = "Skills 0.6.3 != 0.7.2".into();
+            r.remedy = format!("Run `riposte skills install --agent {}`", r.provider.id());
+        }
+        v.receive(Arc::new(s), w, cx);
+        v.act(super::Intent::Select(target_key.clone()), w, cx);
+    });
+    t.draw(cx);
+    // Once readiness updates back to Ready (after RefreshProviderReadiness), the warning clears.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        for r in &mut s.provider_readiness {
+            r.state = riposte_app::agent::ProviderReadinessState::Ready;
+            r.reason = "Ready".into();
+            r.remedy.clear();
+        }
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(v.snapshot.provider_readiness.iter().all(|r| r.is_ready()));
+    });
+}

@@ -2042,6 +2042,11 @@ fn hold_checks_and_reviews(
                     format!("{} {}", g.pass, clean_single_line(&ev.checks_summary)),
                     ThemeRole::Good,
                 )
+            } else if ev.checks_pending {
+                (
+                    format!("{} {}", g.pending, clean_single_line(&ev.checks_summary)),
+                    ThemeRole::Quiet,
+                )
             } else {
                 (
                     format!("{} {}", g.fail, clean_single_line(&ev.checks_summary)),

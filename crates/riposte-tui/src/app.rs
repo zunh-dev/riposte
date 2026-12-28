@@ -824,22 +824,35 @@ impl UiState {
                         continue;
                     }
 
-                    // If already verified and readiness evidence changed on the same hold -> freeze!
+                    // If already verified and readiness evidence changed on the same hold -> freeze
+                    // unless an approval-only hold simply saw pending checks finish cleanly!
                     if ga.verification.can_confirm()
                         && live_hold.readiness_evidence != ga.hold.readiness_evidence
                     {
-                        let sentence = classify_evidence_change(
-                            ga.hold.readiness_evidence.as_ref(),
-                            live_hold.readiness_evidence.as_ref(),
-                        )
-                        .sentence()
-                        .to_owned();
-                        ga.frozen = Some(FrozenHoldInfo {
-                            sentence,
-                            latest_sha: None,
-                        });
-                        self.dirty = true;
-                        continue;
+                        let benign_progress = ga.hold.action_kind
+                            == riposte_core::agent::HoldActionKind::Approve
+                            && ga
+                                .hold
+                                .readiness_evidence
+                                .as_ref()
+                                .zip(live_hold.readiness_evidence.as_ref())
+                                .is_some_and(|(old, new)| {
+                                    old.is_benign_approve_check_progress(new)
+                                });
+                        if !benign_progress {
+                            let sentence = classify_evidence_change(
+                                ga.hold.readiness_evidence.as_ref(),
+                                live_hold.readiness_evidence.as_ref(),
+                            )
+                            .sentence()
+                            .to_owned();
+                            ga.frozen = Some(FrozenHoldInfo {
+                                sentence,
+                                latest_sha: None,
+                            });
+                            self.dirty = true;
+                            continue;
+                        }
                     }
 
                     ga.hold.heartbeat_at = live_hold.heartbeat_at;
@@ -940,20 +953,32 @@ impl UiState {
                         continue;
                     }
 
-                    // If already verified and readiness evidence changed on the same hold -> freeze!
+                    // If already verified and readiness evidence changed on the same hold -> freeze
+                    // unless an approval-only hold simply saw pending checks finish cleanly!
                     if ny.verification.can_confirm()
                         && live_hold.readiness_evidence != ny.readiness_evidence
                     {
-                        ny.frozen_reason = Some(
-                            classify_evidence_change(
-                                ny.readiness_evidence.as_ref(),
-                                live_hold.readiness_evidence.as_ref(),
-                            )
-                            .sentence()
-                            .to_owned(),
-                        );
-                        self.dirty = true;
-                        continue;
+                        let benign_progress = live_hold.action_kind
+                            == riposte_core::agent::HoldActionKind::Approve
+                            && ny
+                                .readiness_evidence
+                                .as_ref()
+                                .zip(live_hold.readiness_evidence.as_ref())
+                                .is_some_and(|(old, new)| {
+                                    old.is_benign_approve_check_progress(new)
+                                });
+                        if !benign_progress {
+                            ny.frozen_reason = Some(
+                                classify_evidence_change(
+                                    ny.readiness_evidence.as_ref(),
+                                    live_hold.readiness_evidence.as_ref(),
+                                )
+                                .sentence()
+                                .to_owned(),
+                            );
+                            self.dirty = true;
+                            continue;
+                        }
                     }
 
                     if ny.verification != *live_ver
@@ -4111,7 +4136,10 @@ fn classify_evidence_change(
             latest_head_sha: Some(b.head_sha.clone()),
         };
     }
-    if a.checks_passing != b.checks_passing || a.checks_summary != b.checks_summary {
+    if a.checks_passing != b.checks_passing
+        || a.checks_pending != b.checks_pending
+        || a.checks_summary != b.checks_summary
+    {
         return StaleReason::ChecksChanged;
     }
     if a.approvers != b.approvers || a.unresolved_points != b.unresolved_points {
@@ -6147,5 +6175,87 @@ back = "left"
             now += Duration::from_micros(200);
         }
         assert_eq!(ui.modal_stack.len(), 0);
+    }
+
+    #[test]
+    fn approve_go_ahead_modal_allows_pending_checks_and_updates_without_freezing_when_green() {
+        let backend = DemoBackend::new();
+        let mut snap = (*backend.current_snapshot()).clone();
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+        let head = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned();
+        {
+            let detail = snap.pr_details.get_mut(&pr_key).expect("detail");
+            let hold = detail.open_hold.as_mut().expect("hold");
+            hold.action_kind = riposte_core::agent::HoldActionKind::Approve;
+            hold.merge_plan = None;
+            hold.review_lines = vec!["Local tests pass; approving while CI finishes.".to_owned()];
+            hold.head_sha = head.clone();
+            hold.verification = HoldVerification::Verified;
+            hold.readiness_evidence = Some(riposte_core::agent::HoldReadinessEvidence {
+                head_sha: head.clone(),
+                checks_summary: "Required checks running (1 pending)".to_owned(),
+                checks_passing: false,
+                checks_pending: true,
+                approvers: vec![],
+                unresolved_points: 0,
+                mergeable_clean: false,
+                mergeability: Some(riposte_core::pull::Mergeability::Blocked),
+            });
+            detail.hold_verification = Some(HoldVerification::Verified);
+            detail.pull_request.head_sha = head;
+        }
+
+        let mut ui = UiState::new(
+            ThemeInput::from_capabilities(dark_caps(), true),
+            TimeZone::UTC,
+        );
+        let now = Instant::now();
+        ui.sync_with_snapshot_at(&snap, now);
+        ui.open_go_ahead_for_selected(&snap, now);
+
+        let modal = ui.modal_stack.last_mut().expect("go-ahead modal");
+        assert!(matches!(modal.kind, ModalKind::GoAhead(_)));
+        if let ModalKind::GoAhead(ga) = &mut modal.kind {
+            ga.seen_end = true;
+            assert!(ga.frozen.is_none());
+            assert!(ga.can_confirm_now());
+        }
+
+        // Pending checks finish green while the modal is open: Approve modal updates in place
+        // without freezing!
+        let mut green_snap = snap;
+        {
+            let detail = green_snap.pr_details.get_mut(&pr_key).expect("detail");
+            let ev = detail
+                .open_hold
+                .as_mut()
+                .expect("hold")
+                .readiness_evidence
+                .as_mut()
+                .expect("ev");
+            ev.checks_summary = "Required checks passing".to_owned();
+            ev.checks_passing = true;
+            ev.checks_pending = false;
+            ev.mergeable_clean = true;
+            ev.mergeability = Some(riposte_core::pull::Mergeability::Mergeable);
+        }
+        ui.sync_with_snapshot_at(&green_snap, now + Duration::from_secs(2));
+        let modal_after = ui.modal_stack.last().expect("modal");
+        assert!(matches!(modal_after.kind, ModalKind::GoAhead(_)));
+        if let ModalKind::GoAhead(ga_after) = &modal_after.kind {
+            assert!(
+                ga_after.frozen.is_none(),
+                "Approve modal must not freeze when pending checks finish green"
+            );
+            assert_eq!(
+                ga_after
+                    .hold
+                    .readiness_evidence
+                    .as_ref()
+                    .map(|e| e.checks_summary.as_str()),
+                Some("Required checks passing")
+            );
+            assert!(ga_after.can_confirm_now());
+        }
     }
 }

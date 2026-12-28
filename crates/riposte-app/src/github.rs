@@ -27,17 +27,40 @@ use crate::store::{
     StoredStoryEvent,
 };
 
-/// Steady-state refresh cadence while the dashboard is focused (`60 s`).
-pub const FOCUSED_CADENCE: Duration = Duration::from_secs(60);
+/// Default steady-state refresh cadence while the dashboard is focused (`30 s`).
+pub const FOCUSED_CADENCE: Duration = Duration::from_secs(30);
 
-/// Steady-state refresh cadence while the dashboard is unfocused (`5 min`).
-pub const UNFOCUSED_CADENCE: Duration = Duration::from_secs(300);
+/// Default steady-state refresh cadence while the dashboard is unfocused (`2 min`).
+pub const UNFOCUSED_CADENCE: Duration = Duration::from_secs(120);
 
 /// Minimum cooldown coalescing non-hold immediate refreshes (`5 s`).
 pub const IMMEDIATE_COALESCE_WINDOW: Duration = Duration::from_secs(5);
 
-/// Age threshold after which an unchanged PR becomes eligible for stale detail re-read (`5 min`).
-pub const DETAIL_STALE_AFTER: Duration = Duration::from_secs(300);
+/// Minimum age threshold after which an unchanged quiet PR becomes eligible for stale detail
+/// re-read (`2 min`).
+pub const DETAIL_STALE_AFTER: Duration = Duration::from_secs(120);
+
+/// Minimum age threshold for re-reading details of an open PR with in-progress checks or unknown
+/// mergeability (`30 s`).
+pub const ACTIVE_DETAIL_STALE_AFTER: Duration = Duration::from_secs(30);
+
+/// Configured steady-state focused and unfocused refresh cadences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshCadence {
+    /// Steady-state interval while focused.
+    pub focused: Duration,
+    /// Steady-state interval while unfocused.
+    pub unfocused: Duration,
+}
+
+impl Default for RefreshCadence {
+    fn default() -> Self {
+        Self {
+            focused: FOCUSED_CADENCE,
+            unfocused: UNFOCUSED_CADENCE,
+        }
+    }
+}
 
 /// Maximum number of stale PRs re-read per refresh cycle (`4`).
 pub const MAX_STALE_PRS_PER_REFRESH: usize = 4;
@@ -505,6 +528,10 @@ pub struct OverviewItem {
     pub head_sha: String,
     /// Status check rollup state string (`SUCCESS`, `FAILURE`, `PENDING`, etc.) if present.
     pub check_rollup_state: Option<String>,
+    /// GitHub `mergeStateStatus` string (`CLEAN`, `BLOCKED`, `BEHIND`, `DIRTY`, `UNSTABLE`, etc.)
+    /// when reported by the overview query.
+    #[serde(default)]
+    pub merge_state_status: Option<String>,
     /// GitHub review decision string (`APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`), if any.
     pub review_decision: Option<String>,
     /// Total review count from connection metadata.
@@ -519,7 +546,7 @@ impl OverviewItem {
     /// Computes a deterministic canonical fingerprint detecting any overview-visible change.
     pub fn fingerprint(&self) -> String {
         format!(
-            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|dec={}|rev={}|thr={}|cmt={}|inv={}",
+            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|ms={}|dec={}|rev={}|thr={}|cmt={}|inv={}",
             self.state,
             self.updated_at,
             self.merged_at.map_or_else(String::new, |t| t.to_string()),
@@ -528,6 +555,7 @@ impl OverviewItem {
             self.default_branch,
             self.title,
             self.check_rollup_state.as_deref().unwrap_or(""),
+            self.merge_state_status.as_deref().unwrap_or(""),
             self.review_decision.as_deref().unwrap_or(""),
             self.review_count,
             self.thread_count,
@@ -2794,6 +2822,7 @@ fragment OverviewPrFields on PullRequest {{
   mergedAt
   baseRefName
   headRefOid
+  mergeStateStatus
   reviewDecision
   author {{
     __typename
@@ -3185,6 +3214,7 @@ fn repo_in_eligible_list(key: &PrKey, eligible_repos: &[String]) -> bool {
         .any(|configured| configured.eq_ignore_ascii_case(&repo_slug))
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_overview_node(
     node: &Value,
     bucket: &str,
@@ -3268,6 +3298,10 @@ fn parse_overview_node(
         .and_then(|r| r.get("state"))
         .and_then(Value::as_str)
         .map(clean_single_line);
+    let merge_state_status = node
+        .get("mergeStateStatus")
+        .and_then(Value::as_str)
+        .map(clean_single_line);
     let review_decision = node
         .get("reviewDecision")
         .and_then(Value::as_str)
@@ -3287,6 +3321,7 @@ fn parse_overview_node(
         default_branch,
         head_sha,
         check_rollup_state,
+        merge_state_status,
         review_decision,
         review_count: extract_total_count(node, "reviews"),
         thread_count: extract_total_count(node, "reviewThreads"),
@@ -4762,6 +4797,7 @@ pub struct RefreshEngine<R: GitHubReader, C: Clock> {
     reader: R,
     store: SqliteStore,
     clock: C,
+    cadence: RefreshCadence,
     last_immediate_at: Option<Instant>,
     last_hold_refresh_at: HashMap<(String, u64), Instant>,
     last_rate_limit: Option<RateLimitInfo>,
@@ -4774,10 +4810,21 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             reader,
             store,
             clock,
+            cadence: RefreshCadence::default(),
             last_immediate_at: None,
             last_hold_refresh_at: HashMap::new(),
             last_rate_limit: None,
         }
+    }
+
+    /// Updates the configured focused and unfocused steady-state refresh intervals.
+    pub const fn set_cadence(&mut self, cadence: RefreshCadence) {
+        self.cadence = cadence;
+    }
+
+    /// Returns the currently active steady-state refresh intervals.
+    pub const fn cadence(&self) -> RefreshCadence {
+        self.cadence
     }
 
     /// Accessor for the underlying [`GitHubReader`].
@@ -4801,23 +4848,43 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         matches!(remaining_quota, Some(rem) if rem < BACKFILL_DEFER_THRESHOLD)
     }
 
-    /// Computes the next scheduled refresh cadence (`60 s` focused, `5 min` unfocused), applying
-    /// backoff when remaining GitHub quota drops below `500` points.
+    /// Computes the next scheduled refresh cadence from the active [`RefreshCadence`]
+    /// (`30 s` focused / `2 min` unfocused by default), applying backoff when remaining GitHub
+    /// quota drops below `500` points.
     pub const fn next_refresh_delay(
         &self,
         focused: bool,
         remaining_quota: Option<u32>,
     ) -> Duration {
         let base = if focused {
-            FOCUSED_CADENCE
+            self.cadence.focused
         } else {
-            UNFOCUSED_CADENCE
+            self.cadence.unfocused
         };
         match remaining_quota {
             Some(rem) if rem < 100 => base.saturating_mul(4),
             Some(rem) if rem < LOW_QUOTA_BACKOFF_THRESHOLD => base.saturating_mul(2),
             _ => base,
         }
+    }
+
+    fn active_detail_stale_secs(&self) -> i64 {
+        let secs = self
+            .cadence
+            .focused
+            .max(ACTIVE_DETAIL_STALE_AFTER)
+            .as_secs();
+        i64::try_from(secs).unwrap_or(30)
+    }
+
+    fn quiet_detail_stale_secs(&self) -> i64 {
+        let secs = self
+            .cadence
+            .focused
+            .saturating_mul(4)
+            .clamp(DETAIL_STALE_AFTER, Duration::from_secs(300))
+            .as_secs();
+        i64::try_from(secs).unwrap_or(120)
     }
 
     /// Loads sanitized cached snapshots and last refresh timestamp immediately from SQLite without
@@ -4946,6 +5013,9 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         let mut changed_keys: Vec<PrKey> = Vec::new();
         let mut stale_candidates: Vec<(PrKey, Timestamp)> = Vec::new();
 
+        let active_stale_secs = self.active_detail_stale_secs();
+        let quiet_stale_secs = self.quiet_detail_stale_secs();
+
         for item in overview.items {
             let fp = item.fingerprint();
             match existing_map.get(&item.key) {
@@ -4955,7 +5025,18 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                         changed_keys.push(item.key.clone());
                     } else if let Some(detailed_at) = prev.detail_refreshed_at {
                         let age_secs = now_wall.as_second().saturating_sub(detailed_at.as_second());
-                        let stale_secs = i64::try_from(DETAIL_STALE_AFTER.as_secs()).unwrap_or(300);
+                        let has_active_pending = prev.pr.state == PrLifecycleState::Open
+                            && (prev.pr.mergeability == Mergeability::Unknown
+                                || prev.pr.checks.as_ref().is_some_and(|checks| {
+                                    checks
+                                        .iter()
+                                        .any(|c| c.conclusion == CheckConclusion::Pending)
+                                }));
+                        let stale_secs = if has_active_pending {
+                            active_stale_secs
+                        } else {
+                            quiet_stale_secs
+                        };
                         if age_secs >= stale_secs {
                             stale_candidates.push((item.key.clone(), detailed_at));
                         }
@@ -5368,6 +5449,7 @@ mod tests {
             default_branch: "main".to_owned(),
             head_sha: sha('a'),
             check_rollup_state: Some("SUCCESS".to_owned()),
+            merge_state_status: Some("CLEAN".to_owned()),
             review_decision: Some("APPROVED".to_owned()),
             review_count: 1,
             thread_count: 2,
@@ -5875,8 +5957,8 @@ mod tests {
             }
         ));
 
-        // 2 min later (< 5 min): zero detail calls; unfocused cadence = 5 min.
-        engine.clock().advance(Duration::from_secs(120));
+        // 1 min later (< 2 min quiet stale window): zero detail calls; unfocused cadence = 2 min.
+        engine.clock().advance(Duration::from_secs(60));
         reader.reset_call_log();
         assert!(matches!(
             engine.refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, false).await.expect("fresh"),
@@ -5884,8 +5966,8 @@ mod tests {
                 if next_delay == UNFOCUSED_CADENCE
         ));
 
-        // +4 min later (6 min >= 5 min): rotates max 4 stale PRs in 1 batch.
-        engine.clock().advance(Duration::from_secs(240));
+        // +1 min later (2 min >= 2 min): rotates max 4 stale PRs in 1 batch.
+        engine.clock().advance(Duration::from_secs(60));
         reader.reset_call_log();
         assert!(matches!(
             engine
@@ -5906,6 +5988,113 @@ mod tests {
         assert_eq!(cached.snapshots.len(), 6);
         assert!(cached.metadata.last_complete_refresh_at.is_some());
         assert_eq!(reader.overview_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn overview_merge_state_status_and_pending_checks_refresh_faster_than_quiet_prs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("open store");
+        let t0 = ts(1_766_300_000);
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+
+        let quiet_item = make_overview_item("acme/web-app#95", "WEB-311 Quiet PR", "Mina", t0);
+        let pending_item =
+            make_overview_item("acme/api#121", "API-408 Pending checks PR", "Aiko", t0);
+
+        let quiet_pr = make_detail_pr(&quiet_item);
+        let mut pending_pr = make_detail_pr(&pending_item);
+        pending_pr.checks = Some(vec![CheckStatus::required(
+            "ci-build",
+            CheckConclusion::Pending,
+        )]);
+        reader.set_detail(quiet_pr);
+        reader.set_detail(pending_pr);
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![quiet_item.clone(), pending_item.clone()],
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_800,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+        });
+
+        let mut engine = RefreshEngine::new(reader.clone(), store, FakeClock::new(t0));
+        engine.set_cadence(RefreshCadence {
+            focused: Duration::from_secs(30),
+            unfocused: Duration::from_secs(90),
+        });
+        let owners = vec!["acme".to_owned()];
+        let bots: Vec<String> = Vec::new();
+
+        // Initial populate fetches both PRs.
+        let out1 = engine
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
+            .await
+            .expect("initial");
+        assert!(matches!(
+            out1,
+            RefreshOutcome::Completed {
+                detailed_count: 2,
+                next_delay,
+                ..
+            } if next_delay == Duration::from_secs(30)
+        ));
+
+        // 30s later: pending-check PR refreshes via active stale window, quiet PR does not!
+        engine.clock().advance(Duration::from_secs(30));
+        reader.reset_call_log();
+        let out2 = engine
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, false)
+            .await
+            .expect("30s refresh");
+        assert!(matches!(
+            out2,
+            RefreshOutcome::Completed {
+                detailed_count: 1,
+                stale_detailed_count: 1,
+                next_delay,
+                ..
+            } if next_delay == Duration::from_secs(90)
+        ));
+        assert_eq!(
+            reader.recorded_detail_batches(),
+            vec![vec![PrKey::parse("acme/api#121").expect("key")]]
+        );
+
+        // 10s later (only 40s after initial): quiet PR's mergeStateStatus changes from CLEAN to
+        // BEHIND with identical updatedAt/counts -> overview fingerprint immediately triggers detail!
+        engine.clock().advance(Duration::from_secs(10));
+        let mut quiet_behind = quiet_item;
+        quiet_behind.merge_state_status = Some("BEHIND".to_owned());
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![quiet_behind, pending_item],
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_798,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+        });
+        reader.reset_call_log();
+        let out3 = engine
+            .refresh(&owners, &bots, &[], RefreshTrigger::Scheduled, true)
+            .await
+            .expect("mergeStateStatus change");
+        assert!(matches!(
+            out3,
+            RefreshOutcome::Completed {
+                detailed_count: 1,
+                stale_detailed_count: 0,
+                ..
+            }
+        ));
+        assert_eq!(
+            reader.recorded_detail_batches(),
+            vec![vec![PrKey::parse("acme/web-app#95").expect("key")]]
+        );
     }
 
     #[tokio::test]

@@ -315,6 +315,7 @@ impl Inbox {
                     UserAction::SetFocused { .. }
                         | UserAction::LoadWeek { .. }
                         | UserAction::Refresh { .. }
+                        | UserAction::RefreshProviderReadiness
                         | UserAction::AcknowledgeAutoExposure { .. }
                 );
                 // The watch wake and the reply can arrive in either order.

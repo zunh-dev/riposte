@@ -586,6 +586,27 @@ impl HoldReadinessFingerprint {
     /// Compares a previously latched fingerprint against a fresh fingerprint, returning the
     /// specific [`StaleReason`] if any readiness evidence changed.
     pub fn diff_stale_reason(&self, fresh: &Self) -> Option<StaleReason> {
+        self.diff_stale_reason_for_action(fresh, HoldActionKind::Merge)
+    }
+
+    /// Returns `true` when any required or non-required check in this fingerprint is `Pending`.
+    pub fn has_pending_checks(&self) -> bool {
+        self.required_checks
+            .iter()
+            .chain(&self.non_required_checks)
+            .any(|(_, c)| *c == CheckConclusion::Pending)
+    }
+
+    /// Compares a previously latched fingerprint against a fresh fingerprint using action-specific
+    /// rules. For `Approve`, pending checks completing cleanly (`Pending` -> `Passing` / `Skipped`
+    /// / `Neutral`, including mergeability clearing from `Unstable` or `Blocked`) does not
+    /// supersede the hold, while failures, regressions, newly appearing checks, review/thread
+    /// changes, or new commits still supersede immediately.
+    pub fn diff_stale_reason_for_action(
+        &self,
+        fresh: &Self,
+        action_kind: HoldActionKind,
+    ) -> Option<StaleReason> {
         if self == fresh {
             return None;
         }
@@ -594,9 +615,14 @@ impl HoldReadinessFingerprint {
                 latest_head_sha: Some(fresh.head_sha.clone()),
             });
         }
-        if self.required_checks != fresh.required_checks
-            || self.non_required_checks != fresh.non_required_checks
-        {
+        let checks_ok = if action_kind == HoldActionKind::Approve {
+            checks_progressed_cleanly(&self.required_checks, &fresh.required_checks)
+                && checks_progressed_cleanly(&self.non_required_checks, &fresh.non_required_checks)
+        } else {
+            self.required_checks == fresh.required_checks
+                && self.non_required_checks == fresh.non_required_checks
+        };
+        if !checks_ok {
             return Some(StaleReason::ChecksChanged);
         }
         if self.effective_reviews != fresh.effective_reviews
@@ -614,8 +640,87 @@ impl HoldReadinessFingerprint {
         {
             return Some(StaleReason::ReviewsChanged);
         }
-        Some(StaleReason::PlanChanged)
+        if self.base_branch != fresh.base_branch
+            || self.default_branch != fresh.default_branch
+            || self.stacked_base != fresh.stacked_base
+        {
+            return Some(StaleReason::PlanChanged);
+        }
+        if self.mergeability != fresh.mergeability {
+            let benign_approve_clear = action_kind == HoldActionKind::Approve
+                && self.has_pending_checks()
+                && matches!(
+                    (self.mergeability, fresh.mergeability),
+                    (
+                        Mergeability::Unstable,
+                        Mergeability::Mergeable | Mergeability::Blocked | Mergeability::Behind
+                    ) | (
+                        Mergeability::Blocked,
+                        Mergeability::Mergeable | Mergeability::Behind
+                    ) | (Mergeability::Behind, Mergeability::Mergeable)
+                );
+            if !benign_approve_clear {
+                return Some(StaleReason::PlanChanged);
+            }
+        }
+        None
     }
+}
+
+fn checks_progressed_cleanly(
+    old: &[(String, CheckConclusion)],
+    new: &[(String, CheckConclusion)],
+) -> bool {
+    if old == new {
+        return true;
+    }
+    if old.len() != new.len() {
+        return false;
+    }
+    let mut old_by_name: BTreeMap<&str, Vec<CheckConclusion>> = BTreeMap::new();
+    for (name, conclusion) in old {
+        old_by_name
+            .entry(name.as_str())
+            .or_default()
+            .push(*conclusion);
+    }
+    let mut new_by_name: BTreeMap<&str, Vec<CheckConclusion>> = BTreeMap::new();
+    for (name, conclusion) in new {
+        new_by_name
+            .entry(name.as_str())
+            .or_default()
+            .push(*conclusion);
+    }
+    if old_by_name.len() != new_by_name.len() {
+        return false;
+    }
+    for (name, old_list) in old_by_name {
+        let Some(mut new_list) = new_by_name.remove(name) else {
+            return false;
+        };
+        if old_list.len() != new_list.len() {
+            return false;
+        }
+        let mut unmatched_old = Vec::new();
+        for c in old_list {
+            if let Some(pos) = new_list.iter().position(|nc| *nc == c) {
+                new_list.swap_remove(pos);
+            } else {
+                unmatched_old.push(c);
+            }
+        }
+        if !unmatched_old.iter().all(|c| *c == CheckConclusion::Pending)
+            || !new_list.iter().all(|c| {
+                matches!(
+                    c,
+                    CheckConclusion::Passing | CheckConclusion::Skipped | CheckConclusion::Neutral
+                )
+            })
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Compares a persisted canonical readiness fingerprint JSON string against an optional fresh
@@ -623,6 +728,15 @@ impl HoldReadinessFingerprint {
 pub fn classify_readiness_fingerprint_diff(
     latched_json: &str,
     fresh_json: Option<&str>,
+) -> Option<StaleReason> {
+    classify_readiness_fingerprint_diff_for_action(latched_json, fresh_json, HoldActionKind::Merge)
+}
+
+/// Action-aware variant of [`classify_readiness_fingerprint_diff`].
+pub fn classify_readiness_fingerprint_diff_for_action(
+    latched_json: &str,
+    fresh_json: Option<&str>,
+    action_kind: HoldActionKind,
 ) -> Option<StaleReason> {
     let Some(fresh_str) = fresh_json else {
         return Some(StaleReason::PlanChanged);
@@ -634,9 +748,7 @@ pub fn classify_readiness_fingerprint_diff(
         serde_json::from_str::<HoldReadinessFingerprint>(latched_json),
         serde_json::from_str::<HoldReadinessFingerprint>(fresh_str),
     ) {
-        (Ok(latched), Ok(fresh)) => latched
-            .diff_stale_reason(&fresh)
-            .or(Some(StaleReason::PlanChanged)),
+        (Ok(latched), Ok(fresh)) => latched.diff_stale_reason_for_action(&fresh, action_kind),
         _ => Some(StaleReason::PlanChanged),
     }
 }
@@ -4730,9 +4842,10 @@ fn handle_apply_hold_verification(
     // latched a readiness fingerprint, a different fresh fingerprint cannot verify this revision.
     let effective_verification = if update.verification == HoldVerification::Verified
         && let Some(latched) = existing.verified_readiness_fingerprint.as_deref()
-        && let Some(reason) = classify_readiness_fingerprint_diff(
+        && let Some(reason) = classify_readiness_fingerprint_diff_for_action(
             latched,
             update.fresh_readiness_fingerprint.as_deref(),
+            existing.record.action_kind,
         ) {
         HoldVerification::Superseded { reason }
     } else {
@@ -4892,8 +5005,11 @@ fn handle_confirm_hold_dispatchable(
     }
 
     if let Some(latched) = stored.verified_readiness_fingerprint.as_deref()
-        && let Some(reason) =
-            classify_readiness_fingerprint_diff(latched, expected_readiness_fingerprint)
+        && let Some(reason) = classify_readiness_fingerprint_diff_for_action(
+            latched,
+            expected_readiness_fingerprint,
+            stored.record.action_kind,
+        )
     {
         return Ok(HoldDispatchOutcome::Stale { reason });
     }
@@ -6057,6 +6173,7 @@ mod tests {
                 head_sha: full_sha(),
                 checks_summary: "Required checks passing".to_owned(),
                 checks_passing: true,
+                checks_pending: false,
                 approvers: vec!["Mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,

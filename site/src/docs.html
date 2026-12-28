@@ -403,7 +403,7 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
         <a class="anchor-link" href="#freshness" aria-label="Link to Refresh cadence and offline cache"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        The dashboard paints immediately from local SQLite cache, then refreshes via two-step read-only GraphQL every 60 seconds while focused, every 5 minutes unfocused, and immediately on <kbd>r</kbd>, focus gain, or a linked agent’s SQLite update. If GitHub rate limits approach the rolling budget or connectivity drops, Riposte keeps your last saved PRs and displays an offline or retry banner. Use <code>riposte list --known</code> to query cached snapshots offline; cached data can never authorize a commit-pinned hold.
+        The dashboard paints immediately from local SQLite cache, then refreshes via two-step read-only GraphQL on your configured <code>[refresh]</code> cadence (default 30 seconds while focused, 2 minutes unfocused), and immediately on <kbd>r</kbd>, focus gain, or a linked agent’s SQLite update. If GitHub rate limits approach the rolling budget or connectivity drops, Riposte keeps your last saved PRs and displays an offline or retry banner. Use <code>riposte list --known</code> to query cached snapshots offline; cached data can never authorize a commit-pinned hold.
       </p>
 
     </section>
@@ -781,6 +781,10 @@ emoji = true
 motion = true
 agent_tab_owner = true
 
+[refresh]
+focused = "30s"
+unfocused = "2m"
+
 [keys]
 browser = "b"</code></pre>
           <button type="button" class="copy-btn" data-copy-btn hidden>Copy</button>
@@ -1044,6 +1048,35 @@ finish = "auto"</code></pre>
               <th scope="row"><code>look.agent_tab_owner</code></th>
               <td>bool · <code>true</code></td>
               <td>Include the repository owner in launched agent tab titles (<code>/defend acme/web-app#249</code>). Set <code>false</code> to show the short name (<code>/defend web-app#249</code>).</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3 id="cfg-refresh" class="docs-subhead">
+        <code>[refresh]</code>
+        <a class="anchor-link" href="#cfg-refresh" aria-label="Link to refresh cadence settings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
+      </h3>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Refresh cadence settings">
+        <table class="data-table">
+          <caption>Pull request refresh intervals in config.toml</caption>
+          <thead>
+            <tr>
+              <th scope="col">Setting</th>
+              <th scope="col">Type · default</th>
+              <th scope="col">Constraints and effect</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>refresh.focused</code></th>
+              <td>duration · <code>"30s"</code></td>
+              <td>Refresh cadence while the window is focused (<code>15s</code>–<code>10m</code>, e.g. <code>"20s"</code>, <code>"30s"</code>, <code>"1m"</code>). Open PRs with in-progress checks or unknown mergeability also rotate details on this cadence (minimum <code>30s</code>).</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>refresh.unfocused</code></th>
+              <td>duration · <code>"2m"</code></td>
+              <td>Refresh cadence while the window is unfocused (<code>30s</code>–<code>30m</code>; must be at least <code>refresh.focused</code>).</td>
             </tr>
           </tbody>
         </table>

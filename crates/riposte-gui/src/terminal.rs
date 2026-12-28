@@ -355,6 +355,7 @@ impl Inbox {
                 a,
                 UserAction::SetFocused { .. }
                     | UserAction::Refresh { .. }
+                    | UserAction::RefreshProviderReadiness
                     | UserAction::LoadWeek { .. }
             )
         })

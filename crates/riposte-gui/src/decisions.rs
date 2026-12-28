@@ -474,11 +474,18 @@ impl Inbox {
                 .and_then(|r| r.readiness_evidence.as_ref())
                 .or(h.readiness_evidence.as_ref());
             if let Some(ev) = ev {
+                let checks_color = if ev.checks_passing {
+                    c.second
+                } else if ev.checks_pending {
+                    c.need
+                } else {
+                    c.bad
+                };
                 form = form
                     .child(label(
                         format!("Checks   ·   {}", ev.checks_summary),
                         14.,
-                        c.second,
+                        checks_color,
                     ))
                     .child(label(
                         format!(
