@@ -81,6 +81,15 @@ pub const MIN_WATCH_MAX_SETTLE_SECS: u64 = 30;
 /// Maximum permitted `riposte watch` maximum settling cap (`15 m`).
 pub const MAX_WATCH_MAX_SETTLE_SECS: u64 = 900;
 
+/// Default auto-hide duration for in-app desktop floating toasts (`8 s`).
+pub const DEFAULT_TOAST_DURATION_SECS: u64 = 8;
+
+/// Minimum permitted auto-hide duration for in-app desktop floating toasts (`3 s`).
+pub const MIN_TOAST_DURATION_SECS: u64 = 3;
+
+/// Maximum permitted auto-hide duration for in-app desktop floating toasts (`60 s`).
+pub const MAX_TOAST_DURATION_SECS: u64 = 60;
+
 /// Error returned when resolving configuration or home paths.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigPathError {
@@ -540,7 +549,67 @@ pub struct RepoConfig {
     pub agent: Option<AgentProvider>,
 }
 
+/// Delivery routing for embedded agent terminal OSC notifications (`[alerts].agent_messages`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMessageAlerts {
+    /// Ignore embedded agent terminal OSC notifications.
+    Off,
+    /// Record in Riposte's Notification Center and show floating toasts while focused (default).
+    #[default]
+    InApp,
+    /// Deliver in-app while focused and mirror to the OS notification center while unfocused.
+    All,
+}
+
+impl AgentMessageAlerts {
+    /// All modes in display order.
+    pub const ALL: [Self; 3] = [Self::Off, Self::InApp, Self::All];
+
+    /// Canonical TOML string value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::InApp => "in_app",
+            Self::All => "all",
+        }
+    }
+
+    /// Plain-English label for desktop Settings controls.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::InApp => "In-app",
+            Self::All => "In-app & OS",
+        }
+    }
+}
+
+impl FromStr for AgentMessageAlerts {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "off" => Ok(Self::Off),
+            "in_app" => Ok(Self::InApp),
+            "all" => Ok(Self::All),
+            _ => Err(()),
+        }
+    }
+}
+
+#[allow(clippy::unnecessary_wraps)] // Required by serde `#[serde(default = ...)]` for `Option<u64>`.
+const fn default_toast_duration_secs() -> Option<u64> {
+    Some(DEFAULT_TOAST_DURATION_SECS)
+}
+
+/// Formats `[alerts].toast_duration` (`None` -> `"stay"`, `Some(8)` -> `"8s"`).
+pub fn format_toast_duration(secs: Option<u64>) -> String {
+    secs.map_or_else(|| "stay".to_owned(), format_refresh_duration)
+}
+
 /// `[alerts]` notification settings.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertsConfig {
     /// Enable desktop/terminal notifications for interrupt events.
@@ -551,6 +620,15 @@ pub struct AlertsConfig {
     pub phone: bool,
     /// Optional quiet-hours window (may cross midnight).
     pub quiet: Option<QuietWindow>,
+    /// Show floating bottom-right notification popups while the desktop window is focused.
+    #[serde(default = "default_true")]
+    pub in_app: bool,
+    /// Auto-hide duration in seconds for floating desktop popups (`None` = stay until dismissed).
+    #[serde(default = "default_toast_duration_secs")]
+    pub toast_duration_secs: Option<u64>,
+    /// Delivery mode for embedded agent terminal OSC notifications.
+    #[serde(default)]
+    pub agent_messages: AgentMessageAlerts,
 }
 
 impl AlertsConfig {
@@ -572,6 +650,9 @@ impl Default for AlertsConfig {
             sound: true,
             phone: false,
             quiet: None,
+            in_app: true,
+            toast_duration_secs: Some(DEFAULT_TOAST_DURATION_SECS),
+            agent_messages: AgentMessageAlerts::InApp,
         }
     }
 }
@@ -1899,7 +1980,15 @@ const AGENT_KEYS: [&str; 2] = ["default", "report"];
 const ME_KEYS: [&str; 4] = ["work_days", "work_hours", "respond_within", "days_off"];
 const TEAM_KEYS: [&str; 4] = ["key", "repos", "finish", "agent"];
 const REPO_KEYS: [&str; 4] = ["name", "folder", "rex_session", "agent"];
-const ALERTS_KEYS: [&str; 4] = ["notify", "sound", "phone", "quiet"];
+const ALERTS_KEYS: [&str; 7] = [
+    "notify",
+    "sound",
+    "phone",
+    "quiet",
+    "in_app",
+    "toast_duration",
+    "agent_messages",
+];
 const LOOK_KEYS: [&str; 3] = ["emoji", "motion", "agent_tab_owner"];
 const UPDATES_KEYS: [&str; 1] = ["check"];
 const REFRESH_KEYS: [&str; 2] = ["focused", "unfocused"];
@@ -2806,6 +2895,56 @@ fn parse_alerts_section(
     if let Some(item) = table.get("quiet") {
         let (val, line) = parse_string_item(raw, file, "alerts.quiet", item)?;
         cfg.quiet = Some(parse_quiet_window(val, file, line)?);
+    }
+    if let Some(item) = table.get("in_app") {
+        cfg.in_app = parse_bool_item(raw, file, "alerts.in_app", item)?;
+    }
+    if let Some(item) = table.get("toast_duration") {
+        let (val, line) = parse_string_item(raw, file, "alerts.toast_duration", item)?;
+        if val == "stay" {
+            cfg.toast_duration_secs = None;
+        } else {
+            let Ok(secs) = parse_short_duration(val, file, line, "alerts.toast_duration", false)
+            else {
+                let suggestion =
+                    suggest_closest(val, &["stay"]).map(|best| format!("Did you mean \"{best}\"?"));
+                return Err(ConfigError::invalid(
+                    file,
+                    line,
+                    format!(
+                        "invalid \"alerts.toast_duration\" value \"{val}\"; expected a duration between 3s and 60s (such as \"8s\") or \"stay\""
+                    ),
+                    suggestion,
+                ));
+            };
+            if !(MIN_TOAST_DURATION_SECS..=MAX_TOAST_DURATION_SECS).contains(&secs) {
+                return Err(ConfigError::invalid(
+                    file,
+                    line,
+                    format!(
+                        "setting \"alerts.toast_duration\" must be between 3s and 60s or \"stay\" (got \"{val}\")"
+                    ),
+                    None,
+                ));
+            }
+            cfg.toast_duration_secs = Some(secs);
+        }
+    }
+    if let Some(item) = table.get("agent_messages") {
+        let (val, line) = parse_string_item(raw, file, "alerts.agent_messages", item)?;
+        cfg.agent_messages = AgentMessageAlerts::from_str(val).map_err(|()| {
+            let valid = ["off", "in_app", "all"];
+            let suggestion =
+                suggest_closest(val, &valid).map(|best| format!("Did you mean \"{best}\"?"));
+            ConfigError::invalid(
+                file,
+                line,
+                format!(
+                    "invalid \"alerts.agent_messages\" value \"{val}\"; expected \"off\", \"in_app\", or \"all\""
+                ),
+                suggestion,
+            )
+        })?;
     }
 
     Ok(cfg)
@@ -4010,5 +4149,86 @@ folder = "~/dev/cli-helper"
         let diag = typo.diagnostic().expect("diag");
         assert_eq!(diag.line, 4);
         assert_eq!(diag.suggestion.as_deref(), Some("Did you mean \"settle\"?"));
+    }
+
+    #[test]
+    fn alerts_in_app_and_agent_message_preferences_validate_cleanly() {
+        let default_cfg =
+            Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml")).expect("default");
+        assert!(default_cfg.alerts.in_app);
+        assert_eq!(
+            default_cfg.alerts.toast_duration_secs,
+            Some(DEFAULT_TOAST_DURATION_SECS)
+        );
+        assert_eq!(default_cfg.alerts.agent_messages, AgentMessageAlerts::InApp);
+        assert_eq!(format_toast_duration(Some(8)), "8s");
+        assert_eq!(format_toast_duration(None), "stay");
+
+        let custom = Config::parse_str(
+            "owners = [\"acme\"]\n\n[alerts]\nin_app = false\ntoast_duration = \"stay\"\nagent_messages = \"all\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("custom alerts");
+        assert!(!custom.alerts.in_app);
+        assert_eq!(custom.alerts.toast_duration_secs, None);
+        assert_eq!(custom.alerts.agent_messages, AgentMessageAlerts::All);
+
+        let min_max = Config::parse_str(
+            "owners = [\"acme\"]\n\n[alerts]\ntoast_duration = \"3s\"\nagent_messages = \"off\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("3s min");
+        assert_eq!(min_max.alerts.toast_duration_secs, Some(3));
+        assert_eq!(min_max.alerts.agent_messages, AgentMessageAlerts::Off);
+
+        let max_dur = Config::parse_str(
+            "owners = [\"acme\"]\n\n[alerts]\ntoast_duration = \"1m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("60s max");
+        assert_eq!(max_dur.alerts.toast_duration_secs, Some(60));
+
+        // Reject out-of-bounds durations, invalid enum, and typos with line numbers.
+        let too_short = Config::parse_str(
+            "owners = [\"acme\"]\n\n[alerts]\ntoast_duration = \"2s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("2s rejected");
+        assert_eq!(too_short.diagnostic().expect("diag").line, 4);
+
+        let too_long = Config::parse_str(
+            "owners = [\"acme\"]\n\n[alerts]\ntoast_duration = \"61s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("61s rejected");
+        assert_eq!(too_long.diagnostic().expect("diag").line, 4);
+
+        let typo_stay = Config::parse_str(
+            "owners = [\"acme\"]\n\n[alerts]\ntoast_duration = \"stya\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("typo stay rejected");
+        let diag = typo_stay.diagnostic().expect("diag");
+        assert_eq!(diag.line, 4);
+        assert!(diag.message.contains("3s and 60s"));
+        assert_eq!(diag.suggestion.as_deref(), Some("Did you mean \"stay\"?"));
+
+        let bad_mode = Config::parse_str(
+            "owners = [\"acme\"]\n\n[alerts]\nagent_messages = \"inapp\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("bad mode rejected");
+        let diag = bad_mode.diagnostic().expect("diag");
+        assert_eq!(diag.line, 4);
+        assert_eq!(diag.suggestion.as_deref(), Some("Did you mean \"in_app\"?"));
+
+        let bad_key = Config::parse_str(
+            "owners = [\"acme\"]\n\n[alerts]\ninapp = false\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("typo key rejected");
+        let diag = bad_key.diagnostic().expect("diag");
+        assert_eq!(diag.line, 4);
+        assert_eq!(diag.suggestion.as_deref(), Some("Did you mean \"in_app\"?"));
     }
 }

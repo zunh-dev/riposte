@@ -110,7 +110,8 @@ impl TestInbox {
             assert!(
                 start.elapsed() < Duration::from_secs(1),
                 "update never arrived: {:?}",
-                self.view.read_with(cx, |v, _| v.notice.clone())
+                self.view
+                    .read_with(cx, |v, _| v.notifications.latest_entry().cloned())
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -725,7 +726,11 @@ fn keyboard_triage_and_workflow_labels(cx: &mut TestAppContext) {
     });
     t.keys(cx, "a");
     t.update(cx, |v, _, _| {
-        assert!(v.notice.as_ref().unwrap().starts_with("Attack is for"))
+        assert!(
+            v.notifications
+                .latest_entry()
+                .is_some_and(|e| e.body.starts_with("Attack is for"))
+        );
     });
     t.keys(cx, "escape tab");
     t.update(cx, |v, _, _| assert_eq!(v.team.as_deref(), Some("WEB")));
@@ -961,7 +966,7 @@ fn settings_shortcuts_and_validation(cx: &mut TestAppContext) {
     let save = if mac { "cmd-s" } else { "ctrl-s" };
     t.keys(cx, if mac { "cmd-," } else { "ctrl-," });
     t.wait(cx, |v, _| v.settings.is_some());
-    t.keys(cx, "tab tab tab space");
+    t.keys(cx, "tab space");
     t.keys(cx, save);
     t.wait(cx, |v, _| v.settings.is_none() && !v.snapshot.config.motion);
     t.click(cx, "Settings");
@@ -1022,6 +1027,7 @@ fn adjacent_controls_align_across_inbox_and_dialogs(cx: &mut TestAppContext) {
                 "Refresh",
                 "Week",
                 "Commands",
+                "Notifications",
                 "Keyboard shortcuts",
                 "Settings",
             ],
@@ -1288,19 +1294,77 @@ fn cli_args_support_version_and_help() {
 
 #[test]
 fn terminal_notifications_are_sanitized_and_bounded() {
-    use super::terminal::format_terminal_notification;
-    assert_eq!(format_terminal_notification("Claude", "", "   "), None);
+    use super::terminal::{ParsedTerminalNotification, parse_terminal_notification};
+    let pr = super::PrKey::parse("acme/api#378").unwrap();
     assert_eq!(
-        format_terminal_notification("Claude", "Done\x1b[31m", "Ready\nfor review"),
-        Some("Claude · Done: Ready for review".to_owned())
+        parse_terminal_notification("Claude", Some(&pr), "", "   "),
+        None
     );
     assert_eq!(
-        format_terminal_notification("Codex", "Same", "Same"),
-        Some("Codex · Same".to_owned())
+        parse_terminal_notification("Claude", Some(&pr), "Done\x1b[31m", "Ready\nfor review"),
+        Some(ParsedTerminalNotification {
+            title: "Claude · Done".to_owned(),
+            body: "Ready for review".to_owned(),
+        })
     );
-    let long = "x".repeat(250);
-    let bounded = format_terminal_notification("Claude", "", &long).unwrap();
-    assert!(bounded.ends_with('…') && bounded.chars().count() == 181);
+    assert_eq!(
+        parse_terminal_notification("Codex", Some(&pr), "Same", "Same"),
+        Some(ParsedTerminalNotification {
+            title: "Codex".to_owned(),
+            body: "Same".to_owned(),
+        })
+    );
+    // Duplicate provider name, colon prefixes, uppercase /FLÈCHE, and slash-command PR prefixes
+    // are cleaned without dropping meaningful payloads.
+    assert_eq!(
+        parse_terminal_notification(
+            "Claude",
+            Some(&pr),
+            "Claude Code · /defend acme/api#378",
+            "Checks passed and #378 is ready to merge."
+        ),
+        Some(ParsedTerminalNotification {
+            title: "Claude".to_owned(),
+            body: "Checks passed and #378 is ready to merge.".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_terminal_notification("Claude", Some(&pr), "/defend: Ready to merge", ""),
+        Some(ParsedTerminalNotification {
+            title: "Claude".to_owned(),
+            body: "Ready to merge".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_terminal_notification("Claude", Some(&pr), "/FLÈCHE acme/api#378", "Updated deps"),
+        Some(ParsedTerminalNotification {
+            title: "Claude".to_owned(),
+            body: "Updated deps".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_terminal_notification(
+            "Claude",
+            Some(&pr),
+            "/riposte-gui build failed",
+            "Check cargo clippy"
+        ),
+        Some(ParsedTerminalNotification {
+            title: "Claude · /riposte-gui build failed".to_owned(),
+            body: "Check cargo clippy".to_owned(),
+        })
+    );
+    assert_eq!(
+        parse_terminal_notification("Claude", Some(&pr), "", "Claude Code: Waiting for approval"),
+        Some(ParsedTerminalNotification {
+            title: "Claude".to_owned(),
+            body: "Waiting for approval".to_owned(),
+        })
+    );
+    let long = "x".repeat(400);
+    let bounded = parse_terminal_notification("Claude", Some(&pr), "", &long).unwrap();
+    assert_eq!(bounded.title, "Claude");
+    assert!(bounded.body.ends_with('…') && bounded.body.chars().count() == 320);
 }
 
 #[gpui_kit::test]
@@ -1391,9 +1455,9 @@ fn confirm_shortcut_explains_when_plan_is_not_scrolled_to_bottom(cx: &mut TestAp
         assert!(matches!(v.dialog, Some(Dialog::Hold { defer: false, .. })));
         assert!(v.current().unwrap().open_hold.is_some());
         assert!(
-            v.notice
-                .as_deref()
-                .is_some_and(|m| m.contains("Scroll to the bottom"))
+            v.notifications
+                .latest_entry()
+                .is_some_and(|e| e.body.contains("Scroll to the bottom"))
         );
     });
 }
@@ -1409,10 +1473,20 @@ fn terminal_notification_surfaces_without_stealing_focus(cx: &mut TestAppContext
         }
     });
     t.update(cx, |v, w, cx| {
+        w.activate_window();
+        v.window_active
+            .store(true, std::sync::atomic::Ordering::Release);
         assert!(v.focus.is_focused(w));
-        v.terminal_notification(&target, "Build", "Tests passed\x1b[0m", cx);
+        v.terminal_notification(&target, "Build", "Tests passed\x1b[0m", w, cx);
         assert!(v.focus.is_focused(w));
-        assert_eq!(v.notice.as_deref(), Some("Claude · Build: Tests passed"));
+        let entry = v
+            .notifications
+            .latest_entry()
+            .expect("terminal notification entry");
+        assert_eq!(entry.title, "Claude · Build");
+        assert_eq!(entry.body, "Tests passed");
+        assert!(entry.toast_visible);
+        assert_eq!(v.notifications.unread_count(), 1);
     });
 }
 
@@ -1695,6 +1769,7 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
                 cached: false,
             },
             false,
+            cx,
         );
         cx.notify();
     });
@@ -1705,9 +1780,10 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
     });
     t.click(cx, "View release");
     t.wait(cx, |v, _| {
-        v.notice
-            .as_deref()
-            .is_some_and(|m| m.contains("https://github.com/zunh-dev/riposte/releases/tag/v0.7.0"))
+        v.notifications.latest_entry().is_some_and(|e| {
+            e.body
+                .contains("https://github.com/zunh-dev/riposte/releases/tag/v0.7.0")
+        })
     });
     t.click(cx, "Hide");
     t.update(cx, |v, w, _| {
@@ -2012,8 +2088,8 @@ fn settings_general_edits_refresh_cadence_and_validates_bounds(cx: &mut TestAppC
     t.wait(cx, |v, _| v.settings.is_some());
     t.draw(cx);
     t.update(cx, |v, w, _| {
-        assert!(w.try_find("setting-5").is_some(), "focused refresh input");
-        assert!(w.try_find("setting-6").is_some(), "unfocused refresh input");
+        assert!(w.try_find("setting-3").is_some(), "focused refresh input");
+        assert!(w.try_find("setting-4").is_some(), "unfocused refresh input");
         assert!(v.settings.as_ref().is_some());
     });
     t.update(cx, |v, w, cx| {
@@ -2952,9 +3028,9 @@ fn native_notifications_deliver_replace_handle_safe_actions_and_auto_dismiss(
         action_id: Some("github".into()),
     });
     t.wait(cx, |v, _| {
-        v.notice
-            .as_deref()
-            .is_some_and(|m| m.contains("https://github.com/acme/api/pull/121"))
+        v.notifications
+            .latest_entry()
+            .is_some_and(|e| e.body.contains("https://github.com/acme/api/pull/121"))
     });
     t.update(cx, |v, _, _| {
         assert!(v.dialog == Some(Dialog::Settings));
@@ -3169,4 +3245,579 @@ fn demo_mode_never_posts_or_handles_os_notifications(cx: &mut TestAppContext) {
     });
     assert!(cx.shown_system_notifications().is_empty());
     assert!(cx.delivered_system_notifications().is_empty());
+}
+
+#[gpui_kit::test]
+fn floating_toasts_keep_toolbar_pinned_and_center_syncs_os_dismissals(cx: &mut TestAppContext) {
+    use super::notifications::{NotificationCategory, NotificationFilter};
+    use gpui_kit::SystemNotificationResponse;
+    use riposte_app::backend::AlertFeedItem;
+    use riposte_app::config::AgentMessageAlerts;
+    use riposte_core::agent::AgentProvider;
+    use riposte_core::alert::{
+        AlertEvent, PersonNeededKind, coalesce_alerts, format_desktop_notification,
+    };
+
+    let t = TestInbox::new(cx);
+    let now = jiff::Timestamp::now();
+    let api_key = super::PrKey::parse("acme/api#121").unwrap();
+    let web_key = super::PrKey::parse("acme/web-app#95").unwrap();
+
+    // Baseline toolbar top y = 0 before any toast appears.
+    t.draw(cx);
+    let baseline_header_y = t.update(cx, |_, w, _| {
+        w.try_find("toolbar-header")
+            .expect("toolbar header")
+            .bounds()
+            .origin
+            .y
+    });
+
+    // Activate window first so activation callbacks settle before the focused terminal event.
+    t.update(cx, |v, w, _| {
+        w.activate_window();
+        v.window_active
+            .store(true, std::sync::atomic::Ordering::Release);
+    });
+    t.draw(cx);
+
+    // Emit a focused agent terminal notification with noisy provider/slash-command title.
+    let target = t.update(cx, |v, _, _| {
+        let session = v.current().unwrap().session.as_ref().unwrap();
+        super::SessionTarget {
+            pr_key: session.session.pr_key.clone(),
+            session_id: session.session.session_id.clone(),
+        }
+    });
+    t.update(cx, |v, w, cx| {
+        v.terminal_notification(
+            &target,
+            "Claude Code · /defend acme/web-app#95",
+            "Checks passed and #95 is ready to merge. Waiting on your go-ahead.",
+            w,
+            cx,
+        );
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        let after_header_y = w
+            .try_find("toolbar-header")
+            .expect("toolbar header")
+            .bounds()
+            .origin
+            .y;
+        assert_eq!(
+            baseline_header_y, after_header_y,
+            "floating toast must never shift the fixed toolbar vertically"
+        );
+        assert!(w.try_find("toast-overlay").is_some());
+        assert!(w.try_find("notification-badge").is_some());
+        let entry = v.notifications.latest_entry().unwrap();
+        assert_eq!(entry.title, "Claude");
+        assert!(entry.body.contains("Checks passed"));
+        assert_eq!(entry.category, NotificationCategory::Agent);
+    });
+
+    // Deliver an unfocused PR alert + matching alert_feed item: merged into 1 entry with OS sync.
+    gpui_kit::VisualTestContext::from_window(t.window, cx).deactivate_window();
+    let pr_event = AlertEvent::person_needed(
+        api_key.clone(),
+        "API-402",
+        "Claude asks to approve",
+        "hold-sync",
+        AgentProvider::Claude,
+        PersonNeededKind::Hold {
+            hold_id: "hold-sync".to_owned(),
+            revision: 1,
+            action_kind: riposte_core::agent::HoldActionKind::Approve,
+        },
+        now,
+    );
+    let pr_notif = format_desktop_notification(
+        &coalesce_alerts(std::slice::from_ref(&pr_event), false).unwrap(),
+    );
+    t.update(cx, |v, w, cx| {
+        v.allow_system_notifications = true;
+        v.window_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        v.deliver_notification(pr_notif, w, cx);
+        let mut s = (*v.snapshot).clone();
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 1,
+            event: pr_event.clone(),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    t.update(cx, |v, _, _| {
+        let pr_entries: Vec<_> = v
+            .notifications
+            .entries()
+            .iter()
+            .filter(|e| e.pr_key.as_ref() == Some(&api_key))
+            .collect();
+        assert_eq!(
+            pr_entries.len(),
+            1,
+            "OS delivery and alert_feed must merge into a single Notification Center entry"
+        );
+        assert_eq!(pr_entries[0].os_tag.as_deref(), Some("pr:acme/api#121"));
+    });
+
+    // Open Notification Center via toolbar Bell button: marks entries read, shows filters.
+    t.click(cx, "Notifications");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Notices));
+        assert_eq!(v.notifications.unread_count(), 0);
+        assert!(w.try_find("notification-center").is_some());
+        assert!(w.try_find("toast-overlay").is_none());
+    });
+
+    // Filter tabs isolate Pull requests vs Agents.
+    t.click(cx, "notif-filter-Pull requests");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.notifications.filter, NotificationFilter::PullRequests);
+        assert_eq!(v.notifications.filtered_entries().len(), 1);
+        assert_eq!(
+            v.notifications.filtered_entries()[0].pr_key.as_ref(),
+            Some(&api_key)
+        );
+    });
+    t.click(cx, "notif-filter-Agents");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.notifications.filter, NotificationFilter::Agents);
+        assert_eq!(v.notifications.filtered_entries().len(), 1);
+        assert_eq!(
+            v.notifications.filtered_entries()[0].pr_key.as_ref(),
+            Some(&web_key)
+        );
+    });
+    t.click(cx, "notif-filter-All");
+
+    // Removing the synced PR item dismisses its OS notification too.
+    let api_entry_id = t.update(cx, |v, _, _| {
+        v.notifications
+            .entries()
+            .iter()
+            .find(|e| e.pr_key.as_ref() == Some(&api_key))
+            .unwrap()
+            .id
+    });
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::RemoveNotification(api_entry_id), w, cx);
+    });
+    assert!(
+        cx.delivered_system_notifications().is_empty(),
+        "removing a Notification Center item must dismiss its synced OS notification"
+    );
+
+    // Clear all removes all remaining entries.
+    t.click(cx, "Clear all");
+    t.update(cx, |v, _, _| {
+        assert!(v.notifications.entries().is_empty());
+    });
+
+    // Settings link inside Notification Center jumps straight to Settings -> Notifications.
+    t.click(cx, "Notification settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Settings));
+        assert!(w.try_find("toggle-in_app").is_some());
+        assert!(w.try_find("setting-4-In-app & OS").is_some());
+    });
+    t.click(cx, "Cancel");
+
+    // Agent terminal routing: agent_messages = "all" posts OS notification when unfocused,
+    // and clicking that OS notification opens the PR and un-collapses the terminal.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.agent_messages = AgentMessageAlerts::All;
+        s.config.alerts.sound = false;
+        v.receive(Arc::new(s), w, cx);
+        v.collapsed = true;
+        v.selected = Some(api_key.clone());
+        v.window_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        v.terminal_notification(&target, "Done", "Ready for your review", w, cx);
+    });
+    let agent_tag = riposte_core::alert::desktop_notification_tag_for_agent(&web_key);
+    assert!(
+        cx.delivered_system_notifications()
+            .iter()
+            .any(|n| n.tag.as_ref() == agent_tag),
+        "agent_messages = all must deliver OS notification while unfocused"
+    );
+    t.update(cx, |v, w, cx| {
+        v.handle_notification_response(
+            SystemNotificationResponse {
+                tag: agent_tag.clone().into(),
+                action_id: None,
+            },
+            w,
+            cx,
+        );
+    });
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.selected.as_ref(), Some(&web_key));
+        assert!(
+            !v.collapsed,
+            "clicking agent OS notification must un-collapse embedded terminal"
+        );
+    });
+    assert!(cx.delivered_system_notifications().is_empty());
+
+    // in_app = false suppresses popups while still recording Notification Center history & unread;
+    // agent_messages = off ignores terminal notifications completely.
+    t.update(cx, |v, w, cx| {
+        w.activate_window();
+        v.window_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        v.clear_all_notifications(cx);
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.in_app = false;
+        s.config.alerts.agent_messages = AgentMessageAlerts::InApp;
+        v.receive(Arc::new(s), w, cx);
+        v.terminal_notification(&target, "Build", "Finished cleanly", w, cx);
+        assert_eq!(v.notifications.entries().len(), 1);
+        assert!(!v.notifications.has_visible_toasts());
+        assert_eq!(v.notifications.unread_count(), 1);
+
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.agent_messages = AgentMessageAlerts::Off;
+        v.receive(Arc::new(s), w, cx);
+        v.terminal_notification(&target, "Build", "Ignored message", w, cx);
+        assert_eq!(v.notifications.entries().len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn settings_notifications_page_edits_preferences_and_clears_quiet_hours(cx: &mut TestAppContext) {
+    use riposte_app::config::AgentMessageAlerts;
+
+    let t = TestInbox::new(cx);
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.click(cx, "settings-Notifications");
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("toggle-notify").is_some());
+        assert!(w.try_find("toggle-sound").is_some());
+        assert!(w.try_find("toggle-in_app").is_some());
+        assert!(w.try_find("setting-3").is_some(), "popup duration input");
+        assert!(w.try_find("setting-4-Off").is_some());
+        assert!(w.try_find("setting-4-In-app").is_some());
+        assert!(w.try_find("setting-4-In-app & OS").is_some());
+        assert!(w.try_find("setting-5").is_some(), "quiet hours input");
+        assert!(w.try_find("toggle-phone").is_some());
+    });
+
+    // Invalid toast duration (2s) blocks save.
+    t.update(cx, |v, w, cx| {
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "alerts",
+                "toast_duration",
+                "2s".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(super::settings::Action::Save, w, cx);
+        assert!(v.dialog == Some(Dialog::Settings));
+    });
+
+    // Save valid preferences including stay, agent_messages = "all", in_app = false, quiet hours.
+    t.update(cx, |v, w, cx| {
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Toggle(
+                "alerts", "in_app", false,
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "alerts",
+                "toast_duration",
+                "stay".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "alerts",
+                "agent_messages",
+                "all".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::OptionalText(
+                "alerts",
+                "quiet",
+                "22:00-08:00".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(super::settings::Action::Save, w, cx);
+    });
+    t.wait(cx, |v, _| v.dialog.is_none());
+    t.update(cx, |v, _, _| {
+        assert!(!v.snapshot.config.alerts.in_app);
+        assert_eq!(v.snapshot.config.alerts.toast_duration_secs, None);
+        assert_eq!(
+            v.snapshot.config.alerts.agent_messages,
+            AgentMessageAlerts::All
+        );
+        assert!(v.snapshot.config.alerts.quiet.is_some());
+    });
+
+    // Reopen Notifications settings and clear quiet hours to blank -> removes key cleanly.
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.click(cx, "settings-Notifications");
+    t.update(cx, |v, w, cx| {
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "alerts",
+                "toast_duration",
+                "15s".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::OptionalText(
+                "alerts",
+                "quiet",
+                String::new(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(super::settings::Action::Save, w, cx);
+    });
+    t.wait(cx, |v, _| v.dialog.is_none());
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.snapshot.config.alerts.toast_duration_secs, Some(15));
+        assert!(v.snapshot.config.alerts.quiet.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn toast_auto_hide_respects_duration_and_stay_and_open_pr_navigates(cx: &mut TestAppContext) {
+    use riposte_app::backend::AlertFeedItem;
+    use riposte_core::agent::{AgentProvider, HoldActionKind};
+    use riposte_core::alert::{AlertEvent, PersonNeededKind};
+
+    let t = TestInbox::new(cx);
+    let now = jiff::Timestamp::now();
+    let api_key = super::PrKey::parse("acme/api#121").unwrap();
+
+    // Activate window on acme/web-app#95 so a focused alert for acme/api#121 pops a toast.
+    t.update(cx, |v, w, _| {
+        w.activate_window();
+        v.window_active
+            .store(true, std::sync::atomic::Ordering::Release);
+    });
+    t.draw(cx);
+
+    // 1. Auto-hide after configured 3s toast_duration while preserving Notification Center history.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.toast_duration_secs = Some(3);
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 1,
+            event: AlertEvent::person_needed(
+                api_key.clone(),
+                "API-402",
+                "Claude asks to approve",
+                "hold-auto-hide",
+                AgentProvider::Claude,
+                PersonNeededKind::Hold {
+                    hold_id: "hold-auto-hide".to_owned(),
+                    revision: 1,
+                    action_kind: HoldActionKind::Approve,
+                },
+                now,
+            ),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.notifications.has_visible_toasts());
+        assert_eq!(v.notifications.unread_count(), 1);
+        assert!(w.try_find("toast-overlay").is_some());
+    });
+
+    cx.background_executor.advance_clock(Duration::from_secs(4));
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(
+            !v.notifications.has_visible_toasts(),
+            "floating toast must auto-hide after toast_duration"
+        );
+        assert!(w.try_find("toast-overlay").is_none());
+        assert_eq!(
+            v.notifications.entries().len(),
+            1,
+            "auto-hidden toast must remain in Notification Center history"
+        );
+        assert_eq!(
+            v.notifications.unread_count(),
+            1,
+            "auto-hidden toast must keep unread count until opened or viewed"
+        );
+    });
+
+    // 2. toast_duration = None ("stay") keeps floating toast visible and Open PR navigates to it.
+    t.update(cx, |v, w, cx| {
+        v.clear_all_notifications(cx);
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.toast_duration_secs = None;
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 2,
+            event: AlertEvent::person_needed(
+                api_key.clone(),
+                "API-402",
+                "Claude needs your input",
+                "q-stay",
+                AgentProvider::Claude,
+                PersonNeededKind::Question {
+                    question_id: "q-stay".to_owned(),
+                    revision: 1,
+                },
+                now,
+            ),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_secs(60));
+    t.draw(cx);
+    let toast_id = t.update(cx, |v, w, _| {
+        assert!(
+            v.notifications.has_visible_toasts(),
+            "toast_duration = stay must never auto-hide"
+        );
+        assert!(w.try_find("toast-overlay").is_some());
+        v.notifications.latest_entry().unwrap().id
+    });
+
+    t.update(cx, |v, w, cx| {
+        v.act(
+            super::Intent::OpenNotificationPr(toast_id, api_key.clone()),
+            w,
+            cx,
+        );
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.selected.as_ref(), Some(&api_key));
+        assert!(!v.notifications.has_visible_toasts());
+        assert_eq!(v.notifications.unread_count(), 0);
+    });
+
+    // 3. Repeat alert on the same PR with a new dedup_key marks unread & surfaces a toast again,
+    //    and a live switch to toast_duration = "stay" stops an in-flight auto-hide timer.
+    let web_key = super::PrKey::parse("acme/web-app#95").unwrap();
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::Select(web_key.clone()), w, cx);
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.toast_duration_secs = Some(3);
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 3,
+            event: AlertEvent::person_needed(
+                api_key.clone(),
+                "API-402",
+                "Claude needs your input",
+                "q-round-2",
+                AgentProvider::Claude,
+                PersonNeededKind::Question {
+                    question_id: "q-round-2".to_owned(),
+                    revision: 2,
+                },
+                now,
+            ),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.update(cx, |v, w, cx| {
+        assert_eq!(v.notifications.unread_count(), 1);
+        assert!(v.notifications.has_visible_toasts());
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.toast_duration_secs = None;
+        v.receive(Arc::new(s), w, cx);
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_secs(10));
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(
+            v.notifications.has_visible_toasts(),
+            "switching to stay must prevent already-scheduled timers from hiding visible toasts"
+        );
+    });
+
+    // 4. Agent terminal toast on the selected PR survives routine PR selection/refresh until the
+    //    terminal itself is focused; pinned update toast never blocks Escape -> auto_exposure;
+    //    and modal dialogs occlude the toolbar with a scrim.
+    let target = t.update(cx, |v, _, _| {
+        let session = v.current().unwrap().session.as_ref().unwrap();
+        super::SessionTarget {
+            pr_key: session.session.pr_key.clone(),
+            session_id: session.session.session_id.clone(),
+        }
+    });
+    t.update(cx, |v, w, cx| {
+        v.clear_all_notifications(cx);
+        v.terminal_notification(&target, "Build", "All green", w, cx);
+        v.dismiss_selected_pr_notification(w, cx);
+        assert!(
+            v.notifications.has_visible_toasts(),
+            "routine PR view must not wipe unfocused terminal agent toast"
+        );
+        v.dismiss_agent_notifications_for_pr(&web_key, cx);
+        assert!(!v.notifications.has_visible_toasts());
+    });
+
+    t.update(cx, |v, _, cx| {
+        v.push_update_notification(
+            riposte_core::version::ReleaseVersion::parse("0.9.0").unwrap(),
+            cx,
+        );
+    });
+    t.client.set_auto_exposure(Some(AutoExposureSnapshot {
+        exposure_id: 99,
+        newly_exposed_teams: vec!["WEB".to_owned()],
+        newly_exposed_repos: vec![],
+    }));
+    t.wait(cx, |v, _| v.snapshot.config.auto_exposure.is_some());
+    t.keys(cx, "escape");
+    t.update(cx, |v, _, _| {
+        assert!(
+            v.dialog == Some(Dialog::Notices),
+            "pinned update toast must not block Escape from opening auto_exposure notices"
+        );
+    });
+    t.keys(cx, "escape");
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(
+            w.try_find("toolbar-modal-scrim").is_some(),
+            "non-Notices modals must occlude the fixed toolbar"
+        );
+    });
 }

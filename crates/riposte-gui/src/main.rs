@@ -968,8 +968,14 @@ enum Intent {
     Week,
     Theme(ThemeMode),
     Show(Dialog),
+    OpenSettingsPage(settings::Page),
     Cancel,
     Dismiss,
+    DismissToast(u64),
+    RemoveNotification(u64),
+    ClearNotifications,
+    SetNotificationFilter(notifications::NotificationFilter),
+    OpenNotificationPr(u64, PrKey),
     DismissUpdate,
     CheckUpdates,
     FindRepoFolder(String),
@@ -1013,7 +1019,8 @@ struct Inbox {
     dialog: Option<Dialog>,
     dialog_generation: u64,
     settings: Option<settings::Editor>,
-    notice: Option<String>,
+    notifications: notifications::NotificationCenter,
+    notices_feedback: Option<String>,
     available_update: Option<ReleaseVersion>,
     update_dismissed: bool,
     update_status: Option<String>,
@@ -1108,6 +1115,7 @@ impl Inbox {
             this.window_active.store(active, Ordering::Release);
             if active {
                 this.dismiss_notifications_on_focus(cx);
+                cx.notify();
             }
             this.dispatch(UserAction::SetFocused { focused: active }, window, cx);
         })
@@ -1142,7 +1150,11 @@ impl Inbox {
                 .first()
                 .map_or(AttentionGroup::NeedsYou, |i| i.group),
         );
-        let allow_system_notifications = !snapshot.is_demo;
+        let allow_system_notifications =
+            !snapshot.is_demo && notifications::native_notifications_available();
+        let initial_alert_feed_seq = snapshot.alerts.alert_feed.last().map_or(0, |item| item.seq);
+        let mut notifications = notifications::NotificationCenter::default();
+        notifications.last_alert_feed_seq = initial_alert_feed_seq;
         let mut inbox = Self {
             client,
             runtime,
@@ -1170,7 +1182,8 @@ impl Inbox {
             dialog: None,
             dialog_generation: 0,
             settings: None,
-            notice: None,
+            notifications,
+            notices_feedback: None,
             available_update: None,
             update_dismissed: false,
             update_status: None,
@@ -1212,7 +1225,14 @@ impl Inbox {
             if force {
                 let msg = "Demo mode does not check the network.".to_owned();
                 self.update_status = Some(msg.clone());
-                self.notice = Some(msg);
+                self.push_app_notification(
+                    "Updates",
+                    msg,
+                    notifications::NotificationTone::Info,
+                    None,
+                    true,
+                    cx,
+                );
                 cx.notify();
             }
             return;
@@ -1244,7 +1264,7 @@ impl Inbox {
             let _ = this.update_in(cx, |this, _, cx| {
                 this.update_checking = false;
                 if let Some(outcome) = outcome {
-                    this.apply_update_outcome(outcome, force);
+                    this.apply_update_outcome(outcome, force, cx);
                 }
                 cx.notify();
             });
@@ -1252,7 +1272,12 @@ impl Inbox {
         .detach();
     }
 
-    pub(crate) fn apply_update_outcome(&mut self, outcome: UpdateCheckOutcome, force: bool) {
+    pub(crate) fn apply_update_outcome(
+        &mut self,
+        outcome: UpdateCheckOutcome,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
         match outcome {
             UpdateCheckOutcome::UpdateAvailable { latest, .. } => {
                 if self.available_update != Some(latest) || force {
@@ -1260,13 +1285,24 @@ impl Inbox {
                 }
                 self.available_update = Some(latest);
                 self.update_status = Some(format!("Riposte {latest} is available."));
+                self.push_update_notification(latest, cx);
             }
             UpdateCheckOutcome::UpToDate { current, .. } => {
                 self.available_update = None;
+                let _ = self
+                    .notifications
+                    .remove_by_tag(notifications::UPDATE_NOTIFICATION_TAG);
                 let msg = format!("Riposte {current} is up to date.");
                 self.update_status = Some(msg.clone());
                 if force {
-                    self.notice = Some(msg);
+                    self.push_app_notification(
+                        "Updates",
+                        msg,
+                        notifications::NotificationTone::Success,
+                        None,
+                        true,
+                        cx,
+                    );
                 }
             }
             UpdateCheckOutcome::Disabled => {
@@ -1276,7 +1312,14 @@ impl Inbox {
                 let msg = clean(&reason);
                 self.update_status = Some(msg.clone());
                 if force {
-                    self.notice = Some(msg);
+                    self.push_app_notification(
+                        "Update check failed",
+                        msg,
+                        notifications::NotificationTone::Error,
+                        None,
+                        true,
+                        cx,
+                    );
                 }
             }
         }
@@ -1323,6 +1366,7 @@ impl Inbox {
         self.snapshot = fresh;
         self.sync_repo_discovery(&prev_repos);
         self.prune_resolved_notifications(cx);
+        self.ingest_alert_feed(window, cx);
         let changing_session = self.pending.iter().any(|action| match action {
             UserAction::StartWorkflow { pr_key, .. } => Some(pr_key) == self.selected.as_ref(),
             UserAction::StopSession { target, .. } => {

@@ -914,14 +914,17 @@ pub struct DesktopNotificationAction {
 pub enum DesktopNotificationTarget {
     /// Single pull request notification (`pr:<owner>/<repo>#<number>`).
     PullRequest(PrKey),
+    /// Embedded agent terminal notification (`agent:<owner>/<repo>#<number>`).
+    AgentSession(PrKey),
     /// Multi-PR or quiet-hours summary notification (`summary:riposte`).
     Summary,
 }
 
-/// Sanitized native desktop notification payload derived from a [`CoalescedAlert`].
+/// Sanitized native desktop notification payload derived from a [`CoalescedAlert`] or an
+/// embedded agent terminal notification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopNotification {
-    /// Stable replacement identifier (`pr:<slug>` or `summary:riposte`).
+    /// Stable replacement identifier (`pr:<slug>`, `agent:<slug>`, or `summary:riposte`).
     pub tag: String,
     /// Friendly sanitized notification title without redundant app-name prefix.
     pub title: String,
@@ -931,6 +934,12 @@ pub struct DesktopNotification {
     pub reason: AlertReason,
     /// Target pull request when this notification covers a single PR.
     pub pr_key: Option<PrKey>,
+    /// All pull requests represented by this notification (one for single-PR/agent, multiple for summary).
+    #[serde(default)]
+    pub pr_keys: Vec<PrKey>,
+    /// Underlying alert deduplication key when this notification represents one PR alert event.
+    #[serde(default)]
+    pub dedup_key: Option<String>,
     /// Strictly read-only interactive buttons.
     pub actions: Vec<DesktopNotificationAction>,
 }
@@ -940,15 +949,76 @@ pub fn desktop_notification_tag_for_pr(pr_key: &PrKey) -> String {
     format!("pr:{}", pr_key.slug())
 }
 
+/// Returns the stable replacement tag for an embedded agent terminal's OS notification.
+pub fn desktop_notification_tag_for_agent(pr_key: &PrKey) -> String {
+    format!("agent:{}", pr_key.slug())
+}
+
 /// Parses a desktop notification tag strictly into a validated [`DesktopNotificationTarget`].
 pub fn parse_desktop_notification_tag(tag: &str) -> Option<DesktopNotificationTarget> {
     if tag == DESKTOP_SUMMARY_NOTIFICATION_TAG {
         return Some(DesktopNotificationTarget::Summary);
     }
-    let slug = tag.strip_prefix("pr:")?;
-    PrKey::parse(slug)
-        .ok()
-        .map(DesktopNotificationTarget::PullRequest)
+    if let Some(slug) = tag.strip_prefix("pr:") {
+        return PrKey::parse(slug)
+            .ok()
+            .map(DesktopNotificationTarget::PullRequest);
+    }
+    if let Some(slug) = tag.strip_prefix("agent:") {
+        return PrKey::parse(slug)
+            .ok()
+            .map(DesktopNotificationTarget::AgentSession);
+    }
+    None
+}
+
+/// Formats a sanitized, strictly read-only [`DesktopNotification`] for an embedded agent terminal
+/// message linked to `pr_key`.
+pub fn format_agent_desktop_notification(
+    pr_key: &PrKey,
+    title: &str,
+    body: &str,
+) -> DesktopNotification {
+    let short_pr = format!("{}#{}", pr_key.repo(), pr_key.number());
+    let clean_title = clean_single_line(title);
+    let clean_body = clean_single_line(body);
+    let rendered_title = if clean_title.is_empty() {
+        format!("Agent \u{00B7} {short_pr}")
+    } else {
+        format!("{clean_title} \u{00B7} {short_pr}")
+    };
+    let rendered_body = if clean_body.is_empty() {
+        short_pr
+    } else {
+        clean_body
+    };
+    DesktopNotification {
+        tag: desktop_notification_tag_for_agent(pr_key),
+        title: truncate_graphemes(
+            &rendered_title,
+            MAX_DESKTOP_NOTIFICATION_TITLE_WIDTH,
+            "\u{2026}",
+        ),
+        body: truncate_graphemes(
+            &rendered_body,
+            MAX_DESKTOP_NOTIFICATION_BODY_WIDTH,
+            "\u{2026}",
+        ),
+        reason: AlertReason::PersonNeeded,
+        pr_key: Some(pr_key.clone()),
+        pr_keys: vec![pr_key.clone()],
+        dedup_key: None,
+        actions: vec![
+            DesktopNotificationAction {
+                kind: DesktopNotificationActionKind::OpenInRiposte,
+                label: "Open in Riposte".to_owned(),
+            },
+            DesktopNotificationAction {
+                kind: DesktopNotificationActionKind::OpenOnGitHub,
+                label: "Open on GitHub".to_owned(),
+            },
+        ],
+    }
 }
 
 /// Formats a [`CoalescedAlert`] into a friendly, sanitized [`DesktopNotification`] suitable for
@@ -974,6 +1044,8 @@ pub fn format_desktop_notification(alert: &CoalescedAlert) -> DesktopNotificatio
             ),
             reason: alert.reason,
             pr_key: Some(first.pr_key.clone()),
+            pr_keys: vec![first.pr_key.clone()],
+            dedup_key: Some(first.dedup_key.clone()),
             actions: vec![
                 DesktopNotificationAction {
                     kind: DesktopNotificationActionKind::OpenInRiposte,
@@ -1032,6 +1104,8 @@ pub fn format_desktop_notification(alert: &CoalescedAlert) -> DesktopNotificatio
         ),
         reason: alert.reason,
         pr_key: None,
+        pr_keys: alert.pr_keys.clone(),
+        dedup_key: None,
         actions: vec![DesktopNotificationAction {
             kind: DesktopNotificationActionKind::OpenInRiposte,
             label: "Open Riposte".to_owned(),
@@ -2018,6 +2092,35 @@ mod tests {
         assert!(
             crate::clean::display_width(&long_notif.body) <= MAX_DESKTOP_NOTIFICATION_BODY_WIDTH
         );
+    }
+
+    #[test]
+    fn agent_desktop_notification_tags_round_trip_and_stay_read_only() {
+        let pr = key("acme/api#378");
+        let notif = format_agent_desktop_notification(
+            &pr,
+            "Claude\x1b[31m",
+            "Checks passed\u{202E} and ready to merge.",
+        );
+        assert_eq!(notif.tag, "agent:acme/api#378");
+        assert_eq!(
+            parse_desktop_notification_tag(&notif.tag),
+            Some(DesktopNotificationTarget::AgentSession(pr.clone()))
+        );
+        assert_eq!(notif.title, "Claude \u{00B7} api#378");
+        assert_eq!(notif.body, "Checks passed and ready to merge.");
+        assert_eq!(notif.pr_key, Some(pr));
+        assert_eq!(notif.actions.len(), 2);
+        assert_eq!(
+            notif.actions[0].kind,
+            DesktopNotificationActionKind::OpenInRiposte
+        );
+        assert_eq!(
+            notif.actions[1].kind,
+            DesktopNotificationActionKind::OpenOnGitHub
+        );
+        assert_eq!(parse_desktop_notification_tag("agent:not-a-pr"), None);
+        assert_eq!(parse_desktop_notification_tag("agent:acme/api#0"), None);
     }
 
     proptest! {

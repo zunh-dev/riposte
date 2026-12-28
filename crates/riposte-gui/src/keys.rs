@@ -237,7 +237,7 @@ impl Inbox {
                 F::Search => RestoreSearch,
                 F::Board if self.details_focus || self.expanded => Board,
                 F::Board if !self.query.is_empty() => RestoreSearch,
-                F::Board if self.notice.is_some() => Dismiss,
+                F::Board if self.notifications.has_dismissible_toasts() => Dismiss,
                 F::Board if self.snapshot.config.auto_exposure.is_some() => Show(Dialog::Notices),
                 F::Board | F::Week => Board,
                 _ => Cancel,
@@ -495,7 +495,7 @@ impl Inbox {
                     ("All teams / jump to team", &TEAMS),
                     ("Open or focus details", &[Main, Details]),
                     ("Find a PR / show more merged PRs", &[Find, More]),
-                    ("Refresh / notices", &[Refresh, Notices]),
+                    ("Refresh / notifications", &[Refresh, Notices]),
                     (
                         "Pick agent / open agent / browser",
                         &[PickAgent, Agent, Browser],

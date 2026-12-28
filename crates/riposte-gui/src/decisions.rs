@@ -849,7 +849,11 @@ impl Inbox {
                 self.hint(K::Refresh),
                 Send(UserAction::Refresh { force_pr: None }),
             ),
-            ("Notices", self.hint(K::Notices), Show(Dialog::Notices)),
+            (
+                "Notifications",
+                self.hint(K::Notices),
+                Show(Dialog::Notices),
+            ),
             ("Check for updates", String::new(), CheckUpdates),
             (
                 "Settings",
@@ -932,7 +936,7 @@ impl Inbox {
             Dialog::Settings => return self.settings_modal(w, cx),
             Dialog::Commands => ("Commands", self.commands(cx)),
             Dialog::Help => ("Keyboard shortcuts", self.help()),
-            Dialog::Notices => ("Notices", self.notice_list(cx)),
+            Dialog::Notices => return self.notification_center_popover(w, cx),
             Dialog::Report(text) => (
                 "Weekly report",
                 div()

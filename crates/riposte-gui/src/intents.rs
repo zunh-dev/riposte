@@ -27,6 +27,21 @@ impl Inbox {
         if self.quitting {
             return;
         }
+        // Never allow toolbar, shortcut, or navigation actions to tear down Settings while a
+        // save is in flight.
+        if self.settings.as_ref().is_some_and(|s| s.saving)
+            && !matches!(
+                action,
+                Preferences(_)
+                    | Dismiss
+                    | DismissToast(_)
+                    | RemoveNotification(_)
+                    | ClearNotifications
+                    | DismissUpdate
+            )
+        {
+            return;
+        }
         if self.dialog == Some(Dialog::Commands)
             && !matches!(
                 action,
@@ -38,7 +53,13 @@ impl Inbox {
         }
         match action {
             Preferences(action) => self.settings_action(action, window, cx),
-            Explain(message) => self.notice = Some(message.into()),
+            Explain(message) => {
+                if self.dialog == Some(Dialog::Notices) {
+                    self.notices_feedback = Some(message.into());
+                } else {
+                    self.push_feedback(message, notifications::NotificationTone::Info, cx);
+                }
+            }
             Edit => {
                 self.draft.focus_handle(cx).focus(window, cx);
                 self.dialog_scroll.scroll_to_bottom();
@@ -50,6 +71,9 @@ impl Inbox {
                 self.focus.focus(window, cx);
             }
             Scroll(down, page) => {
+                if self.dialog == Some(Dialog::Notices) {
+                    self.notices_feedback = None;
+                }
                 let scroll = if self.dialog.is_some() {
                     &self.dialog_scroll
                 } else if self.week {
@@ -122,6 +146,10 @@ impl Inbox {
                 self.select_row(key);
             }
             Team(team) => {
+                if self.dialog == Some(Dialog::Notices) {
+                    self.dialog = None;
+                    self.notices_feedback = None;
+                }
                 self.saved_search = None;
                 self.details_focus = false;
                 self.team = team;
@@ -193,6 +221,10 @@ impl Inbox {
                 self.search.focus_handle(cx).focus(window, cx);
             }
             Week => {
+                if self.dialog == Some(Dialog::Notices) {
+                    self.dialog = None;
+                    self.notices_feedback = None;
+                }
                 self.week = !self.week;
                 self.focus.focus(window, cx);
                 if self.week {
@@ -204,8 +236,10 @@ impl Inbox {
                 self.sync_palette(cx);
             }
             Show(dialog) => {
-                if dialog != Dialog::Notices {
-                    self.notice = None;
+                self.notices_feedback = None;
+                if dialog == Dialog::Notices {
+                    self.notifications
+                        .mark_all_read_and_hide_non_pinned_toasts();
                 }
                 self.highlight = 0;
                 self.command_scroll = ScrollHandle::new();
@@ -232,16 +266,41 @@ impl Inbox {
                     self.open_settings(window, cx);
                 }
             }
+            OpenSettingsPage(page) => {
+                self.notices_feedback = None;
+                self.highlight = 0;
+                self.command_scroll = ScrollHandle::new();
+                self.dialog_scroll = ScrollHandle::new();
+                self.focus.focus(window, cx);
+                self.dialog_generation = self.dialog_generation.wrapping_add(1);
+                self.dialog = Some(Dialog::Settings);
+                self.settings = None;
+                self.open_settings_on_page(page, window, cx);
+            }
             Cancel => {
                 if self.settings.as_ref().is_some_and(|s| s.saving) {
                     return;
                 }
+                self.notices_feedback = None;
                 self.settings = None;
                 self.dialog = None;
                 self.focus.focus(window, cx);
             }
-            Dismiss => self.notice = None,
-            DismissUpdate => self.update_dismissed = true,
+            Dismiss => {
+                self.notifications.dismiss_non_pinned_toasts();
+            }
+            DismissToast(id) => self.dismiss_toast(id, cx),
+            RemoveNotification(id) => self.remove_notification(id, cx),
+            ClearNotifications => self.clear_all_notifications(cx),
+            SetNotificationFilter(filter) => {
+                self.notifications.filter = filter;
+                self.dialog_scroll = ScrollHandle::new();
+            }
+            OpenNotificationPr(id, pr_key) => {
+                self.open_notification_pr(id, pr_key, window, cx);
+                return;
+            }
+            DismissUpdate => self.dismiss_update_notification(),
             CheckUpdates => self.check_updates(true, window, cx),
             FindRepoFolder(repo_slug) => self.find_repo_folder(repo_slug, window, cx),
             ChooseRepoFolder(repo_slug) => self.choose_repo_folder(repo_slug, window, cx),
@@ -269,7 +328,11 @@ impl Inbox {
                     }
                     self.dispatch(a, window, cx);
                 } else {
-                    self.notice = Some("The decision changed. Review the current request.".into());
+                    self.push_feedback(
+                        "The decision changed. Review the current request.",
+                        notifications::NotificationTone::Attention,
+                        cx,
+                    );
                 }
             }
             DismissTerminal => self.dismiss_terminal(window, cx),
@@ -339,7 +402,14 @@ impl Inbox {
                                 s.session.session_id == session.session_id && !s.session.stopped
                             })
                         {
-                            this.notice = Some("Session ended before it could open.".into());
+                            this.push_app_notification(
+                                "Session ended",
+                                "Session ended before it could open.",
+                                notifications::NotificationTone::Error,
+                                Some(session.pr_key.clone()),
+                                true,
+                                cx,
+                            );
                             this.dispatch(
                                 UserAction::EmbeddedClosed {
                                     unexpected: true,
@@ -384,7 +454,11 @@ impl Inbox {
                                 this.dialog = None;
                                 this.focus.focus(w, cx);
                             }
-                            this.notice = Some(clean(&message));
+                            this.push_feedback(
+                                clean(&message),
+                                notifications::NotificationTone::Info,
+                                cx,
+                            );
                         }
                         if let UserAction::OpenReport { iso_week, .. } = &action
                             && this.dialog.is_none()
@@ -399,7 +473,13 @@ impl Inbox {
                         }
                     }
                     Ok(ActionOutcome::Stale { message } | ActionOutcome::Refused { message })
-                    | Err(message) => this.notice = Some(clean(&message)),
+                    | Err(message) => {
+                        this.push_feedback(
+                            clean(&message),
+                            notifications::NotificationTone::Error,
+                            cx,
+                        );
+                    }
                 }
                 this.sync_panes(w, cx);
                 cx.notify();

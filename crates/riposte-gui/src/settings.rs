@@ -3,7 +3,10 @@ use Intent::Preferences;
 use gpui_cn::{Textarea, TextareaState};
 use riposte_app::{
     agent::AgentEnvProbe,
-    config::{Config, format_refresh_duration, resolve_config_path},
+    config::{
+        AgentMessageAlerts, Config, format_refresh_duration, format_toast_duration,
+        resolve_config_path,
+    },
     flows::{DoctorCheck, DoctorSeverity, run_doctor},
     program::SystemClock,
     settings::{Edit, SettingsDocument, edit, field, validate},
@@ -16,6 +19,7 @@ use riposte_app::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     General,
+    Notifications,
     Agents,
     Hours,
     Teams,
@@ -25,8 +29,9 @@ pub enum Page {
 }
 use Page::*;
 
-const PAGES: [(Page, &str, Glyph); 7] = [
+const PAGES: [(Page, &str, Glyph); 8] = [
     (General, "General", Glyph::Sliders),
+    (Notifications, "Notifications", Glyph::Bell),
     (Agents, "Agents", Glyph::Terminal),
     (Hours, "Working hours", Glyph::Clock),
     (Teams, "Teams", Glyph::Branch),
@@ -55,6 +60,7 @@ enum Field {
     Input(Entity<InputState>),
     Toggle(&'static str, &'static str, bool),
     Agent(&'static str, AgentProvider),
+    AgentMessages(AgentMessageAlerts),
     Finish(usize, FinishMode),
 }
 
@@ -170,9 +176,9 @@ impl Editor {
                 if matches!(event, InputEvent::Change) {
                     let mut patch = change.clone();
                     match &mut patch {
-                        Edit::Text(_, _, text) | Edit::Team(_, _, text) => {
-                            *text = input.read(cx).value().to_string()
-                        }
+                        Edit::Text(_, _, text)
+                        | Edit::OptionalText(_, _, text)
+                        | Edit::Team(_, _, text) => *text = input.read(cx).value().to_string(),
                         Edit::Toggle(..) => return,
                     }
                     editor.change(patch);
@@ -189,16 +195,6 @@ impl Editor {
         };
         match page {
             General => {
-                push(
-                    "Desktop notifications",
-                    "When a PR needs your attention",
-                    Field::Toggle("alerts", "notify", cfg.alerts.notify),
-                );
-                push(
-                    "Notification sound",
-                    "Play a sound with alerts",
-                    Field::Toggle("alerts", "sound", cfg.alerts.sound),
-                );
                 push(
                     "Interface motion",
                     "Allow transitions",
@@ -231,6 +227,51 @@ impl Editor {
                             .unwrap_or_else(|| format_refresh_duration(cfg.refresh.unfocused_secs)),
                         Edit::Text("refresh", "unfocused", String::new()),
                     ),
+                );
+            }
+            Notifications => {
+                push(
+                    "OS notifications",
+                    "Show native banners when Riposte is in the background",
+                    Field::Toggle("alerts", "notify", cfg.alerts.notify),
+                );
+                push(
+                    "Notification sound",
+                    "Play a sound with OS notifications",
+                    Field::Toggle("alerts", "sound", cfg.alerts.sound),
+                );
+                push(
+                    "In-app popups",
+                    "Show floating toast cards while Riposte is focused",
+                    Field::Toggle("alerts", "in_app", cfg.alerts.in_app),
+                );
+                push(
+                    "Popup duration",
+                    "Auto-hide floating toasts after 3s–60s, or stay",
+                    input(
+                        field(&self.text, "alerts", "toast_duration").unwrap_or_else(|| {
+                            format_toast_duration(cfg.alerts.toast_duration_secs)
+                        }),
+                        Edit::Text("alerts", "toast_duration", String::new()),
+                    ),
+                );
+                push(
+                    "Agent terminal alerts",
+                    "Where embedded agent messages appear",
+                    Field::AgentMessages(cfg.alerts.agent_messages),
+                );
+                push(
+                    "Quiet hours",
+                    "Suppress OS banners during HH:MM-HH:MM (blank for off)",
+                    input(
+                        field(&self.text, "alerts", "quiet").unwrap_or_default(),
+                        Edit::OptionalText("alerts", "quiet", String::new()),
+                    ),
+                );
+                push(
+                    "External agent alerts",
+                    "Push alerts to your phone for external agent sessions",
+                    Field::Toggle("alerts", "phone", cfg.alerts.phone),
                 );
             }
             Agents => {
@@ -451,6 +492,15 @@ pub(crate) fn provider_skill_summary(
 
 impl Inbox {
     pub fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_on_page(General, w, cx);
+    }
+
+    pub fn open_settings_on_page(
+        &mut self,
+        initial_page: Page,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let backend = self.client.clone();
         let task = cx.background_spawn(async move { backend.open_settings() });
         let generation = self.dialog_generation;
@@ -463,11 +513,26 @@ impl Inbox {
                 match result {
                     Ok(doc) => {
                         let mut editor = Editor::new(doc);
-                        editor.show(if editor.config.is_ok() { General } else { File }, w, cx);
+                        let target = if editor.config.is_ok() {
+                            initial_page
+                        } else {
+                            File
+                        };
+                        editor.show(target, w, cx);
                         v.settings = Some(editor);
+                        if target == Health {
+                            v.load_health(w, cx);
+                        }
                     }
                     Err(message) => {
-                        v.notice = Some(clean(&message));
+                        v.push_app_notification(
+                            "Settings error",
+                            clean(&message),
+                            notifications::NotificationTone::Error,
+                            None,
+                            true,
+                            cx,
+                        );
                         v.act(Intent::Cancel, w, cx);
                     }
                 }
@@ -521,6 +586,13 @@ impl Inbox {
                 let n = providers.len();
                 let next = providers[(i + if k == "left" { n - 1 } else { 1 }) % n];
                 Edit::Text("agent", key, next.id().into())
+            }
+            Field::AgentMessages(current) => {
+                let choices = AgentMessageAlerts::ALL;
+                let i = choices.iter().position(|c| c == current)?;
+                let n = choices.len();
+                let next = choices[(i + if k == "left" { n - 1 } else { 1 }) % n];
+                Edit::Text("alerts", "agent_messages", next.as_str().into())
             }
             Field::Finish(index, mode) => Edit::Team(
                 *index,
@@ -923,6 +995,7 @@ impl Inbox {
             .child(
                 col()
                     .flex_1()
+                    .min_w_0()
                     .gap(px(2.))
                     .child(bold(&setting.name, 13.5, c.ink))
                     .child(label(&setting.note, 12., c.sub).truncate()),
@@ -931,12 +1004,16 @@ impl Inbox {
             self.control(
                 format!("setting-{index}-{name}"),
                 row()
+                    .flex_shrink_0()
                     .rounded(px(6.))
                     .h(ACTION_HEIGHT)
                     .px(px(8.))
                     .when(active, |e| e.bg(rgb(c.tint)))
                     .hover(|e| e.bg(rgb(c.hover)))
-                    .child(bold(name, 12., if active { c.accent } else { c.second })),
+                    .child(
+                        bold(name, 12., if active { c.accent } else { c.second })
+                            .whitespace_nowrap(),
+                    ),
                 Preferences(Action::Change(change)),
                 cx,
             )
@@ -974,6 +1051,16 @@ impl Inbox {
                         p.display_name(),
                         p == *agent,
                         Edit::Text("agent", key, p.id().into()),
+                    ));
+                }
+                item.gap(px(3.))
+            }
+            Field::AgentMessages(current) => {
+                for value in AgentMessageAlerts::ALL {
+                    item = item.child(option(
+                        value.display_name(),
+                        *current == value,
+                        Edit::Text("alerts", "agent_messages", value.as_str().into()),
                     ));
                 }
                 item.gap(px(3.))

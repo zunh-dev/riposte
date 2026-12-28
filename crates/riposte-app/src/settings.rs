@@ -88,6 +88,8 @@ pub enum Edit {
     Toggle(&'static str, &'static str, bool),
     /// Section, field and new string value.
     Text(&'static str, &'static str, String),
+    /// Section, field and optional string value (removes key when trimmed value is empty).
+    OptionalText(&'static str, &'static str, String),
     /// Position in the ordered team list, field and new value.
     Team(usize, &'static str, String),
 }
@@ -100,6 +102,20 @@ pub fn edit(text: &str, change: Edit) -> Result<String, String> {
     let mut doc = text
         .parse::<DocumentMut>()
         .map_err(|e| clean_single_line(&e.to_string()))?;
+    if let Edit::OptionalText(section, key, value) = &change
+        && value.trim().is_empty()
+    {
+        if let Some(table) = doc.get_mut(section).and_then(Item::as_table_like_mut) {
+            table.remove(key);
+        }
+        let out = doc.to_string();
+        safe(&out)?;
+        return Ok(if text.contains("\r\n") {
+            out.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            out
+        });
+    }
     let (parent, key, mut value) = match change {
         Edit::Team(index, key, value) => (
             doc.get_mut("team").and_then(|t| t.get_mut(index)),
@@ -111,7 +127,7 @@ pub fn edit(text: &str, change: Edit) -> Result<String, String> {
             key,
             Value::from(value),
         ),
-        Edit::Text(section, key, value) => (
+        Edit::Text(section, key, value) | Edit::OptionalText(section, key, value) => (
             Some(doc.entry(section).or_insert(Item::Table(Table::new()))),
             key,
             Value::from(value),
@@ -263,6 +279,28 @@ mod tests {
         assert!(!backend.current_snapshot().config.motion);
         assert_eq!(backend.current_snapshot().config.team_keys[1], "TEST");
         assert_eq!(DemoBackend::new().open_settings()?.text(), doc.text());
+        Ok(())
+    }
+
+    #[test]
+    fn optional_text_sets_updates_and_clears_key_preserving_comments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let original = "owners = [\"acme\"]\n# keep\n[alerts]\nnotify = true\n";
+        let with_quiet = edit(
+            original,
+            Edit::OptionalText("alerts", "quiet", "18:00-08:30".into()),
+        )?;
+        assert!(with_quiet.contains("quiet = \"18:00-08:30\""));
+        assert!(validate(&with_quiet)?.alerts.quiet.is_some());
+
+        let cleared = edit(
+            &with_quiet,
+            Edit::OptionalText("alerts", "quiet", "  ".into()),
+        )?;
+        assert!(!cleared.contains("quiet"));
+        assert!(cleared.contains("# keep"));
+        assert!(cleared.contains("notify = true"));
+        assert!(validate(&cleared)?.alerts.quiet.is_none());
         Ok(())
     }
 

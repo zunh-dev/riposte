@@ -230,6 +230,9 @@ impl Inbox {
             Intent::Show(Dialog::Help) => {
                 Some(format!("Keyboard shortcuts   {}", self.hint(Binding::Help)))
             }
+            Intent::Show(Dialog::Notices) => {
+                Some(format!("Notifications   {}", self.hint(Binding::Notices)))
+            }
             Intent::Show(Dialog::Settings) => Some(
                 if cfg!(target_os = "macos") {
                     "Settings   ⌘,"

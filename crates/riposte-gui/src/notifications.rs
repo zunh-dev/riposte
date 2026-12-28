@@ -1,5 +1,7 @@
 use super::*;
+use jiff::Timestamp;
 use riposte_app::{
+    config::AgentMessageAlerts,
     host::{
         AlertDeliveryChannel, HostCapabilities, HostEnv, HostError, SystemTerminalHost,
         TerminalHost,
@@ -8,14 +10,17 @@ use riposte_app::{
 };
 use riposte_core::alert::{
     AlertConfig, AlertReason, CoalescedAlert, DESKTOP_SUMMARY_NOTIFICATION_TAG,
-    DesktopNotification, DesktopNotificationActionKind, DesktopNotificationTarget,
-    desktop_notification_tag_for_pr, format_desktop_notification, parse_desktop_notification_tag,
+    DesktopNotification, DesktopNotificationActionKind, DesktopNotificationTarget, coalesce_alerts,
+    desktop_notification_tag_for_agent, desktop_notification_tag_for_pr,
+    format_agent_desktop_notification, format_desktop_notification, parse_desktop_notification_tag,
 };
 use std::{
+    collections::{BTreeSet, VecDeque},
     ffi::OsStr,
     fs,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -28,12 +33,463 @@ pub const APP_DISPLAY_NAME: &str = "Riposte";
 /// Bounded channel capacity between `DesktopTerminalHost` (Tokio) and GPUI foreground delivery.
 pub const NOTIFICATION_CHANNEL_CAPACITY: usize = 32;
 
+/// Maximum number of history entries retained in the in-app Notification Center.
+pub const MAX_NOTIFICATION_HISTORY: usize = 50;
+
+/// Maximum number of floating toast cards rendered simultaneously above the session strip.
+pub const MAX_VISIBLE_TOASTS: usize = 3;
+
+/// Window within which identical consecutive notifications coalesce instead of duplicating.
+const DUPLICATE_COALESCE_WINDOW_SECS: i64 = 5;
+
+/// Tag used for the pinned release-update notification.
+pub const UPDATE_NOTIFICATION_TAG: &str = "app:update";
+
+/// Maximum number of OS-delivered `dedup_key`s remembered to prevent duplicate or ghost toasts.
+const MAX_REMEMBERED_OS_DEDUP_KEYS: usize = 64;
+
 /// Bookkeeping for an active OS notification delivered by Riposte.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeliveredNotification {
     pub reason: AlertReason,
     /// Whether the target PR was in `AttentionGroup::NeedsYou` when the notification was posted.
     pub started_in_needs_you: bool,
+    /// PRs summarized under `summary:riposte` so dismissing/viewing all of them dismisses the summary.
+    pub covered_prs: BTreeSet<PrKey>,
+}
+
+/// Source category for unified Notification Center entries and filter tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationCategory {
+    PullRequest,
+    Agent,
+    App,
+}
+
+/// Filter tabs inside the Notification Center popover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotificationFilter {
+    #[default]
+    All,
+    PullRequests,
+    Agents,
+}
+
+impl NotificationFilter {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::All, "All"),
+        (Self::PullRequests, "Pull requests"),
+        (Self::Agents, "Agents"),
+    ];
+
+    pub const fn matches(self, category: NotificationCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::PullRequests => matches!(category, NotificationCategory::PullRequest),
+            Self::Agents => matches!(category, NotificationCategory::Agent),
+        }
+    }
+}
+
+/// Visual accent tone for floating toasts and Notification Center items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotificationTone {
+    Info,
+    Attention,
+    Success,
+    Error,
+}
+
+/// Contextual read-only action offered on a notification card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationAction {
+    OpenPr(PrKey),
+    OpenRelease(ReleaseVersion),
+}
+
+/// Single entry inside Riposte's unified Notification Center.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationEntry {
+    pub id: u64,
+    pub tag: String,
+    pub dedup_key: Option<String>,
+    pub category: NotificationCategory,
+    pub tone: NotificationTone,
+    pub title: String,
+    pub body: String,
+    pub pr_key: Option<PrKey>,
+    pub action: Option<NotificationAction>,
+    pub created_at: Timestamp,
+    pub unread: bool,
+    pub toast_visible: bool,
+    pub pinned_toast: bool,
+    pub os_tag: Option<String>,
+}
+
+/// Parameter bag for pushing a notification into [`NotificationCenter`].
+pub(crate) struct NewNotification {
+    pub tag: String,
+    pub replace_tag: bool,
+    pub dedup_key: Option<String>,
+    pub category: NotificationCategory,
+    pub tone: NotificationTone,
+    pub title: String,
+    pub body: String,
+    pub pr_key: Option<PrKey>,
+    pub action: Option<NotificationAction>,
+    pub created_at: Timestamp,
+    pub unread: bool,
+    pub toast_visible: bool,
+    pub pinned_toast: bool,
+    pub os_tag: Option<String>,
+}
+
+/// Unified in-memory notification feed shared by floating toasts, Notification Center popover,
+/// and OS notification synchronization.
+#[derive(Clone, Debug, Default)]
+pub struct NotificationCenter {
+    entries: Vec<NotificationEntry>,
+    next_id: u64,
+    seen_os_dedup_keys: VecDeque<String>,
+    pub filter: NotificationFilter,
+    pub last_alert_feed_seq: u64,
+}
+
+impl NotificationCenter {
+    pub fn entries(&self) -> &[NotificationEntry] {
+        &self.entries
+    }
+
+    pub fn unread_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.unread).count()
+    }
+
+    pub fn visible_toasts(&self) -> Vec<&NotificationEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.toast_visible)
+            .take(MAX_VISIBLE_TOASTS)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn has_visible_toasts(&self) -> bool {
+        self.entries.iter().any(|e| e.toast_visible)
+    }
+
+    pub fn has_dismissible_toasts(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.toast_visible && !e.pinned_toast)
+    }
+
+    pub fn filtered_entries(&self) -> Vec<&NotificationEntry> {
+        self.entries
+            .iter()
+            .filter(|e| self.filter.matches(e.category))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn latest_entry(&self) -> Option<&NotificationEntry> {
+        self.entries.first()
+    }
+
+    pub(crate) fn remember_os_dedup_key(&mut self, key: String) {
+        if self
+            .seen_os_dedup_keys
+            .iter()
+            .any(|existing| existing == &key)
+        {
+            return;
+        }
+        self.seen_os_dedup_keys.push_back(key);
+        while self.seen_os_dedup_keys.len() > MAX_REMEMBERED_OS_DEDUP_KEYS {
+            let _ = self.seen_os_dedup_keys.pop_front();
+        }
+    }
+
+    pub(crate) fn has_seen_os_dedup_key(&self, key: &str) -> bool {
+        self.seen_os_dedup_keys
+            .iter()
+            .any(|existing| existing == key)
+    }
+
+    pub(crate) fn is_recent_duplicate(
+        &self,
+        category: NotificationCategory,
+        pr_key: Option<&PrKey>,
+        title: &str,
+        body: &str,
+        now: Timestamp,
+    ) -> bool {
+        let clean_title = clean(title);
+        let clean_body = clean(body);
+        self.entries.first().is_some_and(|first| {
+            first.category == category
+                && first.pr_key.as_ref() == pr_key
+                && first.title == clean_title
+                && first.body == clean_body
+                && now
+                    .as_second()
+                    .saturating_sub(first.created_at.as_second())
+                    .abs()
+                    <= DUPLICATE_COALESCE_WINDOW_SECS
+        })
+    }
+
+    pub(crate) fn attach_os_tag_for_prs(&mut self, pr_keys: &[PrKey], os_tag: &str) {
+        for entry in &mut self.entries {
+            if entry.category == NotificationCategory::PullRequest
+                && entry
+                    .pr_key
+                    .as_ref()
+                    .is_some_and(|key| pr_keys.contains(key))
+                && entry.os_tag.is_none()
+            {
+                entry.os_tag = Some(os_tag.to_owned());
+            }
+        }
+    }
+
+    /// Inserts or merges a notification, returning `(entry_id, should_schedule_auto_hide)`.
+    pub(crate) fn push(&mut self, incoming: NewNotification) -> (u64, bool) {
+        let title = clean(&incoming.title);
+        let body = clean(&incoming.body);
+
+        // Merge with an existing entry carrying the same replacement tag (for example `pr:<slug>`,
+        // `summary:riposte`, or `app:update`) so OS and alert_feed updates never duplicate, while
+        // genuinely new events (`dedup_key` changed) always surface as unread again.
+        if incoming.replace_tag
+            && let Some(pos) = self.entries.iter().position(|e| e.tag == incoming.tag)
+        {
+            let existing = self.entries.remove(pos);
+            let same_event = match (&existing.dedup_key, &incoming.dedup_key) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => existing.title == title && existing.body == body,
+                _ => false,
+            };
+            let merged_os_tag = incoming.os_tag.or(existing.os_tag);
+            let merged_dedup_key = incoming.dedup_key.or(existing.dedup_key);
+            let id = self.alloc_id();
+            let toast_visible = if same_event {
+                existing.toast_visible
+            } else {
+                incoming.toast_visible
+            };
+            let unread = if same_event {
+                existing.unread && incoming.unread
+            } else {
+                incoming.unread
+            };
+            let entry = NotificationEntry {
+                id,
+                tag: incoming.tag,
+                dedup_key: merged_dedup_key,
+                category: incoming.category,
+                tone: incoming.tone,
+                title,
+                body,
+                pr_key: incoming.pr_key,
+                action: incoming.action,
+                created_at: incoming.created_at,
+                unread,
+                toast_visible,
+                pinned_toast: incoming.pinned_toast,
+                os_tag: merged_os_tag,
+            };
+            let auto_hide = entry.toast_visible && !entry.pinned_toast;
+            self.entries.insert(0, entry);
+            self.entries.truncate(MAX_NOTIFICATION_HISTORY);
+            return (id, auto_hide);
+        }
+
+        // Coalesce identical consecutive notifications arriving within a 5-second burst, allocating
+        // a fresh id when refreshing toast visibility so older auto-hide timers become no-ops.
+        let is_duplicate = self.entries.first().is_some_and(|first| {
+            first.category == incoming.category
+                && first.pr_key == incoming.pr_key
+                && first.title == title
+                && first.body == body
+                && incoming
+                    .created_at
+                    .as_second()
+                    .saturating_sub(first.created_at.as_second())
+                    .abs()
+                    <= DUPLICATE_COALESCE_WINDOW_SECS
+        });
+        if is_duplicate {
+            let refreshed_id = incoming.toast_visible.then(|| self.alloc_id());
+            if let Some(first) = self.entries.first_mut() {
+                if let Some(id) = refreshed_id {
+                    first.id = id;
+                }
+                first.created_at = incoming.created_at;
+                first.unread |= incoming.unread;
+                first.toast_visible |= incoming.toast_visible;
+                if incoming.os_tag.is_some() {
+                    first.os_tag = incoming.os_tag;
+                }
+                let auto_hide = first.toast_visible && !first.pinned_toast;
+                return (first.id, auto_hide);
+            }
+        }
+
+        let id = self.alloc_id();
+        let entry = NotificationEntry {
+            id,
+            tag: incoming.tag,
+            dedup_key: incoming.dedup_key,
+            category: incoming.category,
+            tone: incoming.tone,
+            title,
+            body,
+            pr_key: incoming.pr_key,
+            action: incoming.action,
+            created_at: incoming.created_at,
+            unread: incoming.unread,
+            toast_visible: incoming.toast_visible,
+            pinned_toast: incoming.pinned_toast,
+            os_tag: incoming.os_tag,
+        };
+        let auto_hide = entry.toast_visible && !entry.pinned_toast;
+        self.entries.insert(0, entry);
+        self.entries.truncate(MAX_NOTIFICATION_HISTORY);
+        (id, auto_hide)
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id
+    }
+
+    pub fn hide_toast_by_id(&mut self, id: u64) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id)
+            && entry.toast_visible
+            && !entry.pinned_toast
+        {
+            entry.toast_visible = false;
+            return true;
+        }
+        false
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64) -> Option<(Option<String>, Option<PrKey>)> {
+        let entry = self.entries.iter_mut().find(|e| e.id == id)?;
+        entry.toast_visible = false;
+        entry.unread = false;
+        Some((entry.os_tag.take(), entry.pr_key.clone()))
+    }
+
+    pub fn dismiss_non_pinned_toasts(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if entry.toast_visible && !entry.pinned_toast {
+                entry.toast_visible = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn remove_entry(&mut self, id: u64) -> Option<(Option<String>, Option<PrKey>)> {
+        let pos = self.entries.iter().position(|e| e.id == id)?;
+        let entry = self.entries.remove(pos);
+        Some((entry.os_tag, entry.pr_key))
+    }
+
+    pub fn entry_category(&self, id: u64) -> Option<NotificationCategory> {
+        self.entries.iter().find(|e| e.id == id).map(|e| e.category)
+    }
+
+    pub fn remove_by_tag(&mut self, tag: &str) -> Option<String> {
+        let pos = self.entries.iter().position(|e| e.tag == tag)?;
+        self.entries.remove(pos).os_tag
+    }
+
+    pub fn clear_all(&mut self) -> Vec<String> {
+        let mut os_tags = Vec::new();
+        for entry in self.entries.drain(..) {
+            if let Some(tag) = entry.os_tag {
+                os_tags.push(tag);
+            }
+        }
+        os_tags
+    }
+
+    pub fn mark_all_read_and_hide_non_pinned_toasts(&mut self) {
+        for entry in &mut self.entries {
+            entry.unread = false;
+            if !entry.pinned_toast {
+                entry.toast_visible = false;
+            }
+        }
+    }
+
+    /// Marks pull-request notifications for `pr_key` read and returns any synced OS tags.
+    ///
+    /// Agent terminal notifications stay alive until the terminal pane itself is focused or the
+    /// user explicitly opens the notification, so routine Details actions never wipe agent toasts.
+    pub fn mark_pr_viewed(&mut self, pr_key: &PrKey) -> Vec<String> {
+        let mut os_tags = Vec::new();
+        for entry in &mut self.entries {
+            if entry.category == NotificationCategory::PullRequest
+                && entry.pr_key.as_ref() == Some(pr_key)
+            {
+                entry.unread = false;
+                entry.toast_visible = false;
+                if let Some(tag) = entry.os_tag.take() {
+                    os_tags.push(tag);
+                }
+            }
+        }
+        os_tags
+    }
+
+    pub fn mark_agent_pr_viewed(&mut self, pr_key: &PrKey) -> Vec<String> {
+        let mut os_tags = Vec::new();
+        for entry in &mut self.entries {
+            if entry.category == NotificationCategory::Agent
+                && entry.pr_key.as_ref() == Some(pr_key)
+            {
+                entry.unread = false;
+                entry.toast_visible = false;
+                if let Some(tag) = entry.os_tag.take() {
+                    os_tags.push(tag);
+                }
+            }
+        }
+        os_tags
+    }
+
+    pub fn clear_os_tag(&mut self, os_tag: &str, mark_read: bool) {
+        for entry in &mut self.entries {
+            if entry.os_tag.as_deref() == Some(os_tag) {
+                entry.os_tag = None;
+                if mark_read {
+                    entry.unread = false;
+                    entry.toast_visible = false;
+                }
+            }
+        }
+    }
+}
+
+/// Formats a compact relative timestamp for notification cards (`just now`, `4m ago`, `2h ago`).
+pub(crate) fn format_notification_age(created_at: Timestamp, now: Timestamp) -> String {
+    let secs = now
+        .as_second()
+        .saturating_sub(created_at.as_second())
+        .max(0);
+    if secs < 45 {
+        "just now".to_owned()
+    } else if secs < 3_600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3_600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
 }
 
 fn info_plist_has_bundle_identifier(bytes: &[u8]) -> bool {
@@ -244,6 +700,23 @@ impl TerminalHost for DesktopTerminalHost {
     }
 }
 
+fn tone_for_alert_reason(reason: AlertReason) -> NotificationTone {
+    match reason {
+        AlertReason::PersonNeeded => NotificationTone::Attention,
+        AlertReason::Merged => NotificationTone::Success,
+        AlertReason::New => NotificationTone::Info,
+    }
+}
+
+fn tone_color(c: Palette, tone: NotificationTone) -> u32 {
+    match tone {
+        NotificationTone::Info => c.accent,
+        NotificationTone::Attention => c.need,
+        NotificationTone::Success => c.good,
+        NotificationTone::Error => c.bad,
+    }
+}
+
 impl Inbox {
     fn is_inbox_pr_visible(&self) -> bool {
         !self.week
@@ -255,6 +728,331 @@ impl Inbox {
                 .selected
                 .as_ref()
                 .is_some_and(|key| self.visible().iter().any(|item| &item.key == key))
+    }
+
+    pub(crate) fn has_critical_system_alert(&self) -> bool {
+        let s = &self.snapshot;
+        s.config.auto_exposure.is_some()
+            || s.config.reload_error.is_some()
+            || s.refresh.signed_out
+            || s.refresh.offline_since.is_some()
+    }
+
+    fn schedule_toast_auto_hide(&self, entry_id: u64, cx: &mut Context<Self>) {
+        let Some(secs) = self.snapshot.config.alerts.toast_duration_secs else {
+            return;
+        };
+        let duration = Duration::from_secs(secs);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.snapshot.config.alerts.toast_duration_secs.is_some()
+                    && v.notifications.hide_toast_by_id(entry_id)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn push_app_notification(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        tone: NotificationTone,
+        pr_key: Option<PrKey>,
+        force_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let action = pr_key.clone().map(NotificationAction::OpenPr);
+        let center_open = self.dialog == Some(Dialog::Notices);
+        let show_toast = (force_toast || self.snapshot.config.alerts.in_app) && !center_open;
+        let (id, auto_hide) = self.notifications.push(NewNotification {
+            tag: format!("app:{}", self.notifications.next_id.wrapping_add(1)),
+            replace_tag: false,
+            dedup_key: None,
+            category: NotificationCategory::App,
+            tone,
+            title: title.into(),
+            body: body.into(),
+            pr_key,
+            action,
+            created_at: Timestamp::now(),
+            unread: !center_open
+                && matches!(tone, NotificationTone::Error | NotificationTone::Attention),
+            toast_visible: show_toast,
+            pinned_toast: false,
+            os_tag: None,
+        });
+        if auto_hide {
+            self.schedule_toast_auto_hide(id, cx);
+        }
+    }
+
+    pub(crate) fn push_feedback(
+        &mut self,
+        body: impl Into<String>,
+        tone: NotificationTone,
+        cx: &mut Context<Self>,
+    ) {
+        let title = match tone {
+            NotificationTone::Error => "Error",
+            NotificationTone::Attention => "Notice",
+            NotificationTone::Success => "Done",
+            NotificationTone::Info => "Riposte",
+        };
+        let center_open = self.dialog == Some(Dialog::Notices);
+        let (id, auto_hide) = self.notifications.push(NewNotification {
+            tag: format!("feedback:{}", self.notifications.next_id.wrapping_add(1)),
+            replace_tag: false,
+            dedup_key: None,
+            category: NotificationCategory::App,
+            tone,
+            title: title.to_owned(),
+            body: body.into(),
+            pr_key: None,
+            action: None,
+            created_at: Timestamp::now(),
+            unread: false,
+            toast_visible: !center_open,
+            pinned_toast: false,
+            os_tag: None,
+        });
+        if auto_hide {
+            self.schedule_toast_auto_hide(id, cx);
+        }
+    }
+
+    pub(crate) fn push_update_notification(
+        &mut self,
+        version: ReleaseVersion,
+        cx: &mut Context<Self>,
+    ) {
+        let center_open = self.dialog == Some(Dialog::Notices);
+        let show_toast = !self.update_dismissed && !center_open;
+        let _ = self.notifications.push(NewNotification {
+            tag: UPDATE_NOTIFICATION_TAG.to_owned(),
+            replace_tag: true,
+            dedup_key: None,
+            category: NotificationCategory::App,
+            tone: NotificationTone::Info,
+            title: format!("Riposte {version} is available"),
+            body: "A newer stable desktop release is ready to view on GitHub.".to_owned(),
+            pr_key: None,
+            action: Some(NotificationAction::OpenRelease(version)),
+            created_at: Timestamp::now(),
+            unread: !center_open,
+            toast_visible: show_toast,
+            pinned_toast: true,
+            os_tag: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_update_notification(&mut self) {
+        self.update_dismissed = true;
+        let _ = self.notifications.remove_by_tag(UPDATE_NOTIFICATION_TAG);
+    }
+
+    pub(crate) fn push_agent_notification(
+        &mut self,
+        pr_key: PrKey,
+        parsed: terminal::ParsedTerminalNotification,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let alerts = self.snapshot.config.alerts;
+        if alerts.agent_messages == AgentMessageAlerts::Off {
+            return;
+        }
+        let now = Timestamp::now();
+        let focused = window.is_window_active() || self.window_active.load(Ordering::Acquire);
+        let terminal_focused = focused
+            && !self.week
+            && self.dialog.is_none()
+            && self.selected.as_ref() == Some(&pr_key)
+            && self
+                .panes
+                .get(&pr_key)
+                .is_some_and(|p| p.state.read(cx).focus_handle().is_focused(window));
+        let center_open = self.dialog == Some(Dialog::Notices);
+        let duplicate_burst = self.notifications.is_recent_duplicate(
+            NotificationCategory::Agent,
+            Some(&pr_key),
+            &parsed.title,
+            &parsed.body,
+            now,
+        );
+        let quiet_now = alerts.quiet.map_or(self.snapshot.alerts.quiet_active, |w| {
+            w.is_quiet_at(now, &jiff::tz::TimeZone::system())
+        });
+
+        let mut os_tag = None;
+        if !duplicate_burst
+            && alerts.agent_messages == AgentMessageAlerts::All
+            && alerts.notify
+            && !focused
+            && !quiet_now
+            && !self.quitting
+        {
+            let os_notif = format_agent_desktop_notification(&pr_key, &parsed.title, &parsed.body);
+            if self.allow_system_notifications {
+                self.notifications.clear_os_tag(&os_notif.tag, false);
+                self.delivered_notifications.insert(
+                    os_notif.tag.clone(),
+                    DeliveredNotification {
+                        reason: os_notif.reason,
+                        started_in_needs_you: false,
+                        covered_prs: BTreeSet::new(),
+                    },
+                );
+                cx.show_system_notification(to_gpui_notification(&os_notif));
+                os_tag = Some(os_notif.tag);
+                if alerts.sound {
+                    let runner = Arc::new(env::DesktopProgramRunner::new(Arc::new(
+                        env::desktop_path(),
+                    )));
+                    let clock = Arc::new(riposte_app::program::SystemClock);
+                    let host = SystemTerminalHost::stdout(
+                        riposte_app::host::HostCapabilities::default(),
+                        runner,
+                        clock,
+                    );
+                    let active_flag = self.window_active.clone();
+                    self.runtime.spawn(async move {
+                        if !active_flag.load(Ordering::Acquire) {
+                            let _ = host.play_alert_sound().await;
+                        }
+                    });
+                }
+            } else if !self.snapshot.is_demo {
+                // Unbundled macOS development runs (`cargo run`) cannot post via
+                // `UNUserNotificationCenter`, so fall back to `osascript` + optional `afplay`
+                // without marking a fake dismissible OS tag.
+                let runner = Arc::new(env::DesktopProgramRunner::new(
+                    Arc::new(env::desktop_path()),
+                ));
+                let clock = Arc::new(riposte_app::program::SystemClock);
+                let host = SystemTerminalHost::stdout(
+                    riposte_app::host::HostCapabilities::default(),
+                    runner,
+                    clock,
+                );
+                let active_flag = self.window_active.clone();
+                let title = os_notif.title;
+                let body = os_notif.body;
+                let sound = alerts.sound;
+                self.runtime.spawn(async move {
+                    if !active_flag.load(Ordering::Acquire) {
+                        let _ = host
+                            .dispatch_os_notification_fallback(&title, &body, sound)
+                            .await;
+                    }
+                });
+            }
+        }
+
+        let show_toast = focused && alerts.in_app && !terminal_focused && !center_open;
+        let (id, auto_hide) = self.notifications.push(NewNotification {
+            tag: format!(
+                "agent:{}:{}",
+                pr_key.slug(),
+                self.notifications.next_id.wrapping_add(1)
+            ),
+            replace_tag: false,
+            dedup_key: None,
+            category: NotificationCategory::Agent,
+            tone: NotificationTone::Info,
+            title: parsed.title,
+            body: parsed.body,
+            pr_key: Some(pr_key.clone()),
+            action: Some(NotificationAction::OpenPr(pr_key)),
+            created_at: now,
+            unread: !center_open && !terminal_focused,
+            toast_visible: show_toast,
+            pinned_toast: false,
+            os_tag,
+        });
+        if auto_hide {
+            self.schedule_toast_auto_hide(id, cx);
+        }
+    }
+
+    pub(crate) fn ingest_alert_feed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let items: Vec<_> = self
+            .snapshot
+            .alerts
+            .alert_feed
+            .iter()
+            .filter(|item| item.seq > self.notifications.last_alert_feed_seq)
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let focused = window.is_window_active() || self.window_active.load(Ordering::Acquire);
+        let center_open = self.dialog == Some(Dialog::Notices);
+        let in_app_enabled = self.snapshot.config.alerts.in_app;
+        let summary_covers: BTreeSet<PrKey> = self
+            .delivered_notifications
+            .get(DESKTOP_SUMMARY_NOTIFICATION_TAG)
+            .map(|entry| entry.covered_prs.clone())
+            .unwrap_or_default();
+
+        for item in items {
+            self.notifications.last_alert_feed_seq = item.seq;
+            let Some(coalesced) = coalesce_alerts(std::slice::from_ref(&item.event), false) else {
+                continue;
+            };
+            let formatted = format_desktop_notification(&coalesced);
+            let viewing_same_pr = focused
+                && self.is_inbox_pr_visible()
+                && formatted
+                    .pr_key
+                    .as_ref()
+                    .is_some_and(|key| self.selected.as_ref() == Some(key));
+            let already_os_delivered = self
+                .notifications
+                .has_seen_os_dedup_key(&item.event.dedup_key);
+            if already_os_delivered {
+                continue;
+            }
+            let covered_by_summary = formatted
+                .pr_key
+                .as_ref()
+                .is_some_and(|key| summary_covers.contains(key));
+            if covered_by_summary {
+                let _ = self
+                    .notifications
+                    .remove_by_tag(DESKTOP_SUMMARY_NOTIFICATION_TAG);
+            }
+            let show_toast = focused
+                && in_app_enabled
+                && !viewing_same_pr
+                && !center_open
+                && !covered_by_summary;
+            let action = formatted.pr_key.clone().map(NotificationAction::OpenPr);
+            let (id, auto_hide) = self.notifications.push(NewNotification {
+                tag: formatted.tag,
+                replace_tag: true,
+                dedup_key: Some(item.event.dedup_key),
+                category: NotificationCategory::PullRequest,
+                tone: tone_for_alert_reason(formatted.reason),
+                title: formatted.title,
+                body: formatted.body,
+                pr_key: formatted.pr_key,
+                action,
+                created_at: item.recorded_at,
+                unread: !center_open && !viewing_same_pr,
+                toast_visible: show_toast,
+                pinned_toast: false,
+                os_tag: covered_by_summary.then(|| DESKTOP_SUMMARY_NOTIFICATION_TAG.to_owned()),
+            });
+            if auto_hide {
+                self.schedule_toast_auto_hide(id, cx);
+            }
+        }
     }
 
     pub fn deliver_notification(
@@ -277,17 +1075,60 @@ impl Inbox {
                 .iter()
                 .any(|item| &item.key == pr_key && item.group == AttentionGroup::NeedsYou)
         });
+        let covered_prs: BTreeSet<PrKey> = if notif.tag == DESKTOP_SUMMARY_NOTIFICATION_TAG {
+            notif.pr_keys.iter().cloned().collect()
+        } else {
+            BTreeSet::new()
+        };
         self.delivered_notifications.insert(
             notif.tag.clone(),
             DeliveredNotification {
                 reason: notif.reason,
                 started_in_needs_you,
+                covered_prs,
             },
         );
         cx.show_system_notification(to_gpui_notification(&notif));
+
+        if let Some(dedup_key) = &notif.dedup_key {
+            self.notifications.remember_os_dedup_key(dedup_key.clone());
+        }
+
+        let skip_summary_duplicate = notif.tag == DESKTOP_SUMMARY_NOTIFICATION_TAG
+            && !notif.pr_keys.is_empty()
+            && notif.pr_keys.iter().all(|key| {
+                self.notifications.entries().iter().any(|entry| {
+                    entry.category == NotificationCategory::PullRequest
+                        && entry.pr_key.as_ref() == Some(key)
+                })
+            });
+        if skip_summary_duplicate {
+            self.notifications
+                .attach_os_tag_for_prs(&notif.pr_keys, DESKTOP_SUMMARY_NOTIFICATION_TAG);
+        } else {
+            let action = notif.pr_key.clone().map(NotificationAction::OpenPr);
+            let _ = self.notifications.push(NewNotification {
+                tag: notif.tag.clone(),
+                replace_tag: true,
+                dedup_key: notif.dedup_key,
+                category: NotificationCategory::PullRequest,
+                tone: tone_for_alert_reason(notif.reason),
+                title: notif.title,
+                body: notif.body,
+                pr_key: notif.pr_key,
+                action,
+                created_at: Timestamp::now(),
+                unread: true,
+                toast_visible: false,
+                pinned_toast: false,
+                os_tag: Some(notif.tag),
+            });
+        }
+        cx.notify();
     }
 
     pub fn dismiss_notification_tag(&mut self, tag: &str, cx: &mut Context<Self>) {
+        self.notifications.clear_os_tag(tag, false);
         if !self.allow_system_notifications {
             return;
         }
@@ -295,38 +1136,152 @@ impl Inbox {
         cx.dismiss_system_notification(tag);
     }
 
+    fn release_os_tag(&mut self, os_tag: &str, pr_key: Option<&PrKey>, cx: &mut Context<Self>) {
+        if os_tag == DESKTOP_SUMMARY_NOTIFICATION_TAG
+            && let Some(pr_key) = pr_key
+            && let Some(summary) = self
+                .delivered_notifications
+                .get_mut(DESKTOP_SUMMARY_NOTIFICATION_TAG)
+            && !summary.covered_prs.is_empty()
+        {
+            summary.covered_prs.remove(pr_key);
+            if !summary.covered_prs.is_empty() {
+                return;
+            }
+        }
+        self.dismiss_notification_tag(os_tag, cx);
+    }
+
+    pub(crate) fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some((Some(os_tag), pr_key)) = self.notifications.dismiss_toast(id) {
+            self.release_os_tag(&os_tag, pr_key.as_ref(), cx);
+        }
+    }
+
+    pub(crate) fn remove_notification(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some((Some(os_tag), pr_key)) = self.notifications.remove_entry(id) {
+            self.release_os_tag(&os_tag, pr_key.as_ref(), cx);
+        }
+    }
+
+    pub(crate) fn clear_all_notifications(&mut self, cx: &mut Context<Self>) {
+        if self
+            .notifications
+            .entries()
+            .iter()
+            .any(|e| e.tag == UPDATE_NOTIFICATION_TAG)
+        {
+            self.update_dismissed = true;
+        }
+        let mut os_tags = self.notifications.clear_all();
+        for tag in self.delivered_notifications.keys() {
+            if !os_tags.contains(tag) {
+                os_tags.push(tag.clone());
+            }
+        }
+        for os_tag in os_tags {
+            self.dismiss_notification_tag(&os_tag, cx);
+        }
+    }
+
+    pub(crate) fn dismiss_agent_notifications_for_pr(
+        &mut self,
+        pr_key: &PrKey,
+        cx: &mut Context<Self>,
+    ) {
+        let mut tags = self.notifications.mark_agent_pr_viewed(pr_key);
+        let agent_tag = desktop_notification_tag_for_agent(pr_key);
+        if self.delivered_notifications.contains_key(&agent_tag) && !tags.contains(&agent_tag) {
+            tags.push(agent_tag);
+        }
+        for tag in tags {
+            self.dismiss_notification_tag(&tag, cx);
+        }
+    }
+
+    pub(crate) fn open_notification_pr(
+        &mut self,
+        id: u64,
+        pr_key: PrKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_transient_dialog_for_navigation();
+        if self.dialog.is_some() {
+            return;
+        }
+        let is_agent = self.notifications.entry_category(id) == Some(NotificationCategory::Agent);
+        if let Some((Some(os_tag), key)) = self.notifications.dismiss_toast(id) {
+            self.release_os_tag(&os_tag, key.as_ref(), cx);
+        }
+        for os_tag in self.notifications.mark_pr_viewed(&pr_key) {
+            self.release_os_tag(&os_tag, Some(&pr_key), cx);
+        }
+        if is_agent {
+            self.dismiss_agent_notifications_for_pr(&pr_key, cx);
+            self.collapsed = false;
+        }
+        self.notices_feedback = None;
+        self.expanded = false;
+        if self.snapshot.board.items.iter().any(|i| i.key == pr_key) {
+            self.act(Intent::Select(pr_key), window, cx);
+        } else {
+            self.push_app_notification(
+                "Pull request closed",
+                format!("{} is no longer on the board.", pr_key.slug()),
+                NotificationTone::Info,
+                None,
+                true,
+                cx,
+            );
+            self.act(Intent::Board, window, cx);
+        }
+    }
+
     pub fn dismiss_selected_pr_notification(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !self.allow_system_notifications
-            || (!window.is_window_active() && !self.window_active.load(Ordering::Acquire))
+        if (!window.is_window_active() && !self.window_active.load(Ordering::Acquire))
             || !self.is_inbox_pr_visible()
         {
             return;
         }
-        if let Some(selected) = &self.selected {
-            let tag = desktop_notification_tag_for_pr(selected);
-            if self.delivered_notifications.remove(&tag).is_some() {
-                cx.dismiss_system_notification(&tag);
+        if let Some(selected) = self.selected.clone() {
+            let mut tags = self.notifications.mark_pr_viewed(&selected);
+            if self.allow_system_notifications {
+                let pr_tag = desktop_notification_tag_for_pr(&selected);
+                if self.delivered_notifications.contains_key(&pr_tag) && !tags.contains(&pr_tag) {
+                    tags.push(pr_tag);
+                }
+            }
+            for tag in tags {
+                self.release_os_tag(&tag, Some(&selected), cx);
             }
         }
     }
 
     pub fn dismiss_notifications_on_focus(&mut self, cx: &mut Context<Self>) {
-        if !self.allow_system_notifications {
-            return;
-        }
         if self
             .delivered_notifications
             .remove(DESKTOP_SUMMARY_NOTIFICATION_TAG)
             .is_some()
         {
-            cx.dismiss_system_notification(DESKTOP_SUMMARY_NOTIFICATION_TAG);
+            self.notifications
+                .clear_os_tag(DESKTOP_SUMMARY_NOTIFICATION_TAG, true);
+            if self.allow_system_notifications {
+                cx.dismiss_system_notification(DESKTOP_SUMMARY_NOTIFICATION_TAG);
+            }
         }
         if self.is_inbox_pr_visible()
-            && let Some(selected) = &self.selected
+            && let Some(selected) = self.selected.clone()
         {
-            let tag = desktop_notification_tag_for_pr(selected);
-            if self.delivered_notifications.remove(&tag).is_some() {
-                cx.dismiss_system_notification(&tag);
+            let mut tags = self.notifications.mark_pr_viewed(&selected);
+            if self.allow_system_notifications {
+                let pr_tag = desktop_notification_tag_for_pr(&selected);
+                if self.delivered_notifications.contains_key(&pr_tag) && !tags.contains(&pr_tag) {
+                    tags.push(pr_tag);
+                }
+            }
+            for tag in tags {
+                self.release_os_tag(&tag, Some(&selected), cx);
             }
         }
     }
@@ -362,12 +1317,20 @@ impl Inbox {
                         to_dismiss.push(tag.clone());
                     }
                 }
+                Some(DesktopNotificationTarget::AgentSession(pr_key)) => {
+                    // Keep completion notifications visible until the user closes the pane or opens
+                    // the PR/terminal — even if the agent process exited right after notifying.
+                    let still_attached = self.panes.contains_key(&pr_key)
+                        && self.snapshot.board.items.iter().any(|i| i.key == pr_key);
+                    if !still_attached {
+                        to_dismiss.push(tag.clone());
+                    }
+                }
                 None => to_dismiss.push(tag.clone()),
             }
         }
         for tag in to_dismiss {
-            self.delivered_notifications.remove(&tag);
-            cx.dismiss_system_notification(&tag);
+            self.dismiss_notification_tag(&tag, cx);
         }
     }
 
@@ -428,13 +1391,19 @@ impl Inbox {
             return;
         }
 
+        self.notifications.clear_os_tag(response.tag.as_ref(), true);
         self.dismiss_notification_tag(response.tag.as_ref(), cx);
 
         match (target, action) {
             (
-                DesktopNotificationTarget::PullRequest(pr_key),
+                DesktopNotificationTarget::PullRequest(pr_key)
+                | DesktopNotificationTarget::AgentSession(pr_key),
                 DesktopNotificationActionKind::OpenInRiposte,
             ) => {
+                let is_agent = matches!(
+                    parse_desktop_notification_tag(response.tag.as_ref()),
+                    Some(DesktopNotificationTarget::AgentSession(_))
+                );
                 cx.activate(true);
                 window.activate_window();
                 self.dismiss_transient_dialog_for_navigation();
@@ -442,15 +1411,26 @@ impl Inbox {
                     return;
                 }
                 self.expanded = false;
+                if is_agent {
+                    self.collapsed = false;
+                }
                 if self.snapshot.board.items.iter().any(|i| i.key == pr_key) {
                     self.act(Intent::Select(pr_key), window, cx);
                 } else {
-                    self.notice = Some(format!("{} is no longer on the board.", pr_key.slug()));
+                    self.push_app_notification(
+                        "Pull request closed",
+                        format!("{} is no longer on the board.", pr_key.slug()),
+                        NotificationTone::Info,
+                        None,
+                        true,
+                        cx,
+                    );
                     self.act(Intent::Board, window, cx);
                 }
             }
             (
-                DesktopNotificationTarget::PullRequest(pr_key),
+                DesktopNotificationTarget::PullRequest(pr_key)
+                | DesktopNotificationTarget::AgentSession(pr_key),
                 DesktopNotificationActionKind::OpenOnGitHub,
             ) => {
                 self.dispatch(UserAction::OpenBrowser { pr_key }, window, cx);
@@ -473,5 +1453,374 @@ impl Inbox {
             }
             (DesktopNotificationTarget::Summary, DesktopNotificationActionKind::OpenOnGitHub) => {}
         }
+    }
+
+    pub(crate) fn toast_overlay(&self, cx: &Context<Self>) -> Div {
+        if self.dialog == Some(Dialog::Notices) {
+            return div();
+        }
+        let toasts = self.notifications.visible_toasts();
+        if toasts.is_empty() {
+            return div();
+        }
+        let c = self.colors;
+        let now = Timestamp::now();
+        let mut stack = col().id("toast-overlay").test_support().gap(px(8.));
+
+        for entry in toasts {
+            let accent = tone_color(c, entry.tone);
+            let age = format_notification_age(entry.created_at, now);
+            let pr_pill = entry
+                .pr_key
+                .as_ref()
+                .map(|k| format!("{}#{}", k.repo(), k.number()));
+
+            let mut card_body = col()
+                .flex_1()
+                .min_w_0()
+                .p(px(12.))
+                .gap(px(5.))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(bold(&entry.title, 13., c.ink).min_w_0().truncate())
+                        .when_some(pr_pill, |e, slug| {
+                            e.child(
+                                mono(slug, 11.5, c.sub)
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(rgb(c.hover))
+                                    .flex_shrink_0(),
+                            )
+                        })
+                        .child(space())
+                        .child(label(age, 11.5, c.sub).flex_shrink_0())
+                        .child(
+                            self.control(
+                                format!("toast-dismiss-{}", entry.id),
+                                row()
+                                    .size(px(22.))
+                                    .rounded(px(5.))
+                                    .justify_center()
+                                    .hover(|e| e.bg(rgb(c.hover)))
+                                    .child(Glyph::Close.draw(13., c.sub)),
+                                if entry.tag == UPDATE_NOTIFICATION_TAG {
+                                    Intent::DismissUpdate
+                                } else {
+                                    Intent::DismissToast(entry.id)
+                                },
+                                cx,
+                            ),
+                        ),
+                )
+                .child(label(&entry.body, 13., c.second));
+
+            if let Some(action) = &entry.action {
+                let actions = match action {
+                    NotificationAction::OpenPr(pr_key) => {
+                        row().pt(px(2.)).gap(px(10.)).child(self.control(
+                            format!("toast-open-{}", entry.id),
+                            bold("Open PR", 12.5, c.accent),
+                            Intent::OpenNotificationPr(entry.id, pr_key.clone()),
+                            cx,
+                        ))
+                    }
+                    NotificationAction::OpenRelease(version) => row()
+                        .pt(px(4.))
+                        .gap(px(10.))
+                        .child(self.button(
+                            "View release",
+                            Intent::Send(UserAction::OpenRelease { version: *version }),
+                            cx,
+                        ))
+                        .child(self.link("Hide", Intent::DismissUpdate, cx)),
+                };
+                card_body = card_body.child(actions);
+            }
+
+            stack = stack.child(
+                row()
+                    .id(format!("toast-card-{}", entry.id))
+                    .test_support()
+                    .items_stretch()
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .shadow_xl()
+                    .bg(rgb(c.paper))
+                    .border_1()
+                    .border_color(rgb(c.rim))
+                    .occlude()
+                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(accent)))
+                    .child(card_body),
+            );
+        }
+
+        div()
+            .absolute()
+            .right(px(16.))
+            .bottom(px(if self.week { 180. } else { 66. }))
+            .w(px(380.))
+            .child(stack)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn notification_center_popover(&self, w: &Window, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let now = Timestamp::now();
+        let total_count = self.notifications.entries().len();
+        let filtered = self.notifications.filtered_entries();
+
+        let mut filters = row()
+            .px(px(16.))
+            .py(px(8.))
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(rgb(c.cut));
+        for (filter, name) in NotificationFilter::ALL {
+            let active = self.notifications.filter == filter;
+            filters = filters.child(
+                self.control(
+                    format!("notif-filter-{name}"),
+                    row()
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .when(active, |e| e.bg(rgb(c.tint)))
+                        .hover(|e| e.bg(rgb(c.hover)))
+                        .child(bold(name, 12., if active { c.accent } else { c.sub })),
+                    Intent::SetNotificationFilter(filter),
+                    cx,
+                ),
+            );
+        }
+
+        let mut content = col().flex_shrink_0();
+        if self.has_critical_system_alert() {
+            content = content.child(
+                col()
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .bg(rgb(c.side))
+                    .border_b_1()
+                    .border_color(rgb(c.cut))
+                    .child(self.critical_alert_cards(cx)),
+            );
+        }
+
+        if filtered.is_empty() {
+            content = content.child(
+                col()
+                    .py(px(36.))
+                    .px(px(20.))
+                    .items_center()
+                    .gap(px(4.))
+                    .child(bold("All caught up", 14., c.ink))
+                    .child(label(
+                        "PR alerts, agent messages, and release updates appear here.",
+                        12.5,
+                        c.sub,
+                    )),
+            );
+        } else {
+            for (idx, entry) in filtered.into_iter().enumerate() {
+                let accent = tone_color(c, entry.tone);
+                let age = format_notification_age(entry.created_at, now);
+                let pr_pill = entry
+                    .pr_key
+                    .as_ref()
+                    .map(|k| format!("{}#{}", k.repo(), k.number()));
+
+                let mut item_col = col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(bold(&entry.title, 13., c.ink).min_w_0().truncate())
+                            .when_some(pr_pill, |e, slug| {
+                                e.child(
+                                    mono(slug, 11.5, c.sub)
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(c.hover))
+                                        .flex_shrink_0(),
+                                )
+                            })
+                            .when(entry.os_tag.is_some(), |e| {
+                                e.child(chip("OS", c.good, c.side))
+                            })
+                            .child(space())
+                            .child(label(age, 11.5, c.sub).flex_shrink_0())
+                            .child(
+                                self.control(
+                                    format!("notif-remove-{}", entry.id),
+                                    row()
+                                        .size(px(22.))
+                                        .rounded(px(5.))
+                                        .justify_center()
+                                        .hover(|e| e.bg(rgb(c.hover)))
+                                        .child(Glyph::Close.draw(13., c.sub)),
+                                    Intent::RemoveNotification(entry.id),
+                                    cx,
+                                ),
+                            ),
+                    )
+                    .child(label(&entry.body, 13., c.second));
+
+                if let Some(action) = &entry.action {
+                    let row_actions = match action {
+                        NotificationAction::OpenPr(pr_key) => row().pt(px(2.)).child(self.control(
+                            format!("notif-open-{}", entry.id),
+                            bold("Open PR", 12.5, c.accent),
+                            Intent::OpenNotificationPr(entry.id, pr_key.clone()),
+                            cx,
+                        )),
+                        NotificationAction::OpenRelease(version) => row()
+                            .pt(px(2.))
+                            .gap(px(10.))
+                            .child(self.button(
+                                "View release",
+                                Intent::Send(UserAction::OpenRelease { version: *version }),
+                                cx,
+                            ))
+                            .child(self.link("Hide", Intent::DismissUpdate, cx)),
+                    };
+                    item_col = item_col.child(row_actions);
+                }
+
+                content = content.child(
+                    row()
+                        .id(format!("notif-row-{}", entry.id))
+                        .test_support()
+                        .items_start()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .gap(px(10.))
+                        .when(idx > 0, |e| e.border_t_1().border_color(rgb(c.cut)))
+                        .hover(|e| e.bg(rgb(c.side)))
+                        .child(
+                            div()
+                                .mt(px(6.))
+                                .size(px(8.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(rgb(accent)),
+                        )
+                        .child(item_col),
+                );
+            }
+        }
+
+        let card = col()
+            .id("notification-center")
+            .test_support()
+            .absolute()
+            .top(px(8.))
+            .right(px(16.))
+            .w(px(420.))
+            .max_h((w.viewport_size().height - px(136.)).max(px(240.)))
+            .rounded(px(14.))
+            .overflow_hidden()
+            .shadow_xl()
+            .bg(rgb(c.paper))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                row()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .gap(px(8.))
+                    .bg(rgb(c.chrome))
+                    .border_b_1()
+                    .border_color(rgb(c.cut))
+                    .child(bold("Notifications", 15., c.ink))
+                    .when(total_count > 0, |e| {
+                        e.child(chip(total_count.to_string(), c.second, c.hover))
+                    })
+                    .child(space())
+                    .child(
+                        self.control(
+                            "Notification settings",
+                            row()
+                                .h(px(26.))
+                                .px(px(7.))
+                                .rounded(px(6.))
+                                .hover(|e| e.bg(rgb(c.hover)))
+                                .child(label("Settings", 12., c.sub)),
+                            Intent::OpenSettingsPage(settings::Page::Notifications),
+                            cx,
+                        ),
+                    )
+                    .when(total_count > 0, |e| {
+                        e.child(
+                            self.control(
+                                "Clear all",
+                                row()
+                                    .h(px(26.))
+                                    .px(px(7.))
+                                    .rounded(px(6.))
+                                    .hover(|e| e.bg(rgb(c.hover)))
+                                    .child(bold("Clear all", 12., c.second)),
+                                Intent::ClearNotifications,
+                                cx,
+                            ),
+                        )
+                    })
+                    .child(
+                        self.control(
+                            "Close notifications",
+                            row()
+                                .size(px(26.))
+                                .rounded(px(6.))
+                                .justify_center()
+                                .hover(|e| e.bg(rgb(c.hover)))
+                                .child(Glyph::Close.draw(15., c.sub)),
+                            Intent::Cancel,
+                            cx,
+                        ),
+                    ),
+            )
+            .child(filters)
+            .when_some(self.notices_feedback.as_ref(), |e, msg| {
+                e.child(
+                    row()
+                        .id("notif-inline-feedback")
+                        .test_support()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .bg(rgb(c.gold))
+                        .border_b_1()
+                        .border_color(rgb(c.need))
+                        .child(bold(msg, 12.5, c.need).flex_1()),
+                )
+            })
+            .child(
+                div()
+                    .id("dialog-content")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.dialog_scroll)
+                    .child(content),
+            );
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x0a0c1a38))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, w, cx| {
+                    this.act(Intent::Cancel, w, cx);
+                }),
+            )
+            .child(card)
     }
 }

@@ -72,6 +72,9 @@ agent = "grok"             # optional repo-level agent override
 [alerts]
 notify = true
 sound = true
+in_app = true
+toast_duration = "8s"      # "3s"–"60s" or "stay"
+agent_messages = "in_app"  # "off" | "in_app" | "all"
 phone = false
 quiet = "18:00-08:30"
 
@@ -155,8 +158,11 @@ Required only for repositories where you want Riposte to launch coding agent ses
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `notify` | `true` | Enable alerts for the three interrupt events. In Rex, `false` disables Rex alert notifications and sounds. |
-| `sound` | `true` | Play a short sound on non-Rex terminals (in Rex, Rex's own sound settings govern). |
+| `notify` | `true` | Enable OS alerts for the three interrupt events when Riposte is in the background. In Rex, `false` disables Rex alert notifications and sounds. |
+| `sound` | `true` | Play a short sound with OS notifications on non-Rex terminals (in Rex, Rex's own sound settings govern). |
+| `in_app` | `true` | Show floating bottom-right toast popups in Desktop Inbox while Riposte is focused. Even when `false`, notifications still record in the Notification Center history and unread badge. |
+| `toast_duration` | `"8s"` | How long non-pinned floating toasts remain visible before auto-hiding into the Notification Center (`3s`–`60s`, or `"stay"` to keep them until dismissed). |
+| `agent_messages` | `"in_app"` | Where embedded agent terminal OSC notifications appear: `"off"` ignores them, `"in_app"` surfaces them in floating toasts and the Notification Center only, and `"all"` also posts read-only OS notifications while Riposte is unfocused outside quiet hours. |
 | `phone` | `false` | Allow agent sessions to also send their own notifications while the dashboard is open. |
 | `quiet` | none | Quiet window such as `"18:00-08:30"` (may cross midnight). Pending items summarize once quiet hours end. |
 

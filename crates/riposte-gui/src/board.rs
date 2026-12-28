@@ -110,7 +110,7 @@ fn status(s: &SessionSnapshot) -> &'static str {
 }
 
 impl Inbox {
-    fn header(&self, compact: bool, w: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn header(&self, compact: bool, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = self.colors;
         let s = &self.snapshot;
         let r = &s.refresh;
@@ -144,7 +144,68 @@ impl Inbox {
                 cx,
             )
         };
+        let unread = self.notifications.unread_count();
+        let has_critical = self.has_critical_system_alert();
+        let bell_open = self.dialog == Some(Dialog::Notices);
+        let badge_text = if unread > 9 {
+            "9+".to_owned()
+        } else {
+            unread.to_string()
+        };
+        let bell_button = self.control(
+            "Notifications",
+            row()
+                .h(ACTION_HEIGHT)
+                .px(px(if unread > 0 { 8. } else { 7. }))
+                .gap(px(5.))
+                .rounded(px(7.))
+                .justify_center()
+                .when(bell_open, |e| e.bg(rgb(c.tint)))
+                .hover(|e| e.bg(rgb(c.hover)))
+                .child(Glyph::Bell.draw(
+                    18.,
+                    if bell_open {
+                        c.accent
+                    } else if has_critical {
+                        c.need
+                    } else {
+                        c.second
+                    },
+                ))
+                .when(unread > 0, |e| {
+                    e.child(
+                        row()
+                            .id("notification-badge")
+                            .test_support()
+                            .h(px(17.))
+                            .min_w(px(17.))
+                            .px(px(4.))
+                            .rounded_full()
+                            .justify_center()
+                            .bg(rgb(if has_critical { c.need } else { c.accent }))
+                            .child(bold(badge_text, 10.5, c.on_fill)),
+                    )
+                })
+                .when(unread == 0 && has_critical, |e| {
+                    e.child(
+                        div()
+                            .id("notification-alert-dot")
+                            .test_support()
+                            .size(px(7.))
+                            .rounded_full()
+                            .bg(rgb(c.need)),
+                    )
+                }),
+            if bell_open {
+                Cancel
+            } else {
+                Show(Dialog::Notices)
+            },
+            cx,
+        );
         row()
+            .id("toolbar-header")
+            .test_support()
             .h(px(58.))
             .flex_shrink_0()
             .px(px(if compact { 12. } else { 18. }))
@@ -176,6 +237,7 @@ impl Inbox {
             )
             .child(self.button(if self.week { "Inbox" } else { "Week" }, Week, cx))
             .child(self.button("Commands", Show(Dialog::Commands), cx))
+            .child(bell_button)
             .child(tool(
                 if dark { "Light theme" } else { "Dark theme" },
                 if dark { Glyph::Sun } else { Glyph::Moon },
@@ -189,20 +251,8 @@ impl Inbox {
             .child(tool("Settings", Glyph::Gear, Show(Dialog::Settings)))
     }
 
-    pub fn notice_list(&self, cx: &Context<Self>) -> Div {
-        if self.snapshot.config.auto_exposure.is_none()
-            && self.snapshot.config.reload_error.is_none()
-            && !self.snapshot.refresh.signed_out
-            && self.snapshot.refresh.offline_since.is_none()
-            && self.notice.is_none()
-            && (self.available_update.is_none() || self.update_dismissed)
-        {
-            return label("No notices", 14., self.colors.sub);
-        }
-        self.notices(cx)
-    }
-
-    fn notices(&self, cx: &Context<Self>) -> Div {
+    /// High-severity system strips that must stay visible and actionable above dialogs and Week.
+    fn critical_notices(&self, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let s = &self.snapshot;
         let mut notices = col().flex_shrink_0();
@@ -270,23 +320,87 @@ impl Inbox {
                 .into(),
             ));
         }
-        if let Some(version) = self.available_update
-            && !self.update_dismissed
-        {
-            notices = notices.child(
-                banner(format!("Riposte {version} is available."))
-                    .child(self.button(
-                        "View release",
-                        Send(UserAction::OpenRelease { version }),
-                        cx,
+        notices
+    }
+
+    /// Compact cards for active critical system alerts pinned inside the Notification Center.
+    pub(crate) fn critical_alert_cards(&self, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let s = &self.snapshot;
+        let mut cards = col().gap(px(8.));
+        if let Some(a) = &s.config.auto_exposure {
+            let list = a
+                .newly_exposed_teams
+                .iter()
+                .chain(&a.newly_exposed_repos)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            cards = cards.child(
+                col()
+                    .gap(px(8.))
+                    .p(px(10.))
+                    .rounded(px(9.))
+                    .bg(rgb(c.gold))
+                    .border_1()
+                    .border_color(rgb(c.need))
+                    .child(bold(
+                        format!(
+                            "Auto is on for {list}. Agents can approve or merge without asking."
+                        ),
+                        12.5,
+                        c.need,
                     ))
-                    .child(self.link("Hide", DismissUpdate, cx)),
+                    .child(row().justify_end().child(self.control(
+                        "notif-acknowledge-auto",
+                        action_body(c).child(bold("Acknowledge", 13., c.second)),
+                        Send(UserAction::AcknowledgeAutoExposure {
+                            exposure_id: a.exposure_id,
+                        }),
+                        cx,
+                    ))),
             );
         }
-        if let Some(msg) = &self.notice {
-            notices = notices.child(banner(msg.clone()).child(self.link("Dismiss", Dismiss, cx)));
+        let info_card = |title: &str, detail: String| {
+            col()
+                .gap(px(3.))
+                .p(px(10.))
+                .rounded(px(9.))
+                .bg(rgb(c.paper))
+                .border_1()
+                .border_color(rgb(c.rim))
+                .child(bold(title, 12.5, c.ink))
+                .child(label(detail, 12.5, c.second))
+        };
+        if let Some(err) = &s.config.reload_error {
+            cards = cards.child(info_card(
+                "Keeping previous settings",
+                format!(
+                    "{} line {} · {} {}",
+                    err.file.display(),
+                    err.line,
+                    err.message,
+                    err.suggestion.as_deref().unwrap_or("")
+                ),
+            ));
         }
-        notices
+        if s.refresh.signed_out {
+            cards = cards.child(info_card(
+                "Signed out",
+                "Run gh auth login, then refresh.".into(),
+            ));
+        } else if s.refresh.offline_since.is_some() {
+            cards = cards.child(info_card(
+                "Offline",
+                if s.refresh.has_cache {
+                    "Showing saved PRs. Reconnect to verify plans."
+                } else {
+                    "Reconnect and refresh to load PRs."
+                }
+                .into(),
+            ));
+        }
+        cards
     }
 
     fn detail(&self, compact: bool, cx: &Context<Self>) -> Div {
@@ -641,6 +755,7 @@ impl Render for Inbox {
                         .child(self.terminal(w, cx)),
                 )
         };
+        let modal_blocks_toolbar = self.dialog.is_some() && self.dialog != Some(Dialog::Notices);
         col()
             .size_full()
             .track_focus(&self.focus)
@@ -675,16 +790,33 @@ impl Render for Inbox {
                     }
                 }),
             )
-            .child(self.notices(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .child(self.header(compact, w, cx))
+                    .when(modal_blocks_toolbar, |e| {
+                        e.child(
+                            div()
+                                .id("toolbar-modal-scrim")
+                                .test_support()
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .bg(rgba(0x090b1970)),
+                        )
+                    }),
+            )
+            .child(self.critical_notices(cx))
             .child(
                 col()
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(self.header(compact, w, cx))
                     .child(body)
                     .child(self.sessions(cx))
-                    .when_some(self.dialog.as_ref(), |e, d| e.child(self.modal(d, w, cx))),
+                    .when_some(self.dialog.as_ref(), |e, d| e.child(self.modal(d, w, cx)))
+                    .child(self.toast_overlay(cx)),
             )
     }
 }

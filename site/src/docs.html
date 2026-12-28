@@ -649,7 +649,7 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
         <li><strong>Merged:</strong> a pull request you authored or reviewed merges.</li>
       </ul>
       <p>
-        Routine CI failures, review comments, and pushes update silently. Alerts deduplicate across restarts and multiple open windows, coalesce simultaneous triggers into one notice, and stay quiet while the dashboard window has focus. Exactly one channel fires: Rex status (<code>OSC 7501</code>), OS notifications and short audio (macOS <code>osascript</code>/<code>afplay</code> or Linux <code>notify-send</code>/audio), or terminal BEL over SSH and WSL 2. Because Riposte runs no background daemon, dashboard alerts fire only while open; set <code>[alerts].phone = true</code> if you want coding agents to send their own notifications while the dashboard is open. Preview routing with <code>riposte alert needed</code> (or <code>new</code> / <code>merged</code>).
+        Routine CI failures, review comments, and pushes update silently. Alerts deduplicate across restarts and multiple open windows and coalesce simultaneous triggers into one notice. While the Desktop Inbox is focused, eligible PR alerts and embedded agent terminal messages surface as floating bottom-right toasts and record in the 50-item <strong>Notification Center</strong> (toolbar Bell or <kbd>!</kbd>) without shifting the toolbar; when unfocused, exactly one OS channel fires—native desktop notifications with read-only actions (macOS <code>UNUserNotificationCenter</code> or Linux XDG D-Bus), Rex status (<code>OSC 7501</code>), OS fallback notifications and short audio (macOS <code>osascript</code>/<code>afplay</code> or Linux <code>notify-send</code>/audio), or terminal BEL over SSH and WSL 2—staying synced with Notification Center dismissals. Because Riposte runs no background daemon, dashboard alerts fire only while open; set <code>[alerts].phone = true</code> if you want coding agents to send their own notifications while the dashboard is open. Preview routing with <code>riposte alert needed</code> (or <code>new</code> / <code>merged</code>).
       </p>
 
       <h3 id="quiet" class="docs-subhead">
@@ -773,6 +773,9 @@ agent = "grok"
 [alerts]
 notify = true
 sound = true
+in_app = true
+toast_duration = "8s"
+agent_messages = "in_app"
 phone = false
 quiet = "18:00-08:30"
 
@@ -1008,7 +1011,22 @@ finish = "auto"</code></pre>
             <tr>
               <th scope="row"><code>alerts.sound</code></th>
               <td>bool · <code>true</code></td>
-              <td>Plays a short sound on non-Rex terminals (Rex’s own sound settings govern in Rex).</td>
+              <td>Plays a short sound with OS notifications on non-Rex terminals (Rex’s own sound settings govern in Rex).</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>alerts.in_app</code></th>
+              <td>bool · <code>true</code></td>
+              <td>Shows floating bottom-right toast popups in Desktop Inbox while focused; notifications still record in the Notification Center when <code>false</code>.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>alerts.toast_duration</code></th>
+              <td>string · <code>"8s"</code></td>
+              <td>Auto-hide timer for floating toasts (<code>3s</code>–<code>60s</code>, or <code>"stay"</code> to keep them visible until dismissed).</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>alerts.agent_messages</code></th>
+              <td>string · <code>"in_app"</code></td>
+              <td>Routing for embedded agent terminal notifications: <code>"off"</code>, <code>"in_app"</code>, or <code>"all"</code> (also posts read-only OS notifications while unfocused outside quiet hours).</td>
             </tr>
             <tr>
               <th scope="row"><code>alerts.phone</code></th>
@@ -1176,7 +1194,7 @@ finish = "auto"</code></pre>
             <tr><td><kbd>m</kbd></td><td>Toggle Done today expansion beyond five rows</td><td><code>more</code></td></tr>
             <tr><td><kbd>r</kbd></td><td>Refresh GitHub data immediately</td><td><code>refresh</code></td></tr>
             <tr><td><kbd>w</kbd></td><td>Switch between Board and Week (shared)</td><td><code>week</code></td></tr>
-            <tr><td><kbd>!</kbd></td><td>Open full notice list, auto warnings first (shared)</td><td><code>notices</code></td></tr>
+            <tr><td><kbd>!</kbd></td><td>Open Notification Center / notice list, auto warnings first (shared)</td><td><code>notices</code></td></tr>
             <tr><td><kbd>?</kbd></td><td>Show effective keybinding help (shared)</td><td><code>help</code></td></tr>
             <tr><td><kbd>q</kbd></td><td>Flush pending local ack and quit (shared)</td><td><code>quit</code></td></tr>
           </tbody>

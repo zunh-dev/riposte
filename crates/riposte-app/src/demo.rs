@@ -878,6 +878,7 @@ impl DemoState {
                 refresh_focused_secs: self.config.refresh.focused_secs,
                 refresh_unfocused_secs: self.config.refresh.unfocused_secs,
                 watch: self.config.watch,
+                alerts: self.config.alerts,
                 respond_within_secs: self.config.me.respond_within_secs,
                 working_schedule: self.config.me.working_schedule(),
                 reload_error: None,
@@ -903,6 +904,7 @@ impl DemoState {
                 quiet_active: false,
                 deferred_count: 0,
                 last_alert: None,
+                alert_feed: Vec::new(),
             },
             action_state: ActionStateSnapshot {
                 pending_action_id: None,

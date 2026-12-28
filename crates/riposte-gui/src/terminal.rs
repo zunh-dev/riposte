@@ -15,30 +15,175 @@ pub struct Pane {
     pub inputs: Option<Arc<std::sync::Mutex<Vec<gpui_cn::terminal::TerminalInput>>>>,
 }
 
-pub(crate) fn format_terminal_notification(
+/// Structured, sanitized agent terminal notification extracted from an `OSC 9`/`777` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedTerminalNotification {
+    pub title: String,
+    pub body: String,
+}
+
+const MAX_TERMINAL_NOTIFICATION_TITLE_WIDTH: usize = 80;
+const MAX_TERMINAL_NOTIFICATION_BODY_WIDTH: usize = 320;
+
+const KNOWN_PROVIDERS: [&str; 8] = [
+    "claude",
+    "claude code",
+    "antigravity",
+    "codex",
+    "openai codex",
+    "grok",
+    "grok build",
+    "riposte",
+];
+
+const SLASH_COMMANDS: [&str; 5] = [
+    "/attack",
+    "/defend",
+    "/fleche",
+    "/fl\u{00e8}che",
+    "/riposte",
+];
+
+fn is_known_provider(text: &str, provider: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    lower == provider.to_lowercase() || KNOWN_PROVIDERS.contains(&lower.as_str())
+}
+
+fn is_pr_token(token: &str, pr_key: Option<&PrKey>) -> bool {
+    let Some(key) = pr_key else {
+        return false;
+    };
+    let lower = token
+        .trim_matches(['(', ')', '[', ']', ',', ':'])
+        .to_lowercase();
+    let slug = key.slug().to_lowercase();
+    let short = format!("{}#{}", key.repo(), key.number()).to_lowercase();
+    let num = format!("#{}", key.number());
+    lower == slug || lower == short || lower == num
+}
+
+fn strip_leading_colon_provider<'a>(text: &'a str, provider: &str) -> &'a str {
+    let trimmed = text.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':')
+        && is_known_provider(prefix, provider)
+        && !rest.trim().is_empty()
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+fn clean_terminal_segment(segment: &str, provider: &str, pr_key: Option<&PrKey>) -> Option<String> {
+    let trimmed = strip_leading_colon_provider(segment, provider);
+    if trimmed.is_empty() || is_known_provider(trimmed, provider) || is_pr_token(trimmed, pr_key) {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    for cmd in SLASH_COMMANDS {
+        if let Some(after) = lower.strip_prefix(cmd) {
+            let boundary = after.is_empty()
+                || after.starts_with(char::is_whitespace)
+                || after.starts_with(':');
+            if !boundary {
+                continue;
+            }
+            // Slice original text after the matched slash command using character count so
+            // case-folded UTF-8 (like `/FLÈCHE`) never indexes inside a multibyte character.
+            let cmd_chars = cmd.chars().count();
+            let rest: String = trimmed.chars().skip(cmd_chars).collect();
+            let rest = rest.trim_start();
+            if rest.is_empty() {
+                return None;
+            }
+            if let Some(payload) = rest.strip_prefix(':') {
+                let payload = payload.trim();
+                return (!payload.is_empty() && !is_pr_token(payload, pr_key))
+                    .then(|| payload.to_owned());
+            }
+            // Drop a single trailing PR slug argument (e.g., `/defend acme/api#378`), keeping
+            // any meaningful remainder after it.
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or_default();
+            let tail = parts.next().unwrap_or_default().trim();
+            if is_pr_token(first, pr_key) {
+                let tail = tail.trim_start_matches(':').trim();
+                return (!tail.is_empty()).then(|| tail.to_owned());
+            }
+            return (!rest.is_empty()
+                && !is_known_provider(rest, provider)
+                && !is_pr_token(rest, pr_key))
+            .then(|| rest.to_owned());
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Parses and sanitizes an embedded terminal `OSC 9`/`777` notification into a clean title and
+/// wrapped body, stripping duplicate provider names, slash-command tab labels, and redundant PR
+/// slugs that are already rendered separately in the notification header.
+pub(crate) fn parse_terminal_notification(
     provider: &str,
+    pr_key: Option<&PrKey>,
     title: &str,
     body: &str,
-) -> Option<String> {
-    let title = clean(title);
-    let title = title.trim();
-    let body = clean(body);
-    let body = body.trim();
-    let text = match (title.is_empty(), body.is_empty()) {
-        (true, true) => return None,
-        (false, true) => title.to_owned(),
-        (true, false) => body.to_owned(),
-        (false, false) if title == body => title.to_owned(),
-        (false, false) => format!("{title}: {body}"),
-    };
-    let message = format!("{provider} · {text}");
-    let mut chars = message.chars();
-    let prefix: String = chars.by_ref().take(180).collect();
-    if chars.next().is_some() {
-        Some(format!("{prefix}…"))
+) -> Option<ParsedTerminalNotification> {
+    let clean_provider = clean(provider);
+    let provider_label = if clean_provider.trim().is_empty() {
+        "Agent"
     } else {
-        Some(prefix)
+        clean_provider.trim()
+    };
+    let clean_title = clean(title);
+    let clean_title = clean_title.trim();
+    let clean_body_raw = clean(body);
+    let clean_body = strip_leading_colon_provider(clean_body_raw.trim(), provider_label);
+    if clean_title.is_empty() && clean_body.is_empty() {
+        return None;
     }
+
+    let mut meaningful_parts: Vec<String> = Vec::new();
+    for raw_part in clean_title
+        .split('\u{00B7}')
+        .flat_map(|s| s.split(" \u{2014} "))
+        .flat_map(|s| s.split(" - "))
+    {
+        if let Some(part) = clean_terminal_segment(raw_part, provider_label, pr_key)
+            && !meaningful_parts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&part))
+        {
+            meaningful_parts.push(part);
+        }
+    }
+    let subtitle = meaningful_parts.join(" \u{00B7} ");
+
+    let (out_title, out_body) = if !clean_body.is_empty() {
+        if !subtitle.is_empty() && !subtitle.eq_ignore_ascii_case(clean_body) {
+            (
+                format!("{provider_label} \u{00B7} {subtitle}"),
+                clean_body.to_owned(),
+            )
+        } else {
+            (provider_label.to_owned(), clean_body.to_owned())
+        }
+    } else if !subtitle.is_empty() {
+        (provider_label.to_owned(), subtitle)
+    } else {
+        (provider_label.to_owned(), clean_title.to_owned())
+    };
+
+    Some(ParsedTerminalNotification {
+        title: riposte_core::clean::truncate_graphemes(
+            &out_title,
+            MAX_TERMINAL_NOTIFICATION_TITLE_WIDTH,
+            "\u{2026}",
+        ),
+        body: riposte_core::clean::truncate_graphemes(
+            &out_body,
+            MAX_TERMINAL_NOTIFICATION_BODY_WIDTH,
+            "\u{2026}",
+        ),
+    })
 }
 
 pub fn options(spec: ProgramSpec) -> LocalTerminalOptions {
@@ -123,7 +268,14 @@ impl Inbox {
             .and_then(|s| s.cwd.as_ref())
             .is_some_and(|path| !path.is_dir())
         {
-            self.notice = Some("Repository folder not found. Check its path in Settings.".into());
+            self.push_app_notification(
+                "Repository folder missing",
+                "Repository folder not found. Check its path in Settings.",
+                notifications::NotificationTone::Error,
+                Some(key.clone()),
+                true,
+                cx,
+            );
             self.dispatch(
                 UserAction::EmbeddedClosed {
                     target,
@@ -175,11 +327,13 @@ impl Inbox {
             move |this, _, event: &TerminalEvent, w, cx| match event {
                 TerminalEvent::Exited(_) | TerminalEvent::Failed(_) => this.exited(&id, w, cx),
                 TerminalEvent::Notification { title, body } => {
-                    this.terminal_notification(&id, title, body, cx);
+                    this.terminal_notification(&id, title, body, w, cx);
                 }
-                TerminalEvent::Focused
-                | TerminalEvent::ForegroundChanged
-                | TerminalEvent::TitleChanged => cx.notify(),
+                TerminalEvent::Focused => {
+                    this.dismiss_agent_notifications_for_pr(&id.pr_key, cx);
+                    cx.notify();
+                }
+                TerminalEvent::ForegroundChanged | TerminalEvent::TitleChanged => cx.notify(),
                 _ => {}
             },
         )
@@ -228,6 +382,7 @@ impl Inbox {
         id: &SessionTarget,
         title: &str,
         body: &str,
+        w: &Window,
         cx: &mut Context<Self>,
     ) {
         if self.quitting
@@ -244,8 +399,8 @@ impl Inbox {
             .get(&id.pr_key)
             .and_then(|d| d.session.as_ref())
             .map_or("Agent", |s| s.session.provider.display_name());
-        if let Some(msg) = format_terminal_notification(provider, title, body) {
-            self.notice = Some(msg);
+        if let Some(parsed) = parse_terminal_notification(provider, Some(&id.pr_key), title, body) {
+            self.push_agent_notification(id.pr_key.clone(), parsed, w, cx);
             cx.notify();
         }
     }
@@ -363,7 +518,11 @@ impl Inbox {
 
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         if self.busy() {
-            self.notice = Some("Waiting for the current action to finish.".into());
+            self.push_feedback(
+                "Waiting for the current action to finish.",
+                notifications::NotificationTone::Info,
+                cx,
+            );
             return;
         }
         let targets = self.close_panes(cx);
