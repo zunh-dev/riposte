@@ -814,7 +814,10 @@ impl PendingReviewsSummary {
     /// Details Readiness prefix label, or `None` when the assignment list is known empty.
     pub fn details_label(&self) -> Option<String> {
         match self.completeness {
-            PendingReviewsCompleteness::Unknown if self.reviewers.is_empty() => {
+            PendingReviewsCompleteness::Unknown
+            | PendingReviewsCompleteness::Truncated { total_count: None }
+                if self.reviewers.is_empty() =>
+            {
                 Some("Review requests unknown".to_owned())
             }
             PendingReviewsCompleteness::Complete if self.reviewers.is_empty() => None,
@@ -3740,6 +3743,15 @@ mod tests {
             Some("Review requests unknown")
         );
         assert!(!is_merge_ready(&overview));
+
+        // Truncated without totalCount and zero loaded reviewers reports unknown rather than 0 shown.
+        let mut truncated_empty = base_pr();
+        truncated_empty.review_requests_truncated = true;
+        let truncated_empty_summary = summarize_pending_reviews(&truncated_empty, Some(&viewer));
+        assert_eq!(
+            truncated_empty_summary.details_label().as_deref(),
+            Some("Review requests unknown")
+        );
 
         // Complete empty list omits the pending label.
         let empty = summarize_pending_reviews(&base_pr(), Some(&viewer));

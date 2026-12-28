@@ -593,11 +593,12 @@ impl Inbox {
             push_check(symbol, color, &entry.label);
         }
         if let Some(desc) = item.pending_reviews.details_label() {
-            let pending = format!(
-                "{}  {}",
-                desc,
-                item.pending_reviews.display_names().join(", ")
-            );
+            let names = item.pending_reviews.display_names();
+            let pending = if names.is_empty() {
+                desc
+            } else {
+                format!("{desc}  {}", names.join(", "))
+            };
             push_check(Glyph::Clock, c.sub, &pending);
         }
         let mut elements = checks.into_iter();

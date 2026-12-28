@@ -62,7 +62,7 @@ Every shown PR belongs to **exactly one** group at any moment:
 
 | Group | Meaning | Typical situations |
 |---|---|---|
-| 🔔 **Needs you** | Waiting on your action, answer, or confirmation | Review requested; author pushed fixes to re-check; review points on your PR to answer; CI failed or merge conflicts on your PR; ready to merge; package update ready to land; agent asks a question; agent holds for go-ahead; agent asks for permission/sign-in; agent stopped unexpectedly. |
+| 🔔 **Needs you** | Waiting on your action, answer, or confirmation | Review requested; author pushed fixes to re-check; review points on your PR to answer; CI failed or merge conflicts on your PR; no reviewer requested on your PR; ready to merge; package update ready to land; agent asks a question; agent holds for go-ahead; agent asks for permission/sign-in; agent stopped unexpectedly. |
 | 🤖 **Delegated** | A linked coding agent is actively working or watching | Claude reviewing; Codex re-reviewing fixes; Antigravity fixing comments; Grok watching for news. |
 | ⏳ **Waiting** | Waiting on someone else, CI, or draft completion | Waiting for a review from Aiko; author is addressing comments; CI is running; PR is a draft. |
 | 🎉 **Done today** | Merged since local midnight | Your PRs and PRs you reviewed that merged today, selectable to inspect their summary and timeline. |

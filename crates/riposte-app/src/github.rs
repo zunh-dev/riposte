@@ -3663,7 +3663,7 @@ fn parse_detail_pr_node(
 
     let review_requests = parse_review_request_nodes(node);
     let (review_requests_total, review_requests_truncated) =
-        parse_review_request_completeness(node);
+        parse_review_request_completeness(node, review_requests.len());
     let (resolved_threads, total_threads, review_threads, threads_truncated) =
         parse_thread_details(node);
     let timeline = parse_timeline_nodes(node);
@@ -3850,17 +3850,27 @@ fn parse_review_request_nodes(node: &Value) -> Vec<ReviewRequest> {
         };
         match reviewer.get("__typename").and_then(Value::as_str) {
             Some("User") => {
-                if let Some(login) = reviewer.get("login").and_then(Value::as_str) {
+                if let Some(login) = reviewer
+                    .get("login")
+                    .and_then(Value::as_str)
+                    .map(clean_single_line)
+                    .filter(|s| !s.is_empty())
+                {
                     out.push(ReviewRequest::Direct {
-                        login: clean_single_line(login),
+                        login,
                         requested_at: None,
                     });
                 }
             }
             Some("Team") => {
-                if let Some(slug) = reviewer.get("slug").and_then(Value::as_str) {
+                if let Some(slug) = reviewer
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .map(clean_single_line)
+                    .filter(|s| !s.is_empty())
+                {
                     out.push(ReviewRequest::Team {
-                        team_slug: clean_single_line(slug),
+                        team_slug: slug,
                         requested_at: None,
                     });
                 }
@@ -3871,20 +3881,26 @@ fn parse_review_request_nodes(node: &Value) -> Vec<ReviewRequest> {
     out
 }
 
-fn parse_review_request_completeness(node: &Value) -> (Option<u32>, bool) {
-    let Some(requests) = node.get("reviewRequests") else {
-        return (None, false);
+fn parse_review_request_completeness(node: &Value, parsed_count: usize) -> (Option<u32>, bool) {
+    let Some(requests) = node.get("reviewRequests").filter(|v| v.is_object()) else {
+        // Missing or null `reviewRequests` in a live GraphQL detail response is incomplete evidence.
+        return (None, true);
     };
     let total = requests
         .get("totalCount")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok());
-    let has_next_page = requests
+    let Some(nodes) = requests.get("nodes").and_then(Value::as_array) else {
+        return (total, true);
+    };
+    let has_next_page_opt = requests
         .get("pageInfo")
         .and_then(|p| p.get("hasNextPage"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    (total, has_next_page)
+        .and_then(Value::as_bool);
+    let truncated = has_next_page_opt != Some(false)
+        || nodes.len() != parsed_count
+        || total.is_none_or(|n| usize::try_from(n).ok() != Some(parsed_count));
+    (total, truncated)
 }
 
 fn parse_thread_details(node: &Value) -> (u32, u32, Vec<ReviewThreadSummary>, bool) {
@@ -9575,13 +9591,90 @@ mod tests {
 
         // Unsubmitted GitHub PENDING draft reviews legitimately omit `submittedAt` without
         // falsely marking complete review history as truncated.
-        let mut pending_draft_rev = clean_cr_node;
+        let mut pending_draft_rev = clean_cr_node.clone();
         pending_draft_rev["reviews"] = serde_json::json!({
             "pageInfo": { "hasPreviousPage": false },
             "nodes": [{ "state": "PENDING", "submittedAt": null, "author": { "__typename": "User", "login": "jonas" } }]
         });
-        let pr_pending_rev = parse_detail_pr_node(key, "main", &pending_draft_rev).expect("parsed");
+        let pr_pending_rev =
+            parse_detail_pr_node(key.clone(), "main", &pending_draft_rev).expect("parsed");
         assert!(!pr_pending_rev.reviews_truncated);
         assert_eq!(pr_pending_rev.reviews.len(), 0);
+
+        // Incomplete or unparsed live `reviewRequests` payloads MUST fail closed as truncated.
+        let mut missing_rr = clean_cr_node.clone();
+        missing_rr
+            .as_object_mut()
+            .expect("obj")
+            .remove("reviewRequests");
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_rr)
+                .expect("parsed")
+                .review_requests_truncated
+        );
+
+        let mut missing_rr_nodes = clean_cr_node.clone();
+        missing_rr_nodes["reviewRequests"] = serde_json::json!({
+            "totalCount": 0,
+            "pageInfo": { "hasNextPage": false }
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_rr_nodes)
+                .expect("parsed")
+                .review_requests_truncated
+        );
+
+        let mut missing_rr_page = clean_cr_node.clone();
+        missing_rr_page["reviewRequests"] = serde_json::json!({
+            "totalCount": 0,
+            "nodes": []
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_rr_page)
+                .expect("parsed")
+                .review_requests_truncated
+        );
+
+        let mut missing_rr_total = clean_cr_node.clone();
+        missing_rr_total["reviewRequests"] = serde_json::json!({
+            "pageInfo": { "hasNextPage": false },
+            "nodes": []
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &missing_rr_total)
+                .expect("parsed")
+                .review_requests_truncated
+        );
+
+        let mut mismatched_rr_total = clean_cr_node.clone();
+        mismatched_rr_total["reviewRequests"] = serde_json::json!({
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [
+                { "requestedReviewer": { "__typename": "User", "login": "Aiko" } },
+                { "requestedReviewer": { "__typename": "User", "login": "Mina" } }
+            ]
+        });
+        assert!(
+            parse_detail_pr_node(key.clone(), "main", &mismatched_rr_total)
+                .expect("parsed")
+                .review_requests_truncated
+        );
+
+        let mut bot_rr = clean_cr_node.clone();
+        bot_rr["reviewRequests"] = serde_json::json!({
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [{ "requestedReviewer": { "__typename": "Bot", "login": "copilot" } }]
+        });
+        let pr_bot_rr = parse_detail_pr_node(key.clone(), "main", &bot_rr).expect("parsed");
+        assert!(pr_bot_rr.review_requests_truncated);
+        assert_eq!(pr_bot_rr.review_requests_total, Some(1));
+        assert_eq!(pr_bot_rr.review_requests.len(), 0);
+
+        let pr_empty_rr = parse_detail_pr_node(key, "main", &clean_cr_node).expect("parsed");
+        assert!(!pr_empty_rr.review_requests_truncated);
+        assert_eq!(pr_empty_rr.review_requests_total, Some(0));
+        assert_eq!(pr_empty_rr.review_requests.len(), 0);
     }
 }

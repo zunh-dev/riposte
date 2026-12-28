@@ -1530,6 +1530,46 @@ mod tests {
     }
 
     #[test]
+    fn authored_no_reviewer_requested_pr_emits_no_alerts() {
+        let now = ts("2026-03-18T14:30:00Z");
+        let viewer = Viewer::new("jonas");
+        let teams = vec![TeamRule {
+            key: "WEB".to_owned(),
+            repos: vec!["acme/web-app".to_owned()],
+            finish: FinishMode::Hold,
+            agent: None,
+        }];
+        let cal = WorkingCalendar::default_in(TimeZone::UTC);
+
+        let own_no_reviewer = sample_pr(
+            "acme/web-app#101",
+            "WEB-401 New PR without reviewer",
+            "jonas",
+            PrLifecycleState::Open,
+            now,
+        );
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &teams,
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: 8 * 3_600,
+            now,
+        };
+        let board = classify_board(std::slice::from_ref(&own_no_reviewer), &[], &ctx);
+        assert_eq!(board.items.len(), 1);
+        assert_eq!(board.items[0].group, AttentionGroup::NeedsYou);
+        assert_eq!(
+            board.items[0].reason,
+            crate::board::AttentionReason::NoReviewerRequested
+        );
+
+        let alerts = extract_active_alerts(&board, &[own_no_reviewer], &[], &viewer, now);
+        assert!(alerts.is_empty(), "expected no alerts, got {alerts:?}");
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn person_needed_covers_question_permission_signin_and_unexpected_stop() {
         let now = ts("2026-03-18T14:30:00Z");
