@@ -42,7 +42,7 @@ use crate::backend::{
 };
 use crate::config::{
     AgentConfig, AlertsConfig, Config, Keymap, LookConfig, MeConfig, RefreshConfig, RepoConfig,
-    TeamConfig, UpdatesConfig,
+    TeamConfig, UpdatesConfig, WatchConfig,
 };
 use crate::host::{ColorDepth, HostCapabilities, HostPlatform, RgbColor, TerminalAppearance};
 use crate::program::BoxFuture;
@@ -877,6 +877,7 @@ impl DemoState {
                 updates_check: self.config.updates.check,
                 refresh_focused_secs: self.config.refresh.focused_secs,
                 refresh_unfocused_secs: self.config.refresh.unfocused_secs,
+                watch: self.config.watch,
                 respond_within_secs: self.config.me.respond_within_secs,
                 working_schedule: self.config.me.working_schedule(),
                 reload_error: None,
@@ -1934,6 +1935,7 @@ fn build_demo_config() -> Config {
         look: LookConfig::default(),
         updates: UpdatesConfig::default(),
         refresh: RefreshConfig::default(),
+        watch: WatchConfig::default(),
         keys: Keymap::default(),
     }
 }

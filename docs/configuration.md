@@ -13,7 +13,7 @@ The [desktop Inbox](gui-design.md), [terminal dashboard](design.md) and CLI shar
 | Let an agent update it | Ask your coding agent (for example, "add this repo to riposte" or "mark next week as days off") using the embedded `/riposte` skill. |
 | Start fresh | Move the existing file aside and run `riposte setup`. |
 
-Desktop Settings offers guided edits for notifications, appearance, refresh intervals, agents, working hours, team keys, finish modes and common shortcuts. The **config.toml** tab edits the entire draft. **Save changes** validates the file first. If another editor saved changes, copy your draft before reopening Settings. In demo mode, changes last only until you quit.
+Desktop Settings offers guided edits for notifications, appearance, refresh intervals, agents, watch timings, working hours, team keys, finish modes and common shortcuts. The **config.toml** tab edits the entire draft. **Save changes** validates the file first. If another editor saved changes, copy your draft before reopening Settings. In demo mode, changes last only until you quit.
 
 Symlinked dotfile setups are supported: `riposte setup` follows symlinks when appending.
 
@@ -86,6 +86,11 @@ check = true
 [refresh]
 focused = "30s"
 unfocused = "2m"
+
+[watch]
+poll = "1m"
+settle = "1m"
+max_settle = "3m"
 
 [keys]
 browser = "b"
@@ -177,6 +182,16 @@ Controls steady-state read-only GitHub polling while respecting Riposte's shared
 |---|---|---|
 | `focused` | `"30s"` | How often to refresh while the dashboard window is focused (`15s`–`10m`, e.g. `"20s"`, `"30s"`, `"1m"`). Open PRs with in-progress checks or unknown mergeability also rotate details on this cadence (minimum `30s`). |
 | `unfocused` | `"2m"` | How often to refresh while the dashboard window is unfocused (`30s`–`30m`, must be at least `focused`; defaults to `max("2m", focused)` when omitted). |
+
+### `[watch]`: agent watch reactivity
+
+Controls `riposte watch` polling and burst settling while coding agents wait for pull request updates. Formal review decisions (`APPROVED`, `CHANGES_REQUESTED`, `DISMISSED`), merges, closes, user answers, and `--checks` completions always wake immediately without waiting for `settle`. While a desktop or terminal dashboard is open, `riposte watch` also detects fresher detailed dashboard snapshots within 2 seconds at zero extra GitHub GraphQL cost.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `poll` | `"1m"` | Fallback read-only GitHub polling interval when no event stream or fresher dashboard snapshot is available (`15s`–`5m`, e.g. `"30s"`, `"1m"`). |
+| `settle` | `"1m"` | Quiet wait after comment-only reviews, standalone comments, or commit pushes so rapid bursts coalesce (`0s`–`5m`; `"0s"` wakes immediately). |
+| `max_settle` | `"3m"` | Maximum cumulative burst-settling wait before waking under continuous comments or pushes (`30s`–`15m`, must be at least `settle`; defaults to `max("3m", settle)` when omitted). |
 
 ### `[keys]`: custom keybindings
 

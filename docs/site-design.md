@@ -191,7 +191,7 @@ All six skill commands also accept `[--agent PROVIDER] [--session-id ID]` for ex
 | Skill command ID | Syntax and effect |
 |---|---|
 | `#cli-state` | `state PR --role ROLE [--all]` returns incremental or full state and marks it seen for the role. |
-| `#cli-watch` | `watch PR --role ROLE [--checks] [--max-hours N]` waits for news or a reply. Positive whole hours. Default GitHub polling 90 s, answer checks 2 s. Settle bursts for 60 s author/lander or 150 s reviewer. Replies, merge/close and completed required checks with `--checks` skip settling. |
+| `#cli-watch` | `watch PR --role ROLE [--checks] [--max-hours N]` waits for news or a reply. Positive whole hours. Default fallback GitHub polling 60 s (`[watch].poll`), local answer and dashboard snapshot checks 2 s. Settle comment/push bursts for `[watch].settle` (default 60 s) capped at `[watch].max_settle` (default 3 m). Replies, formal review decisions (approved, changes requested, dismissed), merge/close, and completed required checks with `--checks` skip settling. |
 | `#cli-history` | `history PR [--role ROLE]` shows condensed local-time events and observed counts. |
 | `#cli-hold` | `hold PR --role ROLE --head SHA --text-file PATH` blocks on the plan. Explain `GO <sha>`, `NOT YET` with optional note, `STALE` and `GONE`, with the next safe action for each. |
 | `#cli-ask` | `ask PR --role ROLE --text-file PATH` returns the question ID immediately. `ask PR --settled ID [--role ROLE]` closes it. The two forms are exclusive. |

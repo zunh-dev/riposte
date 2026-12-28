@@ -1,9 +1,9 @@
 //! Deterministic virtual-time integration tests for `riposte_app::flows` covering every skill
 //! workflow command (`state`, `watch`, `history`, `ask`, `hold`, `done`), 30-second heartbeats,
-//! 60 s / 150 s settling bursts, 2-second answer/decision polling, backend hold-revision
-//! verification (`CacheLag`, `Offline`, `MissingEvidence`, permanent `Superseded`, `Verified`),
-//! TOCTOU final `GO` -> `STALE` protection, hostile preview rejection, `SIGINT` cancellation, and
-//! exit code mapping.
+//! bounded burst settling, immediate formal review decision wakeups, 2-second answer and SQLite
+//! snapshot polling, backend hold-revision verification (`CacheLag`, `Offline`, `MissingEvidence`,
+//! permanent `Superseded`, `Verified`), TOCTOU final `GO` -> `STALE` protection, hostile preview
+//! rejection, `SIGINT` cancellation, and exit code mapping.
 
 #[cfg(test)]
 mod tests {
@@ -16,7 +16,7 @@ mod tests {
     use riposte_app::flows::{
         AskRequest, AskSettledRequest, DoneRequest, FlowError, HistoryRequest, HoldOutcome,
         HoldReadObservation, HoldReadResult, HoldRequest, HoldVerificationTracker, SessionContext,
-        StateRequest, WatchCheckOutcome, WatchOutcome, WatchRequest,
+        StateRequest, WatchCheckOutcome, WatchOutcome, WatchRequest, WatchTimings,
         fetch_and_verify_hold_revision, format_history_report, format_hold_outcome,
         format_state_report, format_watch_outcome, link_or_update_session, parse_hold_plan_input,
         parse_pr_arg, parse_question_input, run_ask, run_ask_settled, run_done, run_history,
@@ -29,7 +29,7 @@ mod tests {
     use riposte_app::program::{BoxFuture, Clock};
     use riposte_app::store::{
         HoldDecision, HoldDecisionOutcome, HoldDecisionRequest, QuestionAnswerOutcome,
-        QuestionAnswerRequest, SqliteStore, StoreError,
+        QuestionAnswerRequest, SqliteStore, StoreError, StoredSnapshot,
     };
     use riposte_core::agent::{
         AgentProvider, HoldActionKind, HoldRecord, HoldState, HoldVerification, MergeMethod,
@@ -190,8 +190,11 @@ mod tests {
             if let Some(sess) = watching
                 && reader.recorded_detail_batches().len() >= min_detail_calls
             {
-                for _ in 0..10 {
+                // Allow the in-flight initial fetch to finish its trailing SQLite writes and
+                // clear `in_flight = None` before virtual time advances.
+                for _ in 0..20 {
                     tokio::task::yield_now().await;
+                    std::thread::sleep(Duration::from_millis(1));
                 }
                 return sess.session_id;
             }
@@ -215,6 +218,43 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
+    }
+
+    async fn wait_for_detail_calls_without_advancing(reader: &FixtureReader, min_calls: usize) {
+        for _ in 0..500 {
+            if reader.recorded_detail_batches().len() >= min_calls {
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            reader.recorded_detail_batches().len() >= min_calls,
+            "timed out waiting for {min_calls} GitHub detail calls (got {})",
+            reader.recorded_detail_batches().len()
+        );
+    }
+
+    async fn await_without_advancing_time<T>(
+        handle: tokio::task::JoinHandle<T>,
+        context: &str,
+    ) -> T {
+        for _ in 0..500 {
+            if handle.is_finished() {
+                return handle.await.expect("join finished watch task");
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            handle.is_finished(),
+            "task did not finish without advancing virtual time: {context}"
+        );
+        handle.await.expect("join finished watch task")
     }
 
     async fn wait_for_session_heartbeat_at_least(
@@ -481,6 +521,7 @@ mod tests {
                         max_hours: Some(2),
                         viewer: Viewer::new("jonas"),
                         session_ctx: ctx,
+                        timings: WatchTimings::default(),
                     },
                 )
                 .await
@@ -498,26 +539,26 @@ mod tests {
         assert!(beat_30.as_second() >= t0.as_second() + 30);
 
         pr.total_threads = 1;
-        pr.updated_at = ts(t0.as_second() + 85);
+        pr.updated_at = ts(t0.as_second() + 55);
         pr.timeline
             .push(comment_event("ev-c1", pr.updated_at, "Mina"));
         reader.set_detail(pr.clone());
-        advance_and_settle(Duration::from_secs(60)).await; // t=90s -> 60s settle deadline t=150s
+        advance_and_settle(Duration::from_secs(30)).await; // t=60s -> 60s settle deadline t=120s
         assert!(!watch_handle.is_finished());
 
-        advance_and_settle(Duration::from_secs(30)).await; // t=120s
+        advance_and_settle(Duration::from_secs(30)).await; // t=90s
         pr.total_threads = 2;
-        pr.updated_at = ts(t0.as_second() + 120);
+        pr.updated_at = ts(t0.as_second() + 90);
         pr.timeline
             .push(comment_event("ev-c2", pr.updated_at, "Mina"));
         reader.set_detail(pr.clone());
 
-        advance_and_settle(Duration::from_secs(30)).await; // t=150s -> reset to t=210s
+        advance_and_settle(Duration::from_secs(30)).await; // t=120s -> reset to t=180s
         assert!(!watch_handle.is_finished());
-        advance_and_settle(Duration::from_secs(50)).await; // t=200s
+        advance_and_settle(Duration::from_secs(50)).await; // t=170s
         assert!(!watch_handle.is_finished());
 
-        advance_and_settle(Duration::from_secs(10)).await; // t=210s -> settled
+        advance_and_settle(Duration::from_secs(10)).await; // t=180s -> settled
         let outcome = watch_handle.await.expect("join").expect("watch ok");
         let WatchOutcome::News { news, .. } = outcome else {
             assert!(matches!(outcome, WatchOutcome::News { .. }));
@@ -537,7 +578,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn watch_reviewer_150s_settling_resets_on_second_push() {
+    async fn watch_reviewer_60s_settling_resets_on_second_push() {
         let (_dir, store) = open_temp_store().await;
         let t0 = ts(1_766_320_000);
         let clock = Arc::new(TokioSyncedClock::new(t0));
@@ -579,6 +620,7 @@ mod tests {
                         max_hours: Some(2),
                         viewer: Viewer::new("jonas"),
                         session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
                     },
                 )
                 .await
@@ -587,39 +629,39 @@ mod tests {
 
         let _ = wait_for_watch_ready(&store, &reader, &pr.key, 2).await;
 
-        // Push 1 at t=80s -> 90s poll starts 150s reviewer settling window (deadline t=240s).
+        // Push 1 at t=50s -> 60s poll starts 60s settling window (deadline t=120s).
         pr.head_sha.clone_from(&sha2);
-        pr.updated_at = ts(t0.as_second() + 80);
+        pr.updated_at = ts(t0.as_second() + 50);
         pr.timeline.push(PrEvent {
             id: "ev-p1".to_owned(),
-            at: ts(t0.as_second() + 80),
+            at: ts(t0.as_second() + 50),
             kind: PrEventKind::CommitPushed {
                 sha: sha2,
                 author: "Mina".to_owned(),
             },
         });
         reader.set_detail(pr.clone());
-        advance_and_settle(Duration::from_secs(90)).await; // t=90s
+        advance_and_settle(Duration::from_secs(60)).await; // t=60s
         assert!(!watch_handle.is_finished());
 
-        // Push 2 lands -> 180s poll resets settling window to 180 + 150 = 330s.
+        // Push 2 lands -> 120s poll resets settling window to 120 + 60 = 180s.
         pr.head_sha.clone_from(&sha3);
-        pr.updated_at = ts(t0.as_second() + 150);
+        pr.updated_at = ts(t0.as_second() + 90);
         pr.timeline.push(PrEvent {
             id: "ev-p2".to_owned(),
-            at: ts(t0.as_second() + 150),
+            at: ts(t0.as_second() + 90),
             kind: PrEventKind::CommitPushed {
                 sha: sha3,
                 author: "Mina".to_owned(),
             },
         });
         reader.set_detail(pr);
-        advance_and_settle(Duration::from_secs(90)).await; // t=180s
+        advance_and_settle(Duration::from_secs(60)).await; // t=120s
         assert!(!watch_handle.is_finished());
-        advance_and_settle(Duration::from_secs(120)).await; // t=300s
+        advance_and_settle(Duration::from_secs(50)).await; // t=170s
         assert!(!watch_handle.is_finished());
 
-        advance_and_settle(Duration::from_secs(30)).await; // t=330s
+        advance_and_settle(Duration::from_secs(10)).await; // t=180s
         let outcome = watch_handle.await.expect("join").expect("watch ok");
         let WatchOutcome::News { news, .. } = outcome else {
             assert!(matches!(outcome, WatchOutcome::News { .. }));
@@ -634,7 +676,769 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn watch_wakes_within_2s_on_sqlite_answer_without_waiting_for_90s_poll() {
+    #[allow(clippy::too_many_lines)]
+    async fn watch_wakes_immediately_on_formal_review_decisions_and_settles_comment_only() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+
+        // 1. Approved, ChangesRequested, and Dismissed all wake immediately on first poll.
+        for (idx, (event_kind, expected_verdict)) in [
+            (
+                PrEventKind::ReviewSubmitted {
+                    author: "Mina".to_owned(),
+                    verdict: ReviewVerdict::Approved,
+                    is_bot: false,
+                    points_raised: 0,
+                },
+                ReviewVerdict::Approved,
+            ),
+            (
+                PrEventKind::ReviewSubmitted {
+                    author: "Mina".to_owned(),
+                    verdict: ReviewVerdict::ChangesRequested,
+                    is_bot: false,
+                    points_raised: 2,
+                },
+                ReviewVerdict::ChangesRequested,
+            ),
+            (
+                PrEventKind::ReviewDismissed {
+                    reviewer: Some("Mina".to_owned()),
+                    dismissed_by: Some("Aiko".to_owned()),
+                    previous_verdict: Some(ReviewVerdict::Approved),
+                },
+                ReviewVerdict::Dismissed,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let slug = format!("acme/web-app#{}", 200 + idx);
+            let mut pr = make_pr(&slug, "jonas", &sha('a'), clock.now());
+            pr.reviews.clear();
+            reader.set_detail(pr.clone());
+
+            mark_initial_state(
+                reader.as_ref(),
+                &store,
+                clock.as_ref(),
+                pr.key.clone(),
+                Role::Author,
+                SessionContext::default(),
+            )
+            .await;
+
+            let calls_before = reader.recorded_detail_batches().len();
+            let cancel = CancellationToken::new();
+            let handle = {
+                let (reader, store, clock, pr_key) = (
+                    Arc::clone(&reader),
+                    store.clone(),
+                    Arc::clone(&clock),
+                    pr.key.clone(),
+                );
+                tokio::spawn(async move {
+                    run_watch(
+                        reader.as_ref(),
+                        &store,
+                        clock.as_ref(),
+                        &cancel,
+                        WatchRequest {
+                            pr_key,
+                            role: Role::Author,
+                            watch_checks: false,
+                            max_hours: Some(1),
+                            viewer: Viewer::new("jonas"),
+                            session_ctx: SessionContext::default(),
+                            timings: WatchTimings::default(),
+                        },
+                    )
+                    .await
+                })
+            };
+            let _ = wait_for_watch_ready(&store, &reader, &pr.key, calls_before + 1).await;
+
+            let ev_at = ts(clock.now().as_second() + 20);
+            pr.updated_at = ev_at;
+            pr.timeline.push(PrEvent {
+                id: format!("ev-decision-{idx}"),
+                at: ev_at,
+                kind: event_kind,
+            });
+            reader.set_detail(pr.clone());
+
+            // Next 60s poll wakes immediately with zero additional 60s settling delay.
+            advance_and_settle(Duration::from_secs(60)).await;
+            let out = await_without_advancing_time(
+                handle,
+                &format!("{expected_verdict:?} must wake immediately without burst settling"),
+            )
+            .await
+            .expect("watch ok");
+            let WatchOutcome::News { news, .. } = out else {
+                assert!(matches!(out, WatchOutcome::News { .. }));
+                return;
+            };
+            assert!(news.iter().any(|item| matches!(
+                item,
+                PrNews::ReviewSubmitted { verdict, .. } if *verdict == expected_verdict
+            )));
+        }
+
+        // 2. Comment-only review still waits for the settling window.
+        let mut comment_pr = make_pr("acme/web-app#210", "jonas", &sha('b'), clock.now());
+        comment_pr.reviews.clear();
+        reader.set_detail(comment_pr.clone());
+        mark_initial_state(
+            reader.as_ref(),
+            &store,
+            clock.as_ref(),
+            comment_pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let calls_before = reader.recorded_detail_batches().len();
+        let cancel_comment = CancellationToken::new();
+        let comment_handle = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                comment_pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel_comment,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, &reader, &comment_pr.key, calls_before + 1).await;
+
+        let ev_at = ts(clock.now().as_second() + 10);
+        comment_pr.updated_at = ev_at;
+        comment_pr.timeline.push(PrEvent {
+            id: "ev-comment-only-review".to_owned(),
+            at: ev_at,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised: 1,
+            },
+        });
+        reader.set_detail(comment_pr.clone());
+
+        advance_and_settle(Duration::from_secs(60)).await; // poll sees Commented -> enters 60s settle
+        wait_for_detail_calls_without_advancing(&reader, calls_before + 2).await;
+        assert!(!comment_handle.is_finished());
+        advance_and_settle(Duration::from_secs(50)).await;
+        assert!(!comment_handle.is_finished());
+        advance_and_settle(Duration::from_secs(10)).await; // 60s quiet -> wakes
+        let comment_out = await_without_advancing_time(
+            comment_handle,
+            "comment-only review must wake after 60s settle window",
+        )
+        .await
+        .expect("comment ok");
+        assert!(matches!(comment_out, WatchOutcome::News { .. }));
+
+        // 3. Formal review decision arriving mid-burst cancels remaining settling immediately.
+        let mut mid_pr = make_pr("acme/web-app#211", "jonas", &sha('c'), clock.now());
+        mid_pr.reviews.clear();
+        reader.set_detail(mid_pr.clone());
+        mark_initial_state(
+            reader.as_ref(),
+            &store,
+            clock.as_ref(),
+            mid_pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let calls_before = reader.recorded_detail_batches().len();
+        let cancel_mid = CancellationToken::new();
+        let mid_handle = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                mid_pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel_mid,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings {
+                            poll_interval: Duration::from_secs(30),
+                            settle_window: Duration::from_secs(60),
+                            max_settle_window: Duration::from_secs(180),
+                        },
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, &reader, &mid_pr.key, calls_before + 1).await;
+
+        // Comment starts a 60s settle window at t=30s (would normally wait until t=90s).
+        let comment_at = ts(clock.now().as_second() + 10);
+        mid_pr.total_threads = 1;
+        mid_pr.updated_at = comment_at;
+        mid_pr
+            .timeline
+            .push(comment_event("ev-mid-c1", comment_at, "Mina"));
+        reader.set_detail(mid_pr.clone());
+        advance_and_settle(Duration::from_secs(30)).await;
+        wait_for_detail_calls_without_advancing(&reader, calls_before + 2).await;
+        assert!(!mid_handle.is_finished());
+
+        // Formal ChangesRequested arrives before t=60s -> wakes immediately at t=60s (30s early).
+        let review_at = ts(clock.now().as_second() + 15);
+        mid_pr.updated_at = review_at;
+        mid_pr.timeline.push(PrEvent {
+            id: "ev-mid-cr".to_owned(),
+            at: review_at,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::ChangesRequested,
+                is_bot: false,
+                points_raised: 1,
+            },
+        });
+        reader.set_detail(mid_pr);
+        advance_and_settle(Duration::from_secs(30)).await;
+        let mid_out = await_without_advancing_time(
+            mid_handle,
+            "mid-burst ChangesRequested must wake immediately without remaining settle delay",
+        )
+        .await
+        .expect("mid-burst ok");
+        let WatchOutcome::News { news, .. } = mid_out else {
+            assert!(matches!(mid_out, WatchOutcome::News { .. }));
+            return;
+        };
+        assert!(news.contains(&PrNews::NewComments { count: 1 }));
+        assert!(news.iter().any(|item| matches!(
+            item,
+            PrNews::ReviewSubmitted {
+                verdict: ReviewVerdict::ChangesRequested,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn watch_caps_continuous_burst_at_max_settle_and_supports_zero_settle() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let mut pr = make_pr("acme/web-app#220", "jonas", &sha('d'), t0);
+        pr.reviews.clear();
+        pr.total_threads = 0;
+        pr.resolved_threads = 0;
+        reader.set_detail(pr.clone());
+
+        mark_initial_state(
+            reader.as_ref(),
+            &store,
+            clock.as_ref(),
+            pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let cancel = CancellationToken::new();
+        let cap_handle = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings {
+                            poll_interval: Duration::from_secs(30),
+                            settle_window: Duration::from_secs(60),
+                            max_settle_window: Duration::from_secs(120),
+                        },
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, &reader, &pr.key, 2).await;
+
+        // Comment 1 detected at t=30s -> max_deadline=150s, deadline=90s.
+        let mut expected_calls = reader.recorded_detail_batches().len();
+        for idx in 1..=4u32 {
+            let ev_at = ts(clock.now().as_second() + 10);
+            pr.total_threads = idx;
+            pr.updated_at = ev_at;
+            pr.timeline
+                .push(comment_event(&format!("ev-cap-{idx}"), ev_at, "Mina"));
+            reader.set_detail(pr.clone());
+            expected_calls += 1;
+            advance_and_settle(Duration::from_secs(30)).await;
+            wait_for_detail_calls_without_advancing(&reader, expected_calls).await;
+            assert!(
+                !cap_handle.is_finished(),
+                "must stay settling until 120s cap (after comment {idx})"
+            );
+        }
+
+        // Even if comment 5 lands right before the 120s cap (t=150s), SettleVerify MUST terminate
+        // cleanly at max_deadline without resetting past the cap.
+        let fifth_at = ts(clock.now().as_second() + 10);
+        pr.total_threads = 5;
+        pr.updated_at = fifth_at;
+        pr.timeline
+            .push(comment_event("ev-cap-5", fifth_at, "Mina"));
+        reader.set_detail(pr.clone());
+
+        advance_and_settle(Duration::from_secs(30)).await; // t=150s == 30s + 120s max cap
+        let cap_out = await_without_advancing_time(
+            cap_handle,
+            "continuous comment burst must terminate at max_settle cap",
+        )
+        .await
+        .expect("cap ok");
+        let WatchOutcome::News { news, .. } = cap_out else {
+            assert!(matches!(cap_out, WatchOutcome::News { .. }));
+            return;
+        };
+        assert!(news.contains(&PrNews::NewComments { count: 5 }));
+
+        // Zero settling window wakes immediately on a single comment without settling delay.
+        let mut zero_pr = make_pr("acme/web-app#221", "jonas", &sha('e'), clock.now());
+        zero_pr.reviews.clear();
+        zero_pr.total_threads = 0;
+        zero_pr.resolved_threads = 0;
+        reader.set_detail(zero_pr.clone());
+        mark_initial_state(
+            reader.as_ref(),
+            &store,
+            clock.as_ref(),
+            zero_pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let calls_before = reader.recorded_detail_batches().len();
+        let cancel_zero = CancellationToken::new();
+        let zero_handle = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                zero_pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel_zero,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings {
+                            poll_interval: Duration::from_secs(30),
+                            settle_window: Duration::ZERO,
+                            max_settle_window: Duration::from_secs(180),
+                        },
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, &reader, &zero_pr.key, calls_before + 1).await;
+
+        let zero_comment_at = ts(clock.now().as_second() + 5);
+        zero_pr.total_threads = 1;
+        zero_pr.updated_at = zero_comment_at;
+        zero_pr
+            .timeline
+            .push(comment_event("ev-zero-1", zero_comment_at, "Mina"));
+        reader.set_detail(zero_pr);
+        advance_and_settle(Duration::from_secs(30)).await;
+        let zero_out = await_without_advancing_time(
+            zero_handle,
+            "zero settle window must wake immediately on first comment",
+        )
+        .await
+        .expect("zero settle ok");
+        let WatchOutcome::News { news, .. } = zero_out else {
+            assert!(matches!(zero_out, WatchOutcome::News { .. }));
+            return;
+        };
+        assert!(news.contains(&PrNews::NewComments { count: 1 }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn watch_piggybacks_fresher_sqlite_snapshot_within_2s_at_zero_github_cost() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let mut pr = make_pr("acme/web-app#230", "jonas", &sha('f'), t0);
+        pr.reviews.clear();
+        pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Pending)]);
+        reader.set_detail(pr.clone());
+
+        mark_initial_state(
+            reader.as_ref(),
+            &store,
+            clock.as_ref(),
+            pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        // 1. Overview-only snapshot is ignored; fresher detailed Approved snapshot wakes in <=2s
+        //    with zero extra GitHub detail calls.
+        let cancel1 = CancellationToken::new();
+        let calls_before_1 = reader.recorded_detail_batches().len();
+        let h1 = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel1,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, &reader, &pr.key, calls_before_1 + 1).await;
+        let calls_after_init_1 = reader.recorded_detail_batches().len();
+
+        // Overview-only snapshot (detail_loaded = false, detail_refreshed_at = None) must NOT wake.
+        advance_and_settle(Duration::from_secs(6)).await;
+        let mut overview_only = pr.clone();
+        overview_only.detail_loaded = false;
+        overview_only.state = PrLifecycleState::Merged;
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: overview_only,
+                overview_fingerprint: "fp-overview".to_owned(),
+                updated_at: clock.now(),
+                detail_refreshed_at: None,
+            })
+            .await
+            .expect("upsert overview");
+        advance_and_settle(Duration::from_secs(4)).await;
+        assert!(!h1.is_finished());
+
+        // Fresher detailed snapshot written by dashboard wakes watch within 2s at 0 GitHub cost.
+        let approved_at = clock.now();
+        let mut approved_pr = pr.clone();
+        approved_pr.updated_at = approved_at;
+        approved_pr.timeline.push(PrEvent {
+            id: "ev-sqlite-approve".to_owned(),
+            at: approved_at,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                is_bot: false,
+                points_raised: 0,
+            },
+        });
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: approved_pr,
+                overview_fingerprint: "fp-approved".to_owned(),
+                updated_at: approved_at,
+                detail_refreshed_at: Some(approved_at),
+            })
+            .await
+            .expect("upsert detailed approval");
+
+        advance_and_settle(Duration::from_secs(2)).await;
+        let out1 = await_without_advancing_time(
+            h1,
+            "fresher detailed Approved SQLite snapshot must wake within 2s",
+        )
+        .await
+        .expect("sqlite wake ok");
+        assert_eq!(reader.recorded_detail_batches().len(), calls_after_init_1);
+        let WatchOutcome::News { news, .. } = out1 else {
+            assert!(matches!(out1, WatchOutcome::News { .. }));
+            return;
+        };
+        assert!(news.iter().any(|item| matches!(
+            item,
+            PrNews::ReviewSubmitted {
+                verdict: ReviewVerdict::Approved,
+                ..
+            }
+        )));
+
+        // 2. Fresher detailed SQLite snapshot also wakes `--checks` within 2s with 0 GitHub calls.
+        let mut checks_pr = make_pr("acme/web-app#231", "jonas", &sha('1'), clock.now());
+        checks_pr.reviews.clear();
+        checks_pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Pending)]);
+        reader.set_detail(checks_pr.clone());
+        mark_initial_state(
+            reader.as_ref(),
+            &store,
+            clock.as_ref(),
+            checks_pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let cancel2 = CancellationToken::new();
+        let calls_before_2 = reader.recorded_detail_batches().len();
+        let h2 = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                checks_pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel2,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: true,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, &reader, &checks_pr.key, calls_before_2 + 1).await;
+        let calls_after_init_2 = reader.recorded_detail_batches().len();
+
+        advance_and_settle(Duration::from_secs(10)).await;
+        let pass_at = clock.now();
+        checks_pr.updated_at = pass_at;
+        checks_pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]);
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: checks_pr,
+                overview_fingerprint: "fp-ci-pass".to_owned(),
+                updated_at: pass_at,
+                detail_refreshed_at: Some(pass_at),
+            })
+            .await
+            .expect("upsert passing checks");
+
+        advance_and_settle(Duration::from_secs(2)).await;
+        let out2 = await_without_advancing_time(
+            h2,
+            "fresher detailed passing-checks SQLite snapshot must wake within 2s",
+        )
+        .await
+        .expect("checks sqlite wake ok");
+        assert_eq!(reader.recorded_detail_batches().len(), calls_after_init_2);
+        assert!(matches!(
+            out2,
+            WatchOutcome::News {
+                checks: Some(WatchCheckOutcome::Passed),
+                ..
+            }
+        ));
+
+        // 3. Fresher detailed SQLite comment starts settling, defers next GitHub poll, and a
+        //    subsequent SQLite ChangesRequested wakes mid-burst at 0 GitHub cost.
+        let mut burst_pr = make_pr("acme/web-app#232", "jonas", &sha('2'), clock.now());
+        burst_pr.reviews.clear();
+        burst_pr.total_threads = 0;
+        burst_pr.resolved_threads = 0;
+        reader.set_detail(burst_pr.clone());
+        mark_initial_state(
+            reader.as_ref(),
+            &store,
+            clock.as_ref(),
+            burst_pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let cancel3 = CancellationToken::new();
+        let calls_before_3 = reader.recorded_detail_batches().len();
+        let h3 = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                burst_pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel3,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, &reader, &burst_pr.key, calls_before_3 + 1).await;
+        let calls_after_init_3 = reader.recorded_detail_batches().len();
+
+        advance_and_settle(Duration::from_secs(20)).await;
+        let comment_at = clock.now();
+        burst_pr.total_threads = 1;
+        burst_pr.updated_at = comment_at;
+        burst_pr
+            .timeline
+            .push(comment_event("ev-sq-c1", comment_at, "Mina"));
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: burst_pr.clone(),
+                overview_fingerprint: "fp-sq-c1".to_owned(),
+                updated_at: comment_at,
+                detail_refreshed_at: Some(comment_at),
+            })
+            .await
+            .expect("upsert comment");
+
+        // Step 2s first and give the SQLite actor thread time to process the snapshot so
+        // `next_github` is deterministically advanced before crossing t=60s.
+        advance_and_settle(Duration::from_secs(2)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Advance past the original 60s poll point (to t=64s): snapshot freshness pushed
+        // next_github out to ~80s, so zero extra GitHub calls ran yet.
+        advance_and_settle(Duration::from_secs(42)).await;
+        assert!(!h3.is_finished());
+        assert_eq!(reader.recorded_detail_batches().len(), calls_after_init_3);
+
+        // ChangesRequested arrives via dashboard SQLite snapshot -> wakes within 2s at 0 GitHub cost.
+        let review_at = clock.now();
+        burst_pr.updated_at = review_at;
+        burst_pr.timeline.push(PrEvent {
+            id: "ev-sq-cr".to_owned(),
+            at: review_at,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::ChangesRequested,
+                is_bot: false,
+                points_raised: 1,
+            },
+        });
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: burst_pr,
+                overview_fingerprint: "fp-sq-cr".to_owned(),
+                updated_at: review_at,
+                detail_refreshed_at: Some(review_at),
+            })
+            .await
+            .expect("upsert changes requested");
+
+        advance_and_settle(Duration::from_secs(2)).await;
+        let out3 = await_without_advancing_time(
+            h3,
+            "mid-burst ChangesRequested SQLite snapshot must wake within 2s",
+        )
+        .await
+        .expect("mid-burst sqlite wake ok");
+        assert_eq!(reader.recorded_detail_batches().len(), calls_after_init_3);
+        let WatchOutcome::News { news, .. } = out3 else {
+            assert!(matches!(out3, WatchOutcome::News { .. }));
+            return;
+        };
+        assert!(news.contains(&PrNews::NewComments { count: 1 }));
+        assert!(news.iter().any(|item| matches!(
+            item,
+            PrNews::ReviewSubmitted {
+                verdict: ReviewVerdict::ChangesRequested,
+                ..
+            }
+        )));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_wakes_within_2s_on_sqlite_answer_without_waiting_for_poll() {
         let (_dir, store) = open_temp_store().await;
         let t0 = ts(1_766_320_000);
         let clock = Arc::new(TokioSyncedClock::new(t0));
@@ -697,6 +1501,7 @@ mod tests {
                         max_hours: Some(1),
                         viewer: Viewer::new("jonas"),
                         session_ctx: ctx,
+                        timings: WatchTimings::default(),
                     },
                 )
                 .await
@@ -767,6 +1572,7 @@ mod tests {
                         max_hours: Some(1),
                         viewer: Viewer::new("jonas"),
                         session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
                     },
                 )
                 .await
@@ -776,7 +1582,7 @@ mod tests {
         let _ = wait_for_watch_ready(&store, &reader, &pr.key, 1).await;
         pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Passing)]);
         reader.set_detail(pr.clone());
-        advance_and_settle(Duration::from_secs(90)).await;
+        advance_and_settle(Duration::from_secs(60)).await;
         let res = handle.await.expect("join").expect("checks passed");
         assert!(matches!(
             res,
@@ -786,7 +1592,7 @@ mod tests {
             }
         ));
 
-        // Merged PR wakes reviewer immediately without 150s settling delay.
+        // Merged PR wakes reviewer immediately without settling delay.
         let cancel2 = CancellationToken::new();
         let calls_before = reader.recorded_detail_batches().len();
         let merge_handle = {
@@ -809,6 +1615,7 @@ mod tests {
                         max_hours: Some(1),
                         viewer: Viewer::new("jonas"),
                         session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
                     },
                 )
                 .await
@@ -818,7 +1625,7 @@ mod tests {
         pr.state = PrLifecycleState::Merged;
         pr.merged_at = Some(clock.now());
         reader.set_detail(pr);
-        advance_and_settle(Duration::from_secs(90)).await;
+        advance_and_settle(Duration::from_secs(60)).await;
         let merged_out = merge_handle.await.expect("join").expect("merged ok");
         let WatchOutcome::News { news, .. } = merged_out else {
             assert!(matches!(merged_out, WatchOutcome::News { .. }));
@@ -861,6 +1668,7 @@ mod tests {
                         max_hours: Some(1),
                         viewer: Viewer::new("jonas"),
                         session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
                     },
                 )
                 .await
@@ -895,6 +1703,7 @@ mod tests {
                         max_hours: None,
                         viewer: Viewer::new("jonas"),
                         session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
                     },
                 )
                 .await
@@ -919,6 +1728,7 @@ mod tests {
                 max_hours: Some(0),
                 viewer: Viewer::new("jonas"),
                 session_ctx: SessionContext::default(),
+                timings: WatchTimings::default(),
             },
         )
         .await
@@ -2527,6 +3337,7 @@ mod tests {
                     max_hours: Some(1),
                     viewer: Viewer::new("jonas"),
                     session_ctx: ctx,
+                    timings: WatchTimings::default(),
                 },
             )
             .await
@@ -3239,13 +4050,14 @@ mod tests {
                         max_hours: Some(1),
                         viewer: Viewer::new(""),
                         session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
                     },
                 )
                 .await
             })
         };
 
-        advance_and_settle(Duration::from_secs(155)).await;
+        advance_and_settle(Duration::from_secs(65)).await;
         let watch_out = watch_handle
             .await
             .expect("join watch")
@@ -3269,6 +4081,7 @@ mod tests {
                 max_hours: Some(1),
                 viewer: Viewer::new(""),
                 session_ctx: SessionContext::default(),
+                timings: WatchTimings::default(),
             },
         )
         .await
@@ -3612,6 +4425,7 @@ mod tests {
                 max_hours: Some(u64::MAX),
                 viewer: Viewer::new("aiko"),
                 session_ctx: SessionContext::default(),
+                timings: WatchTimings::default(),
             },
         )
         .await
@@ -5057,6 +5871,7 @@ mod tests {
                     session_id: Some(session_id),
                     ..SessionContext::default()
                 },
+                timings: WatchTimings::default(),
             },
         )
         .await;
@@ -5069,5 +5884,564 @@ mod tests {
                 .state,
             HoldState::Gone { .. }
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn watch_discards_stale_in_flight_github_poll_after_fresher_sqlite_snapshot() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
+        let mut pr = make_pr("acme/web-app#240", "jonas", &sha('1'), t0);
+        pr.reviews.clear();
+        pr.total_threads = 0;
+        pr.resolved_threads = 0;
+        pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Pending)]);
+        reader.inner().set_detail(pr.clone());
+
+        mark_initial_state(
+            reader.inner(),
+            &store,
+            clock.as_ref(),
+            pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let cancel = CancellationToken::new();
+        let watch_handle = {
+            let (reader, store, clock, cancel, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                cancel.clone(),
+                pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: true,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, reader.inner(), &pr.key, 2).await;
+
+        // Arm a slow Periodic poll at t=60s that observes a stale Failing check (which would
+        // trigger an Immediate wake and mutate `seen` if not discarded as stale).
+        let mut stale_fail_pr = pr.clone();
+        stale_fail_pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Failing)]);
+        reader.inner().set_detail(stale_fail_pr);
+        let (entered, release) = reader.arm_next_detail_gate();
+
+        advance_and_settle(Duration::from_secs(60)).await; // t=60s -> Periodic starts and pauses
+        entered.notified().await;
+
+        // While Periodic(t=60s) is still in flight, dashboard writes a fresher snapshot at t=61s
+        // where checks are Pending again and Comment 1 arrived (starting 60s burst settling).
+        advance_and_settle(Duration::from_secs(1)).await; // t=61s
+        let fresh_at = clock.now();
+        let mut fresh_pr = pr.clone();
+        fresh_pr.total_threads = 1;
+        fresh_pr.updated_at = fresh_at;
+        fresh_pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Pending)]);
+        fresh_pr
+            .timeline
+            .push(comment_event("ev-stale-race-c1", fresh_at, "Mina"));
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: fresh_pr.clone(),
+                overview_fingerprint: "fp-fresh-c1".to_owned(),
+                updated_at: fresh_at,
+                detail_refreshed_at: Some(fresh_at),
+            })
+            .await
+            .expect("upsert fresher snapshot");
+
+        advance_and_settle(Duration::from_secs(2)).await; // t=63s -> SQLite observes t=61s
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Release the older t=60s GitHub poll; it must be discarded without waking or mutating seen.
+        release.notify_one();
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            !watch_handle.is_finished(),
+            "stale in-flight Periodic poll must not trigger immediate wake"
+        );
+        assert_eq!(
+            store
+                .load_seen(pr.key.clone(), Role::Author)
+                .await
+                .expect("seen")
+                .expect("baseline")
+                .total_threads,
+            0,
+            "stale in-flight poll must not mutate seen marker"
+        );
+
+        // Once the 60s settle window finishes against the fresh PR, watch wakes with Comment 1.
+        reader.inner().set_detail(fresh_pr);
+        advance_and_settle(Duration::from_secs(60)).await;
+        let out = await_without_advancing_time(
+            watch_handle,
+            "fresh burst must settle cleanly after discarding stale poll",
+        )
+        .await
+        .expect("watch ok");
+        let WatchOutcome::News { news, checks, .. } = out else {
+            assert!(matches!(out, WatchOutcome::News { .. }));
+            return;
+        };
+        assert_eq!(checks, None);
+        assert!(news.contains(&PrNews::NewComments { count: 1 }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn watch_preserves_fresher_sqlite_burst_during_in_flight_settle_verify() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
+        let mut pr = make_pr("acme/web-app#241", "jonas", &sha('2'), t0);
+        pr.reviews.clear();
+        pr.total_threads = 0;
+        pr.resolved_threads = 0;
+        reader.inner().set_detail(pr.clone());
+
+        mark_initial_state(
+            reader.inner(),
+            &store,
+            clock.as_ref(),
+            pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let cancel = CancellationToken::new();
+        let watch_handle = {
+            let (reader, store, clock, cancel, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                cancel.clone(),
+                pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, reader.inner(), &pr.key, 2).await;
+
+        // Comment 1 detected on 60s poll -> enters 60s settling (deadline t=120s).
+        let c1_at = ts(t0.as_second() + 30);
+        pr.total_threads = 1;
+        pr.updated_at = c1_at;
+        pr.timeline.push(comment_event("ev-sv-c1", c1_at, "Mina"));
+        reader.inner().set_detail(pr.clone());
+        advance_and_settle(Duration::from_secs(60)).await; // t=60s
+        wait_for_detail_calls_without_advancing(reader.inner(), 3).await;
+        assert!(!watch_handle.is_finished());
+
+        // Arm gate on SettleVerify at t=120s (which still only saw Comment 1).
+        let (entered, _release) = reader.arm_next_detail_gate();
+        advance_and_settle(Duration::from_secs(60)).await; // t=120s -> SettleVerify starts & pauses
+        entered.notified().await;
+
+        // While SettleVerify is paused, dashboard writes Comment 2 into SQLite at t=121s!
+        advance_and_settle(Duration::from_secs(1)).await;
+        let second_at = clock.now();
+        pr.total_threads = 2;
+        pr.updated_at = second_at;
+        pr.timeline
+            .push(comment_event("ev-sv-c2", second_at, "Mina"));
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: pr.clone(),
+                overview_fingerprint: "fp-sv-c2".to_owned(),
+                updated_at: second_at,
+                detail_refreshed_at: Some(second_at),
+            })
+            .await
+            .expect("upsert c2 snapshot");
+        reader.inner().set_detail(pr);
+
+        // Next 2s SQLite tick cancels the stale SettleVerify and resets settling for 60s with c2.
+        advance_and_settle(Duration::from_secs(2)).await; // t=123s
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!watch_handle.is_finished());
+
+        advance_and_settle(Duration::from_secs(50)).await; // t=173s -> still settling
+        assert!(!watch_handle.is_finished());
+
+        advance_and_settle(Duration::from_secs(10)).await; // t=183s -> wakes with both comments
+        let out = await_without_advancing_time(
+            watch_handle,
+            "watch must wake with both comments after SQLite burst interrupted SettleVerify",
+        )
+        .await
+        .expect("watch ok");
+        let WatchOutcome::News { news, .. } = out else {
+            assert!(matches!(out, WatchOutcome::News { .. }));
+            return;
+        };
+        assert!(news.contains(&PrNews::NewComments { count: 2 }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_resolves_live_viewer_teams_even_when_refresh_metadata_caches_login() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        // Dashboard overview previously saved login without team memberships.
+        store
+            .save_refresh_metadata(riposte_app::store::RefreshMetadata {
+                viewer_login: Some("jonas".to_owned()),
+                viewer_teams: Vec::new(),
+                ..riposte_app::store::RefreshMetadata::default()
+            })
+            .await
+            .expect("seed refresh metadata");
+
+        let reader = Arc::new(FixtureReader::new(Viewer::with_teams(
+            "jonas",
+            vec!["acme/web".to_owned()],
+        )));
+        let mut pr = make_pr("acme/web-app#242", "Mina", &sha('3'), t0);
+        pr.reviews.clear();
+        pr.review_requests = vec![ReviewRequest::Team {
+            team_slug: "acme/web".to_owned(),
+            requested_at: Some(t0),
+        }];
+        reader.set_detail(pr.clone());
+
+        let cancel = CancellationToken::new();
+        let watch_handle = {
+            let (reader, store, clock, cancel, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                cancel.clone(),
+                pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Reviewer,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new(""),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings {
+                            poll_interval: Duration::from_secs(60),
+                            settle_window: Duration::ZERO,
+                            max_settle_window: Duration::from_secs(180),
+                        },
+                    },
+                )
+                .await
+            })
+        };
+
+        let out = await_without_advancing_time(
+            watch_handle,
+            "live viewer lookup must resolve teams and detect team review request",
+        )
+        .await
+        .expect("watch ok");
+        assert!(
+            reader.viewer_calls() >= 1,
+            "cached viewer_login without teams must not bypass live resolve_viewer_via_reader"
+        );
+        let WatchOutcome::News { news, .. } = out else {
+            assert!(matches!(out, WatchOutcome::News { .. }));
+            return;
+        };
+        assert!(news.contains(&PrNews::ReviewRequested { direct: false }));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn watch_avoids_double_fetch_with_nonzero_latency_and_handles_checks_and_stale_cache() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_320_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(GatedGitHubReader::new(Viewer::new("jonas")));
+        let mut pr = make_pr("acme/web-app#243", "jonas", &sha('4'), t0);
+        pr.reviews.clear();
+        pr.total_threads = 0;
+        pr.resolved_threads = 0;
+        reader.inner().set_detail(pr.clone());
+
+        mark_initial_state(
+            reader.inner(),
+            &store,
+            clock.as_ref(),
+            pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        // 1. Default 60s poll + 60s settle with 2s simulated GitHub latency must NOT issue a
+        //    redundant Periodic poll right before SettleVerify.
+        let cancel1 = CancellationToken::new();
+        let h1 = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel1,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(&store, reader.inner(), &pr.key, 2).await;
+
+        let c1_at = ts(t0.as_second() + 20);
+        pr.total_threads = 1;
+        pr.updated_at = c1_at;
+        pr.timeline.push(comment_event("ev-lat-c1", c1_at, "Mina"));
+        reader.inner().set_detail(pr.clone());
+
+        let (entered, release) = reader.arm_next_detail_gate();
+        advance_and_settle(Duration::from_secs(60)).await; // t=60s -> Periodic starts
+        entered.notified().await;
+        advance_and_settle(Duration::from_secs(2)).await; // 2s fetch latency -> t=62s
+        release.notify_one();
+        for _ in 0..30 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let calls_after_burst_poll = reader.inner().recorded_detail_batches().len();
+        assert_eq!(calls_after_burst_poll, 3);
+
+        // Advance 60s to t=122s -> SettleVerify performs ONE single fetch (total 4, not 5).
+        advance_and_settle(Duration::from_secs(60)).await;
+        let out1 = await_without_advancing_time(h1, "settled with single verification read")
+            .await
+            .expect("watch ok");
+        assert!(matches!(out1, WatchOutcome::News { .. }));
+        assert_eq!(
+            reader.inner().recorded_detail_batches().len(),
+            calls_after_burst_poll + 1,
+            "60s/60s with 2s latency must perform one SettleVerify read, not back-to-back Periodic + SettleVerify"
+        );
+
+        // 2. Formal review decision with `--checks`: attaches `None` when checks pending and
+        //    `Some(Passed)` when checks already passed.
+        let mut checks_rev_pr = make_pr("acme/web-app#244", "jonas", &sha('5'), clock.now());
+        checks_rev_pr.reviews.clear();
+        checks_rev_pr.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Pending)]);
+        reader.inner().set_detail(checks_rev_pr.clone());
+        mark_initial_state(
+            reader.inner(),
+            &store,
+            clock.as_ref(),
+            checks_rev_pr.key.clone(),
+            Role::Author,
+            SessionContext::default(),
+        )
+        .await;
+
+        let calls_before_2 = reader.inner().recorded_detail_batches().len();
+        let cancel2 = CancellationToken::new();
+        let h2 = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                checks_rev_pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel2,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: true,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(
+            &store,
+            reader.inner(),
+            &checks_rev_pr.key,
+            calls_before_2 + 1,
+        )
+        .await;
+
+        let rev_at = ts(clock.now().as_second() + 5);
+        checks_rev_pr.updated_at = rev_at;
+        checks_rev_pr.timeline.push(PrEvent {
+            id: "ev-chk-approve".to_owned(),
+            at: rev_at,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                is_bot: false,
+                points_raised: 0,
+            },
+        });
+        reader.inner().set_detail(checks_rev_pr);
+        advance_and_settle(Duration::from_secs(60)).await;
+        let out2 = await_without_advancing_time(
+            h2,
+            "Approved with --checks and pending CI must still wake immediately",
+        )
+        .await
+        .expect("watch ok");
+        assert!(matches!(out2, WatchOutcome::News { checks: None, .. }));
+
+        // 3. When baseline_seen is None, a pre-existing stale SQLite snapshot from before watch
+        //    started is ignored, while a post-start snapshot wakes within 2s.
+        let mut fresh_watch_pr = make_pr("acme/web-app#245", "jonas", &sha('6'), clock.now());
+        fresh_watch_pr.reviews.clear();
+        fresh_watch_pr.total_threads = 0;
+        fresh_watch_pr.resolved_threads = 0;
+        reader.inner().set_detail(fresh_watch_pr.clone());
+
+        let stale_ts = ts(clock.now().as_second() - 600);
+        let mut stale_cached_pr = fresh_watch_pr.clone();
+        stale_cached_pr.state = PrLifecycleState::Closed;
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: stale_cached_pr,
+                overview_fingerprint: "fp-stale-cache".to_owned(),
+                updated_at: stale_ts,
+                detail_refreshed_at: Some(stale_ts),
+            })
+            .await
+            .expect("seed old cache");
+
+        let calls_before_3 = reader.inner().recorded_detail_batches().len();
+        let cancel3 = CancellationToken::new();
+        let h3 = {
+            let (reader, store, clock, pr_key) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                fresh_watch_pr.key.clone(),
+            );
+            tokio::spawn(async move {
+                run_watch(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel3,
+                    WatchRequest {
+                        pr_key,
+                        role: Role::Author,
+                        watch_checks: false,
+                        max_hours: Some(1),
+                        viewer: Viewer::new("jonas"),
+                        session_ctx: SessionContext::default(),
+                        timings: WatchTimings::default(),
+                    },
+                )
+                .await
+            })
+        };
+        let _ = wait_for_watch_ready(
+            &store,
+            reader.inner(),
+            &fresh_watch_pr.key,
+            calls_before_3 + 1,
+        )
+        .await;
+        advance_and_settle(Duration::from_secs(4)).await;
+        assert!(
+            !h3.is_finished(),
+            "stale pre-watch SQLite cache must not wake when baseline_seen is None"
+        );
+
+        let post_start_at = clock.now();
+        fresh_watch_pr.state = PrLifecycleState::Closed;
+        fresh_watch_pr.updated_at = post_start_at;
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: fresh_watch_pr,
+                overview_fingerprint: "fp-post-close".to_owned(),
+                updated_at: post_start_at,
+                detail_refreshed_at: Some(post_start_at),
+            })
+            .await
+            .expect("upsert post-start close");
+        advance_and_settle(Duration::from_secs(2)).await;
+        let out3 = await_without_advancing_time(
+            h3,
+            "post-start SQLite Close snapshot must wake watch within 2s",
+        )
+        .await
+        .expect("watch ok");
+        assert!(matches!(out3, WatchOutcome::News { .. }));
     }
 }

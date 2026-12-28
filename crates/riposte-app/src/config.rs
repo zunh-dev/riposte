@@ -54,6 +54,33 @@ pub const MIN_REFRESH_UNFOCUSED_SECS: u64 = 30;
 /// Maximum permitted unfocused refresh interval (`30 m`).
 pub const MAX_REFRESH_UNFOCUSED_SECS: u64 = 1_800;
 
+/// Default fallback GitHub polling interval for `riposte watch` (`1 m` / `60 s`).
+pub const DEFAULT_WATCH_POLL_SECS: u64 = 60;
+
+/// Minimum permitted `riposte watch` fallback polling interval (`15 s`).
+pub const MIN_WATCH_POLL_SECS: u64 = 15;
+
+/// Maximum permitted `riposte watch` fallback polling interval (`5 m`).
+pub const MAX_WATCH_POLL_SECS: u64 = 300;
+
+/// Default burst-settling quiet window for `riposte watch` comments and pushes (`1 m` / `60 s`).
+pub const DEFAULT_WATCH_SETTLE_SECS: u64 = 60;
+
+/// Minimum permitted `riposte watch` settling window (`0 s`, wakes immediately on comments/pushes).
+pub const MIN_WATCH_SETTLE_SECS: u64 = 0;
+
+/// Maximum permitted `riposte watch` settling window (`5 m`).
+pub const MAX_WATCH_SETTLE_SECS: u64 = 300;
+
+/// Default maximum cumulative burst-settling cap for `riposte watch` (`3 m`).
+pub const DEFAULT_WATCH_MAX_SETTLE_SECS: u64 = 180;
+
+/// Minimum permitted `riposte watch` maximum settling cap (`30 s`).
+pub const MIN_WATCH_MAX_SETTLE_SECS: u64 = 30;
+
+/// Maximum permitted `riposte watch` maximum settling cap (`15 m`).
+pub const MAX_WATCH_MAX_SETTLE_SECS: u64 = 900;
+
 /// Error returned when resolving configuration or home paths.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigPathError {
@@ -217,6 +244,9 @@ pub struct Config {
     /// Pull request refresh cadence preferences (`[refresh]`).
     #[serde(default)]
     pub refresh: RefreshConfig,
+    /// Pull request watch polling and burst-settling preferences (`[watch]`).
+    #[serde(default)]
+    pub watch: WatchConfig,
     /// Effective focus-context keybindings (`[keys]`).
     pub keys: Keymap,
 }
@@ -623,6 +653,59 @@ impl Default for RefreshConfig {
         Self {
             focused_secs: DEFAULT_REFRESH_FOCUSED_SECS,
             unfocused_secs: DEFAULT_REFRESH_UNFOCUSED_SECS,
+        }
+    }
+}
+
+const fn default_watch_poll_secs() -> u64 {
+    DEFAULT_WATCH_POLL_SECS
+}
+
+const fn default_watch_settle_secs() -> u64 {
+    DEFAULT_WATCH_SETTLE_SECS
+}
+
+const fn default_watch_max_settle_secs() -> u64 {
+    DEFAULT_WATCH_MAX_SETTLE_SECS
+}
+
+/// `[watch]` pull request watch polling and burst-settling preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchConfig {
+    /// Fallback GitHub polling interval when no event stream is active (`15s`–`5m`, default `1m`).
+    #[serde(default = "default_watch_poll_secs")]
+    pub poll_secs: u64,
+    /// Quiet settling window after comments or pushes before waking (`0s`–`5m`, default `1m`).
+    #[serde(default = "default_watch_settle_secs")]
+    pub settle_secs: u64,
+    /// Maximum cumulative burst-settling wait before waking (`30s`–`15m`, default `3m`).
+    #[serde(default = "default_watch_max_settle_secs")]
+    pub max_settle_secs: u64,
+}
+
+impl WatchConfig {
+    /// Fallback GitHub polling interval as a [`Duration`].
+    pub const fn poll_duration(&self) -> Duration {
+        Duration::from_secs(self.poll_secs)
+    }
+
+    /// Quiet burst-settling window as a [`Duration`].
+    pub const fn settle_duration(&self) -> Duration {
+        Duration::from_secs(self.settle_secs)
+    }
+
+    /// Maximum cumulative burst-settling cap as a [`Duration`].
+    pub const fn max_settle_duration(&self) -> Duration {
+        Duration::from_secs(self.max_settle_secs)
+    }
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            poll_secs: DEFAULT_WATCH_POLL_SECS,
+            settle_secs: DEFAULT_WATCH_SETTLE_SECS,
+            max_settle_secs: DEFAULT_WATCH_MAX_SETTLE_SECS,
         }
     }
 }
@@ -1798,7 +1881,7 @@ pub fn check_config_environment(
 // Span-aware TOML parser and Levenshtein suggestion engine
 // ---------------------------------------------------------------------------
 
-const TOP_LEVEL_KEYS: [&str; 11] = [
+const TOP_LEVEL_KEYS: [&str; 12] = [
     "owners",
     "update_bots",
     "agent",
@@ -1809,6 +1892,7 @@ const TOP_LEVEL_KEYS: [&str; 11] = [
     "look",
     "updates",
     "refresh",
+    "watch",
     "keys",
 ];
 const AGENT_KEYS: [&str; 2] = ["default", "report"];
@@ -1819,6 +1903,7 @@ const ALERTS_KEYS: [&str; 4] = ["notify", "sound", "phone", "quiet"];
 const LOOK_KEYS: [&str; 3] = ["emoji", "motion", "agent_tab_owner"];
 const UPDATES_KEYS: [&str; 1] = ["check"];
 const REFRESH_KEYS: [&str; 2] = ["focused", "unfocused"];
+const WATCH_KEYS: [&str; 3] = ["poll", "settle", "max_settle"];
 
 fn line_number_at_offset(raw: &str, byte_offset: usize) -> usize {
     let clamped = byte_offset.min(raw.len());
@@ -1929,6 +2014,7 @@ fn parse_config_toml(raw: &str, file: &Path) -> Result<Config, ConfigError> {
     let look = parse_look_section(raw, file, root)?;
     let updates = parse_updates_section(raw, file, root)?;
     let refresh = parse_refresh_section(raw, file, root)?;
+    let watch = parse_watch_section(raw, file, root)?;
     let keys = parse_keys_section(raw, file, root)?;
 
     Ok(Config {
@@ -1942,6 +2028,7 @@ fn parse_config_toml(raw: &str, file: &Path) -> Result<Config, ConfigError> {
         look,
         updates,
         refresh,
+        watch,
         keys,
     })
 }
@@ -2788,11 +2875,12 @@ fn parse_updates_section(
     Ok(cfg)
 }
 
-fn parse_refresh_duration(
+fn parse_short_duration(
     raw: &str,
     file: &Path,
     line: usize,
     setting: &str,
+    allow_zero: bool,
 ) -> Result<u64, ConfigError> {
     let err = || {
         ConfigError::invalid(
@@ -2839,7 +2927,7 @@ fn parse_refresh_duration(
         rest = &after_digits[unit.len_utf8()..];
     }
 
-    if total_secs == 0 {
+    if !allow_zero && total_secs == 0 {
         return Err(ConfigError::invalid(
             file,
             line,
@@ -2876,7 +2964,7 @@ fn parse_refresh_section(
 
     if let Some(item) = table.get("focused") {
         let (val, line) = parse_string_item(raw, file, "refresh.focused", item)?;
-        let secs = parse_refresh_duration(val, file, line, "refresh.focused")?;
+        let secs = parse_short_duration(val, file, line, "refresh.focused", false)?;
         if !(MIN_REFRESH_FOCUSED_SECS..=MAX_REFRESH_FOCUSED_SECS).contains(&secs) {
             return Err(ConfigError::invalid(
                 file,
@@ -2890,7 +2978,7 @@ fn parse_refresh_section(
 
     if let Some(item) = table.get("unfocused") {
         let (val, line) = parse_string_item(raw, file, "refresh.unfocused", item)?;
-        let secs = parse_refresh_duration(val, file, line, "refresh.unfocused")?;
+        let secs = parse_short_duration(val, file, line, "refresh.unfocused", false)?;
         if !(MIN_REFRESH_UNFOCUSED_SECS..=MAX_REFRESH_UNFOCUSED_SECS).contains(&secs) {
             return Err(ConfigError::invalid(
                 file,
@@ -2915,6 +3003,88 @@ fn parse_refresh_section(
         cfg.unfocused_secs = secs;
     } else {
         cfg.unfocused_secs = DEFAULT_REFRESH_UNFOCUSED_SECS.max(cfg.focused_secs);
+    }
+
+    Ok(cfg)
+}
+
+fn parse_watch_section(
+    raw: &str,
+    file: &Path,
+    root: &dyn TableLike,
+) -> Result<WatchConfig, ConfigError> {
+    let Some(table) = expect_table(raw, file, root, "watch")? else {
+        return Ok(WatchConfig::default());
+    };
+
+    for (k, _) in table.iter() {
+        if !WATCH_KEYS.contains(&k) {
+            let key_span = table.key(k).and_then(toml_edit::Key::span);
+            return Err(unknown_key_error(
+                file,
+                span_line(raw, key_span),
+                Some("watch"),
+                k,
+                &WATCH_KEYS,
+            ));
+        }
+    }
+
+    let mut cfg = WatchConfig::default();
+
+    if let Some(item) = table.get("poll") {
+        let (val, line) = parse_string_item(raw, file, "watch.poll", item)?;
+        let secs = parse_short_duration(val, file, line, "watch.poll", false)?;
+        if !(MIN_WATCH_POLL_SECS..=MAX_WATCH_POLL_SECS).contains(&secs) {
+            return Err(ConfigError::invalid(
+                file,
+                line,
+                format!("setting \"watch.poll\" must be between 15s and 5m (got \"{val}\")"),
+                None,
+            ));
+        }
+        cfg.poll_secs = secs;
+    }
+
+    if let Some(item) = table.get("settle") {
+        let (val, line) = parse_string_item(raw, file, "watch.settle", item)?;
+        let secs = parse_short_duration(val, file, line, "watch.settle", true)?;
+        if !(MIN_WATCH_SETTLE_SECS..=MAX_WATCH_SETTLE_SECS).contains(&secs) {
+            return Err(ConfigError::invalid(
+                file,
+                line,
+                format!("setting \"watch.settle\" must be between 0s and 5m (got \"{val}\")"),
+                None,
+            ));
+        }
+        cfg.settle_secs = secs;
+    }
+
+    if let Some(item) = table.get("max_settle") {
+        let (val, line) = parse_string_item(raw, file, "watch.max_settle", item)?;
+        let secs = parse_short_duration(val, file, line, "watch.max_settle", false)?;
+        if !(MIN_WATCH_MAX_SETTLE_SECS..=MAX_WATCH_MAX_SETTLE_SECS).contains(&secs) {
+            return Err(ConfigError::invalid(
+                file,
+                line,
+                format!("setting \"watch.max_settle\" must be between 30s and 15m (got \"{val}\")"),
+                None,
+            ));
+        }
+        if secs < cfg.settle_secs {
+            return Err(ConfigError::invalid(
+                file,
+                line,
+                format!(
+                    "setting \"watch.max_settle\" ({val}) must be at least \"watch.settle\" ({})",
+                    format_refresh_duration(cfg.settle_secs)
+                ),
+                None,
+            ));
+        }
+        cfg.max_settle_secs = secs;
+    } else {
+        cfg.max_settle_secs = DEFAULT_WATCH_MAX_SETTLE_SECS.max(cfg.settle_secs);
     }
 
     Ok(cfg)
@@ -3703,5 +3873,142 @@ folder = "~/dev/cli-helper"
             diag.suggestion.as_deref(),
             Some("Did you mean \"focused\"?")
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn watch_preferences_defaults_parses_custom_and_validates_bounds_and_order() {
+        let default_cfg =
+            Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml")).expect("default");
+        assert_eq!(default_cfg.watch.poll_secs, DEFAULT_WATCH_POLL_SECS);
+        assert_eq!(default_cfg.watch.settle_secs, DEFAULT_WATCH_SETTLE_SECS);
+        assert_eq!(
+            default_cfg.watch.max_settle_secs,
+            DEFAULT_WATCH_MAX_SETTLE_SECS
+        );
+
+        let custom = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\npoll = \"30s\"\nsettle = \"45s\"\nmax_settle = \"2m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("valid custom watch");
+        assert_eq!(custom.watch.poll_secs, 30);
+        assert_eq!(custom.watch.settle_secs, 45);
+        assert_eq!(custom.watch.max_settle_secs, 120);
+
+        // Zero settle opts out of comment/push waiting while keeping default max_settle.
+        let zero_settle = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\nsettle = \"0s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("zero settle must be accepted");
+        assert_eq!(zero_settle.watch.settle_secs, 0);
+        assert_eq!(
+            zero_settle.watch.max_settle_secs,
+            DEFAULT_WATCH_MAX_SETTLE_SECS
+        );
+
+        // Omitting max_settle when settle > 3m raises max_settle to match settle.
+        let settle_only = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\nsettle = \"4m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("settle-only watch");
+        assert_eq!(settle_only.watch.settle_secs, 240);
+        assert_eq!(settle_only.watch.max_settle_secs, 240);
+
+        // Exact lower and upper boundary values are accepted.
+        let min_bounds = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\npoll = \"15s\"\nsettle = \"0s\"\nmax_settle = \"30s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("minimum bounds accepted");
+        assert_eq!(min_bounds.watch.poll_secs, MIN_WATCH_POLL_SECS);
+        assert_eq!(min_bounds.watch.settle_secs, MIN_WATCH_SETTLE_SECS);
+        assert_eq!(min_bounds.watch.max_settle_secs, MIN_WATCH_MAX_SETTLE_SECS);
+
+        let max_bounds = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\npoll = \"5m\"\nsettle = \"5m\"\nmax_settle = \"15m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("maximum bounds accepted");
+        assert_eq!(max_bounds.watch.poll_secs, MAX_WATCH_POLL_SECS);
+        assert_eq!(max_bounds.watch.settle_secs, MAX_WATCH_SETTLE_SECS);
+        assert_eq!(max_bounds.watch.max_settle_secs, MAX_WATCH_MAX_SETTLE_SECS);
+
+        // Out-of-range poll, settle, and max_settle rejected with exact line numbers.
+        let poll_too_fast = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\npoll = \"10s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("10s poll must fail");
+        assert_eq!(poll_too_fast.diagnostic().expect("diag").line, 4);
+
+        let poll_too_slow = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\npoll = \"6m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("6m poll must fail");
+        assert_eq!(poll_too_slow.diagnostic().expect("diag").line, 4);
+
+        let poll_zero = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\npoll = \"0s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("0s poll must fail");
+        assert_eq!(poll_zero.diagnostic().expect("diag").line, 4);
+
+        let settle_too_long = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\nsettle = \"6m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("6m settle must fail");
+        assert_eq!(settle_too_long.diagnostic().expect("diag").line, 4);
+
+        let max_settle_too_short = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\nmax_settle = \"20s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("20s max_settle must fail");
+        assert_eq!(max_settle_too_short.diagnostic().expect("diag").line, 4);
+
+        let max_settle_too_long = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\nmax_settle = \"16m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("16m max_settle must fail");
+        assert_eq!(max_settle_too_long.diagnostic().expect("diag").line, 4);
+
+        let max_settle_zero = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\nmax_settle = \"0s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("0s max_settle must fail");
+        assert_eq!(max_settle_zero.diagnostic().expect("diag").line, 4);
+
+        let malformed_unit = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\npoll = \"1h\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("unsupported unit must fail");
+        assert_eq!(malformed_unit.diagnostic().expect("diag").line, 4);
+
+        // max_settle < settle rejected.
+        let inverted = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\nsettle = \"2m\"\nmax_settle = \"1m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("max_settle < settle must fail");
+        assert_eq!(inverted.diagnostic().expect("diag").line, 5);
+
+        // Unknown key reports suggestion.
+        let typo = Config::parse_str(
+            "owners = [\"acme\"]\n\n[watch]\nsetle = \"45s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("typo must fail");
+        let diag = typo.diagnostic().expect("diag");
+        assert_eq!(diag.line, 4);
+        assert_eq!(diag.suggestion.as_deref(), Some("Did you mean \"settle\"?"));
     }
 }

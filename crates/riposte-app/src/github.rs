@@ -74,8 +74,8 @@ pub const LOW_QUOTA_BACKOFF_THRESHOLD: u32 = 500;
 /// Remaining GitHub GraphQL quota below which historical backfill defers (`1,000`).
 pub const BACKFILL_DEFER_THRESHOLD: u32 = 1_000;
 
-/// Polling cadence used by `riposte watch` when `gh event listen` is unavailable (`90 s`).
-pub const WATCH_POLL_FALLBACK_CADENCE: Duration = Duration::from_secs(90);
+/// Polling cadence used by `riposte watch` when `gh event listen` is unavailable (`60 s`).
+pub const WATCH_POLL_FALLBACK_CADENCE: Duration = Duration::from_secs(60);
 
 /// Worst-case estimated GraphQL point cost reserved for the 4-bucket overview query.
 pub const ESTIMATED_OVERVIEW_COST: u32 = 2;
@@ -431,9 +431,9 @@ pub enum EventStreamSupport {
         /// Subcommand or extension name.
         extension: String,
     },
-    /// Built-in `gh event listen` is absent; fall back cleanly to 90-second GraphQL polling.
+    /// Built-in `gh event listen` is absent; fall back cleanly to 60-second GraphQL polling.
     PollingFallback {
-        /// Fallback polling interval (`90 s`).
+        /// Fallback polling interval (`60 s`).
         interval: Duration,
     },
 }
@@ -895,7 +895,7 @@ pub trait GitHubReader: fmt::Debug + Send + Sync {
         })
     }
 
-    /// Runtime probe for optional GitHub event-stream support (defaults cleanly to 90 s polling).
+    /// Runtime probe for optional GitHub event-stream support (defaults cleanly to 60 s polling).
     fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport>;
 }
 
@@ -1290,7 +1290,7 @@ impl GitHubReader for GhCliReader {
     fn detect_event_stream_support(&self) -> BoxFuture<'_, EventStreamSupport> {
         Box::pin(async move {
             // Spike #1 verified built-in `gh event listen` does not exist in gh 2.100.0.
-            // Probe `gh event --help` with a short timeout; default cleanly to 90 s polling.
+            // Probe `gh event --help` with a short timeout; default cleanly to 60 s polling.
             let spec = ProgramSpec::new(&self.gh_binary)
                 .args(["event", "--help"])
                 .timeout(Some(Duration::from_secs(3)));
@@ -5832,7 +5832,7 @@ mod tests {
         assert_eq!(
             reader2.detect_event_stream_support().await,
             EventStreamSupport::PollingFallback {
-                interval: Duration::from_secs(90),
+                interval: Duration::from_secs(60),
             }
         );
     }

@@ -2063,6 +2063,88 @@ fn settings_general_edits_refresh_cadence_and_validates_bounds(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn settings_agents_edits_and_validates_watch_timings(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.update(cx, |v, w, cx| {
+        v.settings_action(
+            super::settings::Action::Page(super::settings::Page::Agents),
+            w,
+            cx,
+        );
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("setting-2").is_some(), "watch settle input");
+        assert!(w.try_find("setting-3").is_some(), "watch max_settle input");
+        assert!(w.try_find("setting-4").is_some(), "watch poll input");
+    });
+    t.update(cx, |v, w, cx| {
+        // Reject max_settle < settle.
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "watch",
+                "settle",
+                "2m".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "watch",
+                "max_settle",
+                "1m".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(super::settings::Action::Save, w, cx);
+        assert!(
+            !v.settings.as_ref().unwrap().saving && v.dialog == Some(Dialog::Settings),
+            "invalid max_settle < settle must not save"
+        );
+    });
+    t.update(cx, |v, w, cx| {
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "watch",
+                "settle",
+                "45s".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "watch",
+                "max_settle",
+                "2m".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Text(
+                "watch",
+                "poll",
+                "30s".into(),
+            )),
+            w,
+            cx,
+        );
+        v.settings_action(super::settings::Action::Save, w, cx);
+    });
+    t.wait(cx, |v, _| v.dialog.is_none());
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.snapshot.config.watch.poll_secs, 30);
+        assert_eq!(v.snapshot.config.watch.settle_secs, 45);
+        assert_eq!(v.snapshot.config.watch.max_settle_secs, 120);
+    });
+}
+
+#[gpui_kit::test]
 fn stale_skills_warning_clears_when_provider_readiness_updates(cx: &mut TestAppContext) {
     let t = TestInbox::new(cx);
     let target_key = t.update(cx, |v, _, _| {
