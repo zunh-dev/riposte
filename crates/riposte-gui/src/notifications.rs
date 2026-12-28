@@ -433,6 +433,14 @@ impl NotificationCenter {
         self.entries.iter().find(|e| e.id == id).map(|e| e.category)
     }
 
+    pub fn mark_tag_read(&mut self, tag: &str) {
+        for entry in &mut self.entries {
+            if entry.tag == tag {
+                entry.unread = false;
+            }
+        }
+    }
+
     pub fn remove_by_tag(&mut self, tag: &str) -> Option<String> {
         let pos = self.entries.iter().position(|e| e.tag == tag)?;
         self.entries.remove(pos).os_tag
@@ -778,7 +786,13 @@ impl Inbox {
         !self.week
             && !matches!(
                 self.dialog,
-                Some(Dialog::Settings | Dialog::Help | Dialog::Report(_) | Dialog::Quit)
+                Some(
+                    Dialog::Settings
+                        | Dialog::Help
+                        | Dialog::ReleaseNotes(_)
+                        | Dialog::Report(_)
+                        | Dialog::Quit
+                )
             )
             && self
                 .selected
@@ -890,6 +904,11 @@ impl Inbox {
         let center_visible = self.dialog == Some(Dialog::Notices)
             && self.notifications.filter.matches(NotificationCategory::App);
         let show_toast = !self.update_dismissed && self.snapshot.config.alerts.in_app;
+        let preview = self
+            .available_update_notes
+            .as_ref()
+            .and_then(ReleaseNotes::notification_preview)
+            .unwrap_or_else(|| "A newer stable desktop release is ready to view on GitHub.".into());
         let _ = self.notifications.push(NewNotification {
             tag: UPDATE_NOTIFICATION_TAG.to_owned(),
             replace_tag: true,
@@ -898,7 +917,7 @@ impl Inbox {
             category: NotificationCategory::App,
             tone: NotificationTone::Info,
             title: format!("Riposte {version} is available"),
-            body: "A newer stable desktop release is ready to view on GitHub.".to_owned(),
+            body: preview,
             pr_key: None,
             action: Some(NotificationAction::OpenRelease(version)),
             created_at: Timestamp::now(),
@@ -1477,6 +1496,7 @@ impl Inbox {
                 | Dialog::Help
                 | Dialog::Notices
                 | Dialog::Picker(_)
+                | Dialog::ReleaseNotes(_)
                 | Dialog::Report(_),
             ) => true,
             Some(Dialog::Settings) => !self
@@ -1696,8 +1716,8 @@ impl Inbox {
                         .pt(px(4.))
                         .gap(px(10.))
                         .child(self.button(
-                            "View release",
-                            Intent::Send(UserAction::OpenRelease { version: *version }),
+                            "What's new",
+                            Intent::Show(Dialog::ReleaseNotes(*version)),
                             cx,
                         ))
                         .child(self.link("Hide", Intent::DismissUpdate, cx)),
@@ -1856,8 +1876,8 @@ impl Inbox {
                             .pt(px(2.))
                             .gap(px(10.))
                             .child(self.button(
-                                "View release",
-                                Intent::Send(UserAction::OpenRelease { version: *version }),
+                                "What's new",
+                                Intent::Show(Dialog::ReleaseNotes(*version)),
                                 cx,
                             ))
                             .child(self.link("Hide", Intent::DismissUpdate, cx)),

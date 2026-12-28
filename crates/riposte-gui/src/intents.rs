@@ -255,6 +255,9 @@ impl Inbox {
                     self.auto_notice_scroll = ScrollHandle::new();
                     self.notifications
                         .mark_all_read_and_hide_non_pinned_toasts();
+                } else if matches!(dialog, Dialog::ReleaseNotes(_)) {
+                    self.notifications
+                        .mark_tag_read(notifications::UPDATE_NOTIFICATION_TAG);
                 }
                 self.highlight = 0;
                 self.command_scroll = ScrollHandle::new();
@@ -457,16 +460,18 @@ impl Inbox {
                         | ActionOutcome::FocusedExternal { message },
                     ) => {
                         if !quiet {
-                            if this.dialog.is_some()
+                            let close_dialog = this.dialog.is_some()
                                 && this.dialog_generation == generation
-                                && !matches!(
+                                && (!matches!(
                                     action,
                                     UserAction::EmbeddedClosed { .. }
                                         | UserAction::OpenBrowser { .. }
                                         | UserAction::OpenRelease { .. }
-                                )
-                            {
+                                ) || (matches!(action, UserAction::OpenRelease { .. })
+                                    && matches!(this.dialog, Some(Dialog::ReleaseNotes(_)))));
+                            if close_dialog {
                                 this.dialog = None;
+                                this.dialog_feedback = None;
                                 this.focus.focus(w, cx);
                             }
                             this.push_feedback(

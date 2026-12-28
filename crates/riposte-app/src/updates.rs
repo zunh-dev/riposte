@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use riposte_core::clean::clean_single_line;
-use riposte_core::version::{RELEASE_REPO, ReleaseVersion};
+use riposte_core::version::{RELEASE_REPO, ReleaseNotes, ReleaseVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::program::{Clock, ProgramRunner, ProgramSpec};
@@ -32,6 +32,13 @@ pub struct UpdateCache {
     pub checked_at_epoch_secs: i64,
     /// Validated latest release tag observed during that check, if any.
     pub latest_version: Option<ReleaseVersion>,
+    /// Sanitized release highlights extracted from the latest release body, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_notes: Option<ReleaseNotes>,
+    /// `true` once `latest_notes` was evaluated from a release payload so legacy cache entries
+    /// written before release-notes support trigger one refresh when an update is available.
+    #[serde(default)]
+    pub notes_loaded: bool,
 }
 
 /// Result of running a passive or manual desktop update check.
@@ -43,6 +50,8 @@ pub enum UpdateCheckOutcome {
         current: ReleaseVersion,
         /// Latest validated release version.
         latest: ReleaseVersion,
+        /// Sanitized summary and highlights from the latest release, when available.
+        notes: Option<ReleaseNotes>,
         /// `true` when served from the 24-hour cache without hitting the network.
         cached: bool,
     },
@@ -72,7 +81,9 @@ pub fn resolve_update_cache_path() -> Option<PathBuf> {
 
 fn load_cache(path: &Path) -> Option<UpdateCache> {
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
+    let mut cache: UpdateCache = serde_json::from_str(&raw).ok()?;
+    cache.latest_notes = cache.latest_notes.and_then(ReleaseNotes::sanitize);
+    Some(cache)
 }
 
 fn save_cache(path: &Path, cache: &UpdateCache) {
@@ -118,11 +129,19 @@ fn save_cache(path: &Path, cache: &UpdateCache) {
 fn parse_release_payload(
     stdout: &[u8],
     current: ReleaseVersion,
-) -> Result<Option<ReleaseVersion>, String> {
+) -> Result<Option<(ReleaseVersion, Option<ReleaseNotes>)>, String> {
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(stdout) else {
         return Err("Release metadata response was not valid JSON.".to_owned());
     };
     if payload.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Ok(None);
+    }
+    if payload
+        .get("prerelease")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && !current.is_prerelease()
+    {
         return Ok(None);
     }
     let Some(tag_raw) = payload.get("tag_name").and_then(serde_json::Value::as_str) else {
@@ -131,8 +150,11 @@ fn parse_release_payload(
     let Some(latest) = ReleaseVersion::parse(tag_raw) else {
         return Err("Latest release tag did not match Riposte's version format.".to_owned());
     };
-    let _ = current;
-    Ok(Some(latest))
+    let notes = payload
+        .get("body")
+        .and_then(serde_json::Value::as_str)
+        .and_then(ReleaseNotes::parse);
+    Ok(Some((latest, notes)))
 }
 
 /// Checks whether a newer Riposte release is available.
@@ -153,13 +175,21 @@ pub async fn check_for_updates(
 
     let now_secs = clock.now().as_second();
     let interval_secs = i64::try_from(UPDATE_CHECK_INTERVAL.as_secs()).unwrap_or(86_400);
-    if !force
+    let legacy_cached_fallback = if !force
         && let Some(cache) = cache_path.and_then(load_cache)
         && now_secs >= cache.checked_at_epoch_secs
         && now_secs.saturating_sub(cache.checked_at_epoch_secs) < interval_secs
     {
-        return outcome_for_latest(current, cache.latest_version.unwrap_or(current), true);
-    }
+        let cached_latest = cache.latest_version.unwrap_or(current);
+        if !cached_latest.is_newer_than(current) || cache.notes_loaded {
+            return outcome_for_latest(current, cached_latest, cache.latest_notes, true);
+        }
+        // Legacy cache predates release notes: try one live refresh, falling back to the cached
+        // update rather than returning Unavailable if offline.
+        Some(cached_latest)
+    } else {
+        None
+    };
 
     let endpoint = format!("repos/{RELEASE_REPO}/releases/latest");
     let spec = ProgramSpec::new("gh")
@@ -168,6 +198,9 @@ pub async fn check_for_updates(
     let output = match runner.run(&spec).await {
         Ok(out) if out.success() => out,
         Ok(out) => {
+            if let Some(cached_latest) = legacy_cached_fallback {
+                return outcome_for_latest(current, cached_latest, None, true);
+            }
             let detail = clean_single_line(&String::from_utf8_lossy(&out.stderr));
             let reason = if detail.is_empty() {
                 format!(
@@ -180,6 +213,9 @@ pub async fn check_for_updates(
             return UpdateCheckOutcome::Unavailable { reason };
         }
         Err(err) => {
+            if let Some(cached_latest) = legacy_cached_fallback {
+                return outcome_for_latest(current, cached_latest, None, true);
+            }
             return UpdateCheckOutcome::Unavailable {
                 reason: format!(
                     "Could not check for updates: {}",
@@ -189,8 +225,8 @@ pub async fn check_for_updates(
         }
     };
 
-    let latest = match parse_release_payload(&output.stdout, current) {
-        Ok(Some(latest)) => latest,
+    let (latest, notes) = match parse_release_payload(&output.stdout, current) {
+        Ok(Some(parsed)) => parsed,
         Ok(None) => {
             return UpdateCheckOutcome::UpToDate {
                 current,
@@ -198,7 +234,12 @@ pub async fn check_for_updates(
                 cached: false,
             };
         }
-        Err(reason) => return UpdateCheckOutcome::Unavailable { reason },
+        Err(reason) => {
+            if let Some(cached_latest) = legacy_cached_fallback {
+                return outcome_for_latest(current, cached_latest, None, true);
+            }
+            return UpdateCheckOutcome::Unavailable { reason };
+        }
     };
 
     if let Some(path) = cache_path {
@@ -207,22 +248,26 @@ pub async fn check_for_updates(
             &UpdateCache {
                 checked_at_epoch_secs: now_secs,
                 latest_version: Some(latest),
+                latest_notes: notes.clone(),
+                notes_loaded: true,
             },
         );
     }
 
-    outcome_for_latest(current, latest, false)
+    outcome_for_latest(current, latest, notes, false)
 }
 
 fn outcome_for_latest(
     current: ReleaseVersion,
     latest: ReleaseVersion,
+    notes: Option<ReleaseNotes>,
     cached: bool,
 ) -> UpdateCheckOutcome {
     if latest.is_newer_than(current) {
         UpdateCheckOutcome::UpdateAvailable {
             current,
             latest,
+            notes,
             cached,
         }
     } else {
@@ -324,10 +369,13 @@ mod tests {
         let cache_path = dir.path().join("update-check.json");
         let clock = FakeClock::new(Timestamp::from_second(1_766_400_000).expect("ts"));
         let runner = MockRunner::ok(
-            r#"{"tag_name":"v0.7.0","html_url":"https://evil.example/phish","draft":false}"#,
+            r#"{"tag_name":"v0.7.0","html_url":"https://evil.example/phish","draft":false,"body":"Introduces Desktop Inbox.\n\n## What’s new\n\n- **Native Desktop Inbox:** Fast PR triage.\n\n## Downloads\n\n- dmg"}"#,
         );
         let current = ReleaseVersion::parse("0.6.4").expect("v0.6.4");
         let expected_latest = ReleaseVersion::parse("0.7.0").expect("v0.7.0");
+        let expected_notes = ReleaseNotes::parse(
+            "Introduces Desktop Inbox.\n\n## What’s new\n\n- **Native Desktop Inbox:** Fast PR triage.",
+        );
 
         let first =
             check_for_updates(current, true, false, Some(&cache_path), &runner, &clock).await;
@@ -336,6 +384,7 @@ mod tests {
             UpdateCheckOutcome::UpdateAvailable {
                 current,
                 latest: expected_latest,
+                notes: expected_notes.clone(),
                 cached: false,
             }
         );
@@ -345,7 +394,7 @@ mod tests {
             "https://github.com/zunh-dev/riposte/releases/tag/v0.7.0"
         );
 
-        // Within 24h, passive check hits cache without spawning gh again.
+        // Within 24h, passive check hits cache without spawning gh again and preserves notes.
         clock.advance(Duration::from_hours(1));
         let second =
             check_for_updates(current, true, false, Some(&cache_path), &runner, &clock).await;
@@ -354,6 +403,7 @@ mod tests {
             UpdateCheckOutcome::UpdateAvailable {
                 current,
                 latest: expected_latest,
+                notes: expected_notes.clone(),
                 cached: true,
             }
         );
@@ -367,6 +417,7 @@ mod tests {
             UpdateCheckOutcome::UpdateAvailable {
                 current,
                 latest: expected_latest,
+                notes: expected_notes.clone(),
                 cached: false,
             }
         );
@@ -381,10 +432,112 @@ mod tests {
             UpdateCheckOutcome::UpdateAvailable {
                 current,
                 latest: expected_latest,
+                notes: expected_notes,
                 cached: false,
             }
         );
         assert_eq!(runner.call_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn legacy_cache_without_notes_refreshes_once_and_empty_body_caches_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = dir.path().join("update-check.json");
+        let clock = FakeClock::new(Timestamp::from_second(1_766_400_000).expect("ts"));
+        let current = ReleaseVersion::parse("0.7.2").expect("v0.7.2");
+        let expected_latest = ReleaseVersion::parse("0.8.0").expect("v0.8.0");
+
+        // Legacy cache written before release-notes support lacks `latest_notes` and `notes_loaded`.
+        fs::write(
+            &cache_path,
+            r#"{"checked_at_epoch_secs":1766399900,"latest_version":{"major":0,"minor":8,"patch":0,"rc":null}}"#,
+        )
+        .expect("write legacy cache");
+
+        let runner = MockRunner::ok(r#"{"tag_name":"v0.8.0","draft":false,"body":""}"#);
+        let first =
+            check_for_updates(current, true, false, Some(&cache_path), &runner, &clock).await;
+        assert_eq!(
+            first,
+            UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest: expected_latest,
+                notes: None,
+                cached: false,
+            }
+        );
+        assert_eq!(runner.call_count(), 1);
+
+        // Subsequent passive check honors the 24h cache even when the release body was empty.
+        clock.advance(Duration::from_hours(1));
+        let second =
+            check_for_updates(current, true, false, Some(&cache_path), &runner, &clock).await;
+        assert_eq!(
+            second,
+            UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest: expected_latest,
+                notes: None,
+                cached: true,
+            }
+        );
+        assert_eq!(runner.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn offline_legacy_cache_falls_back_to_cached_update_and_prerelease_ignored_for_stable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_path = dir.path().join("update-check.json");
+        let clock = FakeClock::new(Timestamp::from_second(1_766_400_000).expect("ts"));
+        let current = ReleaseVersion::parse("0.7.2").expect("v0.7.2");
+        let expected_latest = ReleaseVersion::parse("0.8.0").expect("v0.8.0");
+
+        fs::write(
+            &cache_path,
+            r#"{"checked_at_epoch_secs":1766399900,"latest_version":{"major":0,"minor":8,"patch":0,"rc":null}}"#,
+        )
+        .expect("write legacy cache");
+
+        let offline_runner = MockRunner {
+            response: Mutex::new(Ok(ProgramOutput {
+                status_code: 1,
+                stdout: Vec::new(),
+                stderr: b"offline".to_vec(),
+            })),
+            calls: Mutex::new(Vec::new()),
+        };
+        let outcome = check_for_updates(
+            current,
+            true,
+            false,
+            Some(&cache_path),
+            &offline_runner,
+            &clock,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest: expected_latest,
+                notes: None,
+                cached: true,
+            }
+        );
+
+        let prerelease_runner = MockRunner::ok(
+            r#"{"tag_name":"v0.8.0","draft":false,"prerelease":true,"body":"Beta"}"#,
+        );
+        let stable_out =
+            check_for_updates(current, true, true, None, &prerelease_runner, &clock).await;
+        assert_eq!(
+            stable_out,
+            UpdateCheckOutcome::UpToDate {
+                current,
+                latest: current,
+                cached: false,
+            }
+        );
     }
 
     #[tokio::test]

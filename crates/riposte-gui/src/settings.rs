@@ -850,11 +850,19 @@ impl Inbox {
                                 .child(label(update_detail, 12.5, c.sub)),
                         )
                         .when_some(self.available_update, |e, latest| {
-                            e.child(self.primary(
-                                "View release",
-                                Intent::Send(UserAction::OpenRelease { version: latest }),
-                                cx,
-                            ))
+                            if s.is_dirty() {
+                                e.child(self.primary(
+                                    "View release",
+                                    Intent::Send(UserAction::OpenRelease { version: latest }),
+                                    cx,
+                                ))
+                            } else {
+                                e.child(self.primary(
+                                    "What's new",
+                                    Intent::Show(Dialog::ReleaseNotes(latest)),
+                                    cx,
+                                ))
+                            }
                         })
                         .child(self.button(
                             if self.update_checking {

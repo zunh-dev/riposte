@@ -41,7 +41,7 @@ use riposte_core::{
     board::{AttentionGroup, BoardItem},
     clean::clean_single_line as clean,
     pull::PrKey,
-    version::ReleaseVersion,
+    version::{ReleaseNotes, ReleaseVersion},
 };
 use std::{
     collections::BTreeMap,
@@ -1023,6 +1023,7 @@ struct Inbox {
     notifications: notifications::NotificationCenter,
     dialog_feedback: Option<String>,
     available_update: Option<ReleaseVersion>,
+    available_update_notes: Option<ReleaseNotes>,
     update_dismissed: bool,
     update_status: Option<String>,
     update_checking: bool,
@@ -1193,6 +1194,7 @@ impl Inbox {
             notifications,
             dialog_feedback: None,
             available_update: None,
+            available_update_notes: None,
             update_dismissed: false,
             update_status: None,
             update_checking: false,
@@ -1286,16 +1288,24 @@ impl Inbox {
         cx: &mut Context<Self>,
     ) {
         match outcome {
-            UpdateCheckOutcome::UpdateAvailable { latest, .. } => {
+            UpdateCheckOutcome::UpdateAvailable { latest, notes, .. } => {
                 if self.available_update != Some(latest) || force {
                     self.update_dismissed = false;
                 }
                 self.available_update = Some(latest);
+                self.available_update_notes = notes;
+                if matches!(self.dialog, Some(Dialog::ReleaseNotes(_))) {
+                    self.dialog = Some(Dialog::ReleaseNotes(latest));
+                }
                 self.update_status = Some(format!("Riposte {latest} is available."));
                 self.push_update_notification(latest, cx);
             }
             UpdateCheckOutcome::UpToDate { current, .. } => {
                 self.available_update = None;
+                self.available_update_notes = None;
+                if matches!(self.dialog, Some(Dialog::ReleaseNotes(_))) {
+                    self.dialog = None;
+                }
                 let _ = self
                     .notifications
                     .remove_by_tag(notifications::UPDATE_NOTIFICATION_TAG);

@@ -37,7 +37,7 @@ Riposte ingests untrusted text authored by external GitHub users, launches codin
 | Destination | Data sent | When |
 |---|---|---|
 | GitHub (`github.com`) | Read-only GraphQL/REST queries and event streams via `gh` | While the dashboard is open or a skill command runs |
-| GitHub Releases (`github.com/zunh-dev/riposte`) | Read-only `releases/latest` tag query via `gh` (no user or workspace metadata) | Desktop app only, at most once every 24 hours when `[updates].check = true` (opt-out) or on explicit manual check |
+| GitHub Releases (`github.com/zunh-dev/riposte`) | Read-only `releases/latest` tag and release-body query via `gh` (no user or workspace metadata; body highlights are sanitized to bounded plain text with link URLs stripped, and download buttons open only `ReleaseVersion::github_release_url()`) | Desktop app only, at most once every 24 hours when `[updates].check = true` (opt-out) or on explicit manual check |
 | Selected coding agent CLI (`claude`, `agy`, `codex`, `grok`) | Weekly report facts (PR titles, GitHub URLs, wait actors, aggregate metrics — no code or comment bodies) | Only when you explicitly trigger weekly report drafting |
 
 Riposte sends zero telemetry, zero analytics, and zero crash dumps. Automatic desktop release checks can be disabled with `[updates] check = false` in `config.toml` or Settings; demo mode never checks the network.
