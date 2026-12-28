@@ -20,6 +20,7 @@ pub enum Dialog {
     Settings,
     Help,
     Notices,
+    ReleaseNotes(ReleaseVersion),
     Report(Arc<str>),
     Quit,
     Launch(PrKey, WorkflowKind, AgentProvider),
@@ -855,6 +856,15 @@ impl Inbox {
                 Show(Dialog::Notices),
             ),
             ("Check for updates", String::new(), CheckUpdates),
+        ]);
+        if let Some(latest) = self.available_update {
+            commands.push((
+                "What's new in Riposte",
+                String::new(),
+                Show(Dialog::ReleaseNotes(latest)),
+            ));
+        }
+        commands.extend([
             (
                 "Settings",
                 if cfg!(target_os = "macos") {
@@ -937,6 +947,7 @@ impl Inbox {
             Dialog::Commands => ("Commands", self.commands(cx)),
             Dialog::Help => ("Keyboard shortcuts", self.help()),
             Dialog::Notices => return self.notification_center_popover(w, cx),
+            Dialog::ReleaseNotes(version) => return self.release_notes_modal(*version, w, cx),
             Dialog::Report(text) => (
                 "Weekly report",
                 div()
@@ -1033,5 +1044,207 @@ impl Inbox {
                             .child(form.flex_shrink_0()),
                     ),
             )
+    }
+
+    fn release_notes_modal(&self, version: ReleaseVersion, w: &Window, cx: &Context<Self>) -> Div {
+        let c = self.colors;
+        let current_version = env!("CARGO_PKG_VERSION");
+        let notes = (self.available_update == Some(version))
+            .then_some(self.available_update_notes.as_ref())
+            .flatten();
+
+        let mut body = col().px(px(22.)).py(px(16.)).gap(px(14.)).flex_shrink_0();
+        if let Some(notes) = notes {
+            if let Some(summary) = notes.summary.as_deref() {
+                let summary_text = clean(summary);
+                if !summary_text.is_empty() {
+                    body = body.child(
+                        div()
+                            .text_size(px(14.))
+                            .line_height(px(21.))
+                            .text_color(rgb(c.second))
+                            .child(summary_text),
+                    );
+                }
+            }
+            if !notes.highlights.is_empty() {
+                if notes.summary.is_some() {
+                    body = body.child(bold("Highlights", 12., c.sub));
+                }
+                let mut list = col().gap(px(10.));
+                for item in &notes.highlights {
+                    let mut text_col = col().flex_1().min_w_0().gap(px(3.));
+                    if let Some(title) = item.title.as_deref() {
+                        text_col = text_col.child(bold(title, 13.5, c.ink));
+                    }
+                    text_col = text_col.child(
+                        div()
+                            .text_size(px(13.))
+                            .line_height(px(19.))
+                            .text_color(rgb(c.second))
+                            .child(clean(&item.detail)),
+                    );
+                    list = list.child(
+                        row()
+                            .items_start()
+                            .gap(px(10.))
+                            .p(px(12.))
+                            .rounded(px(8.))
+                            .bg(rgb(c.side))
+                            .border_1()
+                            .border_color(rgb(c.cut))
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(c.accent)),
+                            )
+                            .child(text_col),
+                    );
+                }
+                body = body.child(list);
+            }
+            if notes.truncated {
+                body = body.child(label(
+                    "More changes are listed in the full release notes on GitHub.",
+                    12.5,
+                    c.sub,
+                ));
+            }
+        } else {
+            body = body.child(
+                col()
+                    .p(px(14.))
+                    .rounded(px(8.))
+                    .bg(rgb(c.side))
+                    .border_1()
+                    .border_color(rgb(c.cut))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .line_height(px(20.))
+                            .text_color(rgb(c.second))
+                            .child(
+                                "Release highlights are not available for this version yet. Open GitHub to read the full changelog and download the update.",
+                            ),
+                    ),
+            );
+        }
+
+        let scroll_chrome = if self.dialog_feedback.is_some() {
+            320.
+        } else {
+            280.
+        };
+        let card = col()
+            .id("release-notes-modal")
+            .test_support()
+            .w(px(580.))
+            .max_h((w.viewport_size().height - px(120.)).max(px(280.)))
+            .shadow_xl()
+            .bg(rgb(c.paper))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .rounded(px(14.))
+            .overflow_hidden()
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .px(px(22.))
+                    .py(px(18.))
+                    .gap(px(12.))
+                    .border_b_1()
+                    .border_color(rgb(c.cut))
+                    .child(
+                        col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(bold(
+                                format!("What's new in Riposte v{version}"),
+                                19.,
+                                c.ink,
+                            ))
+                            .child(label(
+                                format!("You're currently on v{current_version}"),
+                                12.5,
+                                c.sub,
+                            )),
+                    )
+                    .child(
+                        self.control(
+                            "release-notes-close",
+                            row()
+                                .w(px(28.))
+                                .h(px(28.))
+                                .rounded(px(6.))
+                                .justify_center()
+                                .hover(|e| e.bg(rgb(c.hover)))
+                                .child(Glyph::Close.draw(15., c.sub)),
+                            Cancel,
+                            cx,
+                        ),
+                    ),
+            )
+            .when_some(self.dialog_feedback.as_ref(), |e, msg| {
+                e.child(
+                    row()
+                        .id("release-notes-inline-feedback")
+                        .test_support()
+                        .flex_shrink_0()
+                        .mx(px(22.))
+                        .mt(px(12.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(c.gold))
+                        .border_1()
+                        .border_color(rgb(c.need))
+                        .child(bold(msg, 13., c.need).flex_1()),
+                )
+            })
+            .child(
+                div()
+                    .id("dialog-content")
+                    .min_h_0()
+                    .max_h((w.viewport_size().height - px(scroll_chrome)).max(px(120.)))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.dialog_scroll)
+                    .child(body),
+            )
+            .child(
+                row()
+                    .flex_shrink_0()
+                    .px(px(22.))
+                    .py(px(14.))
+                    .gap(px(10.))
+                    .border_t_1()
+                    .border_color(rgb(c.cut))
+                    .bg(rgb(c.side))
+                    .child(label(
+                        format!("github.com/{}", riposte_core::version::RELEASE_REPO),
+                        12.,
+                        c.sub,
+                    ))
+                    .child(space())
+                    .child(self.button("Close", Cancel, cx))
+                    .child(self.primary(
+                        "Download on GitHub",
+                        Send(UserAction::OpenRelease { version }),
+                        cx,
+                    )),
+            );
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x0a0c1a70))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
     }
 }

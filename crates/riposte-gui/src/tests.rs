@@ -1751,7 +1751,7 @@ fn embedded_setup_enters_inbox_on_zero_exit_and_preserves_failure_output(cx: &mu
 #[gpui_kit::test]
 fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut TestAppContext) {
     use riposte_app::updates::UpdateCheckOutcome;
-    use riposte_core::version::ReleaseVersion;
+    use riposte_core::version::{ReleaseNotes, ReleaseVersion};
 
     let t = TestInbox::new(cx);
     // Demo mode never automatically starts a network update check.
@@ -1759,14 +1759,19 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
         assert!(!v.update_checking && v.available_update.is_none());
     });
 
-    // Simulate discovering a newer version, verify banner + dismissal.
+    // Simulate discovering a newer version with release notes, verify toast preview, What's new
+    // modal, validated GitHub download link, and dismissal.
     let current = ReleaseVersion::parse("0.6.4").unwrap();
     let latest = ReleaseVersion::parse("0.7.0").unwrap();
+    let notes = ReleaseNotes::parse(
+        "Introduces Desktop Inbox with unified notifications.\n\n## What’s new\n\n- **Unified notifications:** Floating toasts and Notification Center.\n- **Smart repo discovery:** One-click folder linking.\n\n## Downloads\n\n- Riposte.dmg",
+    );
     t.update(cx, |v, _, cx| {
         v.apply_update_outcome(
             UpdateCheckOutcome::UpdateAvailable {
                 current,
                 latest,
+                notes: notes.clone(),
                 cached: false,
             },
             false,
@@ -1775,30 +1780,101 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
         cx.notify();
     });
     t.draw(cx);
-    t.update(cx, |_, w, _| {
-        assert!(w.try_find("View release").is_some());
+    t.update(cx, |v, w, _| {
+        assert!(w.try_find("What's new").is_some());
+        assert!(w.try_find("Hide").is_some());
+        let entry = v
+            .notifications
+            .entries()
+            .iter()
+            .find(|e| e.tag == super::notifications::UPDATE_NOTIFICATION_TAG)
+            .expect("update notification entry");
+        assert_eq!(
+            entry.body,
+            "Introduces Desktop Inbox with unified notifications."
+        );
+        assert!(entry.unread);
+    });
+
+    // Clicking What's new opens the dedicated modal and marks the update notification read.
+    t.click(cx, "What's new");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::ReleaseNotes(latest)));
+        assert!(w.try_find("release-notes-modal").is_some());
+        assert!(w.try_find("Download on GitHub").is_some());
+        assert!(w.try_find("Close").is_some());
+        let entry = v
+            .notifications
+            .entries()
+            .iter()
+            .find(|e| e.tag == super::notifications::UPDATE_NOTIFICATION_TAG)
+            .expect("update notification entry");
+        assert!(!entry.unread);
+    });
+
+    // Keyboard scroll and Escape close the modal cleanly and return to the board.
+    t.keys(cx, "j");
+    t.keys(cx, "escape");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog.is_none());
+        assert!(w.try_find("What's new").is_some());
         assert!(w.try_find("Hide").is_some());
     });
-    t.click(cx, "View release");
-    t.wait(cx, |v, _| {
-        v.notifications.latest_entry().is_some_and(|e| {
-            e.body
-                .contains("https://github.com/zunh-dev/riposte/releases/tag/v0.7.0")
-        })
+
+    // Re-open via Notification Center and verify Download on GitHub opens the validated URL and
+    // closes the release-notes modal so feedback toast renders cleanly.
+    t.click(cx, "Notifications");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Notices));
+        assert!(w.try_find("What's new").is_some());
     });
+    t.click(cx, "What's new");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::ReleaseNotes(latest)));
+        assert!(w.try_find("release-notes-modal").is_some());
+    });
+    t.click(cx, "Download on GitHub");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none()
+            && v.notifications.latest_entry().is_some_and(|e| {
+                e.body
+                    .contains("https://github.com/zunh-dev/riposte/releases/tag/v0.7.0")
+            })
+    });
+
+    // Hiding dismisses the update toast.
     t.click(cx, "Hide");
     t.update(cx, |v, w, _| {
         assert!(v.update_dismissed);
-        assert!(w.try_find("View release").is_none());
+        assert!(w.try_find("What's new").is_none());
     });
 
-    // Open Settings -> Health in demo mode: renders Doctor + Skills and keeps disk untouched.
+    // Commands palette still exposes "What's new in Riposte" even after hiding the toast.
+    t.click(cx, "Commands");
+    t.keys(cx, "w h a t");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Commands));
+        assert!(w.try_find("What's new in Riposte").is_some());
+    });
+    t.click(cx, "What's new in Riposte");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::ReleaseNotes(latest)));
+        assert!(w.try_find("release-notes-modal").is_some());
+    });
+    t.click(cx, "Close");
+    t.update(cx, |v, _, _| {
+        assert!(v.dialog.is_none());
+    });
+
+    // Open Settings -> Health in demo mode: renders Doctor + Skills + What's new button for clean
+    // Settings and keeps disk untouched.
     t.click(cx, "Settings");
     t.wait(cx, |v, _| v.settings.is_some());
     t.click(cx, "settings-Health");
     t.update(cx, |v, w, _| {
         let s = v.settings.as_ref().unwrap();
         assert!(s.health.is_some());
+        assert!(w.try_find("What's new").is_some());
         assert!(w.try_find("Install / update skills").is_some());
         assert!(w.try_find("Check for updates").is_some());
     });
@@ -1818,6 +1894,116 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
                 .as_deref()
                 .is_some_and(|m| m.contains("Demo mode"))
         );
+    });
+
+    // Opening What's new from clean Health transitions to the dedicated release-notes modal.
+    t.click(cx, "What's new");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::ReleaseNotes(latest)));
+        assert!(w.try_find("release-notes-modal").is_some());
+    });
+    t.click(cx, "release-notes-close");
+    t.update(cx, |v, _, _| {
+        assert!(v.dialog.is_none());
+    });
+
+    // When Settings has unsaved edits, Health keeps "View release" so edits are never discarded.
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.click(cx, "settings-General");
+    t.click(cx, "toggle-emoji");
+    t.click(cx, "settings-Health");
+    t.update(cx, |v, w, _| {
+        let s = v.settings.as_ref().unwrap();
+        assert!(s.is_dirty());
+        assert!(w.try_find("View release").is_some());
+        assert!(w.try_find("What's new").is_none());
+    });
+    t.click(cx, "Cancel");
+    t.update(cx, |v, _, _| {
+        assert!(v.dialog.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn update_release_notes_modal_falls_back_cleanly_when_body_is_missing(cx: &mut TestAppContext) {
+    use riposte_app::updates::UpdateCheckOutcome;
+    use riposte_core::version::ReleaseVersion;
+
+    let t = TestInbox::new(cx);
+    let current = ReleaseVersion::parse("0.7.2").unwrap();
+    let latest = ReleaseVersion::parse("0.8.0").unwrap();
+    t.update(cx, |v, _, cx| {
+        v.apply_update_outcome(
+            UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest,
+                notes: None,
+                cached: false,
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(w.try_find("What's new").is_some());
+        let entry = v
+            .notifications
+            .entries()
+            .iter()
+            .find(|e| e.tag == super::notifications::UPDATE_NOTIFICATION_TAG)
+            .expect("update entry");
+        assert_eq!(
+            entry.body,
+            "A newer stable desktop release is ready to view on GitHub."
+        );
+    });
+    t.click(cx, "What's new");
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::ReleaseNotes(latest)));
+        assert!(w.try_find("release-notes-modal").is_some());
+        assert!(w.try_find("Download on GitHub").is_some());
+    });
+
+    // Inline feedback renders inside the release-notes modal when an error occurs.
+    t.update(cx, |v, _, cx| {
+        v.dialog_feedback = Some("Could not open browser.".into());
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("release-notes-inline-feedback").is_some());
+    });
+
+    // Applying a newer version while open refreshes the open modal target instead of going stale.
+    let newer = ReleaseVersion::parse("0.8.1").unwrap();
+    t.update(cx, |v, _, cx| {
+        v.apply_update_outcome(
+            UpdateCheckOutcome::UpdateAvailable {
+                current,
+                latest: newer,
+                notes: None,
+                cached: false,
+            },
+            false,
+            cx,
+        );
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(v.dialog == Some(Dialog::ReleaseNotes(newer)));
+    });
+
+    t.click(cx, "Download on GitHub");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none()
+            && v.notifications.latest_entry().is_some_and(|e| {
+                e.body
+                    .contains("https://github.com/zunh-dev/riposte/releases/tag/v0.8.1")
+            })
     });
 }
 

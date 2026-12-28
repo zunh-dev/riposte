@@ -208,7 +208,7 @@ impl Inbox {
             Some(Dialog::Hold { .. } | Dialog::Launch(..) | Dialog::Quit) => F::GoAhead,
             Some(Dialog::Session(_)) => F::Stop,
             Some(Dialog::Notices) => F::AutoNotice,
-            Some(Dialog::Help | Dialog::Report(_)) => F::Dialog,
+            Some(Dialog::Help | Dialog::Report(_) | Dialog::ReleaseNotes(_)) => F::Dialog,
             None if self.week => F::Week,
             None => F::Board,
         };
