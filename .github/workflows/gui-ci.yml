@@ -1,0 +1,88 @@
+name: GUI CI
+
+on:
+  push:
+    branches: [main]
+    # Refresh main's shared Cargo/Zig cache only when cache-key inputs change;
+    # normal code PRs are already checked against latest main before merging.
+    paths:
+      - .github/workflows/gui-ci.yml
+      - crates/riposte-gui/Cargo.lock
+      - mise.lock
+      - rust-toolchain.toml
+      - scripts/install-zig.sh
+  pull_request:
+    paths:
+      - .github/workflows/gui-ci.yml
+      - Cargo.toml
+      - rustfmt.toml
+      - mise.toml
+      - mise.lock
+      - rust-toolchain.toml
+      - scripts/install-zig.sh
+      - "crates/riposte-gui/**"
+      - "crates/riposte-core/**"
+      - "crates/riposte-app/**"
+      - "skills/**"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gui-check:
+    name: GUI Check (Linux)
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            cmake \
+            curl \
+            file \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb-xkb-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            pkg-config \
+            xz-utils
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ~/.cache/riposte-zig
+          key: zig-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-zig.sh') }}
+      - name: Install pinned Zig 0.17.1 for libghostty-vt
+        run: |
+          zig_bin="$(scripts/install-zig.sh)"
+          printf 'ZIG=%s\n' "$zig_bin" >> "$GITHUB_ENV"
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          install_args: rust cargo-deny
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            crates/riposte-gui/target
+          key: cargo-gui-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/riposte-gui/Cargo.lock', 'mise.lock', 'rust-toolchain.toml', 'scripts/install-zig.sh') }}
+          restore-keys: |
+            cargo-gui-${{ runner.os }}-${{ runner.arch }}-
+      - run: mise run gui-check
