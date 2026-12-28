@@ -494,6 +494,9 @@ pub struct CoalescedAlert {
     pub dedup_keys: Vec<String>,
     /// `true` when this alert summarizes deferred events after quiet hours ended.
     pub from_quiet_summary: bool,
+    /// Monotonic backend claim batch identifier correlating OS and in-app copies of one claim.
+    #[serde(default)]
+    pub claim_id: Option<u64>,
 }
 
 /// Pure result of evaluating current alert candidates against deduplication, focus, and quiet
@@ -714,6 +717,7 @@ pub fn coalesce_alerts(events: &[AlertEvent], from_quiet_summary: bool) -> Optio
         events: ordered,
         dedup_keys,
         from_quiet_summary,
+        claim_id: None,
     })
 }
 
@@ -940,6 +944,9 @@ pub struct DesktopNotification {
     /// Underlying alert deduplication key when this notification represents one PR alert event.
     #[serde(default)]
     pub dedup_key: Option<String>,
+    /// Monotonic backend claim batch identifier correlating OS and in-app copies of one claim.
+    #[serde(default)]
+    pub claim_id: Option<u64>,
     /// Strictly read-only interactive buttons.
     pub actions: Vec<DesktopNotificationAction>,
 }
@@ -1008,6 +1015,7 @@ pub fn format_agent_desktop_notification(
         pr_key: Some(pr_key.clone()),
         pr_keys: vec![pr_key.clone()],
         dedup_key: None,
+        claim_id: None,
         actions: vec![
             DesktopNotificationAction {
                 kind: DesktopNotificationActionKind::OpenInRiposte,
@@ -1046,6 +1054,7 @@ pub fn format_desktop_notification(alert: &CoalescedAlert) -> DesktopNotificatio
             pr_key: Some(first.pr_key.clone()),
             pr_keys: vec![first.pr_key.clone()],
             dedup_key: Some(first.dedup_key.clone()),
+            claim_id: alert.claim_id,
             actions: vec![
                 DesktopNotificationAction {
                     kind: DesktopNotificationActionKind::OpenInRiposte,
@@ -1106,6 +1115,7 @@ pub fn format_desktop_notification(alert: &CoalescedAlert) -> DesktopNotificatio
         pr_key: None,
         pr_keys: alert.pr_keys.clone(),
         dedup_key: None,
+        claim_id: alert.claim_id,
         actions: vec![DesktopNotificationAction {
             kind: DesktopNotificationActionKind::OpenInRiposte,
             label: "Open Riposte".to_owned(),
@@ -2065,6 +2075,7 @@ mod tests {
             events: Vec::new(),
             dedup_keys: Vec::new(),
             from_quiet_summary: false,
+            claim_id: None,
         };
         assert_eq!(
             format_desktop_notification(&empty_events_single).title,

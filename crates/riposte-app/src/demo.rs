@@ -905,6 +905,7 @@ impl DemoState {
                 deferred_count: 0,
                 last_alert: None,
                 alert_feed: Vec::new(),
+                alert_feed_overflow: None,
             },
             action_state: ActionStateSnapshot {
                 pending_action_id: None,

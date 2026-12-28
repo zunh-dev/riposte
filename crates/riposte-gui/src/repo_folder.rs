@@ -409,7 +409,6 @@ impl Inbox {
                             format!("Linked {} to {}.", clean(&repo_slug), clean(&config_folder),),
                             notifications::NotificationTone::Success,
                             None,
-                            true,
                             cx,
                         );
                         let fresh = this.client.subscribe().borrow().clone();

@@ -54,8 +54,8 @@ impl Inbox {
         match action {
             Preferences(action) => self.settings_action(action, window, cx),
             Explain(message) => {
-                if self.dialog == Some(Dialog::Notices) {
-                    self.notices_feedback = Some(message.into());
+                if self.dialog.is_some() {
+                    self.dialog_feedback = Some(message.into());
                 } else {
                     self.push_feedback(message, notifications::NotificationTone::Info, cx);
                 }
@@ -71,10 +71,23 @@ impl Inbox {
                 self.focus.focus(window, cx);
             }
             Scroll(down, page) => {
-                if self.dialog == Some(Dialog::Notices) {
-                    self.notices_feedback = None;
+                if self.dialog.is_some() {
+                    self.dialog_feedback = None;
                 }
-                let scroll = if self.dialog.is_some() {
+                let scroll = if self.dialog == Some(Dialog::Notices) {
+                    let auto_has_overflow = self.snapshot.config.auto_exposure.is_some()
+                        && self.auto_notice_scroll.max_offset().y > px(0.);
+                    let auto_at_bottom = self.auto_notice_scroll.max_offset().y
+                        + self.auto_notice_scroll.offset().y
+                        <= px(1.);
+                    let auto_scrolled = self.auto_notice_scroll.offset().y < px(-1.);
+                    if auto_has_overflow && ((down && !auto_at_bottom) || (!down && auto_scrolled))
+                    {
+                        &self.auto_notice_scroll
+                    } else {
+                        &self.dialog_scroll
+                    }
+                } else if self.dialog.is_some() {
                     &self.dialog_scroll
                 } else if self.week {
                     &self.week_scroll
@@ -148,7 +161,7 @@ impl Inbox {
             Team(team) => {
                 if self.dialog == Some(Dialog::Notices) {
                     self.dialog = None;
-                    self.notices_feedback = None;
+                    self.dialog_feedback = None;
                 }
                 self.saved_search = None;
                 self.details_focus = false;
@@ -223,7 +236,7 @@ impl Inbox {
             Week => {
                 if self.dialog == Some(Dialog::Notices) {
                     self.dialog = None;
-                    self.notices_feedback = None;
+                    self.dialog_feedback = None;
                 }
                 self.week = !self.week;
                 self.focus.focus(window, cx);
@@ -236,8 +249,10 @@ impl Inbox {
                 self.sync_palette(cx);
             }
             Show(dialog) => {
-                self.notices_feedback = None;
+                self.dialog_feedback = None;
                 if dialog == Dialog::Notices {
+                    self.notifications.filter = notifications::NotificationFilter::All;
+                    self.auto_notice_scroll = ScrollHandle::new();
                     self.notifications
                         .mark_all_read_and_hide_non_pinned_toasts();
                 }
@@ -267,7 +282,7 @@ impl Inbox {
                 }
             }
             OpenSettingsPage(page) => {
-                self.notices_feedback = None;
+                self.dialog_feedback = None;
                 self.highlight = 0;
                 self.command_scroll = ScrollHandle::new();
                 self.dialog_scroll = ScrollHandle::new();
@@ -281,7 +296,7 @@ impl Inbox {
                 if self.settings.as_ref().is_some_and(|s| s.saving) {
                     return;
                 }
-                self.notices_feedback = None;
+                self.dialog_feedback = None;
                 self.settings = None;
                 self.dialog = None;
                 self.focus.focus(window, cx);
@@ -294,6 +309,7 @@ impl Inbox {
             ClearNotifications => self.clear_all_notifications(cx),
             SetNotificationFilter(filter) => {
                 self.notifications.filter = filter;
+                self.notifications.mark_filter_read(filter);
                 self.dialog_scroll = ScrollHandle::new();
             }
             OpenNotificationPr(id, pr_key) => {
@@ -407,7 +423,6 @@ impl Inbox {
                                 "Session ended before it could open.",
                                 notifications::NotificationTone::Error,
                                 Some(session.pr_key.clone()),
-                                true,
                                 cx,
                             );
                             this.dispatch(
@@ -474,11 +489,11 @@ impl Inbox {
                     }
                     Ok(ActionOutcome::Stale { message } | ActionOutcome::Refused { message })
                     | Err(message) => {
-                        this.push_feedback(
-                            clean(&message),
-                            notifications::NotificationTone::Error,
-                            cx,
-                        );
+                        let clean_msg = clean(&message);
+                        if this.dialog.is_some() {
+                            this.dialog_feedback = Some(clean_msg.clone());
+                        }
+                        this.push_feedback(clean_msg, notifications::NotificationTone::Error, cx);
                     }
                 }
                 this.sync_panes(w, cx);

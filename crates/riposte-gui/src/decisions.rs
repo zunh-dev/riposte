@@ -1009,6 +1009,20 @@ impl Inbox {
                             .child(space())
                             .child(self.button("Cancel", Cancel, cx)),
                     )
+                    .when_some(self.dialog_feedback.as_ref(), |e, msg| {
+                        e.child(
+                            row()
+                                .id("dialog-inline-feedback")
+                                .test_support()
+                                .px(px(12.))
+                                .py(px(8.))
+                                .rounded(px(8.))
+                                .bg(rgb(c.gold))
+                                .border_1()
+                                .border_color(rgb(c.need))
+                                .child(bold(msg, 13., c.need).flex_1()),
+                        )
+                    })
                     .child(
                         div()
                             .id("dialog-content")

@@ -1451,14 +1451,15 @@ fn confirm_shortcut_explains_when_plan_is_not_scrolled_to_bottom(cx: &mut TestAp
     });
     t.click(cx, "Go ahead…");
     t.keys(cx, "y");
-    t.update(cx, |v, _, _| {
+    t.update(cx, |v, w, _| {
         assert!(matches!(v.dialog, Some(Dialog::Hold { defer: false, .. })));
         assert!(v.current().unwrap().open_hold.is_some());
         assert!(
-            v.notifications
-                .latest_entry()
-                .is_some_and(|e| e.body.contains("Scroll to the bottom"))
+            v.dialog_feedback
+                .as_deref()
+                .is_some_and(|m| m.contains("Scroll to the bottom"))
         );
+        assert!(w.try_find("dialog-inline-feedback").is_some());
     });
 }
 
@@ -3345,6 +3346,7 @@ fn floating_toasts_keep_toolbar_pinned_and_center_syncs_os_dismissals(cx: &mut T
         let mut s = (*v.snapshot).clone();
         s.alerts.alert_feed.push(AlertFeedItem {
             seq: 1,
+            batch_id: 0,
             event: pr_event.clone(),
             recorded_at: now,
         });
@@ -3634,6 +3636,7 @@ fn toast_auto_hide_respects_duration_and_stay_and_open_pr_navigates(cx: &mut Tes
         s.config.alerts.toast_duration_secs = Some(3);
         s.alerts.alert_feed.push(AlertFeedItem {
             seq: 1,
+            batch_id: 1,
             event: AlertEvent::person_needed(
                 api_key.clone(),
                 "API-402",
@@ -3685,6 +3688,7 @@ fn toast_auto_hide_respects_duration_and_stay_and_open_pr_navigates(cx: &mut Tes
         s.config.alerts.toast_duration_secs = None;
         s.alerts.alert_feed.push(AlertFeedItem {
             seq: 2,
+            batch_id: 2,
             event: AlertEvent::person_needed(
                 api_key.clone(),
                 "API-402",
@@ -3736,6 +3740,7 @@ fn toast_auto_hide_respects_duration_and_stay_and_open_pr_navigates(cx: &mut Tes
         s.config.alerts.toast_duration_secs = Some(3);
         s.alerts.alert_feed.push(AlertFeedItem {
             seq: 3,
+            batch_id: 3,
             event: AlertEvent::person_needed(
                 api_key.clone(),
                 "API-402",
@@ -3819,5 +3824,355 @@ fn toast_auto_hide_respects_duration_and_stay_and_open_pr_navigates(cx: &mut Tes
             w.try_find("toolbar-modal-scrim").is_some(),
             "non-Notices modals must occlude the fixed toolbar"
         );
+    });
+}
+
+#[gpui_kit::test]
+#[allow(clippy::too_many_lines)]
+fn review_regressions_repeat_permission_priority_layout_and_filter_sync(cx: &mut TestAppContext) {
+    use super::notifications::{NotificationFilter, NotificationTone};
+    use riposte_app::backend::AlertFeedItem;
+    use riposte_core::agent::AgentProvider;
+    use riposte_core::alert::{
+        AlertEvent, PersonNeededKind, coalesce_alerts, format_desktop_notification,
+    };
+
+    let t = TestInbox::new(cx);
+    let now = jiff::Timestamp::now();
+    let api_key = super::PrKey::parse("acme/api#121").unwrap();
+    let web_key = super::PrKey::parse("acme/web-app#95").unwrap();
+
+    // 1. [P1] Repeated permission request for the same session alerts again after OS delivery + Clear all.
+    let perm_event = AlertEvent::person_needed(
+        api_key.clone(),
+        "API-402",
+        "Claude needs permission",
+        "sess-repeat",
+        AgentProvider::Claude,
+        PersonNeededKind::Permission,
+        now,
+    );
+    let mut first_alert = coalesce_alerts(std::slice::from_ref(&perm_event), false).unwrap();
+    first_alert.claim_id = Some(1);
+    let first_os = format_desktop_notification(&first_alert);
+    t.update(cx, |v, w, cx| {
+        v.allow_system_notifications = true;
+        v.window_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        v.deliver_notification(first_os, w, cx);
+        v.clear_all_notifications(cx);
+    });
+    t.update(cx, |v, w, _| {
+        w.activate_window();
+        v.window_active
+            .store(true, std::sync::atomic::Ordering::Release);
+    });
+    t.draw(cx);
+    // Focus on web-app#95, then a second resolved-and-retriggered permission request arrives (batch 2).
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::Select(web_key.clone()), w, cx);
+        let mut s = (*v.snapshot).clone();
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 2,
+            batch_id: 2,
+            event: perm_event.clone(),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.update(cx, |v, _, _| {
+        assert_eq!(
+            v.notifications.entries().len(),
+            1,
+            "second permission request must surface after Clear all"
+        );
+        assert_eq!(v.notifications.unread_count(), 1);
+        assert!(v.notifications.has_visible_toasts());
+    });
+
+    // 2. [P2] PersonNeeded + New for the same PR in one batch keeps PersonNeeded title (never overwritten).
+    t.update(cx, |v, w, cx| {
+        v.clear_all_notifications(cx);
+        let mut s = (*v.snapshot).clone();
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 3,
+            batch_id: 3,
+            event: perm_event.clone(),
+            recorded_at: now,
+        });
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 4,
+            batch_id: 3,
+            event: AlertEvent::new_pr(api_key.clone(), "API-402", "Needs review", now),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.update(cx, |v, _, _| {
+        let entry = v.notifications.latest_entry().expect("coalesced PR entry");
+        assert_eq!(entry.title, "Claude needs permission");
+    });
+
+    // 3. [P2] Regaining focus on Week dismisses OS summary banner while keeping unseen PRs unread.
+    gpui_kit::VisualTestContext::from_window(t.window, cx).deactivate_window();
+    let summary_notif = format_desktop_notification(
+        &coalesce_alerts(
+            &[
+                AlertEvent::new_pr(api_key.clone(), "API-402", "Needs review", now),
+                AlertEvent::new_pr(web_key.clone(), "WEB-311", "Needs review", now),
+            ],
+            false,
+        )
+        .unwrap(),
+    );
+    t.update(cx, |v, w, cx| {
+        v.clear_all_notifications(cx);
+        v.week = true;
+        v.window_active
+            .store(false, std::sync::atomic::Ordering::Release);
+        v.deliver_notification(summary_notif, w, cx);
+        let mut s = (*v.snapshot).clone();
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 5,
+            batch_id: 4,
+            event: AlertEvent::new_pr(api_key.clone(), "API-402", "Needs review", now),
+            recorded_at: now,
+        });
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 6,
+            batch_id: 4,
+            event: AlertEvent::new_pr(web_key.clone(), "WEB-311", "Needs review", now),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.update(cx, |v, _, _| assert_eq!(v.notifications.unread_count(), 2));
+    t.update(cx, |v, w, cx| {
+        w.activate_window();
+        v.window_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        v.dismiss_notifications_on_focus(cx);
+    });
+    assert!(cx.delivered_system_notifications().is_empty());
+    t.update(cx, |v, _, _| {
+        assert_eq!(
+            v.notifications.unread_count(),
+            2,
+            "regaining focus while Week is open must keep unseen PRs unread"
+        );
+        v.week = false;
+    });
+
+    // 4. [P2] in_app = false suppresses app feedback, app notifications, and pinned release toasts.
+    t.update(cx, |v, w, cx| {
+        v.clear_all_notifications(cx);
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.in_app = false;
+        v.receive(Arc::new(s), w, cx);
+        v.push_feedback("Action done", NotificationTone::Info, cx);
+        v.push_app_notification(
+            "Linked",
+            "Folder linked",
+            NotificationTone::Success,
+            None,
+            cx,
+        );
+        v.push_update_notification(
+            riposte_core::version::ReleaseVersion::parse("0.9.0").unwrap(),
+            cx,
+        );
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(
+            w.try_find("toast-overlay").is_none(),
+            "in_app = false must suppress all floating toasts including feedback and updates"
+        );
+        assert_eq!(v.notifications.entries().len(), 3);
+    });
+
+    // Restore in_app = true for layout & modal tests.
+    t.update(cx, |v, w, cx| {
+        v.clear_all_notifications(cx);
+        let mut s = (*v.snapshot).clone();
+        s.config.alerts.in_app = true;
+        v.receive(Arc::new(s), w, cx);
+    });
+
+    // 5. [P2 · Design] Compact 960x680: pinned release toast must NOT intercept Settings Save changes.
+    cx.simulate_window_resize(t.window, size(px(960.), px(680.)));
+    t.draw(cx);
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.click(cx, "settings-Notifications");
+    t.click(cx, "toggle-sound");
+    t.update(cx, |v, _, cx| {
+        v.update_dismissed = false;
+        v.push_update_notification(
+            riposte_core::version::ReleaseVersion::parse("0.9.1").unwrap(),
+            cx,
+        );
+    });
+    t.draw(cx);
+    t.click(cx, "Save changes");
+    t.wait(cx, |v, _| v.dialog.is_none());
+
+    // 6. [P2 · Design] Compact 960x680: 3 long 320-char agent messages stay below toolbar & bell stays clickable.
+    let target = t.update(cx, |v, _, _| {
+        let session = v.current().unwrap().session.as_ref().unwrap();
+        super::SessionTarget {
+            pr_key: session.session.pr_key.clone(),
+            session_id: session.session.session_id.clone(),
+        }
+    });
+    t.update(cx, |v, w, cx| {
+        v.clear_all_notifications(cx);
+        for i in 1..=3 {
+            let long_body = format!("Message {i}: {}", "word ".repeat(65));
+            v.terminal_notification(&target, &format!("Run {i}"), &long_body, w, cx);
+        }
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        let header_bottom = {
+            let b = w.find("toolbar-header").bounds();
+            b.origin.y + b.size.height
+        };
+        let overlay = w.find("toast-overlay").bounds();
+        assert!(
+            overlay.origin.y >= header_bottom,
+            "toast stack top {:?} must stay below toolbar bottom {:?}",
+            overlay.origin.y,
+            header_bottom
+        );
+    });
+    // Bell must still receive clicks cleanly (never intercepted by the toast stack).
+    t.click(cx, "Notifications");
+    t.update(cx, |v, _, _| assert!(v.dialog == Some(Dialog::Notices)));
+    t.click(cx, "Close notifications");
+
+    // 7. [P2 · Design] Long 45-char repo + 5-digit PR preserves full 22x22 hit area for dismiss/remove X.
+    let long_pr =
+        super::PrKey::parse("acme/very-long-repository-name-with-forty-five-ch#12345").unwrap();
+    let long_id = t.update(cx, |v, _, cx| {
+        v.clear_all_notifications(cx);
+        v.push_app_notification(
+            "Claude asks to approve",
+            "Long repo PR check",
+            NotificationTone::Attention,
+            Some(long_pr.clone()),
+            cx,
+        );
+        v.notifications.latest_entry().unwrap().id
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        let card = w.find(format!("toast-card-{long_id}")).bounds();
+        let close = w.find(format!("toast-dismiss-{long_id}")).bounds();
+        assert!(
+            close.size.width >= px(20.),
+            "toast dismiss X width must stay >= 20px, got {:?}",
+            close.size.width
+        );
+        assert!(
+            close.origin.x + close.size.width <= card.origin.x + card.size.width + px(1.),
+            "toast dismiss X must stay inside card right edge"
+        );
+    });
+    t.click(cx, "Notifications");
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        let row = w.find(format!("notif-row-{long_id}")).bounds();
+        let remove = w.find(format!("notif-remove-{long_id}")).bounds();
+        assert!(
+            remove.size.width >= px(20.),
+            "history remove X width must stay >= 20px, got {:?}",
+            remove.size.width
+        );
+        assert!(
+            remove.origin.x + remove.size.width <= row.origin.x + row.size.width + px(1.),
+            "history remove X must stay inside row right edge"
+        );
+    });
+
+    // 8. [P2 · Design] Filter resets to All on bell open; hidden-tab PRs stay unread with tab badge.
+    t.click(cx, "notif-filter-Agents");
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.notifications.filter, NotificationFilter::Agents);
+    });
+    t.click(cx, "Close notifications");
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 7,
+            batch_id: 5,
+            event: AlertEvent::new_pr(api_key.clone(), "API-402", "Fresh review", now),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.click(cx, "Notifications");
+    t.update(cx, |v, _, _| {
+        assert_eq!(
+            v.notifications.filter,
+            NotificationFilter::All,
+            "opening Notifications must reset filter to All so unread PR alerts are visible"
+        );
+    });
+    // Switch to Agents while popover stays open, then receive a PR alert -> stays unread with tab badge.
+    t.click(cx, "notif-filter-Agents");
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 8,
+            batch_id: 6,
+            event: AlertEvent::person_needed(
+                api_key.clone(),
+                "API-402",
+                "Claude needs your input",
+                "sess-hidden-tab",
+                AgentProvider::Claude,
+                PersonNeededKind::Question {
+                    question_id: "q-hidden".to_owned(),
+                    revision: 1,
+                },
+                now,
+            ),
+            recorded_at: now,
+        });
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert_eq!(v.notifications.unread_count(), 1);
+        assert!(w.try_find("notif-filter-unread-Pull requests").is_some());
+    });
+    t.click(cx, "notif-filter-Pull requests");
+    t.update(cx, |v, _, _| assert_eq!(v.notifications.unread_count(), 0));
+
+    // 9. [P3 · Design] Short auto_exposure + 15 history items acknowledges immediately on `y`.
+    t.update(cx, |v, _, cx| {
+        v.clear_all_notifications(cx);
+        for i in 1..=15 {
+            v.push_app_notification(
+                format!("Event {i}"),
+                format!("Detailed history entry number {i} that creates vertical scroll overflow."),
+                NotificationTone::Info,
+                None,
+                cx,
+            );
+        }
+    });
+    t.client.set_auto_exposure(Some(AutoExposureSnapshot {
+        exposure_id: 105,
+        newly_exposed_teams: vec!["WEB".to_owned()],
+        newly_exposed_repos: vec![],
+    }));
+    t.wait(cx, |v, _| v.snapshot.config.auto_exposure.is_some());
+    t.draw(cx);
+    t.keys(cx, "y");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none() && v.snapshot.config.auto_exposure.is_none()
     });
 }

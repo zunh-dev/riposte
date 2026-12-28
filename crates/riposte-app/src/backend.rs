@@ -316,16 +316,34 @@ pub struct PrDetailSnapshot {
 }
 
 /// Maximum number of recent claimed PR alert events retained on [`AlertsSnapshot::alert_feed`].
-const MAX_SNAPSHOT_ALERT_FEED: usize = 32;
+///
+/// Kept above the 50-item desktop Notification Center history capacity so a single refresh can
+/// surface a full window of alerts without dropping entries before publication.
+const MAX_SNAPSHOT_ALERT_FEED: usize = 64;
 
 /// One sequence-numbered alert event observed by the backend for synchronized in-app display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertFeedItem {
     /// Strictly monotonic backend alert sequence number.
     pub seq: u64,
+    /// Monotonic backend claim batch identifier correlating OS delivery and in-app feed entries.
+    #[serde(default)]
+    pub batch_id: u64,
     /// Sanitized alert event that triggered this entry.
     pub event: AlertEvent,
     /// Host timestamp when Riposte discovered and claimed this alert event.
+    pub recorded_at: Timestamp,
+}
+
+/// Explicit summary emitted when a single refresh claims more distinct PRs than fit in
+/// [`MAX_SNAPSHOT_ALERT_FEED`], ensuring lower-priority overflow is surfaced rather than dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertFeedOverflow {
+    /// Monotonic claim batch identifier of the overflowing refresh.
+    pub batch_id: u64,
+    /// Number of lower-priority PR alerts omitted beyond the retained highest-priority entries.
+    pub omitted_count: usize,
+    /// Host timestamp when the overflowing batch was claimed.
     pub recorded_at: Timestamp,
 }
 
@@ -345,6 +363,9 @@ pub struct AlertsSnapshot {
     /// Bounded monotonic feed of newly claimed PR alert events (both focused and unfocused).
     #[serde(default)]
     pub alert_feed: Vec<AlertFeedItem>,
+    /// Explicit overflow summary when a single batch exceeds [`MAX_SNAPSHOT_ALERT_FEED`].
+    #[serde(default)]
+    pub alert_feed_overflow: Option<AlertFeedOverflow>,
 }
 
 /// Category of a completed user action outcome.
@@ -1339,7 +1360,9 @@ impl LiveBackend {
             deferred_alerts: Vec::new(),
             last_alert: None,
             next_alert_feed_seq: 1,
+            next_alert_batch_id: 1,
             alert_feed: Vec::new(),
+            alert_feed_overflow: None,
             startup_alerts_seeded: false,
             last_quiet_active: false,
             last_tab_title: None,
@@ -1538,7 +1561,9 @@ struct LiveActor {
     deferred_alerts: Vec<AlertEvent>,
     last_alert: Option<CoalescedAlert>,
     next_alert_feed_seq: u64,
+    next_alert_batch_id: u64,
     alert_feed: Vec<AlertFeedItem>,
+    alert_feed_overflow: Option<AlertFeedOverflow>,
     startup_alerts_seeded: bool,
     last_quiet_active: bool,
     last_tab_title: Option<(usize, bool)>,
@@ -1577,13 +1602,52 @@ struct LiveActor {
 }
 
 impl LiveActor {
-    fn record_alert_feed_events(&mut self, events: &[AlertEvent], now: Timestamp) {
-        for event in events {
+    /// Records one claim batch into [`Self::alert_feed`], keeping the highest-priority event per
+    /// PR and never draining higher-priority entries from the front of an oversized batch.
+    fn record_alert_feed_events(&mut self, events: &[AlertEvent], now: Timestamp) -> u64 {
+        let batch_id = self.next_alert_batch_id;
+        self.next_alert_batch_id = self.next_alert_batch_id.saturating_add(1);
+
+        // Ensure highest-priority reasons (`PersonNeeded` > `New` > `Merged`) lead each batch and
+        // emit at most one highest-priority event per PR within the same claim batch.
+        let ordered =
+            riposte_core::alert::coalesce_alerts(events, false).map_or_default(|c| c.events);
+        let mut seen_prs = BTreeSet::new();
+        let mut deduped = Vec::new();
+        for event in ordered {
+            if seen_prs.insert(event.pr_key.clone()) {
+                deduped.push(event);
+            }
+        }
+
+        if deduped.len() > MAX_SNAPSHOT_ALERT_FEED {
+            let omitted_count = deduped.len() - MAX_SNAPSHOT_ALERT_FEED;
+            self.alert_feed.clear();
+            for event in deduped.into_iter().take(MAX_SNAPSHOT_ALERT_FEED) {
+                let seq = self.next_alert_feed_seq;
+                self.next_alert_feed_seq = self.next_alert_feed_seq.saturating_add(1);
+                self.alert_feed.push(AlertFeedItem {
+                    seq,
+                    batch_id,
+                    event,
+                    recorded_at: now,
+                });
+            }
+            self.alert_feed_overflow = Some(AlertFeedOverflow {
+                batch_id,
+                omitted_count,
+                recorded_at: now,
+            });
+            return batch_id;
+        }
+
+        for event in deduped {
             let seq = self.next_alert_feed_seq;
             self.next_alert_feed_seq = self.next_alert_feed_seq.saturating_add(1);
             self.alert_feed.push(AlertFeedItem {
                 seq,
-                event: event.clone(),
+                batch_id,
+                event,
                 recorded_at: now,
             });
         }
@@ -1591,6 +1655,7 @@ impl LiveActor {
             let excess = self.alert_feed.len() - MAX_SNAPSHOT_ALERT_FEED;
             self.alert_feed.drain(..excess);
         }
+        batch_id
     }
 
     const fn active_refresh_cadence(&self) -> RefreshCadence {
@@ -3959,8 +4024,9 @@ impl LiveActor {
                             coalesced.from_quiet_summary,
                         )
                     };
-                    if let Some(final_alert) = to_send {
-                        self.record_alert_feed_events(&final_alert.events, now);
+                    if let Some(mut final_alert) = to_send {
+                        let batch_id = self.record_alert_feed_events(&final_alert.events, now);
+                        final_alert.claim_id = Some(batch_id);
                         if let Err(err) = self.alert_tx.try_send((final_alert.clone(), alert_cfg)) {
                             debug!(error = %err, "alert dispatcher queue full or closed");
                         }
@@ -3976,7 +4042,7 @@ impl LiveActor {
                         .filter(|ev| claimed_set.contains(ev.dedup_key.as_str()))
                         .cloned()
                         .collect();
-                    self.record_alert_feed_events(&newly_claimed, now);
+                    let _ = self.record_alert_feed_events(&newly_claimed, now);
                 }
             }
 
@@ -4107,6 +4173,7 @@ impl LiveActor {
                 deferred_count: self.deferred_alerts.len(),
                 last_alert: self.last_alert.clone(),
                 alert_feed: self.alert_feed.clone(),
+                alert_feed_overflow: self.alert_feed_overflow.clone(),
             },
             action_state: ActionStateSnapshot {
                 pending_action_id: self.pending_action_id,
@@ -7674,6 +7741,145 @@ finish = "hold"
         assert_eq!(feed.len(), 1);
         assert_eq!(feed[0].event.pr_key, pr2_key);
         assert_eq!(feed[0].recorded_at, ts("2026-06-10T10:01:00Z"));
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn single_refresh_preserves_50_plus_alerts_and_reports_priority_first_overflow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
+        let db_path = dir.path().join("overflow.db");
+        let store = SqliteStore::open(&db_path).await.expect("store");
+        let now = ts("2026-06-10T10:00:00Z");
+        let clock = Arc::new(FakeClock::new(now));
+
+        let overview_item = |pr: &PullRequest| OverviewItem {
+            key: pr.key.clone(),
+            title: pr.title.clone(),
+            author: pr.author.clone(),
+            author_is_bot: false,
+            viewer_involved: true,
+            state: PrLifecycleState::Open,
+            created_at: pr.created_at,
+            updated_at: pr.updated_at,
+            merged_at: None,
+            base_branch: "main".to_owned(),
+            default_branch: "main".to_owned(),
+            head_sha: pr.head_sha.clone(),
+            check_rollup_state: Some("SUCCESS".to_owned()),
+            merge_state_status: Some("CLEAN".to_owned()),
+            review_decision: None,
+            review_count: 0,
+            thread_count: 0,
+            comment_count: 0,
+        };
+
+        // Pre-seed 1 baseline PR so startup completes silently.
+        let baseline = sample_pr("acme/web-app#1", "WEB-1 Baseline", "mina", now);
+        store
+            .upsert_snapshot(StoredSnapshot {
+                pr: baseline.clone(),
+                overview_fingerprint: "fp-1".to_owned(),
+                updated_at: now,
+                detail_refreshed_at: Some(now),
+            })
+            .await
+            .expect("seed baseline");
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_detail(baseline.clone());
+        let mut batch1_items = vec![overview_item(&baseline)];
+        for n in 2..=36 {
+            let pr = sample_pr(
+                &format!("acme/web-app#{n}"),
+                &format!("WEB-{n} Batch one"),
+                "mina",
+                now,
+            );
+            batch1_items.push(overview_item(&pr));
+            reader.set_detail(pr);
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: batch1_items.clone(),
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.initial_focused = true;
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let rx = backend.subscribe();
+
+        // 35 newly discovered PRs in one focused refresh: ALL 35 retained with zero gaps or drops.
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("batch 1 refresh");
+        {
+            let snap = rx.borrow();
+            assert_eq!(snap.alerts.alert_feed.len(), 35);
+            assert_eq!(snap.alerts.alert_feed[0].seq, 1);
+            assert_eq!(snap.alerts.alert_feed[34].seq, 35);
+            assert_eq!(snap.alerts.alert_feed_overflow, None);
+        }
+
+        // Next refresh adds 70 more PRs (> 64 buffer): retains top 64 + explicit overflow count 6.
+        let mut batch2_items = batch1_items;
+        for n in 100..170 {
+            let pr = sample_pr(
+                &format!("acme/web-app#{n}"),
+                &format!("WEB-{n} Burst PR"),
+                "mina",
+                now,
+            );
+            batch2_items.push(overview_item(&pr));
+            reader.set_detail(pr);
+        }
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: batch2_items,
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_899,
+                reset_at: None,
+            },
+        });
+        clock.advance(Duration::from_secs(60));
+        backend
+            .dispatch(UserAction::Refresh { force_pr: None })
+            .await
+            .expect("batch 2 refresh");
+        {
+            let snap = rx.borrow();
+            assert_eq!(snap.alerts.alert_feed.len(), MAX_SNAPSHOT_ALERT_FEED);
+            let omitted = snap
+                .alerts
+                .alert_feed_overflow
+                .as_ref()
+                .expect("overflow summary emitted")
+                .omitted_count;
+            drop(snap);
+            assert_eq!(omitted, 70 - MAX_SNAPSHOT_ALERT_FEED);
+        }
 
         backend.shutdown().await;
     }

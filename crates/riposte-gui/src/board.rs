@@ -815,8 +815,8 @@ impl Render for Inbox {
                     .min_h_0()
                     .child(body)
                     .child(self.sessions(cx))
-                    .when_some(self.dialog.as_ref(), |e, d| e.child(self.modal(d, w, cx)))
-                    .child(self.toast_overlay(cx)),
+                    .child(self.toast_overlay(w, cx))
+                    .when_some(self.dialog.as_ref(), |e, d| e.child(self.modal(d, w, cx))),
             )
     }
 }

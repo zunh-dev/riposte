@@ -530,7 +530,6 @@ impl Inbox {
                             clean(&message),
                             notifications::NotificationTone::Error,
                             None,
-                            true,
                             cx,
                         );
                         v.act(Intent::Cancel, w, cx);

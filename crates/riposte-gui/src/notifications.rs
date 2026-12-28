@@ -107,12 +107,19 @@ pub enum NotificationAction {
     OpenRelease(ReleaseVersion),
 }
 
+/// Maximum width in graphemes for floating toast body previews (full text stays in history).
+const MAX_TOAST_BODY_PREVIEW_WIDTH: usize = 140;
+
+/// Conservative vertical estimate (including gap) per floating toast card for viewport fitting.
+const ESTIMATED_TOAST_CARD_HEIGHT: f32 = 128.0;
+
 /// Single entry inside Riposte's unified Notification Center.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationEntry {
     pub id: u64,
     pub tag: String,
     pub dedup_key: Option<String>,
+    pub claim_id: Option<u64>,
     pub category: NotificationCategory,
     pub tone: NotificationTone,
     pub title: String,
@@ -131,6 +138,7 @@ pub(crate) struct NewNotification {
     pub tag: String,
     pub replace_tag: bool,
     pub dedup_key: Option<String>,
+    pub claim_id: Option<u64>,
     pub category: NotificationCategory,
     pub tone: NotificationTone,
     pub title: String,
@@ -150,9 +158,10 @@ pub(crate) struct NewNotification {
 pub struct NotificationCenter {
     entries: Vec<NotificationEntry>,
     next_id: u64,
-    seen_os_dedup_keys: VecDeque<String>,
+    seen_os_claims: VecDeque<(String, u64)>,
     pub filter: NotificationFilter,
     pub last_alert_feed_seq: u64,
+    pub last_overflow_batch_id: u64,
 }
 
 impl NotificationCenter {
@@ -164,11 +173,18 @@ impl NotificationCenter {
         self.entries.iter().filter(|e| e.unread).count()
     }
 
-    pub fn visible_toasts(&self) -> Vec<&NotificationEntry> {
+    pub fn unread_count_for(&self, filter: NotificationFilter) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.unread && filter.matches(e.category))
+            .count()
+    }
+
+    pub fn visible_toasts_up_to(&self, limit: usize) -> Vec<&NotificationEntry> {
         self.entries
             .iter()
             .filter(|e| e.toast_visible)
-            .take(MAX_VISIBLE_TOASTS)
+            .take(limit)
             .collect()
     }
 
@@ -195,24 +211,32 @@ impl NotificationCenter {
         self.entries.first()
     }
 
-    pub(crate) fn remember_os_dedup_key(&mut self, key: String) {
+    pub(crate) fn remember_os_claim(&mut self, dedup_key: String, claim_id: u64) {
         if self
-            .seen_os_dedup_keys
+            .seen_os_claims
             .iter()
-            .any(|existing| existing == &key)
+            .any(|(k, c)| k == &dedup_key && *c == claim_id)
         {
             return;
         }
-        self.seen_os_dedup_keys.push_back(key);
-        while self.seen_os_dedup_keys.len() > MAX_REMEMBERED_OS_DEDUP_KEYS {
-            let _ = self.seen_os_dedup_keys.pop_front();
+        self.seen_os_claims.push_back((dedup_key, claim_id));
+        while self.seen_os_claims.len() > MAX_REMEMBERED_OS_DEDUP_KEYS {
+            let _ = self.seen_os_claims.pop_front();
         }
     }
 
-    pub(crate) fn has_seen_os_dedup_key(&self, key: &str) -> bool {
-        self.seen_os_dedup_keys
+    pub(crate) fn has_seen_os_claim(&self, dedup_key: &str, claim_id: u64) -> bool {
+        self.seen_os_claims
             .iter()
-            .any(|existing| existing == key)
+            .any(|(k, c)| k == dedup_key && *c == claim_id)
+    }
+
+    pub(crate) fn has_live_unbatched_os_entry(&self, dedup_key: &str) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.os_tag.is_some()
+                && entry.claim_id.is_none()
+                && entry.dedup_key.as_deref() == Some(dedup_key)
+        })
     }
 
     pub(crate) fn is_recent_duplicate(
@@ -258,19 +282,24 @@ impl NotificationCenter {
         let body = clean(&incoming.body);
 
         // Merge with an existing entry carrying the same replacement tag (for example `pr:<slug>`,
-        // `summary:riposte`, or `app:update`) so OS and alert_feed updates never duplicate, while
-        // genuinely new events (`dedup_key` changed) always surface as unread again.
+        // `summary:riposte`, or `app:update`) so OS and alert_feed copies of the exact same claim
+        // never duplicate, while a later resolved-and-retriggered claim always surfaces as unread.
         if incoming.replace_tag
             && let Some(pos) = self.entries.iter().position(|e| e.tag == incoming.tag)
         {
             let existing = self.entries.remove(pos);
-            let same_event = match (&existing.dedup_key, &incoming.dedup_key) {
-                (Some(a), Some(b)) => a == b,
-                (None, None) => existing.title == title && existing.body == body,
+            let same_event = match (
+                (&existing.dedup_key, existing.claim_id),
+                (&incoming.dedup_key, incoming.claim_id),
+            ) {
+                ((Some(a), Some(ca)), (Some(b), Some(cb))) => a == b && ca == cb,
+                ((Some(a), None), (Some(b), None)) => a == b && existing.os_tag.is_some(),
+                ((None, None), (None, None)) => existing.title == title && existing.body == body,
                 _ => false,
             };
             let merged_os_tag = incoming.os_tag.or(existing.os_tag);
             let merged_dedup_key = incoming.dedup_key.or(existing.dedup_key);
+            let merged_claim_id = incoming.claim_id.or(existing.claim_id);
             let id = self.alloc_id();
             let toast_visible = if same_event {
                 existing.toast_visible
@@ -286,6 +315,7 @@ impl NotificationCenter {
                 id,
                 tag: incoming.tag,
                 dedup_key: merged_dedup_key,
+                claim_id: merged_claim_id,
                 category: incoming.category,
                 tone: incoming.tone,
                 title,
@@ -340,6 +370,7 @@ impl NotificationCenter {
             id,
             tag: incoming.tag,
             dedup_key: incoming.dedup_key,
+            claim_id: incoming.claim_id,
             category: incoming.category,
             tone: incoming.tone,
             title,
@@ -426,6 +457,17 @@ impl NotificationCenter {
         }
     }
 
+    pub fn mark_filter_read(&mut self, filter: NotificationFilter) {
+        for entry in &mut self.entries {
+            if filter.matches(entry.category) {
+                entry.unread = false;
+                if !entry.pinned_toast {
+                    entry.toast_visible = false;
+                }
+            }
+        }
+    }
+
     /// Marks pull-request notifications for `pr_key` read and returns any synced OS tags.
     ///
     /// Agent terminal notifications stay alive until the terminal pane itself is focused or the
@@ -467,6 +509,20 @@ impl NotificationCenter {
             if entry.os_tag.as_deref() == Some(os_tag) {
                 entry.os_tag = None;
                 if mark_read {
+                    entry.unread = false;
+                    entry.toast_visible = false;
+                }
+            }
+        }
+    }
+
+    pub fn clear_summary_os_tag_on_open(&mut self) {
+        for entry in &mut self.entries {
+            if entry.os_tag.as_deref() == Some(DESKTOP_SUMMARY_NOTIFICATION_TAG) {
+                entry.os_tag = None;
+                // Only mark a standalone summary entry read; individual PR entries remain unread
+                // until the user views each PR or opens the Notification Center.
+                if entry.tag == DESKTOP_SUMMARY_NOTIFICATION_TAG {
                     entry.unread = false;
                     entry.toast_visible = false;
                 }
@@ -762,16 +818,17 @@ impl Inbox {
         body: impl Into<String>,
         tone: NotificationTone,
         pr_key: Option<PrKey>,
-        force_toast: bool,
         cx: &mut Context<Self>,
     ) {
         let action = pr_key.clone().map(NotificationAction::OpenPr);
-        let center_open = self.dialog == Some(Dialog::Notices);
-        let show_toast = (force_toast || self.snapshot.config.alerts.in_app) && !center_open;
+        let center_visible = self.dialog == Some(Dialog::Notices)
+            && self.notifications.filter.matches(NotificationCategory::App);
+        let show_toast = self.snapshot.config.alerts.in_app && self.dialog.is_none();
         let (id, auto_hide) = self.notifications.push(NewNotification {
             tag: format!("app:{}", self.notifications.next_id.wrapping_add(1)),
             replace_tag: false,
             dedup_key: None,
+            claim_id: None,
             category: NotificationCategory::App,
             tone,
             title: title.into(),
@@ -779,7 +836,7 @@ impl Inbox {
             pr_key,
             action,
             created_at: Timestamp::now(),
-            unread: !center_open
+            unread: !center_visible
                 && matches!(tone, NotificationTone::Error | NotificationTone::Attention),
             toast_visible: show_toast,
             pinned_toast: false,
@@ -802,11 +859,12 @@ impl Inbox {
             NotificationTone::Success => "Done",
             NotificationTone::Info => "Riposte",
         };
-        let center_open = self.dialog == Some(Dialog::Notices);
+        let show_toast = self.snapshot.config.alerts.in_app && self.dialog.is_none();
         let (id, auto_hide) = self.notifications.push(NewNotification {
             tag: format!("feedback:{}", self.notifications.next_id.wrapping_add(1)),
             replace_tag: false,
             dedup_key: None,
+            claim_id: None,
             category: NotificationCategory::App,
             tone,
             title: title.to_owned(),
@@ -815,7 +873,7 @@ impl Inbox {
             action: None,
             created_at: Timestamp::now(),
             unread: false,
-            toast_visible: !center_open,
+            toast_visible: show_toast,
             pinned_toast: false,
             os_tag: None,
         });
@@ -829,12 +887,14 @@ impl Inbox {
         version: ReleaseVersion,
         cx: &mut Context<Self>,
     ) {
-        let center_open = self.dialog == Some(Dialog::Notices);
-        let show_toast = !self.update_dismissed && !center_open;
+        let center_visible = self.dialog == Some(Dialog::Notices)
+            && self.notifications.filter.matches(NotificationCategory::App);
+        let show_toast = !self.update_dismissed && self.snapshot.config.alerts.in_app;
         let _ = self.notifications.push(NewNotification {
             tag: UPDATE_NOTIFICATION_TAG.to_owned(),
             replace_tag: true,
             dedup_key: None,
+            claim_id: None,
             category: NotificationCategory::App,
             tone: NotificationTone::Info,
             title: format!("Riposte {version} is available"),
@@ -842,7 +902,7 @@ impl Inbox {
             pr_key: None,
             action: Some(NotificationAction::OpenRelease(version)),
             created_at: Timestamp::now(),
-            unread: !center_open,
+            unread: !center_visible,
             toast_visible: show_toast,
             pinned_toast: true,
             os_tag: None,
@@ -876,7 +936,11 @@ impl Inbox {
                 .panes
                 .get(&pr_key)
                 .is_some_and(|p| p.state.read(cx).focus_handle().is_focused(window));
-        let center_open = self.dialog == Some(Dialog::Notices);
+        let center_visible = self.dialog == Some(Dialog::Notices)
+            && self
+                .notifications
+                .filter
+                .matches(NotificationCategory::Agent);
         let duplicate_burst = self.notifications.is_recent_duplicate(
             NotificationCategory::Agent,
             Some(&pr_key),
@@ -953,7 +1017,7 @@ impl Inbox {
             }
         }
 
-        let show_toast = focused && alerts.in_app && !terminal_focused && !center_open;
+        let show_toast = focused && alerts.in_app && !terminal_focused && self.dialog.is_none();
         let (id, auto_hide) = self.notifications.push(NewNotification {
             tag: format!(
                 "agent:{}:{}",
@@ -962,6 +1026,7 @@ impl Inbox {
             ),
             replace_tag: false,
             dedup_key: None,
+            claim_id: None,
             category: NotificationCategory::Agent,
             tone: NotificationTone::Info,
             title: parsed.title,
@@ -969,7 +1034,7 @@ impl Inbox {
             pr_key: Some(pr_key.clone()),
             action: Some(NotificationAction::OpenPr(pr_key)),
             created_at: now,
-            unread: !center_open && !terminal_focused,
+            unread: !center_visible && !terminal_focused,
             toast_visible: show_toast,
             pinned_toast: false,
             os_tag,
@@ -988,11 +1053,21 @@ impl Inbox {
             .filter(|item| item.seq > self.notifications.last_alert_feed_seq)
             .cloned()
             .collect();
-        if items.is_empty() {
+        let overflow = self
+            .snapshot
+            .alerts
+            .alert_feed_overflow
+            .clone()
+            .filter(|o| o.batch_id > self.notifications.last_overflow_batch_id);
+        if items.is_empty() && overflow.is_none() {
             return;
         }
         let focused = window.is_window_active() || self.window_active.load(Ordering::Acquire);
-        let center_open = self.dialog == Some(Dialog::Notices);
+        let center_visible = self.dialog == Some(Dialog::Notices)
+            && self
+                .notifications
+                .filter
+                .matches(NotificationCategory::PullRequest);
         let in_app_enabled = self.snapshot.config.alerts.in_app;
         let summary_covers: BTreeSet<PrKey> = self
             .delivered_notifications
@@ -1000,11 +1075,42 @@ impl Inbox {
             .map(|entry| entry.covered_prs.clone())
             .unwrap_or_default();
 
+        // Coalesce items per `(batch_id, pr_key)` in batch order so `PersonNeeded` always wins
+        // over `New` within the same refresh while later refreshes stay distinct.
+        let mut grouped: Vec<(u64, PrKey, Timestamp, Vec<riposte_core::alert::AlertEvent>)> =
+            Vec::new();
         for item in items {
             self.notifications.last_alert_feed_seq = item.seq;
-            let Some(coalesced) = coalesce_alerts(std::slice::from_ref(&item.event), false) else {
+            if let Some((_, _, recorded_at, events)) = grouped
+                .iter_mut()
+                .find(|(bid, pk, _, _)| *bid == item.batch_id && *pk == item.event.pr_key)
+            {
+                *recorded_at = item.recorded_at;
+                events.push(item.event);
+            } else {
+                grouped.push((
+                    item.batch_id,
+                    item.event.pr_key.clone(),
+                    item.recorded_at,
+                    vec![item.event],
+                ));
+            }
+        }
+
+        for (batch_id, _pr_key, recorded_at, events) in grouped {
+            let Some(coalesced) = coalesce_alerts(&events, false) else {
                 continue;
             };
+            let primary_dedup_key = coalesced.events.first().map(|e| e.dedup_key.clone());
+            let claim_id = (batch_id > 0).then_some(batch_id);
+            let already_os_delivered = match (&primary_dedup_key, claim_id) {
+                (Some(key), Some(cid)) => self.notifications.has_seen_os_claim(key, cid),
+                (Some(key), None) => self.notifications.has_live_unbatched_os_entry(key),
+                _ => false,
+            };
+            if already_os_delivered {
+                continue;
+            }
             let formatted = format_desktop_notification(&coalesced);
             let viewing_same_pr = focused
                 && self.is_inbox_pr_visible()
@@ -1012,12 +1118,6 @@ impl Inbox {
                     .pr_key
                     .as_ref()
                     .is_some_and(|key| self.selected.as_ref() == Some(key));
-            let already_os_delivered = self
-                .notifications
-                .has_seen_os_dedup_key(&item.event.dedup_key);
-            if already_os_delivered {
-                continue;
-            }
             let covered_by_summary = formatted
                 .pr_key
                 .as_ref()
@@ -1030,24 +1130,56 @@ impl Inbox {
             let show_toast = focused
                 && in_app_enabled
                 && !viewing_same_pr
-                && !center_open
+                && self.dialog.is_none()
                 && !covered_by_summary;
             let action = formatted.pr_key.clone().map(NotificationAction::OpenPr);
             let (id, auto_hide) = self.notifications.push(NewNotification {
                 tag: formatted.tag,
                 replace_tag: true,
-                dedup_key: Some(item.event.dedup_key),
+                dedup_key: primary_dedup_key,
+                claim_id,
                 category: NotificationCategory::PullRequest,
                 tone: tone_for_alert_reason(formatted.reason),
                 title: formatted.title,
                 body: formatted.body,
                 pr_key: formatted.pr_key,
                 action,
-                created_at: item.recorded_at,
-                unread: !center_open && !viewing_same_pr,
+                created_at: recorded_at,
+                unread: !center_visible && !viewing_same_pr,
                 toast_visible: show_toast,
                 pinned_toast: false,
                 os_tag: covered_by_summary.then(|| DESKTOP_SUMMARY_NOTIFICATION_TAG.to_owned()),
+            });
+            if auto_hide {
+                self.schedule_toast_auto_hide(id, cx);
+            }
+        }
+
+        if let Some(overflow) = overflow {
+            self.notifications.last_overflow_batch_id = overflow.batch_id;
+            let count = overflow.omitted_count;
+            let noun = if count == 1 {
+                "pull request alert"
+            } else {
+                "pull request alerts"
+            };
+            let show_toast = focused && in_app_enabled && self.dialog.is_none();
+            let (id, auto_hide) = self.notifications.push(NewNotification {
+                tag: format!("overflow:{}", overflow.batch_id),
+                replace_tag: true,
+                dedup_key: None,
+                claim_id: Some(overflow.batch_id),
+                category: NotificationCategory::PullRequest,
+                tone: NotificationTone::Info,
+                title: format!("+{count} more {noun}"),
+                body: "Additional lower-priority pull requests arrived in the same refresh. Check Needs you or All PRs for the full list.".to_owned(),
+                pr_key: None,
+                action: None,
+                created_at: overflow.recorded_at,
+                unread: !center_visible,
+                toast_visible: show_toast,
+                pinned_toast: false,
+                os_tag: None,
             });
             if auto_hide {
                 self.schedule_toast_auto_hide(id, cx);
@@ -1090,8 +1222,9 @@ impl Inbox {
         );
         cx.show_system_notification(to_gpui_notification(&notif));
 
-        if let Some(dedup_key) = &notif.dedup_key {
-            self.notifications.remember_os_dedup_key(dedup_key.clone());
+        if let (Some(dedup_key), Some(claim_id)) = (&notif.dedup_key, notif.claim_id) {
+            self.notifications
+                .remember_os_claim(dedup_key.clone(), claim_id);
         }
 
         let skip_summary_duplicate = notif.tag == DESKTOP_SUMMARY_NOTIFICATION_TAG
@@ -1111,6 +1244,7 @@ impl Inbox {
                 tag: notif.tag.clone(),
                 replace_tag: true,
                 dedup_key: notif.dedup_key,
+                claim_id: notif.claim_id,
                 category: NotificationCategory::PullRequest,
                 tone: tone_for_alert_reason(notif.reason),
                 title: notif.title,
@@ -1221,7 +1355,7 @@ impl Inbox {
             self.dismiss_agent_notifications_for_pr(&pr_key, cx);
             self.collapsed = false;
         }
-        self.notices_feedback = None;
+        self.dialog_feedback = None;
         self.expanded = false;
         if self.snapshot.board.items.iter().any(|i| i.key == pr_key) {
             self.act(Intent::Select(pr_key), window, cx);
@@ -1231,7 +1365,6 @@ impl Inbox {
                 format!("{} is no longer on the board.", pr_key.slug()),
                 NotificationTone::Info,
                 None,
-                true,
                 cx,
             );
             self.act(Intent::Board, window, cx);
@@ -1264,8 +1397,10 @@ impl Inbox {
             .remove(DESKTOP_SUMMARY_NOTIFICATION_TAG)
             .is_some()
         {
+            // Dismiss the OS summary banner without marking unseen PRs read — only the PR
+            // actually visible in active Inbox below becomes read.
             self.notifications
-                .clear_os_tag(DESKTOP_SUMMARY_NOTIFICATION_TAG, true);
+                .clear_os_tag(DESKTOP_SUMMARY_NOTIFICATION_TAG, false);
             if self.allow_system_notifications {
                 cx.dismiss_system_notification(DESKTOP_SUMMARY_NOTIFICATION_TAG);
             }
@@ -1391,7 +1526,11 @@ impl Inbox {
             return;
         }
 
-        self.notifications.clear_os_tag(response.tag.as_ref(), true);
+        if matches!(target, DesktopNotificationTarget::Summary) {
+            self.notifications.clear_summary_os_tag_on_open();
+        } else {
+            self.notifications.clear_os_tag(response.tag.as_ref(), true);
+        }
         self.dismiss_notification_tag(response.tag.as_ref(), cx);
 
         match (target, action) {
@@ -1422,7 +1561,6 @@ impl Inbox {
                         format!("{} is no longer on the board.", pr_key.slug()),
                         NotificationTone::Info,
                         None,
-                        true,
                         cx,
                     );
                     self.act(Intent::Board, window, cx);
@@ -1455,11 +1593,36 @@ impl Inbox {
         }
     }
 
-    pub(crate) fn toast_overlay(&self, cx: &Context<Self>) -> Div {
-        if self.dialog == Some(Dialog::Notices) {
+    fn render_pr_pill(key: &PrKey, c: Palette) -> Div {
+        row()
+            .min_w_0()
+            .max_w(px(136.))
+            .overflow_hidden()
+            .px(px(6.))
+            .py(px(1.))
+            .rounded(px(5.))
+            .bg(rgb(c.hover))
+            .child(mono(key.repo(), 11.5, c.sub).min_w_0().truncate())
+            .child(mono(format!("#{}", key.number()), 11.5, c.sub).flex_shrink_0())
+    }
+
+    pub(crate) fn toast_overlay(&self, w: &Window, cx: &Context<Self>) -> Div {
+        if !self.snapshot.config.alerts.in_app || self.dialog.is_some() {
             return div();
         }
-        let toasts = self.notifications.visible_toasts();
+        let bottom_offset: f32 = if self.week { 180. } else { 66. };
+        let viewport_h = f32::from(w.viewport_size().height);
+        let top_chrome =
+            58. + if self.has_critical_system_alert() {
+                44.
+            } else {
+                0.
+            } + 12.;
+        let available_h = (viewport_h - top_chrome - bottom_offset).max(120.);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let max_cards = ((available_h / ESTIMATED_TOAST_CARD_HEIGHT).floor() as usize)
+            .clamp(1, MAX_VISIBLE_TOASTS);
+        let toasts = self.notifications.visible_toasts_up_to(max_cards);
         if toasts.is_empty() {
             return div();
         }
@@ -1470,10 +1633,11 @@ impl Inbox {
         for entry in toasts {
             let accent = tone_color(c, entry.tone);
             let age = format_notification_age(entry.created_at, now);
-            let pr_pill = entry
-                .pr_key
-                .as_ref()
-                .map(|k| format!("{}#{}", k.repo(), k.number()));
+            let preview_body = riposte_core::clean::truncate_graphemes(
+                &entry.body,
+                MAX_TOAST_BODY_PREVIEW_WIDTH,
+                "\u{2026}",
+            );
 
             let mut card_body = col()
                 .flex_1()
@@ -1483,24 +1647,26 @@ impl Inbox {
                 .child(
                     row()
                         .gap(px(6.))
-                        .child(bold(&entry.title, 13., c.ink).min_w_0().truncate())
-                        .when_some(pr_pill, |e, slug| {
-                            e.child(
-                                mono(slug, 11.5, c.sub)
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(5.))
-                                    .bg(rgb(c.hover))
-                                    .flex_shrink_0(),
-                            )
-                        })
-                        .child(space())
+                        .child(
+                            row()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap(px(6.))
+                                .child(bold(&entry.title, 13., c.ink).min_w_0().truncate())
+                                .when_some(entry.pr_key.as_ref(), |e, key| {
+                                    e.child(Self::render_pr_pill(key, c))
+                                }),
+                        )
                         .child(label(age, 11.5, c.sub).flex_shrink_0())
                         .child(
                             self.control(
                                 format!("toast-dismiss-{}", entry.id),
                                 row()
-                                    .size(px(22.))
+                                    .w(px(22.))
+                                    .min_w(px(22.))
+                                    .h(px(22.))
+                                    .flex_shrink_0()
                                     .rounded(px(5.))
                                     .justify_center()
                                     .hover(|e| e.bg(rgb(c.hover)))
@@ -1514,7 +1680,7 @@ impl Inbox {
                             ),
                         ),
                 )
-                .child(label(&entry.body, 13., c.second));
+                .child(label(preview_body, 13., c.second));
 
             if let Some(action) = &entry.action {
                 let actions = match action {
@@ -1559,8 +1725,10 @@ impl Inbox {
         div()
             .absolute()
             .right(px(16.))
-            .bottom(px(if self.week { 180. } else { 66. }))
+            .bottom(px(bottom_offset))
             .w(px(380.))
+            .max_h(px(available_h))
+            .overflow_hidden()
             .child(stack)
     }
 
@@ -1579,16 +1747,36 @@ impl Inbox {
             .border_color(rgb(c.cut));
         for (filter, name) in NotificationFilter::ALL {
             let active = self.notifications.filter == filter;
+            let hidden_unread = if active {
+                0
+            } else {
+                self.notifications.unread_count_for(filter)
+            };
             filters = filters.child(
                 self.control(
                     format!("notif-filter-{name}"),
                     row()
                         .h(px(26.))
                         .px(px(9.))
+                        .gap(px(5.))
                         .rounded(px(6.))
                         .when(active, |e| e.bg(rgb(c.tint)))
                         .hover(|e| e.bg(rgb(c.hover)))
-                        .child(bold(name, 12., if active { c.accent } else { c.sub })),
+                        .child(bold(name, 12., if active { c.accent } else { c.sub }))
+                        .when(hidden_unread > 0, |e| {
+                            e.child(
+                                row()
+                                    .id(format!("notif-filter-unread-{name}"))
+                                    .test_support()
+                                    .h(px(16.))
+                                    .min_w(px(16.))
+                                    .px(px(4.))
+                                    .rounded_full()
+                                    .justify_center()
+                                    .bg(rgb(c.accent))
+                                    .child(bold(hidden_unread.to_string(), 10., c.on_fill)),
+                            )
+                        }),
                     Intent::SetNotificationFilter(filter),
                     cx,
                 ),
@@ -1596,18 +1784,6 @@ impl Inbox {
         }
 
         let mut content = col().flex_shrink_0();
-        if self.has_critical_system_alert() {
-            content = content.child(
-                col()
-                    .p(px(12.))
-                    .gap(px(8.))
-                    .bg(rgb(c.side))
-                    .border_b_1()
-                    .border_color(rgb(c.cut))
-                    .child(self.critical_alert_cards(cx)),
-            );
-        }
-
         if filtered.is_empty() {
             content = content.child(
                 col()
@@ -1626,10 +1802,6 @@ impl Inbox {
             for (idx, entry) in filtered.into_iter().enumerate() {
                 let accent = tone_color(c, entry.tone);
                 let age = format_notification_age(entry.created_at, now);
-                let pr_pill = entry
-                    .pr_key
-                    .as_ref()
-                    .map(|k| format!("{}#{}", k.repo(), k.number()));
 
                 let mut item_col = col()
                     .flex_1()
@@ -1638,27 +1810,29 @@ impl Inbox {
                     .child(
                         row()
                             .gap(px(6.))
-                            .child(bold(&entry.title, 13., c.ink).min_w_0().truncate())
-                            .when_some(pr_pill, |e, slug| {
-                                e.child(
-                                    mono(slug, 11.5, c.sub)
-                                        .px(px(6.))
-                                        .py(px(1.))
-                                        .rounded(px(5.))
-                                        .bg(rgb(c.hover))
-                                        .flex_shrink_0(),
-                                )
-                            })
-                            .when(entry.os_tag.is_some(), |e| {
-                                e.child(chip("OS", c.good, c.side))
-                            })
-                            .child(space())
+                            .child(
+                                row()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .gap(px(6.))
+                                    .child(bold(&entry.title, 13., c.ink).min_w_0().truncate())
+                                    .when_some(entry.pr_key.as_ref(), |e, key| {
+                                        e.child(Self::render_pr_pill(key, c))
+                                    })
+                                    .when(entry.os_tag.is_some(), |e| {
+                                        e.child(chip("OS", c.good, c.side).flex_shrink_0())
+                                    }),
+                            )
                             .child(label(age, 11.5, c.sub).flex_shrink_0())
                             .child(
                                 self.control(
                                     format!("notif-remove-{}", entry.id),
                                     row()
-                                        .size(px(22.))
+                                        .w(px(22.))
+                                        .min_w(px(22.))
+                                        .h(px(22.))
+                                        .flex_shrink_0()
                                         .rounded(px(5.))
                                         .justify_center()
                                         .hover(|e| e.bg(rgb(c.hover)))
@@ -1786,8 +1960,27 @@ impl Inbox {
                         ),
                     ),
             )
+            .when(self.has_critical_system_alert(), |e| {
+                e.child(
+                    div()
+                        .id("auto-notice-content")
+                        .max_h(px(180.))
+                        .flex_shrink_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.auto_notice_scroll)
+                        .bg(rgb(c.side))
+                        .border_b_1()
+                        .border_color(rgb(c.cut))
+                        .child(
+                            col()
+                                .p(px(12.))
+                                .gap(px(8.))
+                                .child(self.critical_alert_cards(cx)),
+                        ),
+                )
+            })
             .child(filters)
-            .when_some(self.notices_feedback.as_ref(), |e, msg| {
+            .when_some(self.dialog_feedback.as_ref(), |e, msg| {
                 e.child(
                     row()
                         .id("notif-inline-feedback")

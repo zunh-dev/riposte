@@ -94,6 +94,84 @@ pub enum Edit {
     Team(usize, &'static str, String),
 }
 
+fn remove_key_preserving_comments(doc: &mut DocumentMut, section: &str, key: &str) {
+    let Some(table) = doc.get_mut(section).and_then(Item::as_table_mut) else {
+        if let Some(table) = doc.get_mut(section).and_then(Item::as_table_like_mut) {
+            table.remove(key);
+        }
+        return;
+    };
+    let keys: Vec<String> = table.iter().map(|(k, _)| k.to_owned()).collect();
+    let Some(pos) = keys.iter().position(|k| k == key) else {
+        return;
+    };
+    let prev_key = pos.checked_sub(1).and_then(|i| keys.get(i)).cloned();
+    let next_key = keys.get(pos + 1).cloned();
+
+    let Some((removed_key, removed_item)) = table.remove_entry(key) else {
+        return;
+    };
+
+    let mut preserved = String::new();
+    if let Some(prefix) = removed_key.leaf_decor().prefix().and_then(|r| r.as_str())
+        && prefix.contains('#')
+    {
+        preserved.push_str(prefix);
+        if !preserved.ends_with('\n') {
+            preserved.push('\n');
+        }
+    }
+    if let Some(suffix) = removed_item
+        .as_value()
+        .and_then(|v| v.decor().suffix())
+        .and_then(|r| r.as_str())
+        && let Some(hash_idx) = suffix.find('#')
+    {
+        preserved.push_str(suffix[hash_idx..].trim_end());
+        preserved.push('\n');
+    }
+
+    if preserved.is_empty() {
+        return;
+    }
+
+    if let Some(next_name) = next_key
+        && let Some(mut next_k) = table.key_mut(&next_name)
+    {
+        let existing = next_k
+            .leaf_decor()
+            .prefix()
+            .and_then(|r| r.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        next_k
+            .leaf_decor_mut()
+            .set_prefix(format!("{preserved}{existing}"));
+    } else if let Some(prev_name) = prev_key
+        && let Some(prev_val) = table.get_mut(&prev_name).and_then(Item::as_value_mut)
+    {
+        let existing = prev_val
+            .decor()
+            .suffix()
+            .and_then(|r| r.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        prev_val
+            .decor_mut()
+            .set_suffix(format!("{existing}\n{}", preserved.trim_end_matches('\n')));
+    } else {
+        let existing = table
+            .decor()
+            .suffix()
+            .and_then(|r| r.as_str())
+            .unwrap_or_default()
+            .to_owned();
+        table
+            .decor_mut()
+            .set_suffix(format!("{existing}\n{}", preserved.trim_end_matches('\n')));
+    }
+}
+
 /// Updates one setting without rebuilding the file from parsed defaults.
 ///
 /// # Errors
@@ -105,9 +183,7 @@ pub fn edit(text: &str, change: Edit) -> Result<String, String> {
     if let Edit::OptionalText(section, key, value) = &change
         && value.trim().is_empty()
     {
-        if let Some(table) = doc.get_mut(section).and_then(Item::as_table_like_mut) {
-            table.remove(key);
-        }
+        remove_key_preserving_comments(&mut doc, section, key);
         let out = doc.to_string();
         safe(&out)?;
         return Ok(if text.contains("\r\n") {
@@ -359,6 +435,71 @@ agent = \"codex\"
         assert!(upsert_repo_folder(original, "acme/api", "~/").is_err());
         assert!(upsert_repo_folder(original, "acme/api", "~/dev/\u{202e}api").is_err());
         assert!(upsert_repo_folder(original, "acme/api", "~/dev/\napi").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn optional_text_clear_preserves_standalone_and_inline_comments_in_all_positions()
+    -> Result<(), String> {
+        // 1. Middle key inside [alerts] with standalone comment above and inline comment on value.
+        let middle = "\
+# Before table
+owners = [\"acme\"]
+
+[alerts]
+notify = true
+# Quiet window after work
+quiet = \"18:00-08:30\" # overnight quiet
+sound = true
+";
+        let cleared = edit(middle, Edit::OptionalText("alerts", "quiet", String::new()))?;
+        assert!(cleared.contains("# Before table"));
+        assert!(cleared.contains("# Quiet window after work"));
+        assert!(cleared.contains("# overnight quiet"));
+        let parsed = validate(&cleared)?;
+        assert!(parsed.alerts.quiet.is_none());
+        assert!(parsed.alerts.sound);
+        // Typing a replacement after clearing keeps both comments and produces valid TOML.
+        let replaced = edit(
+            &cleared,
+            Edit::OptionalText("alerts", "quiet", "22:00-07:00".into()),
+        )?;
+        assert!(replaced.contains("# Quiet window after work"));
+        assert!(replaced.contains("# overnight quiet"));
+        assert!(validate(&replaced)?.alerts.quiet.is_some());
+
+        // 2. Last key inside [alerts] followed by another table.
+        let last = "\
+owners = [\"acme\"]
+
+[alerts]
+notify = true # keep os alerts
+# Evening silence
+quiet = \"19:00-08:00\" # weeknights
+
+[look]
+motion = true
+";
+        let cleared_last = edit(last, Edit::OptionalText("alerts", "quiet", String::new()))?;
+        assert!(cleared_last.contains("notify = true # keep os alerts"));
+        assert!(cleared_last.contains("# Evening silence"));
+        assert!(cleared_last.contains("# weeknights"));
+        let parsed_last = validate(&cleared_last)?;
+        assert!(parsed_last.alerts.quiet.is_none());
+        assert!(parsed_last.look.motion);
+
+        // 3. Only key inside [alerts].
+        let only = "\
+owners = [\"acme\"]
+
+[alerts]
+# Solo quiet comment
+quiet = \"20:00-07:00\" # solo inline
+";
+        let cleared_only = edit(only, Edit::OptionalText("alerts", "quiet", String::new()))?;
+        assert!(cleared_only.contains("# Solo quiet comment"));
+        assert!(cleared_only.contains("# solo inline"));
+        assert!(validate(&cleared_only)?.alerts.quiet.is_none());
         Ok(())
     }
 }

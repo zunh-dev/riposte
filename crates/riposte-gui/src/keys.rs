@@ -470,7 +470,10 @@ impl Inbox {
             (Dialog::Quit, K::Confirm) if !self.busy() => ConfirmQuit,
             (Dialog::Notices, K::Acknowledge) => {
                 let exposure_id = self.snapshot.config.auto_exposure.as_ref()?.exposure_id;
-                if bottom() {
+                let auto_bottom = self.auto_notice_scroll.max_offset().y
+                    + self.auto_notice_scroll.offset().y
+                    <= px(1.);
+                if auto_bottom {
                     Send(UserAction::AcknowledgeAutoExposure { exposure_id })
                 } else {
                     Explain("Scroll to the bottom before acknowledging.")

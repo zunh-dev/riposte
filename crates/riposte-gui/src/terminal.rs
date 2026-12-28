@@ -273,7 +273,6 @@ impl Inbox {
                 "Repository folder not found. Check its path in Settings.",
                 notifications::NotificationTone::Error,
                 Some(key.clone()),
-                true,
                 cx,
             );
             self.dispatch(

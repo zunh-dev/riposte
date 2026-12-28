@@ -1004,6 +1004,7 @@ struct Inbox {
     saved_search: Option<(String, Option<PrKey>)>,
     details_focus: bool,
     dialog_scroll: ScrollHandle,
+    auto_notice_scroll: ScrollHandle,
     week_scroll: ScrollHandle,
     command_scroll: ScrollHandle,
     highlight: usize,
@@ -1020,7 +1021,7 @@ struct Inbox {
     dialog_generation: u64,
     settings: Option<settings::Editor>,
     notifications: notifications::NotificationCenter,
-    notices_feedback: Option<String>,
+    dialog_feedback: Option<String>,
     available_update: Option<ReleaseVersion>,
     update_dismissed: bool,
     update_status: Option<String>,
@@ -1153,8 +1154,14 @@ impl Inbox {
         let allow_system_notifications =
             !snapshot.is_demo && notifications::native_notifications_available();
         let initial_alert_feed_seq = snapshot.alerts.alert_feed.last().map_or(0, |item| item.seq);
+        let initial_overflow_batch_id = snapshot
+            .alerts
+            .alert_feed_overflow
+            .as_ref()
+            .map_or(0, |o| o.batch_id);
         let mut notifications = notifications::NotificationCenter::default();
         notifications.last_alert_feed_seq = initial_alert_feed_seq;
+        notifications.last_overflow_batch_id = initial_overflow_batch_id;
         let mut inbox = Self {
             client,
             runtime,
@@ -1167,6 +1174,7 @@ impl Inbox {
             saved_search: None,
             details_focus: false,
             dialog_scroll: ScrollHandle::new(),
+            auto_notice_scroll: ScrollHandle::new(),
             week_scroll: ScrollHandle::new(),
             command_scroll: ScrollHandle::new(),
             highlight: 0,
@@ -1183,7 +1191,7 @@ impl Inbox {
             dialog_generation: 0,
             settings: None,
             notifications,
-            notices_feedback: None,
+            dialog_feedback: None,
             available_update: None,
             update_dismissed: false,
             update_status: None,
@@ -1230,7 +1238,6 @@ impl Inbox {
                     msg,
                     notifications::NotificationTone::Info,
                     None,
-                    true,
                     cx,
                 );
                 cx.notify();
@@ -1300,7 +1307,6 @@ impl Inbox {
                         msg,
                         notifications::NotificationTone::Success,
                         None,
-                        true,
                         cx,
                     );
                 }
@@ -1317,7 +1323,6 @@ impl Inbox {
                         msg,
                         notifications::NotificationTone::Error,
                         None,
-                        true,
                         cx,
                     );
                 }
@@ -1353,7 +1358,8 @@ impl Inbox {
         if self.dialog == Some(Dialog::Notices)
             && self.snapshot.config.auto_exposure != fresh.config.auto_exposure
         {
-            self.dialog_scroll = ScrollHandle::new();
+            self.auto_notice_scroll = ScrollHandle::new();
+            self.dialog_feedback = None;
             if fresh.config.auto_exposure.is_none() {
                 self.dialog = None;
                 self.focus.focus(window, cx);
