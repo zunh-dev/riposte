@@ -31,7 +31,7 @@ fn explanation(agent: AgentProvider, kind: WorkflowKind, finish: FinishMode) -> 
 }
 
 impl Inbox {
-    fn idle_item(&self) -> Option<&BoardItem> {
+    pub(crate) fn idle_item(&self) -> Option<&BoardItem> {
         let d = self.current()?;
         if d.session.as_ref().is_some_and(|s| !s.session.stopped)
             || decisions::active_hold(d, self.snapshot.captured_at).is_some()

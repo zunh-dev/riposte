@@ -36,10 +36,31 @@ use crate::store::{BudgetDecision, StoreHandle};
 
 const DISCOVERY_LOOKBACK_DAYS: i64 = 90;
 const ESTIMATED_SETUP_DISCOVERY_COST: u32 = 2;
-const MAX_CLONE_SCAN_DEPTH: usize = 3;
+const MAX_CLONE_SCAN_DEPTH: usize = 4;
+const MAX_SCAN_DIRS_VISITED: usize = 20_000;
 const MAX_TEMP_ATTEMPTS: u32 = 10_000;
 static SETUP_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-const DEFAULT_SCAN_ROOTS: [&str; 4] = ["code", "dev", "src", "projects"];
+const DEFAULT_SCAN_ROOTS: [&str; 10] = [
+    "code",
+    "dev",
+    "Developer",
+    "src",
+    "projects",
+    "repos",
+    "work",
+    "workspace",
+    "git",
+    "github",
+];
+const PROTECTED_HOME_DIRS: [&str; 7] = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Library",
+    "Movies",
+    "Music",
+    "Pictures",
+];
 const SKIP_SCAN_DIRS: [&str; 8] = [
     ".git",
     "target",
@@ -98,12 +119,57 @@ pub struct SetupDiscovery {
     pub warnings: Vec<String>,
 }
 
+/// Result of inspecting a user-selected local directory for a target GitHub repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalFolderInspection {
+    /// Directory exists, is a Git repository, and its `origin` matches the expected repository.
+    Matched {
+        /// Canonical `owner/repo` slug.
+        repo_slug: String,
+        /// Absolute path to the inspected folder.
+        absolute_path: PathBuf,
+        /// Portable `config.toml` folder string (`~/...` when inside `$HOME`).
+        config_folder: String,
+        /// `true` for a primary Git clone (`.git` directory), `false` for a secondary worktree.
+        is_primary_clone: bool,
+    },
+    /// Directory is a Git repository, but its `origin` belongs to a different GitHub repository.
+    WrongOrigin {
+        /// Expected `owner/repo` slug.
+        expected_repo_slug: String,
+        /// Actual GitHub `owner/repo` slug parsed from `origin`.
+        actual_repo_slug: String,
+        /// Portable `config.toml` folder string.
+        config_folder: String,
+    },
+    /// Directory is a Git repository, but its `origin` could not be matched to a GitHub URL
+    /// (for example a custom SSH host alias or missing remote).
+    MissingGitHubOrigin {
+        /// Expected `owner/repo` slug.
+        expected_repo_slug: String,
+        /// Portable `config.toml` folder string.
+        config_folder: String,
+    },
+    /// Directory exists, but is not a Git repository root (`.git` missing).
+    NotGitRepo {
+        /// Portable `config.toml` folder string.
+        config_folder: String,
+    },
+    /// Directory path is not valid UTF-8 and cannot be stored safely in `config.toml`.
+    InvalidPath,
+    /// Path does not exist or is not a directory.
+    NotDirectory,
+}
+
 /// Request options for [`discover_setup`].
 #[derive(Debug, Clone, Default)]
 pub struct SetupDiscoveryRequest {
-    /// Explicit local directories to scan for Git clones (defaults to `~/code`, `~/dev`, `~/src`,
-    /// `~/projects` when empty).
+    /// Explicit local directories to scan for Git clones (defaults to sibling roots of
+    /// `existing_repos` followed by safe developer directories under `$HOME` when empty).
     pub scan_dirs: Vec<PathBuf>,
+    /// Already-configured `[[repo]]` entries whose parent directories are searched first when
+    /// `scan_dirs` is empty.
+    pub existing_repos: Vec<RepoConfig>,
 }
 
 /// Proposed configuration write plan produced by [`build_setup_plan`].
@@ -220,16 +286,16 @@ pub async fn discover_setup(
 
     let (mut owners, teams, active_repos) = infer_from_recent_prs(&recent_prs);
 
-    // 2. Local Git clones.
+    // 2. Local Git clones (blocking directory walk isolated from Tokio async workers).
     let home = env.home_dir();
     let scan_roots = if request.scan_dirs.is_empty() {
-        home.as_ref().map_or_else(Vec::new, |h| {
-            DEFAULT_SCAN_ROOTS
-                .iter()
-                .map(|sub| h.join(sub))
-                .filter(|dir| dir.is_dir())
-                .collect()
+        let existing_repos = request.existing_repos.clone();
+        let home_for_roots = home.clone();
+        tokio::task::spawn_blocking(move || {
+            collect_candidate_scan_roots(&existing_repos, home_for_roots.as_deref())
         })
+        .await
+        .unwrap_or_default()
     } else {
         request.scan_dirs.clone()
     };
@@ -361,29 +427,435 @@ pub fn parse_github_remote_url(remote_url: &str) -> Option<String> {
     Some(key.repo_slug())
 }
 
+fn is_protected_under_base(candidate: &Path, base: &Path) -> bool {
+    let Ok(rel) = candidate.strip_prefix(base) else {
+        return false;
+    };
+    rel.components().next().is_some_and(|comp| {
+        if let std::path::Component::Normal(first) = comp {
+            first.to_str().is_some_and(|name| {
+                PROTECTED_HOME_DIRS
+                    .iter()
+                    .any(|protected| name.eq_ignore_ascii_case(protected))
+            })
+        } else {
+            false
+        }
+    })
+}
+
+fn is_protected_home_path(
+    candidate: &Path,
+    home: Option<&Path>,
+    canonical_home: Option<&Path>,
+) -> bool {
+    home.is_some_and(|h| is_protected_under_base(candidate, h))
+        || canonical_home.is_some_and(|ch| is_protected_under_base(candidate, ch))
+}
+
+fn is_excluded_scan_root(
+    dir: &Path,
+    canon_dir: Option<&Path>,
+    home: Option<&Path>,
+    canonical_home: Option<&Path>,
+) -> bool {
+    if dir.parent().is_none() {
+        return true;
+    }
+    // Exclude $HOME itself and any ancestor of $HOME (such as /Users or /home) so scanning can
+    // never descend into $HOME or privacy-protected subdirectories.
+    if home.is_some_and(|h| h.starts_with(dir)) {
+        return true;
+    }
+    if canonical_home
+        .zip(canon_dir)
+        .is_some_and(|(ch, cd)| ch.starts_with(cd))
+    {
+        return true;
+    }
+    is_protected_home_path(dir, home, canonical_home)
+        || canon_dir.is_some_and(|cd| is_protected_home_path(cd, home, canonical_home))
+}
+
+/// Collects prioritized, deduplicated local directories to scan for Git clones:
+/// 1. Direct parent directories of already-configured `[[repo]]` folders.
+/// 2. Safe grandparent directories of already-configured `[[repo]]` folders (only when the
+///    direct parent itself is not excluded).
+/// 3. Existing safe developer directories under `$HOME`.
+///
+/// Always excludes filesystem roots, `$HOME` and its ancestors (such as `/Users` or `/home`),
+/// and macOS privacy-protected home subtrees (`Desktop`, `Documents`, `Downloads`, `Library`,
+/// `Movies`, `Music`, `Pictures`).
+pub fn collect_candidate_scan_roots(
+    existing_repos: &[RepoConfig],
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let canonical_home = home.and_then(|h| fs::canonicalize(h).ok());
+    let mut roots = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_candidate = |dir: PathBuf| -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        let canon = fs::canonicalize(&dir).ok();
+        if is_excluded_scan_root(&dir, canon.as_deref(), home, canonical_home.as_deref()) {
+            return false;
+        }
+        let dedup_key = canon.unwrap_or_else(|| dir.clone());
+        if seen.insert(dedup_key) {
+            roots.push(dir);
+        }
+        true
+    };
+
+    // Prioritize direct siblings of existing configured repos before grandparents and defaults.
+    let mut grandparents = Vec::new();
+    for repo in existing_repos {
+        let expanded = expand_tilde(&repo.folder, home);
+        if let Some(parent) = expanded.parent() {
+            let parent_canon = fs::canonicalize(parent).ok();
+            let parent_excluded = is_excluded_scan_root(
+                parent,
+                parent_canon.as_deref(),
+                home,
+                canonical_home.as_deref(),
+            );
+            if !parent_excluded {
+                let _ = push_candidate(parent.to_path_buf());
+                if let Some(grandparent) = parent.parent() {
+                    grandparents.push(grandparent.to_path_buf());
+                }
+            }
+        }
+    }
+    for grandparent in grandparents {
+        let _ = push_candidate(grandparent);
+    }
+
+    if let Some(h) = home {
+        for sub in DEFAULT_SCAN_ROOTS {
+            let _ = push_candidate(h.join(sub));
+        }
+    }
+
+    roots
+}
+
+enum BlockingRepoScan {
+    FoundPrimary(DiscoveredClone),
+    NeedsGitFallback {
+        fallback_worktree: Option<DiscoveredClone>,
+        git_cli_candidates: Vec<(PathBuf, bool)>,
+    },
+}
+
+fn scan_repo_candidates_blocking(
+    target_slug: &str,
+    target_repo: &str,
+    existing_repos: &[RepoConfig],
+    home: Option<&Path>,
+) -> BlockingRepoScan {
+    let canonical_home = home.and_then(|h| fs::canonicalize(h).ok());
+    let roots = collect_candidate_scan_roots(existing_repos, home);
+    let mut visited = BTreeSet::new();
+    let mut fallback_worktree: Option<DiscoveredClone> = None;
+    let mut git_cli_candidates: Vec<(PathBuf, bool)> = Vec::new();
+
+    // Fast path: check direct `<root>/<repo>` directories first for immediate O(1) hits.
+    for root in &roots {
+        let direct = root.join(target_repo);
+        let is_real_dir = fs::symlink_metadata(&direct)
+            .is_ok_and(|meta| meta.file_type().is_dir() && !meta.file_type().is_symlink());
+        if !is_real_dir {
+            continue;
+        }
+        let canon_direct = fs::canonicalize(&direct).unwrap_or_else(|_| direct.clone());
+        if is_protected_home_path(&direct, home, canonical_home.as_deref())
+            || is_protected_home_path(&canon_direct, home, canonical_home.as_deref())
+        {
+            continue;
+        }
+        let git_entry = direct.join(".git");
+        if !git_entry.exists() {
+            continue;
+        }
+        visited.insert(canon_direct);
+        let is_primary = git_entry.is_dir();
+        if let Some(remote_url) = read_origin_from_git_config(&direct) {
+            if let Some(actual) = parse_github_remote_url(&remote_url)
+                && actual.eq_ignore_ascii_case(target_slug)
+                && let Some(config_folder) = format_portable_folder(&direct, home)
+            {
+                let found = DiscoveredClone {
+                    repo_slug: target_slug.to_owned(),
+                    absolute_path: direct,
+                    config_folder,
+                    is_primary_clone: is_primary,
+                };
+                if is_primary {
+                    return BlockingRepoScan::FoundPrimary(found);
+                }
+                if fallback_worktree.is_none() {
+                    fallback_worktree = Some(found);
+                }
+            }
+        } else if is_primary || fallback_worktree.is_none() {
+            git_cli_candidates.push((direct, is_primary));
+        }
+    }
+
+    for root in &roots {
+        if visited.len() >= MAX_SCAN_DIRS_VISITED {
+            break;
+        }
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        let mut repo_dirs = Vec::new();
+        walk_git_dirs(
+            root,
+            &canon_root,
+            0,
+            home,
+            canonical_home.as_deref(),
+            &mut visited,
+            &mut repo_dirs,
+        );
+        for (dir, is_primary, config_origin) in repo_dirs {
+            if let Some(remote_url) = config_origin {
+                if let Some(actual) = parse_github_remote_url(&remote_url)
+                    && actual.eq_ignore_ascii_case(target_slug)
+                    && let Some(config_folder) = format_portable_folder(&dir, home)
+                {
+                    let found = DiscoveredClone {
+                        repo_slug: target_slug.to_owned(),
+                        absolute_path: dir,
+                        config_folder,
+                        is_primary_clone: is_primary,
+                    };
+                    if is_primary {
+                        return BlockingRepoScan::FoundPrimary(found);
+                    }
+                    if fallback_worktree.is_none() {
+                        fallback_worktree = Some(found);
+                    }
+                }
+            } else if is_primary || fallback_worktree.is_none() {
+                git_cli_candidates.push((dir, is_primary));
+            }
+        }
+    }
+
+    BlockingRepoScan::NeedsGitFallback {
+        fallback_worktree,
+        git_cli_candidates,
+    }
+}
+
+/// Searches prioritized sibling roots and safe developer directories for a local Git clone whose
+/// `origin` matches `repo_slug`, preferring a primary clone over a secondary worktree.
+pub async fn find_local_clone_for_repo(
+    repo_slug: &str,
+    existing_repos: &[RepoConfig],
+    home: Option<&Path>,
+    runner: &dyn ProgramRunner,
+) -> Option<DiscoveredClone> {
+    let (owner, repo_name) = repo_slug.split_once('/')?;
+    let key = PrKey::new(owner, repo_name, 1).ok()?;
+    let target_slug = key.repo_slug();
+    let target_repo = key.repo().to_owned();
+
+    let existing_owned = existing_repos.to_vec();
+    let home_owned = home.map(Path::to_path_buf);
+    let target_slug_for_scan = target_slug.clone();
+    let scan = tokio::task::spawn_blocking(move || {
+        scan_repo_candidates_blocking(
+            &target_slug_for_scan,
+            &target_repo,
+            &existing_owned,
+            home_owned.as_deref(),
+        )
+    })
+    .await
+    .ok()?;
+
+    let (mut fallback_worktree, git_cli_candidates) = match scan {
+        BlockingRepoScan::FoundPrimary(found) => return Some(found),
+        BlockingRepoScan::NeedsGitFallback {
+            fallback_worktree,
+            git_cli_candidates,
+        } => (fallback_worktree, git_cli_candidates),
+    };
+
+    for (dir, is_primary) in git_cli_candidates {
+        if !is_primary && fallback_worktree.is_some() {
+            continue;
+        }
+        let Some(remote_url) = read_origin_via_git_cli(&dir, runner).await else {
+            continue;
+        };
+        let Some(actual) = parse_github_remote_url(&remote_url) else {
+            continue;
+        };
+        if !actual.eq_ignore_ascii_case(&target_slug) {
+            continue;
+        }
+        let Some(config_folder) = format_portable_folder(&dir, home) else {
+            continue;
+        };
+        let found = DiscoveredClone {
+            repo_slug: target_slug.clone(),
+            absolute_path: dir,
+            config_folder,
+            is_primary_clone: is_primary,
+        };
+        if is_primary {
+            return Some(found);
+        }
+        if fallback_worktree.is_none() {
+            fallback_worktree = Some(found);
+        }
+    }
+
+    fallback_worktree
+}
+
+enum BlockingFolderCheck {
+    NotDirectory,
+    InvalidPath,
+    NotGitRepo {
+        config_folder: String,
+    },
+    GitRepo {
+        config_folder: String,
+        is_primary_clone: bool,
+        config_origin: Option<String>,
+    },
+}
+
+/// Inspects a user-selected directory to verify that it is a local Git repository matching
+/// `expected_repo_slug` before saving a `[[repo]]` entry.
+pub async fn inspect_local_repo_folder(
+    folder: &Path,
+    expected_repo_slug: &str,
+    home: Option<&Path>,
+    runner: &dyn ProgramRunner,
+) -> LocalFolderInspection {
+    let folder_owned = folder.to_path_buf();
+    let home_owned = home.map(Path::to_path_buf);
+    let check = tokio::task::spawn_blocking(move || {
+        if !folder_owned.is_dir() {
+            return BlockingFolderCheck::NotDirectory;
+        }
+        let Some(config_folder) = format_portable_folder(&folder_owned, home_owned.as_deref())
+        else {
+            return BlockingFolderCheck::InvalidPath;
+        };
+        let git_entry = folder_owned.join(".git");
+        if !git_entry.exists() {
+            return BlockingFolderCheck::NotGitRepo { config_folder };
+        }
+        let is_primary_clone = git_entry.is_dir();
+        let config_origin = read_origin_from_git_config(&folder_owned);
+        BlockingFolderCheck::GitRepo {
+            config_folder,
+            is_primary_clone,
+            config_origin,
+        }
+    })
+    .await
+    .unwrap_or(BlockingFolderCheck::NotDirectory);
+
+    let (config_folder, is_primary_clone, config_origin) = match check {
+        BlockingFolderCheck::NotDirectory => return LocalFolderInspection::NotDirectory,
+        BlockingFolderCheck::InvalidPath => return LocalFolderInspection::InvalidPath,
+        BlockingFolderCheck::NotGitRepo { config_folder } => {
+            return LocalFolderInspection::NotGitRepo { config_folder };
+        }
+        BlockingFolderCheck::GitRepo {
+            config_folder,
+            is_primary_clone,
+            config_origin,
+        } => (config_folder, is_primary_clone, config_origin),
+    };
+
+    // Fast path via `.git/config`; if it didn't yield a recognized GitHub slug (for example a
+    // worktree or a global `insteadOf` alias), ask `git` directly for this single folder.
+    let parsed_slug = match config_origin.as_deref().and_then(parse_github_remote_url) {
+        Some(slug) => Some(slug),
+        None => read_origin_via_git_cli(folder, runner)
+            .await
+            .as_deref()
+            .and_then(parse_github_remote_url),
+    };
+
+    match parsed_slug {
+        Some(actual) if actual.eq_ignore_ascii_case(expected_repo_slug) => {
+            LocalFolderInspection::Matched {
+                repo_slug: expected_repo_slug.to_owned(),
+                absolute_path: folder.to_path_buf(),
+                config_folder,
+                is_primary_clone,
+            }
+        }
+        Some(actual) => LocalFolderInspection::WrongOrigin {
+            expected_repo_slug: expected_repo_slug.to_owned(),
+            actual_repo_slug: actual,
+            config_folder,
+        },
+        None => LocalFolderInspection::MissingGitHubOrigin {
+            expected_repo_slug: expected_repo_slug.to_owned(),
+            config_folder,
+        },
+    }
+}
+
 async fn scan_local_git_clones(
     roots: &[PathBuf],
     home: Option<&Path>,
     runner: &dyn ProgramRunner,
 ) -> Vec<DiscoveredClone> {
-    let mut repo_dirs: Vec<(PathBuf, bool)> = Vec::new();
-    for root in roots {
-        if root.is_dir() {
-            walk_git_dirs(root, 0, &mut repo_dirs);
+    let roots_owned = roots.to_vec();
+    let home_owned = home.map(Path::to_path_buf);
+    let repo_dirs = tokio::task::spawn_blocking(move || {
+        let canonical_home = home_owned.as_deref().and_then(|h| fs::canonicalize(h).ok());
+        let mut visited = BTreeSet::new();
+        let mut out: Vec<(PathBuf, bool, Option<String>)> = Vec::new();
+        for root in &roots_owned {
+            if visited.len() >= MAX_SCAN_DIRS_VISITED {
+                break;
+            }
+            if root.is_dir() {
+                let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+                walk_git_dirs(
+                    root,
+                    &canon_root,
+                    0,
+                    home_owned.as_deref(),
+                    canonical_home.as_deref(),
+                    &mut visited,
+                    &mut out,
+                );
+            }
         }
-    }
+        out
+    })
+    .await
+    .unwrap_or_default();
 
     let mut by_slug: BTreeMap<String, DiscoveredClone> = BTreeMap::new();
-    for (dir, is_primary) in repo_dirs {
-        let remote =
-            read_origin_from_git_config(&dir).or(read_origin_via_git_cli(&dir, runner).await);
+    for (dir, is_primary, config_origin) in repo_dirs {
+        let remote = match config_origin {
+            Some(url) => Some(url),
+            None => read_origin_via_git_cli(&dir, runner).await,
+        };
         let Some(remote_url) = remote else {
             continue;
         };
         let Some(repo_slug) = parse_github_remote_url(&remote_url) else {
             continue;
         };
-        let config_folder = format_portable_folder(&dir, home);
+        let Some(config_folder) = format_portable_folder(&dir, home) else {
+            continue;
+        };
         let candidate = DiscoveredClone {
             repo_slug: repo_slug.clone(),
             absolute_path: dir,
@@ -402,10 +874,31 @@ async fn scan_local_git_clones(
     by_slug.into_values().collect()
 }
 
-fn walk_git_dirs(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, bool)>) {
+fn walk_git_dirs(
+    dir: &Path,
+    canon_dir: &Path,
+    depth: usize,
+    home: Option<&Path>,
+    canonical_home: Option<&Path>,
+    visited: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<(PathBuf, bool, Option<String>)>,
+) {
+    if visited.len() >= MAX_SCAN_DIRS_VISITED {
+        return;
+    }
+    if is_protected_home_path(dir, home, canonical_home)
+        || is_protected_home_path(canon_dir, home, canonical_home)
+    {
+        return;
+    }
+    if !visited.insert(canon_dir.to_path_buf()) {
+        return;
+    }
     let git_entry = dir.join(".git");
     if git_entry.exists() {
-        out.push((dir.to_path_buf(), git_entry.is_dir()));
+        let is_primary = git_entry.is_dir();
+        let config_origin = read_origin_from_git_config(dir);
+        out.push((dir.to_path_buf(), is_primary, config_origin));
         return;
     }
     if depth >= MAX_CLONE_SCAN_DEPTH {
@@ -414,7 +907,7 @@ fn walk_git_dirs(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, bool)>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut subdirs: Vec<PathBuf> = entries
+    let mut subdirs: Vec<(PathBuf, PathBuf)> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let file_type = entry.file_type().ok()?;
@@ -426,12 +919,23 @@ fn walk_git_dirs(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, bool)>) {
             if name_str.starts_with('.') || SKIP_SCAN_DIRS.contains(&name_str) {
                 return None;
             }
-            Some(entry.path())
+            Some((entry.path(), canon_dir.join(&name)))
         })
         .collect();
-    subdirs.sort();
-    for sub in subdirs {
-        walk_git_dirs(&sub, depth + 1, out);
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (sub, canon_sub) in subdirs {
+        if visited.len() >= MAX_SCAN_DIRS_VISITED {
+            break;
+        }
+        walk_git_dirs(
+            &sub,
+            &canon_sub,
+            depth + 1,
+            home,
+            canonical_home,
+            visited,
+            out,
+        );
     }
 }
 
@@ -449,9 +953,14 @@ fn read_origin_from_git_config(repo_dir: &Path) -> Option<String> {
             && let Some((key, val)) = trimmed.split_once('=')
             && key.trim().eq_ignore_ascii_case("url")
         {
-            let url = val.trim();
-            if !url.is_empty() {
-                return Some(url.to_owned());
+            let trimmed_val = val.trim();
+            let unquoted = trimmed_val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed_val)
+                .trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_owned());
             }
         }
     }
@@ -493,14 +1002,21 @@ async fn read_origin_via_git_cli(repo_dir: &Path, runner: &dyn ProgramRunner) ->
     (!url.is_empty()).then_some(url)
 }
 
-fn format_portable_folder(dir: &Path, home: Option<&Path>) -> String {
-    if let Some(home_dir) = home
-        && let Ok(rel) = dir.strip_prefix(home_dir)
-        && !rel.as_os_str().is_empty()
-    {
-        return format!("~/{}", rel.to_string_lossy());
+fn format_portable_folder(dir: &Path, home: Option<&Path>) -> Option<String> {
+    if let Some(home_dir) = home {
+        if let Ok(rel) = dir.strip_prefix(home_dir)
+            && !rel.as_os_str().is_empty()
+        {
+            return rel.to_str().map(|s| format!("~/{s}"));
+        }
+        if let (Ok(canon_dir), Ok(canon_home)) = (fs::canonicalize(dir), fs::canonicalize(home_dir))
+            && let Ok(rel) = canon_dir.strip_prefix(&canon_home)
+            && !rel.as_os_str().is_empty()
+        {
+            return rel.to_str().map(|s| format!("~/{s}"));
+        }
     }
-    dir.to_string_lossy().into_owned()
+    dir.to_str().map(str::to_owned)
 }
 
 fn propose_rex_session_for_repo(
@@ -2967,6 +3483,252 @@ folder = "~/code/plain-folder"
                 .remedy
                 .as_deref()
                 .is_some_and(|r| r.contains("TZ="))
+        );
+    }
+
+    #[tokio::test]
+    async fn find_local_clone_searches_siblings_expanded_roots_depth_4_and_skips_protected_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let sibling_hub = home.join("custom-hub/acme");
+        make_fake_git_repo(
+            &sibling_hub.join("web-app"),
+            "git@github.com:acme/web-app.git",
+        );
+        make_fake_git_repo(&sibling_hub.join("api"), "https://github.com/acme/api.git");
+
+        // Depth 4 inside expanded default root ~/Developer/org/team/group/design-kit.
+        let deep_repo = home.join("Developer/org/team/group/design-kit");
+        make_fake_git_repo(&deep_repo, "git@github.com:acme/design-kit.git");
+
+        // Protected home directory decoy that must never be scanned.
+        let protected_repo = home.join("Documents/secret-doc");
+        make_fake_git_repo(&protected_repo, "git@github.com:acme/secret-doc.git");
+
+        // Worktree vs primary clone preference: put worktree under sibling root with repo name,
+        // and primary clone under ~/repos with a different directory name.
+        let worktree_dir = sibling_hub.join("cli-helper");
+        fs::create_dir_all(&worktree_dir).expect("mkdir worktree");
+        fs::write(worktree_dir.join(".git"), "gitdir: /tmp/fake-wt\n").expect("write .git file");
+        let primary_dir = home.join("repos/my-cli-helper");
+        make_fake_git_repo(&primary_dir, "git@github.com:acme/cli-helper.git");
+
+        let existing = vec![RepoConfig {
+            name: "acme/web-app".to_owned(),
+            folder: "~/custom-hub/acme/web-app".to_owned(),
+            rex_session: "web-app".to_owned(),
+            agent: None,
+        }];
+
+        let roots = collect_candidate_scan_roots(&existing, Some(&home));
+        assert_eq!(roots[0], sibling_hub);
+        assert_eq!(roots[1], home.join("custom-hub"));
+        assert!(roots.contains(&home.join("Developer")));
+        assert!(roots.contains(&home.join("repos")));
+        assert!(!roots.contains(&home));
+        assert!(!roots.contains(&home.join("Documents")));
+
+        // Runner only answers for the worktree; primary clones read `.git/config` directly.
+        let runner = TestRunner::default();
+        runner.set(
+            "git",
+            &[
+                "-C",
+                &worktree_dir.to_string_lossy(),
+                "remote",
+                "get-url",
+                "origin",
+            ],
+            0,
+            "git@github.com:acme/cli-helper.git\n",
+            "",
+        );
+
+        let api = find_local_clone_for_repo("acme/api", &existing, Some(&home), &runner)
+            .await
+            .expect("sibling clone found");
+        assert_eq!(api.repo_slug, "acme/api");
+        assert_eq!(api.config_folder, "~/custom-hub/acme/api");
+        assert!(api.is_primary_clone);
+
+        let deep = find_local_clone_for_repo("acme/design-kit", &existing, Some(&home), &runner)
+            .await
+            .expect("depth-4 clone found");
+        assert_eq!(deep.config_folder, "~/Developer/org/team/group/design-kit");
+
+        let protected =
+            find_local_clone_for_repo("acme/secret-doc", &existing, Some(&home), &runner).await;
+        assert!(protected.is_none(), "must not scan ~/Documents");
+
+        let preferred =
+            find_local_clone_for_repo("acme/cli-helper", &existing, Some(&home), &runner)
+                .await
+                .expect("primary preferred over worktree");
+        assert_eq!(preferred.config_folder, "~/repos/my-cli-helper");
+        assert!(preferred.is_primary_clone);
+    }
+
+    #[tokio::test]
+    async fn inspect_local_repo_folder_validates_match_wrong_origin_unrecognized_and_non_git() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let api_dir = home.join("work/api");
+        make_fake_git_repo(&api_dir, "git@github.com:acme/api.git");
+
+        let web_dir = home.join("work/web-app");
+        make_fake_git_repo(&web_dir, "https://github.com/acme/web-app.git");
+
+        let alias_dir = home.join("work/custom-alias");
+        make_fake_git_repo(&alias_dir, "git@github-work:acme/api.git");
+
+        let plain_dir = home.join("work/plain");
+        fs::create_dir_all(&plain_dir).expect("mkdir plain");
+
+        let runner = TestRunner::default();
+
+        assert_eq!(
+            inspect_local_repo_folder(&api_dir, "acme/api", Some(&home), &runner).await,
+            LocalFolderInspection::Matched {
+                repo_slug: "acme/api".to_owned(),
+                absolute_path: api_dir.clone(),
+                config_folder: "~/work/api".to_owned(),
+                is_primary_clone: true,
+            }
+        );
+
+        assert_eq!(
+            inspect_local_repo_folder(&web_dir, "acme/api", Some(&home), &runner).await,
+            LocalFolderInspection::WrongOrigin {
+                expected_repo_slug: "acme/api".to_owned(),
+                actual_repo_slug: "acme/web-app".to_owned(),
+                config_folder: "~/work/web-app".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            inspect_local_repo_folder(&alias_dir, "acme/api", Some(&home), &runner).await,
+            LocalFolderInspection::MissingGitHubOrigin {
+                expected_repo_slug: "acme/api".to_owned(),
+                config_folder: "~/work/custom-alias".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            inspect_local_repo_folder(&plain_dir, "acme/api", Some(&home), &runner).await,
+            LocalFolderInspection::NotGitRepo {
+                config_folder: "~/work/plain".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            inspect_local_repo_folder(&home.join("work/missing"), "acme/api", Some(&home), &runner)
+                .await,
+            LocalFolderInspection::NotDirectory
+        );
+
+        // Quoted URL in `.git/config` parses directly, and `insteadOf` alias falls back to `git`.
+        let quoted_dir = home.join("work/quoted-api");
+        make_fake_git_repo(&quoted_dir, "\"https://github.com/acme/api.git\"");
+        assert_eq!(
+            inspect_local_repo_folder(&quoted_dir, "acme/api", Some(&home), &runner).await,
+            LocalFolderInspection::Matched {
+                repo_slug: "acme/api".to_owned(),
+                absolute_path: quoted_dir,
+                config_folder: "~/work/quoted-api".to_owned(),
+                is_primary_clone: true,
+            }
+        );
+
+        let rewrite_dir = home.join("work/rewrite-api");
+        make_fake_git_repo(&rewrite_dir, "work-gh:acme/api.git");
+        runner.set(
+            "git",
+            &[
+                "-C",
+                &rewrite_dir.to_string_lossy(),
+                "remote",
+                "get-url",
+                "origin",
+            ],
+            0,
+            "https://github.com/acme/api.git\n",
+            "",
+        );
+        assert_eq!(
+            inspect_local_repo_folder(&rewrite_dir, "acme/api", Some(&home), &runner).await,
+            LocalFolderInspection::Matched {
+                repo_slug: "acme/api".to_owned(),
+                absolute_path: rewrite_dir,
+                config_folder: "~/work/rewrite-api".to_owned(),
+                is_primary_clone: true,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn scan_roots_never_escalate_to_home_ancestors_or_nested_protected_dirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let users_dir = dir.path().join("Users");
+        let home = users_dir.join("mina");
+        let other_home_repo = users_dir.join("jonas/code/api");
+        make_fake_git_repo(&other_home_repo, "git@github.com:acme/api.git");
+
+        let direct_home_repo = home.join("my-repo");
+        make_fake_git_repo(&direct_home_repo, "git@github.com:acme/web-app.git");
+
+        let nested_docs_repo = home.join("Documents/work/design-kit");
+        make_fake_git_repo(&nested_docs_repo, "git@github.com:acme/design-kit.git");
+        let nested_docs_sibling = home.join("Documents/work/secret-sibling");
+        make_fake_git_repo(
+            &nested_docs_sibling,
+            "git@github.com:acme/secret-sibling.git",
+        );
+
+        let existing = vec![
+            RepoConfig {
+                name: "acme/web-app".to_owned(),
+                folder: "~/my-repo".to_owned(),
+                rex_session: "web-app".to_owned(),
+                agent: None,
+            },
+            RepoConfig {
+                name: "acme/design-kit".to_owned(),
+                folder: "~/Documents/work/design-kit".to_owned(),
+                rex_session: "design-kit".to_owned(),
+                agent: None,
+            },
+        ];
+
+        let roots = collect_candidate_scan_roots(&existing, Some(&home));
+        assert!(
+            !roots.contains(&users_dir),
+            "must never escalate to /Users ancestor: {roots:?}"
+        );
+        assert!(
+            !roots.contains(&home),
+            "must never scan $HOME directly: {roots:?}"
+        );
+        assert!(
+            !roots.contains(&home.join("Documents")),
+            "must never scan ~/Documents: {roots:?}"
+        );
+        assert!(
+            !roots.contains(&home.join("Documents/work")),
+            "must never scan nested ~/Documents/work: {roots:?}"
+        );
+
+        let runner = TestRunner::default();
+        assert!(
+            find_local_clone_for_repo("acme/api", &existing, Some(&home), &runner)
+                .await
+                .is_none(),
+            "must not discover clones in other users' home dirs"
+        );
+        assert!(
+            find_local_clone_for_repo("acme/secret-sibling", &existing, Some(&home), &runner)
+                .await
+                .is_none(),
+            "must not discover clones under ~/Documents"
         );
     }
 }

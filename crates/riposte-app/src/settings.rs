@@ -1,6 +1,9 @@
 //! Editing an existing configuration through the desktop backend.
 use crate::{config::Config, setup_doctor::write_config, skills::sha256_hex};
-use riposte_core::clean::{clean_multiline, clean_single_line};
+use riposte_core::{
+    clean::{clean_multiline, clean_single_line},
+    pull::PrKey,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -136,6 +139,88 @@ pub fn field(text: &str, section: &str, key: &str) -> Option<String> {
     doc.get(section)?.get(key)?.as_str().map(str::to_owned)
 }
 
+/// Adds or updates a `[[repo]]` entry for `repo_slug` pointing to `folder`, preserving
+/// comments, formatting, line endings, and any existing `rex_session` or `agent` fields.
+///
+/// # Errors
+/// Returns a display-safe diagnostic if `repo_slug`, `folder`, or the resulting TOML is invalid.
+pub fn upsert_repo_folder(text: &str, repo_slug: &str, folder: &str) -> Result<String, String> {
+    safe(text)?;
+    let Some((owner, repo)) = repo_slug.trim().split_once('/') else {
+        return Err("Invalid repository name; expected owner/repo.".into());
+    };
+    let canonical_slug = PrKey::new(owner, repo, 1)
+        .map_err(|_| "Invalid repository name; expected owner/repo.".to_owned())?
+        .repo_slug();
+
+    if folder.contains(['\n', '\r', '\t']) || clean_multiline(folder) != folder {
+        return Err("Folder path contains unsafe control or formatting characters.".into());
+    }
+    let valid_folder = (folder.starts_with('/') && folder.len() > 1)
+        || folder
+            .strip_prefix("~/")
+            .is_some_and(|rest| !rest.is_empty());
+    if !valid_folder {
+        return Err("Folder path must start with \"/\" or \"~/\".".into());
+    }
+
+    let crlf = text.contains("\r\n");
+    let mut doc = text
+        .parse::<DocumentMut>()
+        .map_err(|e| clean_single_line(&e.to_string()))?;
+
+    let mut updated_existing = false;
+    if let Some(tables) = doc.get_mut("repo").and_then(Item::as_array_of_tables_mut) {
+        for table in tables.iter_mut() {
+            if table
+                .get("name")
+                .and_then(Item::as_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case(&canonical_slug))
+            {
+                let mut val = Value::from(folder);
+                if let Some(old) = table.get("folder").and_then(Item::as_value) {
+                    *val.decor_mut() = old.decor().clone();
+                }
+                table.insert("folder", Item::Value(val));
+                updated_existing = true;
+                break;
+            }
+        }
+    }
+
+    let out = if updated_existing {
+        let serialized = doc.to_string();
+        if crlf {
+            serialized.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            serialized
+        }
+    } else {
+        let newline = if crlf { "\r\n" } else { "\n" };
+        let mut appended = text.to_owned();
+        if !appended.is_empty() && !appended.ends_with('\n') {
+            appended.push_str(newline);
+        }
+        if !appended.is_empty() && !appended.ends_with("\n\n") && !appended.ends_with("\r\n\r\n") {
+            appended.push_str(newline);
+        }
+        let name_val = Value::from(canonical_slug.as_str()).to_string();
+        let folder_val = Value::from(folder).to_string();
+        appended.push_str("[[repo]]");
+        appended.push_str(newline);
+        appended.push_str("name = ");
+        appended.push_str(&name_val);
+        appended.push_str(newline);
+        appended.push_str("folder = ");
+        appended.push_str(&folder_val);
+        appended.push_str(newline);
+        appended
+    };
+
+    validate(&out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +263,64 @@ mod tests {
         assert!(!backend.current_snapshot().config.motion);
         assert_eq!(backend.current_snapshot().config.team_keys[1], "TEST");
         assert_eq!(DemoBackend::new().open_settings()?.text(), doc.text());
+        Ok(())
+    }
+
+    #[test]
+    fn upsert_repo_folder_appends_updates_in_place_and_validates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let original = "\
+# Header comment
+owners = [\"acme\"]
+
+[[repo]]
+name = \"acme/web-app\"
+folder = \"~/old/web-app\" # moved later
+rex_session = \"frontend\"
+agent = \"codex\"
+";
+        // 1. Append a brand-new repo while preserving all existing comments and lines verbatim.
+        let appended = upsert_repo_folder(original, "acme/api", "~/dev/api")?;
+        assert!(appended.starts_with(original));
+        assert!(appended.contains("[[repo]]\nname = \"acme/api\"\nfolder = \"~/dev/api\"\n"));
+        let parsed = validate(&appended)?;
+        assert_eq!(parsed.repos.len(), 2);
+        assert_eq!(parsed.repos[1].name, "acme/api");
+        assert_eq!(parsed.repos[1].folder, "~/dev/api");
+
+        // 2. Update existing repo case-insensitively in place, keeping comments, rex_session, agent.
+        let updated = upsert_repo_folder(&appended, "ACME/web-app", "~/Developer/web-app")?;
+        assert!(updated.contains("# Header comment"));
+        assert!(updated.contains("folder = \"~/Developer/web-app\" # moved later"));
+        assert!(updated.contains("rex_session = \"frontend\""));
+        assert!(updated.contains("agent = \"codex\""));
+        let parsed = validate(&updated)?;
+        assert_eq!(parsed.repos.len(), 2);
+        assert_eq!(parsed.repos[0].folder, "~/Developer/web-app");
+        assert_eq!(parsed.repos[0].rex_session, "frontend");
+
+        // 3. CRLF preservation for both append and in-place update.
+        let crlf =
+            "owners = [\"acme\"]\r\n[[repo]]\r\nname = \"acme/web-app\"\r\nfolder = \"~/a\"\r\n";
+        let crlf_updated = upsert_repo_folder(crlf, "acme/web-app", "~/b")?;
+        assert!(crlf_updated.contains("\r\n"));
+        assert!(!crlf_updated.replace("\r\n", "").contains('\n'));
+        let crlf_appended = upsert_repo_folder(&crlf_updated, "acme/api", "~/c")?;
+        assert!(!crlf_appended.replace("\r\n", "").contains('\n'));
+
+        // 4. Consecutive spaces in real folder names are preserved intact.
+        let spaced = upsert_repo_folder(original, "acme/design-kit", "~/dev/my  design  kit")?;
+        let parsed_spaced = validate(&spaced)?;
+        assert_eq!(parsed_spaced.repos[1].folder, "~/dev/my  design  kit");
+
+        // 5. Reject invalid slugs, relative paths, leading whitespace, and control/bidi characters.
+        assert!(upsert_repo_folder(original, "invalid-slug", "~/dev/x").is_err());
+        assert!(upsert_repo_folder(original, "acme/api", "dev/api").is_err());
+        assert!(upsert_repo_folder(original, "acme/api", " ~/dev/api").is_err());
+        assert!(upsert_repo_folder(original, "acme/api", "/").is_err());
+        assert!(upsert_repo_folder(original, "acme/api", "~/").is_err());
+        assert!(upsert_repo_folder(original, "acme/api", "~/dev/\u{202e}api").is_err());
+        assert!(upsert_repo_folder(original, "acme/api", "~/dev/\napi").is_err());
         Ok(())
     }
 }
