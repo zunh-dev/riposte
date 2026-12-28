@@ -16,12 +16,12 @@ use riposte_core::alert::{
 };
 use std::{
     collections::{BTreeSet, VecDeque},
-    ffi::OsStr,
-    fs,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
+#[cfg(any(target_os = "macos", test))]
+use std::{ffi::OsStr, fs};
 use tokio::sync::mpsc;
 
 /// Canonical bundle identifier shared with `crates/riposte-gui/assets/Info.plist`.
@@ -556,6 +556,7 @@ pub(crate) fn format_notification_age(created_at: Timestamp, now: Timestamp) -> 
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn info_plist_has_bundle_identifier(bytes: &[u8]) -> bool {
     // Support binary plists (`bplist00`) produced by Xcode or `plutil -convert binary1`.
     if bytes.starts_with(b"bplist00") {
@@ -596,6 +597,7 @@ fn info_plist_has_bundle_identifier(bytes: &[u8]) -> bool {
 /// Returns `true` when `exe_path` resides inside a packaged macOS `.app` bundle containing a
 /// sibling `Contents/Info.plist` with a non-empty `CFBundleIdentifier`, matching
 /// `UNUserNotificationCenter`'s bundle-identity requirement without `unsafe` FFI.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn is_macos_app_bundle_exe(exe_path: Option<&Path>) -> bool {
     let Some(exe) = exe_path else {
         return false;
