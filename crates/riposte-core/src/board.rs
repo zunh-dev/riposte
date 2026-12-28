@@ -13,10 +13,10 @@ use crate::agent::{
 };
 use crate::clean::clean_single_line;
 use crate::pull::{
-    Blocker, CheckRollup, Mergeability, PendingReviewsCompleteness, PendingReviewsSummary,
-    PrEventKind, PrKey, PrLifecycleState, PullRequest, ReadinessItem, Review, ReviewDecision,
-    ReviewProgress, ReviewRequest, ReviewSummary, ReviewVerdict, ThreadSummary,
-    UnstableChecksState, Viewer, blockers, classify_unstable_checks, count_rounds,
+    Blocker, CheckConclusion, CheckRollup, Mergeability, PendingReviewsCompleteness,
+    PendingReviewsSummary, PrEventKind, PrKey, PrLifecycleState, PullRequest, ReadinessItem,
+    Review, ReviewDecision, ReviewProgress, ReviewRequest, ReviewSummary, ReviewVerdict,
+    ThreadSummary, UnstableChecksState, Viewer, blockers, classify_unstable_checks, count_rounds,
     eligible_workflows, is_blocked_explained, is_merge_ready, is_stacked_base, is_update_bot,
     primary_role, readiness_items_for_viewer, review_progress, rollup_required_checks,
     summarize_pending_reviews, summarize_reviews, summarize_threads,
@@ -102,6 +102,8 @@ pub enum AttentionReason {
     IncompleteEvidence,
     /// Mergeability calculation is still pending.
     MergeStatusUnknown,
+    /// Your PR requires approval, has complete review-request evidence, and has no reviewer requested.
+    NoReviewerRequested,
     /// Your PR is approved, green, and ready to merge.
     ReadyToMerge,
     /// Bot-authored package update requires approval/review.
@@ -232,6 +234,8 @@ pub enum RowClauseKind {
     /// Waiting on reviewers or approvals.
     #[default]
     WaitingForReview,
+    /// Own PR needs approvals with zero pending review requests.
+    NoReviewerRequested,
     /// Optional resolved-thread progress while waiting for approval.
     ResolvedThreads,
     /// Non-default stacked base branch.
@@ -1592,6 +1596,84 @@ fn classify_author_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
     // 10. Required approval shortfall
     let approval_count = u32::try_from(reviews.approvers.len()).unwrap_or(u32::MAX);
     if approval_count < pr.required_approvals {
+        let pending_reviews = summarize_pending_reviews(pr, None);
+        if pending_reviews.completeness == PendingReviewsCompleteness::Complete
+            && pending_reviews.reviewers.is_empty()
+        {
+            // Protected branches report `Mergeability::Blocked` rather than `Unstable` while
+            // awaiting approvals, so optional CI checks still running bypass Step 8. Keep the PR
+            // in `Waiting` (`Checks running`) until running checks complete rather than
+            // prematurely flagging `No reviewer requested`.
+            if pr.checks.as_ref().is_some_and(|checks| {
+                checks
+                    .iter()
+                    .any(|c| c.conclusion == CheckConclusion::Pending)
+            }) {
+                return Classification {
+                    group: AttentionGroup::Waiting,
+                    reason: AttentionReason::ChecksRunning,
+                    row_status: RowStatus {
+                        primary: RowClause::new(
+                            RowClauseKind::ChecksRunning,
+                            RowClauseTone::Quiet,
+                            "Checks running",
+                        ),
+                        secondary: None,
+                        activity: None,
+                    },
+                    waiting_actor: None,
+                    wait_started_at: pr.head_pushed_at.unwrap_or(pr.updated_at),
+                    session_provider: None,
+                };
+            }
+
+            let ready_base = pr.ready_at.unwrap_or(pr.created_at);
+            let latest_review_event_at = pr
+                .reviews
+                .iter()
+                .filter(|r| {
+                    !r.author.eq_ignore_ascii_case(&pr.author)
+                        && (!r.is_bot || r.verdict != ReviewVerdict::Commented)
+                })
+                .map(|r| r.submitted_at)
+                .chain(
+                    pr.timeline
+                        .iter()
+                        .filter(|ev| matches!(ev.kind, PrEventKind::ReviewDismissed { .. }))
+                        .map(|ev| ev.at),
+                )
+                .max();
+            let wait_started_at =
+                latest_review_event_at.map_or(ready_base, |at| at.max(ready_base));
+            let secondary = if approval_count > 0 {
+                Some(missing_approvals_count_clause(
+                    approval_count,
+                    pr.required_approvals,
+                ))
+            } else if threads.all_resolved() {
+                Some(resolved_threads_context_clause(threads.total))
+            } else {
+                None
+            };
+            return Classification {
+                group: AttentionGroup::NeedsYou,
+                reason: AttentionReason::NoReviewerRequested,
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::NoReviewerRequested,
+                        RowClauseTone::Action,
+                        "No reviewer requested",
+                    )
+                    .with_compact("Request review"),
+                    secondary,
+                    activity: None,
+                },
+                waiting_actor: None,
+                wait_started_at,
+                session_provider: None,
+            };
+        }
+
         let mut wait =
             waiting_for_review_classification(pr, None, approval_count, pr.required_approvals);
         if threads.all_resolved() {
@@ -3351,7 +3433,7 @@ mod tests {
                 (
                     "acme/web-app#98",
                     AttentionGroup::WithAgent,
-                    "Waiting for approval",
+                    "No reviewer requested",
                 ),
             ],
         );
@@ -4648,5 +4730,343 @@ mod tests {
                 .iter()
                 .any(|r| r.label == "Check failures reported")
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn author_no_reviewer_requested_surfaces_in_needs_you_and_fails_closed() {
+        use crate::pull::{PrEvent, ReviewThreadSummary};
+
+        let now = parse_ts("2026-12-21T15:00:00Z");
+        let calendar = WorkingCalendar::new(WorkingSchedule::default(), TimeZone::UTC);
+        let viewer = Viewer::with_teams("jonas", vec!["WEB".to_owned()]);
+        let rules = teams();
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &rules,
+            configured_repos: &[],
+            update_bots: &[],
+            calendar: &calendar,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+
+        // 1. Brand-new open non-draft PR with passing checks, Blocked on approval, and zero reviewers.
+        let mut pr_new = make_pr(
+            "acme/web-app#401",
+            "WEB-401 New PR without reviewer",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_new.mergeability = Mergeability::Blocked;
+        pr_new.updated_at = parse_ts("2026-12-21T14:50:00Z");
+        pr_new.review_requests_total = Some(0);
+
+        // 2. Partially approved (1 of 2) with zero remaining reviewers -> shows missing approvals.
+        let mut pr_partial = make_pr(
+            "acme/web-app#402",
+            "WEB-402 Needs second reviewer",
+            "jonas",
+            "2026-12-21T10:00:00Z",
+        );
+        pr_partial.required_approvals = 2;
+        pr_partial.reviews = vec![make_review(
+            "Mina",
+            ReviewVerdict::Approved,
+            "2026-12-21T14:00:00Z",
+        )];
+
+        // 3. Comment-only review cleared pending requests with resolved threads -> optional context.
+        let mut pr_comment_cleared = make_pr(
+            "acme/web-app#403",
+            "WEB-403 Comment cleared request",
+            "jonas",
+            "2026-12-21T10:00:00Z",
+        );
+        pr_comment_cleared.reviews = vec![make_review(
+            "Mina",
+            ReviewVerdict::Commented,
+            "2026-12-21T14:15:00Z",
+        )];
+        pr_comment_cleared.total_threads = 2;
+        pr_comment_cleared.resolved_threads = 2;
+        pr_comment_cleared.review_threads = vec![
+            ReviewThreadSummary {
+                id: Some("t1".to_owned()),
+                is_resolved: true,
+                author: Some("Mina".to_owned()),
+            },
+            ReviewThreadSummary {
+                id: Some("t2".to_owned()),
+                is_resolved: true,
+                author: Some("Mina".to_owned()),
+            },
+        ];
+
+        // 4. Dismissed approval in timeline -> wait starts at dismissal, not older ready_at.
+        let mut pr_dismissed = make_pr(
+            "acme/web-app#404",
+            "WEB-404 Dismissed approval",
+            "jonas",
+            "2026-12-21T10:00:00Z",
+        );
+        pr_dismissed.reviews = vec![make_review(
+            "Mina",
+            ReviewVerdict::Dismissed,
+            "2026-12-21T11:00:00Z",
+        )];
+        pr_dismissed.timeline = vec![PrEvent {
+            id: "ev-dismiss".to_owned(),
+            at: parse_ts("2026-12-21T14:30:00Z"),
+            kind: PrEventKind::ReviewDismissed {
+                reviewer: Some("Mina".to_owned()),
+                dismissed_by: Some("Jonas".to_owned()),
+                previous_verdict: Some(ReviewVerdict::Approved),
+            },
+        }];
+
+        // 5. Truncated review requests MUST fail closed in Waiting.
+        let mut pr_truncated = make_pr(
+            "acme/web-app#405",
+            "WEB-405 Truncated requests",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_truncated.review_requests_truncated = true;
+
+        // 6. Unmapped review_requests_total > 0 (e.g. bot/mannequin reviewer) MUST fail closed.
+        let mut pr_unmapped_total = make_pr(
+            "acme/web-app#406",
+            "WEB-406 Bot reviewer requested",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_unmapped_total.review_requests_total = Some(1);
+
+        // 7. Direct reviewer, team reviewer, draft, running checks, overview-only, truncated reviews/threads stay Waiting.
+        let mut pr_direct = make_pr(
+            "acme/web-app#407",
+            "WEB-407 Direct reviewer",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_direct.review_requests = vec![ReviewRequest::Direct {
+            login: "Aiko".to_owned(),
+            requested_at: Some(parse_ts("2026-12-21T12:05:00Z")),
+        }];
+
+        let mut pr_team = make_pr(
+            "acme/web-app#408",
+            "WEB-408 Team reviewer",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_team.review_requests = vec![ReviewRequest::Team {
+            team_slug: "WEB".to_owned(),
+            requested_at: Some(parse_ts("2026-12-21T12:05:00Z")),
+        }];
+
+        let mut pr_draft = make_pr(
+            "acme/web-app#409",
+            "WEB-409 Draft",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_draft.state = PrLifecycleState::Draft;
+
+        let mut pr_running = make_pr(
+            "acme/web-app#410",
+            "WEB-410 Running checks",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_running.checks = Some(vec![CheckStatus::required("ci", CheckConclusion::Pending)]);
+
+        let mut pr_overview = make_pr(
+            "acme/web-app#411",
+            "WEB-411 Overview only",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_overview.detail_loaded = false;
+
+        let mut pr_reviews_trunc = make_pr(
+            "acme/web-app#412",
+            "WEB-412 Reviews truncated",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_reviews_trunc.reviews_truncated = true;
+
+        let mut pr_threads_trunc = make_pr(
+            "acme/web-app#413",
+            "WEB-413 Threads truncated",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_threads_trunc.threads_truncated = true;
+
+        // 8. required_approvals == 0 and Mergeable stays ReadyToMerge.
+        let mut pr_zero_req = make_pr(
+            "acme/web-app#414",
+            "WEB-414 Zero approvals required",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_zero_req.required_approvals = 0;
+
+        // 9. Optional pending checks on protected branch (Blocked) and Unstable both stay Waiting.
+        let mut pr_opt_blocked = make_pr(
+            "acme/web-app#415",
+            "WEB-415 Optional checks on protected branch",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_opt_blocked.mergeability = Mergeability::Blocked;
+        pr_opt_blocked.checks = Some(vec![CheckStatus::optional(
+            "ci/e2e",
+            CheckConclusion::Pending,
+        )]);
+
+        let mut pr_opt_unstable = make_pr(
+            "acme/web-app#416",
+            "WEB-416 Optional checks unstable",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_opt_unstable.mergeability = Mergeability::Unstable;
+        pr_opt_unstable.checks = Some(vec![CheckStatus::optional(
+            "ci/e2e",
+            CheckConclusion::Pending,
+        )]);
+
+        // 10. Automated bot Commented review does NOT reset wait_started_at.
+        let mut pr_bot_comment = make_pr(
+            "acme/web-app#417",
+            "WEB-417 Bot comment does not reset wait",
+            "jonas",
+            "2026-12-21T12:00:00Z",
+        );
+        pr_bot_comment.reviews = vec![Review {
+            author: "code-bot[bot]".to_owned(),
+            verdict: ReviewVerdict::Commented,
+            submitted_at: parse_ts("2026-12-21T14:55:00Z"),
+            is_bot: true,
+            commit_sha: None,
+        }];
+
+        let board = classify_board(
+            &[
+                pr_new,
+                pr_partial,
+                pr_comment_cleared,
+                pr_dismissed,
+                pr_truncated,
+                pr_unmapped_total,
+                pr_direct,
+                pr_team,
+                pr_draft,
+                pr_running,
+                pr_overview,
+                pr_reviews_trunc,
+                pr_threads_trunc,
+                pr_zero_req,
+                pr_opt_blocked,
+                pr_opt_unstable,
+                pr_bot_comment,
+            ],
+            &[],
+            &ctx,
+        );
+        let find = |slug: &str| {
+            board
+                .items
+                .iter()
+                .find(|i| i.key.slug() == slug)
+                .expect("item present")
+        };
+
+        let i1 = find("acme/web-app#401");
+        assert_eq!(i1.group, AttentionGroup::NeedsYou);
+        assert_eq!(i1.reason, AttentionReason::NoReviewerRequested);
+        assert_eq!(
+            i1.row_status.primary.kind,
+            RowClauseKind::NoReviewerRequested
+        );
+        assert_eq!(i1.row_status.primary.tone, RowClauseTone::Action);
+        assert_eq!(i1.row_status.primary.text, "No reviewer requested");
+        assert_eq!(
+            i1.row_status.primary.compact_text.as_deref(),
+            Some("Request review")
+        );
+        assert_eq!(i1.row_status.secondary, None);
+        assert_eq!(i1.wait_started_at, parse_ts("2026-12-21T12:00:00Z"));
+        assert!(!i1.merge_ready);
+        assert!(
+            !i1.readiness.iter().any(|r| r.label.contains("Blocked")),
+            "approval shortfall should explain Blocked without bogus repo-rules blocker"
+        );
+        assert_eq!(
+            serde_json::to_string(&i1.reason).expect("json"),
+            "\"no_reviewer_requested\""
+        );
+
+        let i2 = find("acme/web-app#402");
+        assert_eq!(i2.group, AttentionGroup::NeedsYou);
+        assert_eq!(i2.reason, AttentionReason::NoReviewerRequested);
+        assert_eq!(
+            i2.status_sentence,
+            "No reviewer requested \u{00B7} Needs 1 more approval"
+        );
+        assert_eq!(i2.wait_started_at, parse_ts("2026-12-21T14:00:00Z"));
+
+        let i3 = find("acme/web-app#403");
+        assert_eq!(i3.group, AttentionGroup::NeedsYou);
+        assert_eq!(i3.reason, AttentionReason::NoReviewerRequested);
+        assert_eq!(
+            i3.status_sentence,
+            "No reviewer requested \u{00B7} 2 threads resolved"
+        );
+        assert!(
+            i3.row_status
+                .secondary
+                .as_ref()
+                .is_some_and(|c| c.optional_resolved)
+        );
+        assert_eq!(i3.wait_started_at, parse_ts("2026-12-21T14:15:00Z"));
+
+        let i4 = find("acme/web-app#404");
+        assert_eq!(i4.group, AttentionGroup::NeedsYou);
+        assert_eq!(i4.reason, AttentionReason::NoReviewerRequested);
+        assert_eq!(i4.wait_started_at, parse_ts("2026-12-21T14:30:00Z"));
+
+        for (slug, expected_sentence) in [
+            ("acme/web-app#405", "Waiting for approval"),
+            ("acme/web-app#406", "Waiting for approval"),
+            ("acme/web-app#407", "Waiting for Aiko"),
+            ("acme/web-app#408", "Waiting for team WEB"),
+            ("acme/web-app#409", "Draft"),
+            ("acme/web-app#410", "Checks running"),
+            ("acme/web-app#411", "Details pending"),
+            ("acme/web-app#412", "Reviews incomplete"),
+            ("acme/web-app#413", "Threads incomplete"),
+            ("acme/web-app#415", "Checks running"),
+            ("acme/web-app#416", "Checks running"),
+        ] {
+            let item = find(slug);
+            assert_eq!(item.group, AttentionGroup::Waiting, "{slug}");
+            assert_eq!(item.status_sentence, expected_sentence, "{slug}");
+        }
+
+        let i14 = find("acme/web-app#414");
+        assert_eq!(i14.group, AttentionGroup::NeedsYou);
+        assert_eq!(i14.reason, AttentionReason::ReadyToMerge);
+        assert_eq!(i14.status_sentence, "Ready to merge");
+        assert!(i14.merge_ready);
+
+        let i17 = find("acme/web-app#417");
+        assert_eq!(i17.group, AttentionGroup::NeedsYou);
+        assert_eq!(i17.reason, AttentionReason::NoReviewerRequested);
+        assert_eq!(i17.wait_started_at, parse_ts("2026-12-21T12:00:00Z"));
     }
 }
