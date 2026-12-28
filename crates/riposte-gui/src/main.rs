@@ -6,6 +6,7 @@ mod icons;
 mod intents;
 mod keys;
 mod launcher;
+mod notifications;
 mod repo_folder;
 mod settings;
 mod sidebar;
@@ -36,12 +37,19 @@ use riposte_app::{
 };
 use riposte_core::{
     agent::{AgentProvider, FinishMode, WorkflowKind},
+    alert::DesktopNotification,
     board::{AttentionGroup, BoardItem},
     clean::clean_single_line as clean,
     pull::PrKey,
     version::ReleaseVersion,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use style::*;
 use terminal::Pane;
 use tokio::runtime::{Handle, Runtime};
@@ -59,7 +67,10 @@ gpui_kit::actions!(
     ]
 );
 
-async fn live() -> Result<LiveBackend, String> {
+async fn live(
+    notify_tx: Option<tokio::sync::mpsc::Sender<DesktopNotification>>,
+    window_active: Arc<AtomicBool>,
+) -> Result<LiveBackend, String> {
     let config_path = resolve_config_path(None).map_err(|e| clean(&e.to_string()))?;
     let config = ConfigReloader::load(&config_path).map_err(|e| clean(&e.to_string()))?;
     let db_path = resolve_db_path(None).map_err(|e| clean(&e.to_string()))?;
@@ -70,7 +81,8 @@ async fn live() -> Result<LiveBackend, String> {
     let runner: Arc<dyn ProgramRunner> =
         Arc::new(env::DesktopProgramRunner::new(desktop_path.clone()));
     let clock = Arc::new(SystemClock);
-    let host = SystemTerminalHost::stdout(Default::default(), runner.clone(), clock.clone());
+    let inner_host = SystemTerminalHost::stdout(Default::default(), runner.clone(), clock.clone());
+    let host = notifications::DesktopTerminalHost::new(inner_host, notify_tx, window_active);
     let mut options = LiveBackendConfig::new(
         store,
         config,
@@ -155,11 +167,20 @@ fn main() -> Result<(), String> {
         } => (demo, mode, dimensions),
     };
     let runtime = Runtime::new().map_err(|e| clean(&e.to_string()))?;
+    let window_active = Arc::new(AtomicBool::new(true));
+    let (notify_tx, notify_rx) = if !demo && notifications::native_notifications_available() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<DesktopNotification>(
+            notifications::NOTIFICATION_CHANNEL_CAPACITY,
+        );
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let initial: Result<Arc<dyn UiBackend>, String> = if demo {
         Ok(Arc::new(DemoBackend::new()))
     } else {
         runtime
-            .block_on(live())
+            .block_on(live(notify_tx.clone(), window_active.clone()))
             .map(|backend| Arc::new(backend) as Arc<dyn UiBackend>)
     };
     let handle = runtime.handle().clone();
@@ -176,14 +197,42 @@ fn main() -> Result<(), String> {
                 title: Some("Riposte".into()),
                 ..Default::default()
             }),
+            app_id: Some("riposte".into()),
             ..Default::default()
         };
         let rt = handle.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
-            cx.new(|cx| AppShell::new(initial, handle, window, cx))
+            cx.new(|cx| AppShell::new(initial, notify_tx, window_active, handle, window, cx))
         }) {
             Ok((win, shell)) => {
                 bind_menu_actions(win, shell.clone(), cx);
+                if let Some(mut rx) = notify_rx {
+                    let shell_resp = shell.clone();
+                    cx.on_system_notification_response(move |response, cx| {
+                        let _ = win.update(cx, |_, window, cx| {
+                            shell_resp.update(cx, |s, cx| {
+                                s.handle_notification_response(response, window, cx);
+                            });
+                        });
+                    });
+                    let shell_deliver = shell.clone();
+                    cx.spawn(async move |cx| {
+                        while let Some(notif) = rx.recv().await {
+                            let closed = cx.update(|cx| {
+                                win.update(cx, |_, window, cx| {
+                                    shell_deliver.update(cx, |s, cx| {
+                                        s.deliver_notification(notif, window, cx);
+                                    });
+                                })
+                                .is_err()
+                            });
+                            if closed {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
                 // Native OS termination can bypass both the shortcut and the
                 // window close callback. Drain any panes that remain.
                 cx.on_app_quit(move |cx| {
@@ -220,6 +269,10 @@ fn main() -> Result<(), String> {
 fn initialize(cx: &mut App) {
     gpui_kit::init(cx);
     gpui_cn::init(cx);
+    cx.set_app_identity(
+        notifications::APP_BUNDLE_ID,
+        notifications::APP_DISPLAY_NAME,
+    );
     cx.bind_keys(gpui_cn::terminal::default_key_bindings());
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -310,6 +363,8 @@ type RetryLoader = Arc<dyn Fn() -> Result<Arc<dyn UiBackend>, String> + Send + S
 
 struct AppShell {
     state: ShellState,
+    notify_tx: Option<tokio::sync::mpsc::Sender<DesktopNotification>>,
+    window_active: Arc<AtomicBool>,
     runtime: Handle,
     colors: Palette,
     #[cfg(test)]
@@ -319,10 +374,18 @@ struct AppShell {
 impl AppShell {
     fn new(
         initial: Result<Arc<dyn UiBackend>, String>,
+        notify_tx: Option<tokio::sync::mpsc::Sender<DesktopNotification>>,
+        window_active: Arc<AtomicBool>,
         runtime: Handle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        window_active.store(window.is_window_active(), Ordering::Release);
+        cx.observe_window_activation(window, |this, window, _| {
+            this.window_active
+                .store(window.is_window_active(), Ordering::Release);
+        })
+        .detach();
         Theme::sync_system_appearance(Some(window), cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
@@ -337,10 +400,20 @@ impl AppShell {
             cx.notify();
         })
         .detach();
-        let state = match initial {
+        let (state, notify_tx) = match initial {
             Ok(backend) => {
-                let inbox = cx.new(|cx| Inbox::new(backend.clone(), runtime.clone(), window, cx));
-                ShellState::Ready { inbox, backend }
+                let inbox = cx.new(|cx| {
+                    Inbox::new(
+                        backend.clone(),
+                        runtime.clone(),
+                        window_active.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                // LiveBackend already owns its clone of `notify_tx`; drop the shell copy so
+                // shutting down closes the notification receiver cleanly.
+                (ShellState::Ready { inbox, backend }, None)
             }
             Err(error) => {
                 window.set_window_title("Riposte · Setup");
@@ -348,20 +421,57 @@ impl AppShell {
                     cx.quit();
                     true
                 });
-                ShellState::Startup {
-                    error: clean(&error),
-                    copied: false,
-                    retrying: false,
-                    setup: None,
-                }
+                (
+                    ShellState::Startup {
+                        error: clean(&error),
+                        copied: false,
+                        retrying: false,
+                        setup: None,
+                    },
+                    notify_tx,
+                )
             }
         };
         Self {
             state,
+            notify_tx,
+            window_active,
             runtime,
             colors: Palette::get(cx),
             #[cfg(test)]
             retry_override: None,
+        }
+    }
+
+    fn deliver_notification(
+        &mut self,
+        notif: DesktopNotification,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let ShellState::Ready { inbox, .. } = &self.state {
+            inbox.update(cx, |v, cx| v.deliver_notification(notif, window, cx));
+        }
+    }
+
+    fn handle_notification_response(
+        &mut self,
+        response: SystemNotificationResponse,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &self.state {
+            ShellState::Ready { inbox, .. } => {
+                inbox.update(cx, |v, cx| {
+                    v.handle_notification_response(response, window, cx);
+                });
+            }
+            ShellState::Startup { .. } => {
+                if response.action_id.is_none() || response.action_id.as_deref() == Some("open") {
+                    cx.activate(true);
+                    window.activate_window();
+                }
+            }
         }
     }
 
@@ -377,7 +487,18 @@ impl AppShell {
         {
             term.state.update(cx, |s, cx| s.close(cx));
         }
-        let inbox = cx.new(|cx| Inbox::new(backend.clone(), self.runtime.clone(), window, cx));
+        // Release any startup notification sender so switching to Demo or shutting down Live
+        // closes the notification bridge task cleanly.
+        self.notify_tx = None;
+        let inbox = cx.new(|cx| {
+            Inbox::new(
+                backend.clone(),
+                self.runtime.clone(),
+                self.window_active.clone(),
+                window,
+                cx,
+            )
+        });
         self.state = ShellState::Ready { inbox, backend };
         cx.notify();
     }
@@ -537,7 +658,9 @@ impl AppShell {
             }
             return;
         }
-        let task = self.runtime.spawn(live());
+        let task = self
+            .runtime
+            .spawn(live(self.notify_tx.clone(), self.window_active.clone()));
         cx.spawn_in(window, async move |this, cx| {
             let result = match task.await {
                 Ok(Ok(backend)) => Ok(Arc::new(backend) as Arc<dyn UiBackend>),
@@ -902,6 +1025,9 @@ struct Inbox {
     repo_discovery: BTreeMap<String, repo_folder::RepoFolderState>,
     repo_scan_generation: u64,
     choosing_repo_folder: bool,
+    allow_system_notifications: bool,
+    window_active: Arc<AtomicBool>,
+    delivered_notifications: BTreeMap<String, notifications::DeliveredNotification>,
     #[cfg(test)]
     repo_finder_override: Option<repo_folder::RepoFinderHook>,
     #[cfg(test)]
@@ -921,6 +1047,7 @@ impl Inbox {
     fn new(
         client: Arc<dyn UiBackend>,
         runtime: Handle,
+        window_active: Arc<AtomicBool>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -977,13 +1104,12 @@ impl Inbox {
         })
         .detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            this.dispatch(
-                UserAction::SetFocused {
-                    focused: window.is_window_active(),
-                },
-                window,
-                cx,
-            );
+            let active = window.is_window_active();
+            this.window_active.store(active, Ordering::Release);
+            if active {
+                this.dismiss_notifications_on_focus(cx);
+            }
+            this.dispatch(UserAction::SetFocused { focused: active }, window, cx);
         })
         .detach();
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -1016,6 +1142,7 @@ impl Inbox {
                 .first()
                 .map_or(AttentionGroup::NeedsYou, |i| i.group),
         );
+        let allow_system_notifications = !snapshot.is_demo;
         let mut inbox = Self {
             client,
             runtime,
@@ -1055,6 +1182,9 @@ impl Inbox {
             repo_discovery: BTreeMap::new(),
             repo_scan_generation: 0,
             choosing_repo_folder: false,
+            allow_system_notifications,
+            window_active,
+            delivered_notifications: BTreeMap::new(),
             #[cfg(test)]
             repo_finder_override: None,
             #[cfg(test)]
@@ -1192,6 +1322,7 @@ impl Inbox {
         let prev_repos = self.snapshot.config.repo_mappings.clone();
         self.snapshot = fresh;
         self.sync_repo_discovery(&prev_repos);
+        self.prune_resolved_notifications(cx);
         let changing_session = self.pending.iter().any(|action| match action {
             UserAction::StartWorkflow { pr_key, .. } => Some(pr_key) == self.selected.as_ref(),
             UserAction::StopSession { target, .. } => {
@@ -1289,6 +1420,7 @@ impl Inbox {
         self.sync_launcher(window, cx);
         self.sync_panes(window, cx);
         self.ensure_repo_folder_discovery(window, cx);
+        self.dismiss_selected_pr_notification(window, cx);
     }
 }
 

@@ -49,7 +49,15 @@ impl TestInbox {
         let handle = runtime.handle().clone();
         let mut view = None;
         let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
-            let v = cx.new(|cx| Inbox::new(build.clone(), handle.clone(), w, cx));
+            let v = cx.new(|cx| {
+                Inbox::new(
+                    build.clone(),
+                    handle.clone(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    w,
+                    cx,
+                )
+            });
             view = Some(v.clone());
             gpui_kit::base::Root::new(v, w, cx)
         });
@@ -1477,7 +1485,14 @@ fn startup_recovery_screen_can_enter_demo_mode_and_menu_quit_respects_guard(
     let mut shell = None;
     let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
         let s = cx.new(|cx| {
-            super::AppShell::new(Err("config.toml not found".into()), handle.clone(), w, cx)
+            super::AppShell::new(
+                Err("config.toml not found".into()),
+                None,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handle.clone(),
+                w,
+                cx,
+            )
         });
         shell = Some(s.clone());
         gpui_kit::base::Root::new(s, w, cx)
@@ -1594,8 +1609,14 @@ fn embedded_setup_enters_inbox_on_zero_exit_and_preserves_failure_output(cx: &mu
     let mut shell = None;
     let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
         let s = cx.new(|cx| {
-            let mut shell =
-                super::AppShell::new(Err("config.toml not found".into()), handle.clone(), w, cx);
+            let mut shell = super::AppShell::new(
+                Err("config.toml not found".into()),
+                None,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handle.clone(),
+                w,
+                cx,
+            );
             shell.retry_override = Some(Arc::new(|| {
                 Ok(Arc::new(DemoBackend::new()) as Arc<dyn super::UiBackend>)
             }));
@@ -2403,4 +2424,667 @@ fn choose_folder_matched_cancel_and_same_path_relink_do_not_stick(cx: &mut TestA
             Some(super::repo_folder::RepoFolderState::Linking(_))
         )
     });
+}
+
+#[test]
+fn macos_app_bundle_detection_requires_app_contents_macos_and_info_plist() {
+    let dir = std::env::temp_dir().join(format!("riposte-bundle-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let macos_dir = dir.join("Riposte.app/Contents/MacOS");
+    std::fs::create_dir_all(&macos_dir).unwrap();
+    let exe = macos_dir.join("Riposte");
+    std::fs::write(&exe, b"bin").unwrap();
+
+    // Without Info.plist, must return false.
+    assert!(!super::notifications::is_macos_app_bundle_exe(Some(&exe)));
+
+    // With Info.plist lacking CFBundleIdentifier, empty value, or commented key, must return false.
+    let plist = dir.join("Riposte.app/Contents/Info.plist");
+    std::fs::write(&plist, "<plist><dict></dict></plist>").unwrap();
+    assert!(!super::notifications::is_macos_app_bundle_exe(Some(&exe)));
+
+    std::fs::write(
+        &plist,
+        "<plist><dict><key>CFBundleIdentifier</key><string>   </string></dict></plist>",
+    )
+    .unwrap();
+    assert!(!super::notifications::is_macos_app_bundle_exe(Some(&exe)));
+
+    std::fs::write(
+        &plist,
+        "<plist><dict><!-- <key>CFBundleIdentifier</key><string>dev.zunh.riposte</string> --></dict></plist>",
+    )
+    .unwrap();
+    assert!(!super::notifications::is_macos_app_bundle_exe(Some(&exe)));
+
+    // Binary plist (`bplist00`) carrying CFBundleIdentifier returns true.
+    std::fs::write(
+        &plist,
+        b"bplist00\x00CFBundleIdentifier\x00dev.zunh.riposte",
+    )
+    .unwrap();
+    assert!(super::notifications::is_macos_app_bundle_exe(Some(&exe)));
+
+    // With valid XML Info.plist carrying non-empty CFBundleIdentifier, returns true.
+    std::fs::write(
+        &plist,
+        "<plist><dict><key>CFBundleIdentifier</key><string>dev.zunh.riposte</string></dict></plist>",
+    )
+    .unwrap();
+    assert!(super::notifications::is_macos_app_bundle_exe(Some(&exe)));
+
+    // Unbundled binary returns false.
+    let plain_exe = dir.join("target/debug/riposte-gui");
+    std::fs::create_dir_all(plain_exe.parent().unwrap()).unwrap();
+    std::fs::write(&plain_exe, b"bin").unwrap();
+    assert!(!super::notifications::is_macos_app_bundle_exe(Some(
+        &plain_exe
+    )));
+    assert!(!super::notifications::is_macos_app_bundle_exe(None));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn desktop_terminal_host_routes_native_respects_sound_and_falls_back_when_unbundled() {
+    use riposte_app::{
+        host::{
+            AlertDeliveryChannel, HostCapabilities, HostPlatform, StubHostEnv, SystemTerminalHost,
+            TerminalHost,
+        },
+        program::{
+            BoxFuture, CancellationToken, FakeClock, ProgramError, ProgramOutput, ProgramRunner,
+            ProgramSpec, ProgramStream,
+        },
+    };
+    use riposte_core::alert::{AlertConfig, AlertEvent, PersonNeededKind, coalesce_alerts};
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct CapturingRunner {
+        calls: Mutex<Vec<ProgramSpec>>,
+    }
+    impl ProgramRunner for CapturingRunner {
+        fn run<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.calls.lock().unwrap().push(spec.clone());
+            Box::pin(async {
+                Ok(ProgramOutput {
+                    status_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            })
+        }
+        fn run_cancellable<'a>(
+            &'a self,
+            spec: &'a ProgramSpec,
+            _cancel: &'a CancellationToken,
+        ) -> BoxFuture<'a, Result<ProgramOutput, ProgramError>> {
+            self.run(spec)
+        }
+        fn spawn_stream(&self, _spec: &ProgramSpec) -> Result<ProgramStream, ProgramError> {
+            Err(ProgramError::BinaryNotFound {
+                program: "unused".into(),
+            })
+        }
+        fn run_interactive_handoff<'a>(
+            &'a self,
+            _spec: &'a ProgramSpec,
+        ) -> BoxFuture<'a, Result<i32, ProgramError>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let now = jiff::Timestamp::UNIX_EPOCH;
+    let ev = AlertEvent::person_needed(
+        riposte_core::pull::PrKey::parse("acme/api#118").unwrap(),
+        "API-402 Fix backoff",
+        "Claude asks to approve",
+        "sess-1",
+        riposte_core::agent::AgentProvider::Claude,
+        PersonNeededKind::Hold {
+            hold_id: "h-1".into(),
+            revision: 1,
+            action_kind: riposte_core::agent::HoldActionKind::Approve,
+        },
+        now,
+    );
+    let alert = coalesce_alerts(&[ev], false).unwrap();
+
+    rt.block_on(async {
+        let runner = Arc::new(CapturingRunner::default());
+        let env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::MacOs)
+                .with_binaries(["osascript", "afplay"]),
+        );
+        let caps = HostCapabilities {
+            platform: HostPlatform::MacOs,
+            ..HostCapabilities::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let host = super::notifications::DesktopTerminalHost::new(
+            SystemTerminalHost::new(
+                caps.clone(),
+                env.clone(),
+                runner.clone(),
+                Arc::new(FakeClock::new(now)),
+                Box::new(std::io::sink()),
+            ),
+            Some(tx),
+            active.clone(),
+        );
+
+        // 0. Active window suppresses both banner and sound synchronously.
+        active.store(true, std::sync::atomic::Ordering::Release);
+        let focused = host
+            .dispatch_alert(&alert, AlertConfig::default())
+            .await
+            .unwrap();
+        assert!(matches!(focused, AlertDeliveryChannel::Suppressed { .. }));
+        assert!(rx.try_recv().is_err());
+        assert!(runner.calls.lock().unwrap().is_empty());
+        active.store(false, std::sync::atomic::Ordering::Release);
+
+        // 1. notify = false suppresses completely (no banner, no sound).
+        let suppressed = host
+            .dispatch_alert(
+                &alert,
+                AlertConfig {
+                    notify: false,
+                    sound: true,
+                    ..AlertConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            suppressed,
+            AlertDeliveryChannel::Suppressed { .. }
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(runner.calls.lock().unwrap().is_empty());
+
+        // 2. Native channel with sound = false delivers banner and spawns zero audio/osascript.
+        let silent = host
+            .dispatch_alert(
+                &alert,
+                AlertConfig {
+                    notify: true,
+                    sound: false,
+                    ..AlertConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(silent, AlertDeliveryChannel::OsNative { with_sound: false });
+        let posted = rx.recv().await.unwrap();
+        assert_eq!(posted.tag, "pr:acme/api#118");
+        assert_eq!(posted.title, "Claude asks to approve");
+        assert!(runner.calls.lock().unwrap().is_empty());
+
+        // 3. Native channel with sound = true delivers banner and plays afplay ONLY (no osascript).
+        let noisy = host
+            .dispatch_alert(
+                &alert,
+                AlertConfig {
+                    notify: true,
+                    sound: true,
+                    ..AlertConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(noisy, AlertDeliveryChannel::OsNative { with_sound: true });
+        assert!(rx.recv().await.is_some());
+        let calls = std::mem::take(&mut *runner.calls.lock().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, "afplay");
+
+        // 4. Closed notification bridge suppresses cleanly (does not spawn osascript during quit).
+        drop(rx);
+        let closed = host
+            .dispatch_alert(&alert, AlertConfig::default())
+            .await
+            .unwrap();
+        assert!(matches!(closed, AlertDeliveryChannel::Suppressed { .. }));
+        assert!(runner.calls.lock().unwrap().is_empty());
+
+        // 5. Linux native channel delivers banner + pw-play only (no notify-send).
+        let (linux_tx, mut linux_rx) = tokio::sync::mpsc::channel(4);
+        let linux_host = super::notifications::DesktopTerminalHost::new(
+            SystemTerminalHost::new(
+                HostCapabilities {
+                    platform: HostPlatform::Linux,
+                    ..HostCapabilities::default()
+                },
+                Arc::new(
+                    StubHostEnv::default()
+                        .with_platform(HostPlatform::Linux)
+                        .with_binaries(["notify-send", "pw-play"]),
+                ),
+                runner.clone(),
+                Arc::new(FakeClock::new(now)),
+                Box::new(std::io::sink()),
+            ),
+            Some(linux_tx),
+            active.clone(),
+        );
+        let linux_res = linux_host
+            .dispatch_alert(&alert, AlertConfig::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            linux_res,
+            AlertDeliveryChannel::OsNative { with_sound: true }
+        );
+        assert!(linux_rx.recv().await.is_some());
+        let linux_calls = std::mem::take(&mut *runner.calls.lock().unwrap());
+        assert_eq!(linux_calls.len(), 1);
+        assert_eq!(linux_calls[0].program, "pw-play");
+
+        // 6. Unbundled fallback (native_tx = None) falls back cleanly to osascript + afplay.
+        let fallback_host = super::notifications::DesktopTerminalHost::new(
+            SystemTerminalHost::new(
+                caps,
+                env,
+                runner.clone(),
+                Arc::new(FakeClock::new(now)),
+                Box::new(std::io::sink()),
+            ),
+            None,
+            active,
+        );
+        let fb = fallback_host
+            .dispatch_alert(
+                &alert,
+                AlertConfig {
+                    notify: true,
+                    sound: true,
+                    ..AlertConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fb, AlertDeliveryChannel::OsNative { with_sound: true });
+        let fb_calls = std::mem::take(&mut *runner.calls.lock().unwrap());
+        assert_eq!(
+            fb_calls
+                .iter()
+                .map(|c| c.program.as_str())
+                .collect::<Vec<_>>(),
+            vec!["osascript", "afplay"]
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn native_notifications_deliver_replace_handle_safe_actions_and_auto_dismiss(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::SystemNotificationResponse;
+    use riposte_core::alert::{
+        AlertEvent, PersonNeededKind, coalesce_alerts, format_desktop_notification,
+    };
+
+    let t = TestInbox::new(cx);
+    assert_eq!(
+        cx.app_identity(),
+        Some((
+            super::notifications::APP_BUNDLE_ID.into(),
+            super::notifications::APP_DISPLAY_NAME.into(),
+        ))
+    );
+
+    let now = jiff::Timestamp::UNIX_EPOCH;
+    let api_key = riposte_core::pull::PrKey::parse("acme/api#121").unwrap();
+    let web_key = riposte_core::pull::PrKey::parse("acme/web-app#95").unwrap();
+    let hold_notif = format_desktop_notification(
+        &coalesce_alerts(
+            &[AlertEvent::person_needed(
+                api_key.clone(),
+                "API-402 Retry webhook",
+                "Claude asks to approve",
+                "sess-1",
+                riposte_core::agent::AgentProvider::Claude,
+                PersonNeededKind::Hold {
+                    hold_id: "h-1".into(),
+                    revision: 1,
+                    action_kind: riposte_core::agent::HoldActionKind::Approve,
+                },
+                now,
+            )],
+            false,
+        )
+        .unwrap(),
+    );
+    let updated_hold_notif = format_desktop_notification(
+        &coalesce_alerts(
+            &[AlertEvent::person_needed(
+                api_key.clone(),
+                "API-402 Retry webhook",
+                "Claude needs your input",
+                "sess-1",
+                riposte_core::agent::AgentProvider::Claude,
+                PersonNeededKind::Question {
+                    question_id: "q-1".into(),
+                    revision: 1,
+                },
+                now,
+            )],
+            false,
+        )
+        .unwrap(),
+    );
+
+    // Wire response callback into Inbox and enable system notifications for this live-behavior test.
+    let win = t.window;
+    let view = t.view.clone();
+    cx.update(|cx| {
+        cx.on_system_notification_response(move |response, cx| {
+            let _ = win.update(cx, |_, w, cx| {
+                view.update(cx, |v, cx| v.handle_notification_response(response, w, cx));
+            });
+        });
+    });
+
+    t.update(cx, |v, w, cx| {
+        v.allow_system_notifications = true;
+        v.deliver_notification(hold_notif.clone(), w, cx);
+        v.deliver_notification(updated_hold_notif.clone(), w, cx);
+    });
+    // Same tag replaces previous delivered banner instead of stacking duplicates.
+    assert_eq!(cx.shown_system_notifications().len(), 2);
+    let delivered = cx.delivered_system_notifications();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].tag.as_ref(), "pr:acme/api#121");
+    assert_eq!(delivered[0].title.as_ref(), "Claude needs your input");
+    assert_eq!(
+        delivered[0]
+            .actions
+            .iter()
+            .map(|a| a.id.as_ref())
+            .collect::<Vec<_>>(),
+        vec!["open", "github"]
+    );
+
+    // Filter to team WEB and open Week so acme/api#121 is hidden behind filters + Week view.
+    t.click(cx, "team-WEB");
+    t.click(cx, "Week");
+    t.wait(cx, |v, _| v.week && v.team.as_deref() == Some("WEB"));
+
+    // Malformed tag and unknown action ID are safely ignored without dismissing or navigating.
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "pr:not-valid".into(),
+        action_id: None,
+    });
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "pr:acme/api#121".into(),
+        action_id: Some("approve".into()),
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.week));
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+
+    // Clicking the notification body reveals acme/api#121, leaves Week, clears blocking team filter,
+    // and dismisses the notification.
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "pr:acme/api#121".into(),
+        action_id: None,
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(!v.week);
+        assert_eq!(v.selected.as_ref(), Some(&api_key));
+    });
+    assert!(cx.delivered_system_notifications().is_empty());
+
+    // Simulate user switching away from Riposte before clicking "Open on GitHub" while dirty
+    // Settings is open: dispatches OpenBrowser WITHOUT destroying Settings or losing edits,
+    // and dismisses the notification banner.
+    t.click(cx, "Settings");
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.update(cx, |v, w, cx| {
+        v.settings_action(
+            super::settings::Action::Change(riposte_app::settings::Edit::Toggle(
+                "look", "motion", false,
+            )),
+            w,
+            cx,
+        );
+        assert!(v.settings.as_ref().unwrap().is_dirty());
+    });
+    gpui_kit::VisualTestContext::from_window(t.window, cx).deactivate_window();
+    t.update(cx, |v, w, cx| {
+        v.deliver_notification(hold_notif.clone(), w, cx);
+    });
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "pr:acme/api#121".into(),
+        action_id: Some("github".into()),
+    });
+    t.wait(cx, |v, _| {
+        v.notice
+            .as_deref()
+            .is_some_and(|m| m.contains("https://github.com/acme/api/pull/121"))
+    });
+    t.update(cx, |v, _, _| {
+        assert!(v.dialog == Some(Dialog::Settings));
+        assert!(v.settings.as_ref().is_some_and(|s| s.is_dirty()));
+    });
+    assert!(cx.delivered_system_notifications().is_empty());
+
+    // Clicking body / "Open in Riposte" while dirty Settings is open keeps Settings intact and
+    // does not mutate board selection behind the modal.
+    t.update(cx, |v, w, cx| {
+        v.deliver_notification(hold_notif.clone(), w, cx);
+    });
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "pr:acme/api#121".into(),
+        action_id: Some("open".into()),
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
+        assert!(v.dialog == Some(Dialog::Settings));
+        assert!(v.settings.as_ref().is_some_and(|s| s.is_dirty()));
+        v.act(super::Intent::Cancel, w, cx);
+    });
+
+    // Summary notification: "(Summary, github)" is ignored without dismissing; clicking Summary
+    // clears blocking team filter and expanded terminal state.
+    gpui_kit::VisualTestContext::from_window(t.window, cx).deactivate_window();
+    let summary_notif = format_desktop_notification(
+        &coalesce_alerts(
+            &[
+                AlertEvent::new_pr(api_key.clone(), "API-402", "Needs review", now),
+                AlertEvent::new_pr(web_key.clone(), "WEB-311", "Needs review", now),
+            ],
+            false,
+        )
+        .unwrap(),
+    );
+    t.update(cx, |v, w, cx| {
+        v.team = Some("WEB".into());
+        v.expanded = true;
+        v.deliver_notification(summary_notif, w, cx);
+    });
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: riposte_core::alert::DESKTOP_SUMMARY_NOTIFICATION_TAG.into(),
+        action_id: Some("github".into()),
+    });
+    t.draw(cx);
+    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: riposte_core::alert::DESKTOP_SUMMARY_NOTIFICATION_TAG.into(),
+        action_id: None,
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.team, None);
+        assert!(!v.expanded);
+        assert_eq!(v.category, Some(AttentionGroup::NeedsYou));
+    });
+    assert!(cx.delivered_system_notifications().is_empty());
+
+    // Auto-dismiss: when a PersonNeeded/New PR that started in NeedsYou leaves NeedsYou, its
+    // notification dismisses; a New PR starting in Waiting and a Merged PR stay delivered.
+    gpui_kit::VisualTestContext::from_window(t.window, cx).deactivate_window();
+    let waiting_key = t.update(cx, |v, _, _| {
+        v.snapshot
+            .board
+            .items
+            .iter()
+            .find(|i| i.group == AttentionGroup::Waiting)
+            .expect("waiting demo PR")
+            .key
+            .clone()
+    });
+    let done_key = t.update(cx, |v, _, _| {
+        v.snapshot
+            .board
+            .items
+            .iter()
+            .find(|i| i.group == AttentionGroup::DoneToday)
+            .expect("merged demo PR")
+            .key
+            .clone()
+    });
+    let waiting_notif = format_desktop_notification(
+        &coalesce_alerts(
+            &[AlertEvent::new_pr(
+                waiting_key.clone(),
+                "Waiting PR",
+                "Waiting",
+                now,
+            )],
+            false,
+        )
+        .unwrap(),
+    );
+    let merged_notif = format_desktop_notification(
+        &coalesce_alerts(
+            &[AlertEvent::merged(
+                done_key.clone(),
+                "Merged PR",
+                "Merged",
+                Some(now),
+                "abc",
+                now,
+            )],
+            false,
+        )
+        .unwrap(),
+    );
+    let web_notif = format_desktop_notification(
+        &coalesce_alerts(
+            &[AlertEvent::new_pr(
+                web_key.clone(),
+                "WEB-311",
+                "Needs your review",
+                now,
+            )],
+            false,
+        )
+        .unwrap(),
+    );
+    t.update(cx, |v, w, cx| {
+        v.deliver_notification(web_notif, w, cx);
+        v.deliver_notification(waiting_notif, w, cx);
+        v.deliver_notification(merged_notif, w, cx);
+        let mut s = (*v.snapshot).clone();
+        if let Some(item) = s.board.items.iter_mut().find(|i| i.key == web_key) {
+            item.group = AttentionGroup::Waiting;
+        }
+        v.receive(Arc::new(s), w, cx);
+    });
+    let mut remaining_tags: Vec<String> = cx
+        .delivered_system_notifications()
+        .into_iter()
+        .map(|n| n.tag.to_string())
+        .collect();
+    remaining_tags.sort();
+    let mut expected_tags = vec![
+        riposte_core::alert::desktop_notification_tag_for_pr(&waiting_key),
+        riposte_core::alert::desktop_notification_tag_for_pr(&done_key),
+    ];
+    expected_tags.sort();
+    assert_eq!(remaining_tags, expected_tags);
+
+    // Focus suppression: delivering a notification while window_active is true is suppressed;
+    // viewing a PR in Week does NOT dismiss it, while viewing it on Inbox DOES dismiss it.
+    let waiting_tag = riposte_core::alert::desktop_notification_tag_for_pr(&waiting_key);
+    t.update(cx, |v, w, cx| {
+        v.window_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        v.deliver_notification(hold_notif.clone(), w, cx);
+    });
+    assert!(
+        !cx.delivered_system_notifications()
+            .iter()
+            .any(|n| n.tag.as_ref() == "pr:acme/api#121"),
+        "active window must suppress late in-flight delivery"
+    );
+    t.update(cx, |v, w, cx| {
+        v.week = true;
+        v.selected = Some(waiting_key.clone());
+        v.dismiss_selected_pr_notification(w, cx);
+    });
+    assert!(
+        cx.delivered_system_notifications()
+            .iter()
+            .any(|n| n.tag.as_ref() == waiting_tag),
+        "Week view must not dismiss obscured PR notification"
+    );
+    t.update(cx, |v, w, cx| {
+        v.week = false;
+        v.act(super::Intent::Select(waiting_key.clone()), w, cx);
+    });
+    assert!(
+        !cx.delivered_system_notifications()
+            .iter()
+            .any(|n| n.tag.as_ref() == waiting_tag),
+        "viewing PR in active Inbox must dismiss its notification"
+    );
+}
+
+#[gpui_kit::test]
+fn demo_mode_never_posts_or_handles_os_notifications(cx: &mut TestAppContext) {
+    use gpui_kit::SystemNotificationResponse;
+    use riposte_core::alert::{AlertEvent, coalesce_alerts, format_desktop_notification};
+
+    let t = TestInbox::new(cx);
+    let notif = format_desktop_notification(
+        &coalesce_alerts(
+            &[AlertEvent::new_pr(
+                riposte_core::pull::PrKey::parse("acme/api#121").unwrap(),
+                "API-402",
+                "Needs your review",
+                jiff::Timestamp::UNIX_EPOCH,
+            )],
+            false,
+        )
+        .unwrap(),
+    );
+    t.update(cx, |v, w, cx| {
+        assert!(!v.allow_system_notifications);
+        v.deliver_notification(notif, w, cx);
+        v.week = true;
+        v.handle_notification_response(
+            SystemNotificationResponse {
+                tag: "pr:acme/api#121".into(),
+                action_id: None,
+            },
+            w,
+            cx,
+        );
+        assert!(v.week, "demo mode must ignore notification responses");
+    });
+    assert!(cx.shown_system_notifications().is_empty());
+    assert!(cx.delivered_system_notifications().is_empty());
 }
