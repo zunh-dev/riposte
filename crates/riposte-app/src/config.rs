@@ -36,6 +36,24 @@ pub const DEFAULT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum live-reload poll interval enforcing the 1-second reload guarantee (`docs/configuration.md`).
 pub const MAX_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Default steady-state pull request refresh interval while focused (`30 s`).
+pub const DEFAULT_REFRESH_FOCUSED_SECS: u64 = 30;
+
+/// Minimum permitted focused refresh interval (`15 s`).
+pub const MIN_REFRESH_FOCUSED_SECS: u64 = 15;
+
+/// Maximum permitted focused refresh interval (`10 m`).
+pub const MAX_REFRESH_FOCUSED_SECS: u64 = 600;
+
+/// Default steady-state pull request refresh interval while unfocused (`2 m`).
+pub const DEFAULT_REFRESH_UNFOCUSED_SECS: u64 = 120;
+
+/// Minimum permitted unfocused refresh interval (`30 s`).
+pub const MIN_REFRESH_UNFOCUSED_SECS: u64 = 30;
+
+/// Maximum permitted unfocused refresh interval (`30 m`).
+pub const MAX_REFRESH_UNFOCUSED_SECS: u64 = 1_800;
+
 /// Error returned when resolving configuration or home paths.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigPathError {
@@ -196,6 +214,9 @@ pub struct Config {
     /// Desktop release update-check preferences (`[updates]`).
     #[serde(default)]
     pub updates: UpdatesConfig,
+    /// Pull request refresh cadence preferences (`[refresh]`).
+    #[serde(default)]
+    pub refresh: RefreshConfig,
     /// Effective focus-context keybindings (`[keys]`).
     pub keys: Keymap,
 }
@@ -563,6 +584,58 @@ pub struct UpdatesConfig {
 impl Default for UpdatesConfig {
     fn default() -> Self {
         Self { check: true }
+    }
+}
+
+const fn default_refresh_focused_secs() -> u64 {
+    DEFAULT_REFRESH_FOCUSED_SECS
+}
+
+const fn default_refresh_unfocused_secs() -> u64 {
+    DEFAULT_REFRESH_UNFOCUSED_SECS
+}
+
+/// `[refresh]` pull request refresh cadence preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshConfig {
+    /// Refresh interval while the dashboard window is focused (`15s`–`10m`, default `30s`).
+    #[serde(default = "default_refresh_focused_secs")]
+    pub focused_secs: u64,
+    /// Refresh interval while the dashboard window is unfocused (`30s`–`30m`, default `2m`).
+    #[serde(default = "default_refresh_unfocused_secs")]
+    pub unfocused_secs: u64,
+}
+
+impl RefreshConfig {
+    /// Focused refresh cadence as a [`Duration`].
+    pub const fn focused_duration(&self) -> Duration {
+        Duration::from_secs(self.focused_secs)
+    }
+
+    /// Unfocused refresh cadence as a [`Duration`].
+    pub const fn unfocused_duration(&self) -> Duration {
+        Duration::from_secs(self.unfocused_secs)
+    }
+}
+
+impl Default for RefreshConfig {
+    fn default() -> Self {
+        Self {
+            focused_secs: DEFAULT_REFRESH_FOCUSED_SECS,
+            unfocused_secs: DEFAULT_REFRESH_UNFOCUSED_SECS,
+        }
+    }
+}
+
+/// Formats a refresh duration in seconds using concise `m`/`s` units (`30` -> `"30s"`,
+/// `120` -> `"2m"`, `90` -> `"1m30s"`).
+pub fn format_refresh_duration(secs: u64) -> String {
+    let mins = secs / 60;
+    let rem = secs % 60;
+    match (mins, rem) {
+        (0, s) => format!("{s}s"),
+        (m, 0) => format!("{m}m"),
+        (m, s) => format!("{m}m{s}s"),
     }
 }
 
@@ -1725,7 +1798,7 @@ pub fn check_config_environment(
 // Span-aware TOML parser and Levenshtein suggestion engine
 // ---------------------------------------------------------------------------
 
-const TOP_LEVEL_KEYS: [&str; 10] = [
+const TOP_LEVEL_KEYS: [&str; 11] = [
     "owners",
     "update_bots",
     "agent",
@@ -1735,6 +1808,7 @@ const TOP_LEVEL_KEYS: [&str; 10] = [
     "alerts",
     "look",
     "updates",
+    "refresh",
     "keys",
 ];
 const AGENT_KEYS: [&str; 2] = ["default", "report"];
@@ -1744,6 +1818,7 @@ const REPO_KEYS: [&str; 4] = ["name", "folder", "rex_session", "agent"];
 const ALERTS_KEYS: [&str; 4] = ["notify", "sound", "phone", "quiet"];
 const LOOK_KEYS: [&str; 3] = ["emoji", "motion", "agent_tab_owner"];
 const UPDATES_KEYS: [&str; 1] = ["check"];
+const REFRESH_KEYS: [&str; 2] = ["focused", "unfocused"];
 
 fn line_number_at_offset(raw: &str, byte_offset: usize) -> usize {
     let clamped = byte_offset.min(raw.len());
@@ -1853,6 +1928,7 @@ fn parse_config_toml(raw: &str, file: &Path) -> Result<Config, ConfigError> {
     let alerts = parse_alerts_section(raw, file, root)?;
     let look = parse_look_section(raw, file, root)?;
     let updates = parse_updates_section(raw, file, root)?;
+    let refresh = parse_refresh_section(raw, file, root)?;
     let keys = parse_keys_section(raw, file, root)?;
 
     Ok(Config {
@@ -1865,6 +1941,7 @@ fn parse_config_toml(raw: &str, file: &Path) -> Result<Config, ConfigError> {
         alerts,
         look,
         updates,
+        refresh,
         keys,
     })
 }
@@ -2711,6 +2788,138 @@ fn parse_updates_section(
     Ok(cfg)
 }
 
+fn parse_refresh_duration(
+    raw: &str,
+    file: &Path,
+    line: usize,
+    setting: &str,
+) -> Result<u64, ConfigError> {
+    let err = || {
+        ConfigError::invalid(
+            file,
+            line,
+            format!(
+                "invalid \"{setting}\" duration \"{raw}\"; expected forms like \"30s\", \"2m\", or \"1m30s\""
+            ),
+            None,
+        )
+    };
+    if raw.is_empty() {
+        return Err(err());
+    }
+
+    let mut rest = raw;
+    let mut total_secs: u64 = 0;
+    let mut saw_minutes = false;
+    let mut saw_seconds = false;
+
+    while !rest.is_empty() {
+        let digit_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len == 0 {
+            return Err(err());
+        }
+        let amount = rest[..digit_len].parse::<u64>().map_err(|_| err())?;
+        let after_digits = &rest[digit_len..];
+        let Some(unit) = after_digits.chars().next() else {
+            return Err(err());
+        };
+        match unit {
+            'm' if !saw_minutes && !saw_seconds => {
+                saw_minutes = true;
+                total_secs = total_secs
+                    .checked_add(amount.checked_mul(60).ok_or_else(err)?)
+                    .ok_or_else(err)?;
+            }
+            's' if !saw_seconds => {
+                saw_seconds = true;
+                total_secs = total_secs.checked_add(amount).ok_or_else(err)?;
+            }
+            _ => return Err(err()),
+        }
+        rest = &after_digits[unit.len_utf8()..];
+    }
+
+    if total_secs == 0 {
+        return Err(ConfigError::invalid(
+            file,
+            line,
+            format!("setting \"{setting}\" must be greater than zero"),
+            None,
+        ));
+    }
+    Ok(total_secs)
+}
+
+fn parse_refresh_section(
+    raw: &str,
+    file: &Path,
+    root: &dyn TableLike,
+) -> Result<RefreshConfig, ConfigError> {
+    let Some(table) = expect_table(raw, file, root, "refresh")? else {
+        return Ok(RefreshConfig::default());
+    };
+
+    for (k, _) in table.iter() {
+        if !REFRESH_KEYS.contains(&k) {
+            let key_span = table.key(k).and_then(toml_edit::Key::span);
+            return Err(unknown_key_error(
+                file,
+                span_line(raw, key_span),
+                Some("refresh"),
+                k,
+                &REFRESH_KEYS,
+            ));
+        }
+    }
+
+    let mut cfg = RefreshConfig::default();
+
+    if let Some(item) = table.get("focused") {
+        let (val, line) = parse_string_item(raw, file, "refresh.focused", item)?;
+        let secs = parse_refresh_duration(val, file, line, "refresh.focused")?;
+        if !(MIN_REFRESH_FOCUSED_SECS..=MAX_REFRESH_FOCUSED_SECS).contains(&secs) {
+            return Err(ConfigError::invalid(
+                file,
+                line,
+                format!("setting \"refresh.focused\" must be between 15s and 10m (got \"{val}\")"),
+                None,
+            ));
+        }
+        cfg.focused_secs = secs;
+    }
+
+    if let Some(item) = table.get("unfocused") {
+        let (val, line) = parse_string_item(raw, file, "refresh.unfocused", item)?;
+        let secs = parse_refresh_duration(val, file, line, "refresh.unfocused")?;
+        if !(MIN_REFRESH_UNFOCUSED_SECS..=MAX_REFRESH_UNFOCUSED_SECS).contains(&secs) {
+            return Err(ConfigError::invalid(
+                file,
+                line,
+                format!(
+                    "setting \"refresh.unfocused\" must be between 30s and 30m (got \"{val}\")"
+                ),
+                None,
+            ));
+        }
+        if secs < cfg.focused_secs {
+            return Err(ConfigError::invalid(
+                file,
+                line,
+                format!(
+                    "setting \"refresh.unfocused\" ({val}) must be at least \"refresh.focused\" ({})",
+                    format_refresh_duration(cfg.focused_secs)
+                ),
+                None,
+            ));
+        }
+        cfg.unfocused_secs = secs;
+    } else {
+        cfg.unfocused_secs = DEFAULT_REFRESH_UNFOCUSED_SECS.max(cfg.focused_secs);
+    }
+
+    Ok(cfg)
+}
+
 fn parse_keys_section(raw: &str, file: &Path, root: &dyn TableLike) -> Result<Keymap, ConfigError> {
     let Some(table) = expect_table(raw, file, root, "keys")? else {
         return Ok(Keymap::default());
@@ -3423,5 +3632,76 @@ folder = "~/dev/cli-helper"
         let diag = typo.diagnostic().expect("diagnostic");
         assert_eq!(diag.line, 4);
         assert_eq!(diag.suggestion.as_deref(), Some("Did you mean \"check\"?"));
+    }
+
+    #[test]
+    fn refresh_cadence_defaults_parses_custom_and_validates_bounds_and_order() {
+        let default_cfg =
+            Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml")).expect("default");
+        assert_eq!(
+            default_cfg.refresh.focused_secs,
+            DEFAULT_REFRESH_FOCUSED_SECS
+        );
+        assert_eq!(
+            default_cfg.refresh.unfocused_secs,
+            DEFAULT_REFRESH_UNFOCUSED_SECS
+        );
+        assert_eq!(format_refresh_duration(30), "30s");
+        assert_eq!(format_refresh_duration(120), "2m");
+        assert_eq!(format_refresh_duration(90), "1m30s");
+
+        let custom = Config::parse_str(
+            "owners = [\"acme\"]\n\n[refresh]\nfocused = \"20s\"\nunfocused = \"1m30s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("valid custom refresh");
+        assert_eq!(custom.refresh.focused_secs, 20);
+        assert_eq!(custom.refresh.unfocused_secs, 90);
+
+        // Omitting unfocused when focused > 2m raises unfocused to match focused.
+        let focused_only = Config::parse_str(
+            "owners = [\"acme\"]\n\n[refresh]\nfocused = \"4m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("focused-only refresh");
+        assert_eq!(focused_only.refresh.focused_secs, 240);
+        assert_eq!(focused_only.refresh.unfocused_secs, 240);
+
+        // Below minimum focused (15s) rejected with line number.
+        let too_fast = Config::parse_str(
+            "owners = [\"acme\"]\n\n[refresh]\nfocused = \"10s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("10s focused must fail");
+        assert_eq!(too_fast.diagnostic().expect("diag").line, 4);
+
+        // Below minimum unfocused (30s) rejected.
+        let unfocused_too_fast = Config::parse_str(
+            "owners = [\"acme\"]\n\n[refresh]\nfocused = \"15s\"\nunfocused = \"20s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("20s unfocused must fail");
+        assert_eq!(unfocused_too_fast.diagnostic().expect("diag").line, 5);
+
+        // unfocused < focused rejected.
+        let inverted = Config::parse_str(
+            "owners = [\"acme\"]\n\n[refresh]\nfocused = \"2m\"\nunfocused = \"1m\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("unfocused < focused must fail");
+        assert_eq!(inverted.diagnostic().expect("diag").line, 5);
+
+        // Unknown key reports suggestion.
+        let typo = Config::parse_str(
+            "owners = [\"acme\"]\n\n[refresh]\nfocsed = \"30s\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("typo must fail");
+        let diag = typo.diagnostic().expect("diag");
+        assert_eq!(diag.line, 4);
+        assert_eq!(
+            diag.suggestion.as_deref(),
+            Some("Did you mean \"focused\"?")
+        );
     }
 }

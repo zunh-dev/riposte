@@ -1080,6 +1080,7 @@ mod tests {
                 head_sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned(),
                 checks_summary: "Required checks passing".to_owned(),
                 checks_passing: true,
+                checks_pending: false,
                 approvers: vec!["mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,

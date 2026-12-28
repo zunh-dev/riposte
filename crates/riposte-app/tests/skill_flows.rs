@@ -3348,6 +3348,7 @@ mod tests {
                 head_sha: head.to_owned(),
                 checks_summary: "Required checks passing".to_owned(),
                 checks_passing: true,
+                checks_pending: false,
                 approvers: vec!["Mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
@@ -4447,29 +4448,30 @@ mod tests {
         let head = sha('b');
         let pr_key = PrKey::parse("acme/web-app#95").expect("key");
 
-        let hold = HoldRecord {
-            id: "hold-opt-pending".to_owned(),
-            revision: 1,
-            session_id: "sess-opt-pending".to_owned(),
-            pr_key: pr_key.clone(),
-            head_sha: head.clone(),
-            action_kind: HoldActionKind::Approve,
-            review_lines: vec!["Looks good.".to_owned()],
-            merge_plan: None,
-            impact: Some("Posts approval.".to_owned()),
-            readiness_evidence: None,
-            state: HoldState::Open,
-            verification: HoldVerification::CacheLag,
-            created_at: t0,
-            heartbeat_at: Some(t0),
-        };
+        // Merge holds wait as MissingEvidence on UNSTABLE pending optional checks, verify once
+        // green, supersede if checks regress after verification, and supersede immediately on fail.
+        let hold = make_merge_hold(
+            "hold-opt-pending",
+            "sess-opt-pending",
+            pr_key.clone(),
+            &head,
+            t0,
+        );
         let saved = store
             .upsert_hold_replacing_open(hold, t0)
             .await
             .expect("upsert");
 
-        // 1. Live GitHub shape: UNSTABLE with 4 passing + 1 IN_PROGRESS optional checks.
+        // 1. Live GitHub shape: UNSTABLE with 1 passing + 1 IN_PROGRESS optional checks.
+        let approval = Review {
+            author: "Aiko".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(t0.as_second() - 60),
+            is_bot: false,
+            commit_sha: Some(head.clone()),
+        };
         let mut pr_pending = make_pr("acme/web-app#95", "Mina", &head, t0);
+        pr_pending.reviews = vec![approval.clone()];
         pr_pending.mergeability = Mergeability::Unstable;
         pr_pending.checks = Some(vec![
             CheckStatus::optional("links", CheckConclusion::Passing),
@@ -4548,6 +4550,7 @@ mod tests {
             .await
             .expect("upsert2");
         let mut pr_failing = make_pr("acme/web-app#95", "Mina", &head, t0);
+        pr_failing.reviews = vec![approval];
         pr_failing.mergeability = Mergeability::Unstable;
         pr_failing.checks = Some(vec![
             CheckStatus::optional("links", CheckConclusion::Passing),
@@ -4574,6 +4577,364 @@ mod tests {
                 reason: StaleReason::ChecksChanged,
             }
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn approve_hold_verifies_while_ci_checks_are_in_progress_and_catches_failures() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_492_000);
+        let head = sha('d');
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+
+        let make_approve = |id: &str, sess: &str| HoldRecord {
+            id: id.to_owned(),
+            revision: 1,
+            session_id: sess.to_owned(),
+            pr_key: pr_key.clone(),
+            head_sha: head.clone(),
+            action_kind: HoldActionKind::Approve,
+            review_lines: vec!["Reviewed locally and specs pass.".to_owned()],
+            merge_plan: None,
+            impact: Some("Posts your approving review without merging.".to_owned()),
+            readiness_evidence: None,
+            state: HoldState::Open,
+            verification: HoldVerification::CacheLag,
+            created_at: t0,
+            heartbeat_at: Some(t0),
+        };
+
+        // 1. Required checks still running on a BLOCKED branch -> Approve verifies immediately!
+        let hold_req = store
+            .upsert_hold_replacing_open(make_approve("h-app-req-pend", "s-req-pend"), t0)
+            .await
+            .expect("upsert req");
+        let mut pr_req_pending = make_pr("acme/web-app#95", "Mina", &head, t0);
+        pr_req_pending.mergeability = Mergeability::Blocked;
+        pr_req_pending.checks = Some(vec![
+            CheckStatus::required("build", CheckConclusion::Passing),
+            CheckStatus::required("test", CheckConclusion::Pending),
+        ]);
+        let seq1 = store.allocate_refresh_seq().await.expect("seq1");
+        let res1 = verify_hold_revision(
+            &store,
+            &hold_req,
+            HoldReadObservation {
+                refresh_seq: seq1,
+                read_started_at: ts(t0.as_second() + 1),
+                is_cached: false,
+                result: HoldReadResult::Detail(Some(Box::new(pr_req_pending.clone()))),
+            },
+            None,
+            ts(t0.as_second() + 1),
+        )
+        .await
+        .expect("verify req pending");
+        assert_eq!(res1.verification, HoldVerification::Verified);
+        let ev1 = res1.readiness_evidence.as_ref().expect("evidence");
+        assert!(!ev1.checks_passing);
+        assert!(ev1.checks_pending);
+        assert_eq!(ev1.checks_summary, "Required checks running (1 pending)");
+        let loaded = store
+            .load_hold("h-app-req-pend".to_owned())
+            .await
+            .expect("load")
+            .expect("present");
+        assert!(loaded.can_accept_go("h-app-req-pend", 1, "s-req-pend", &head));
+
+        // 2. Pending required check finishes green and branch clears to Mergeable -> stays Verified!
+        let mut pr_req_passed = pr_req_pending.clone();
+        pr_req_passed.mergeability = Mergeability::Mergeable;
+        pr_req_passed.checks = Some(vec![
+            CheckStatus::required("build", CheckConclusion::Passing),
+            CheckStatus::required("test", CheckConclusion::Passing),
+        ]);
+        let seq2 = store.allocate_refresh_seq().await.expect("seq2");
+        let res2 = verify_hold_revision(
+            &store,
+            &hold_req,
+            HoldReadObservation {
+                refresh_seq: seq2,
+                read_started_at: ts(t0.as_second() + 5),
+                is_cached: false,
+                result: HoldReadResult::Detail(Some(Box::new(pr_req_passed))),
+            },
+            None,
+            ts(t0.as_second() + 5),
+        )
+        .await
+        .expect("verify req passed");
+        assert_eq!(res2.verification, HoldVerification::Verified);
+        let ev2 = res2.readiness_evidence.as_ref().expect("ev2");
+        assert!(ev2.checks_passing);
+        assert!(!ev2.checks_pending);
+        assert_eq!(ev2.checks_summary, "Required checks passing");
+
+        // 3. Pending required check instead FAILS -> permanently supersedes as ChecksChanged!
+        let hold_fail = store
+            .upsert_hold_replacing_open(make_approve("h-app-req-fail", "s-req-fail"), t0)
+            .await
+            .expect("upsert fail");
+        let seq3 = store.allocate_refresh_seq().await.expect("seq3");
+        assert_eq!(
+            verify_hold_revision(
+                &store,
+                &hold_fail,
+                HoldReadObservation {
+                    refresh_seq: seq3,
+                    read_started_at: ts(t0.as_second() + 1),
+                    is_cached: false,
+                    result: HoldReadResult::Detail(Some(Box::new(pr_req_pending.clone()))),
+                },
+                None,
+                ts(t0.as_second() + 1),
+            )
+            .await
+            .expect("verify")
+            .verification,
+            HoldVerification::Verified
+        );
+        let mut pr_req_failed = pr_req_pending;
+        pr_req_failed.checks = Some(vec![
+            CheckStatus::required("build", CheckConclusion::Passing),
+            CheckStatus::required("test", CheckConclusion::Failing),
+        ]);
+        let seq4 = store.allocate_refresh_seq().await.expect("seq4");
+        assert_eq!(
+            verify_hold_revision(
+                &store,
+                &hold_fail,
+                HoldReadObservation {
+                    refresh_seq: seq4,
+                    read_started_at: ts(t0.as_second() + 6),
+                    is_cached: false,
+                    result: HoldReadResult::Detail(Some(Box::new(pr_req_failed))),
+                },
+                None,
+                ts(t0.as_second() + 6),
+            )
+            .await
+            .expect("verify failed")
+            .verification,
+            HoldVerification::Superseded {
+                reason: StaleReason::ChecksChanged,
+            }
+        );
+
+        // 4. Optional checks pending on UNSTABLE PR -> Approve verifies cleanly, survives passing,
+        //    and fails closed if optional check fails!
+        let hold_opt = store
+            .upsert_hold_replacing_open(make_approve("h-app-opt-pend", "s-opt-pend"), t0)
+            .await
+            .expect("upsert opt");
+        let mut pr_opt_pending = make_pr("acme/web-app#95", "Mina", &head, t0);
+        pr_opt_pending.mergeability = Mergeability::Unstable;
+        pr_opt_pending.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Pending),
+        ]);
+        let seq5 = store.allocate_refresh_seq().await.expect("seq5");
+        let res5 = verify_hold_revision(
+            &store,
+            &hold_opt,
+            HoldReadObservation {
+                refresh_seq: seq5,
+                read_started_at: ts(t0.as_second() + 1),
+                is_cached: false,
+                result: HoldReadResult::Detail(Some(Box::new(pr_opt_pending.clone()))),
+            },
+            None,
+            ts(t0.as_second() + 1),
+        )
+        .await
+        .expect("verify opt pending");
+        assert_eq!(res5.verification, HoldVerification::Verified);
+        let ev5 = res5.readiness_evidence.as_ref().expect("ev5");
+        assert!(!ev5.checks_passing);
+        assert!(ev5.checks_pending);
+        assert_eq!(ev5.checks_summary, "Checks running (1 pending)");
+        assert_eq!(ev5.mergeability, Some(Mergeability::Unstable));
+
+        // 5. Optional check finishes failing on UNSTABLE PR -> supersedes as ChecksChanged!
+        let mut pr_opt_failed = pr_opt_pending;
+        pr_opt_failed.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Failing),
+        ]);
+        let seq6 = store.allocate_refresh_seq().await.expect("seq6");
+        assert_eq!(
+            verify_hold_revision(
+                &store,
+                &hold_opt,
+                HoldReadObservation {
+                    refresh_seq: seq6,
+                    read_started_at: ts(t0.as_second() + 7),
+                    is_cached: false,
+                    result: HoldReadResult::Detail(Some(Box::new(pr_opt_failed))),
+                },
+                None,
+                ts(t0.as_second() + 7),
+            )
+            .await
+            .expect("verify opt failed")
+            .verification,
+            HoldVerification::Superseded {
+                reason: StaleReason::ChecksChanged,
+            }
+        );
+
+        // 6. Approve hold verified while checks are passing STILL supersedes if checks regress to
+        //    UNSTABLE pending!
+        let hold_regress = store
+            .upsert_hold_replacing_open(make_approve("h-app-reg", "s-app-reg"), t0)
+            .await
+            .expect("upsert reg");
+        let mut pr_all_green = make_pr("acme/web-app#95", "Mina", &head, t0);
+        pr_all_green.mergeability = Mergeability::Mergeable;
+        pr_all_green.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Passing),
+        ]);
+        let seq7 = store.allocate_refresh_seq().await.expect("seq7");
+        assert_eq!(
+            verify_hold_revision(
+                &store,
+                &hold_regress,
+                HoldReadObservation {
+                    refresh_seq: seq7,
+                    read_started_at: ts(t0.as_second() + 1),
+                    is_cached: false,
+                    result: HoldReadResult::Detail(Some(Box::new(pr_all_green.clone()))),
+                },
+                None,
+                ts(t0.as_second() + 1),
+            )
+            .await
+            .expect("verify green")
+            .verification,
+            HoldVerification::Verified
+        );
+        let mut pr_regressed = pr_all_green;
+        pr_regressed.mergeability = Mergeability::Unstable;
+        pr_regressed.checks = Some(vec![
+            CheckStatus::optional("links", CheckConclusion::Passing),
+            CheckStatus::optional("e2e", CheckConclusion::Pending),
+        ]);
+        let seq8 = store.allocate_refresh_seq().await.expect("seq8");
+        assert_eq!(
+            verify_hold_revision(
+                &store,
+                &hold_regress,
+                HoldReadObservation {
+                    refresh_seq: seq8,
+                    read_started_at: ts(t0.as_second() + 8),
+                    is_cached: false,
+                    result: HoldReadResult::Detail(Some(Box::new(pr_regressed))),
+                },
+                None,
+                ts(t0.as_second() + 8),
+            )
+            .await
+            .expect("verify regressed")
+            .verification,
+            HoldVerification::Superseded {
+                reason: StaleReason::ChecksChanged,
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_hold_emits_go_for_approve_hold_when_pending_checks_stay_pending_or_turn_green() {
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_495_000);
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let head = sha('e');
+        let pr_key = PrKey::parse("acme/api#118").expect("key");
+        let mut pr = make_pr("acme/api#118", "Mina", &head, t0);
+        pr.mergeability = Mergeability::Blocked;
+        pr.checks = Some(vec![
+            CheckStatus::required("build", CheckConclusion::Passing),
+            CheckStatus::required("specs", CheckConclusion::Pending),
+        ]);
+        reader.set_detail(pr.clone());
+
+        let plan = parse_hold_plan_input(
+            "action = \"approve\"\nimpact = \"Posts your approving review.\"\nreview_lines = [\"Local specs pass; approving while CI finishes.\"]\n",
+            Role::Reviewer,
+        )
+        .expect("valid approve plan");
+
+        let cancel = CancellationToken::new();
+        let hold_handle = {
+            let (reader, store, clock, cancel, pr_key, head) = (
+                Arc::clone(&reader),
+                store.clone(),
+                Arc::clone(&clock),
+                cancel.clone(),
+                pr_key.clone(),
+                head.clone(),
+            );
+            tokio::spawn(async move {
+                run_hold(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    HoldRequest {
+                        pr_key,
+                        role: Role::Reviewer,
+                        head_sha: head,
+                        plan,
+                        session_ctx: SessionContext {
+                            provider: Some(AgentProvider::Claude),
+                            session_id: Some("sess-pending-go".to_owned()),
+                            ..SessionContext::default()
+                        },
+                    },
+                )
+                .await
+            })
+        };
+
+        let hold = wait_for_open_verified_hold(&store).await;
+        assert_eq!(
+            hold.readiness_evidence.as_ref().map(|e| (
+                e.checks_passing,
+                e.checks_pending,
+                e.checks_summary.as_str()
+            )),
+            Some((false, true, "Required checks running (1 pending)"))
+        );
+
+        // Simulate the pending check finishing green right before the final pre-GO re-check!
+        let mut pr_green = pr;
+        pr_green.mergeability = Mergeability::Mergeable;
+        pr_green.checks = Some(vec![
+            CheckStatus::required("build", CheckConclusion::Passing),
+            CheckStatus::required("specs", CheckConclusion::Passing),
+        ]);
+        reader.set_detail(pr_green);
+
+        let decided = store
+            .decide_hold(
+                HoldDecisionRequest {
+                    hold_id: hold.id,
+                    revision: hold.revision,
+                    session_id: hold.session_id,
+                    pr_key: hold.pr_key,
+                    head_sha: head.clone(),
+                    decision: HoldDecision::Go,
+                },
+                clock.now(),
+            )
+            .await
+            .expect("decide go");
+        assert!(matches!(decided, HoldDecisionOutcome::Accepted(_)));
+
+        advance_and_settle(Duration::from_secs(2)).await;
+        let outcome = hold_handle.await.expect("join").expect("exits GO");
+        assert_eq!(format_hold_outcome(&outcome), format!("GO {head}\n"));
     }
 
     #[tokio::test]

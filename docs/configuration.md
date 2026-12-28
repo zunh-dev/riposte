@@ -13,7 +13,7 @@ The [desktop Inbox](gui-design.md), [terminal dashboard](design.md) and CLI shar
 | Let an agent update it | Ask your coding agent (for example, "add this repo to riposte" or "mark next week as days off") using the embedded `/riposte` skill. |
 | Start fresh | Move the existing file aside and run `riposte setup`. |
 
-Desktop Settings offers guided edits for notifications, appearance, agents, working hours, team keys, finish modes and common shortcuts. The **config.toml** tab edits the entire draft. **Save changes** validates the file first. If another editor saved changes, copy your draft before reopening Settings. In demo mode, changes last only until you quit.
+Desktop Settings offers guided edits for notifications, appearance, refresh intervals, agents, working hours, team keys, finish modes and common shortcuts. The **config.toml** tab edits the entire draft. **Save changes** validates the file first. If another editor saved changes, copy your draft before reopening Settings. In demo mode, changes last only until you quit.
 
 Symlinked dotfile setups are supported: `riposte setup` follows symlinks when appending.
 
@@ -82,6 +82,10 @@ agent_tab_owner = true
 
 [updates]
 check = true
+
+[refresh]
+focused = "30s"
+unfocused = "2m"
 
 [keys]
 browser = "b"
@@ -164,6 +168,15 @@ Required only for repositories where you want Riposte to launch coding agent ses
 | Setting | Default | Meaning |
 |---|---|---|
 | `check` | `true` | Allow the desktop app to check GitHub Releases at most once every 24 hours (read-only via `gh`, sends no user or repo metadata). Set `false` to disable automatic checks; manual checking remains available in Settings. |
+
+### `[refresh]`: pull request refresh cadence
+
+Controls steady-state read-only GitHub polling while respecting Riposte's shared hourly GraphQL budget and low-quota backoff.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `focused` | `"30s"` | How often to refresh while the dashboard window is focused (`15s`–`10m`, e.g. `"20s"`, `"30s"`, `"1m"`). Open PRs with in-progress checks or unknown mergeability also rotate details on this cadence (minimum `30s`). |
+| `unfocused` | `"2m"` | How often to refresh while the dashboard window is unfocused (`30s`–`30m`, must be at least `focused`; defaults to `max("2m", focused)` when omitted). |
 
 ### `[keys]`: custom keybindings
 

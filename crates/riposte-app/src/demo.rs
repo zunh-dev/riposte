@@ -41,8 +41,8 @@ use crate::backend::{
     UserAction, WeekSnapshot, compute_observed_pr_counts, merge_newest_first_history,
 };
 use crate::config::{
-    AgentConfig, AlertsConfig, Config, Keymap, LookConfig, MeConfig, RepoConfig, TeamConfig,
-    UpdatesConfig,
+    AgentConfig, AlertsConfig, Config, Keymap, LookConfig, MeConfig, RefreshConfig, RepoConfig,
+    TeamConfig, UpdatesConfig,
 };
 use crate::host::{ColorDepth, HostCapabilities, HostPlatform, RgbColor, TerminalAppearance};
 use crate::program::BoxFuture;
@@ -295,6 +295,9 @@ impl DemoState {
                     message: format!("Refreshed {} (demo).", pr_key.slug()),
                 },
             ),
+            UserAction::RefreshProviderReadiness => ActionOutcome::Accepted {
+                message: "Refreshed agent readiness (demo).".to_owned(),
+            },
             UserAction::SetFocused { focused } => {
                 self.focused = focused;
                 ActionOutcome::Accepted {
@@ -872,6 +875,8 @@ impl DemoState {
                 motion: self.config.look.motion,
                 agent_tab_owner: self.config.look.agent_tab_owner,
                 updates_check: self.config.updates.check,
+                refresh_focused_secs: self.config.refresh.focused_secs,
+                refresh_unfocused_secs: self.config.refresh.unfocused_secs,
                 respond_within_secs: self.config.me.respond_within_secs,
                 working_schedule: self.config.me.working_schedule(),
                 reload_error: None,
@@ -1112,6 +1117,7 @@ fn build_initial_demo_state() -> DemoState {
                 head_sha: DEMO_HOLD_SHA.to_owned(),
                 checks_summary: "Required checks passing".to_owned(),
                 checks_passing: true,
+                checks_pending: false,
                 approvers: vec!["Mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
@@ -1927,6 +1933,7 @@ fn build_demo_config() -> Config {
         alerts: AlertsConfig::default(),
         look: LookConfig::default(),
         updates: UpdatesConfig::default(),
+        refresh: RefreshConfig::default(),
         keys: Keymap::default(),
     }
 }

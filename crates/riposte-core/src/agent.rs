@@ -466,10 +466,13 @@ impl HoldVerification {
 pub struct HoldReadinessEvidence {
     /// Full head commit SHA this evidence applies to.
     pub head_sha: String,
-    /// Plain-English summary of required check status.
+    /// Plain-English summary of check status.
     pub checks_summary: String,
-    /// Whether all required checks are passing.
+    /// Whether all required checks are passing (and no unstable checks are pending/failing).
     pub checks_passing: bool,
+    /// Whether checks are still running with zero observed failures (permitted on approval-only holds).
+    #[serde(default)]
+    pub checks_pending: bool,
     /// Approving reviewers on this head (empty if none yet).
     pub approvers: Vec<String>,
     /// Number of unresolved review threads.
@@ -479,6 +482,24 @@ pub struct HoldReadinessEvidence {
     /// Observed GitHub mergeability state retained through confirmation validation.
     #[serde(default)]
     pub mergeability: Option<Mergeability>,
+}
+
+impl HoldReadinessEvidence {
+    /// Returns `true` when transitioning from `self` to `fresh` on an approval-only hold
+    /// represents solely benign progress of previously pending checks (no commit, review,
+    /// thread, or check-failure regressions).
+    pub fn is_benign_approve_check_progress(&self, fresh: &Self) -> bool {
+        self.checks_pending
+            && self.head_sha == fresh.head_sha
+            && self.approvers == fresh.approvers
+            && self.unresolved_points == fresh.unresolved_points
+            && (fresh.checks_passing || fresh.checks_pending)
+            && !matches!(
+                fresh.mergeability,
+                Some(Mergeability::Conflicting | Mergeability::Unknown)
+            )
+            && (fresh.mergeability != Some(Mergeability::Unstable) || fresh.checks_pending)
+    }
 }
 
 /// Versioned, commit-pinned go-ahead hold record (`riposte hold`).
@@ -622,9 +643,16 @@ impl HoldRecord {
             HoldActionKind::Approve | HoldActionKind::ApproveAndMerge => true,
         };
         // Approving a PR does not merge it; the reviewer's own review threads may intentionally
-        // remain open until resolved alongside the approval, and protected/behind branches remain
-        // approvable. Merge and ApproveAndMerge holds still require 0 open threads and clean
+        // remain open until resolved alongside the approval, protected/behind branches remain
+        // approvable, and in-progress CI checks with zero failures do not block approval. Merge
+        // and ApproveAndMerge holds still require passing checks, 0 open threads, and clean
         // mergeability (`Mergeability::Mergeable`).
+        let checks_ok = match self.action_kind {
+            HoldActionKind::Approve => ev.checks_passing || ev.checks_pending,
+            HoldActionKind::Merge | HoldActionKind::ApproveAndMerge => {
+                ev.checks_passing && !ev.checks_pending
+            }
+        };
         let unresolved_ok = match self.action_kind {
             HoldActionKind::Approve => true,
             HoldActionKind::Merge | HoldActionKind::ApproveAndMerge => ev.unresolved_points == 0,
@@ -632,9 +660,8 @@ impl HoldRecord {
         let mergeability_ok = match self.action_kind {
             HoldActionKind::Approve => match ev.mergeability {
                 Some(Mergeability::Blocked | Mergeability::Behind) => true,
-                Some(
-                    Mergeability::Conflicting | Mergeability::Unstable | Mergeability::Unknown,
-                ) => false,
+                Some(Mergeability::Unstable) => ev.checks_pending,
+                Some(Mergeability::Conflicting | Mergeability::Unknown) => false,
                 Some(Mergeability::Mergeable) | None => ev.mergeable_clean,
             },
             HoldActionKind::Merge | HoldActionKind::ApproveAndMerge => {
@@ -642,7 +669,7 @@ impl HoldRecord {
                     && matches!(ev.mergeability, None | Some(Mergeability::Mergeable))
             }
         };
-        if !ev.checks_passing
+        if !checks_ok
             || !mergeability_ok
             || !unresolved_ok
             || clean_single_line(&ev.checks_summary).is_empty()
@@ -1141,6 +1168,7 @@ mod tests {
                 head_sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned(),
                 checks_summary: "Required checks passing".to_owned(),
                 checks_passing: true,
+                checks_pending: false,
                 approvers: vec!["Mina".to_owned()],
                 unresolved_points: 0,
                 mergeable_clean: true,
@@ -1799,5 +1827,98 @@ mod tests {
             resolve_session_signal(&wrong_hold_pr, now).status_sentence(),
             "Claude is watching"
         );
+    }
+
+    #[test]
+    fn approve_hold_accepts_pending_checks_while_merge_holds_and_failures_stay_blocked() {
+        let now = ts(1_766_300_000);
+        let full_sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
+
+        // Approve hold with running checks on Blocked, Behind, Mergeable, and Unstable passes.
+        for mergeability in [
+            Mergeability::Blocked,
+            Mergeability::Behind,
+            Mergeability::Mergeable,
+            Mergeability::Unstable,
+        ] {
+            let mut approve = sample_hold(now, HoldActionKind::Approve);
+            if let Some(ev) = &mut approve.readiness_evidence {
+                ev.checks_passing = false;
+                ev.checks_pending = true;
+                ev.checks_summary = "Required checks running (1 pending)".to_owned();
+                ev.mergeable_clean = mergeability == Mergeability::Mergeable;
+                ev.mergeability = Some(mergeability);
+            }
+            assert_eq!(
+                approve.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                Ok(()),
+                "Approve hold should allow pending checks for {mergeability:?}"
+            );
+        }
+
+        // Approve hold still rejects failing checks, Conflicting, Unknown, and failing Unstable.
+        for (checks_pending, mergeability) in [
+            (false, Mergeability::Blocked),
+            (false, Mergeability::Unstable),
+            (true, Mergeability::Conflicting),
+            (true, Mergeability::Unknown),
+        ] {
+            let mut approve = sample_hold(now, HoldActionKind::Approve);
+            if let Some(ev) = &mut approve.readiness_evidence {
+                ev.checks_passing = false;
+                ev.checks_pending = checks_pending;
+                ev.checks_summary = "Checks failing".to_owned();
+                ev.mergeable_clean = false;
+                ev.mergeability = Some(mergeability);
+            }
+            assert_eq!(
+                approve.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                Err(HoldValidationError::ReadinessNotSatisfied),
+                "Approve hold must reject checks_pending={checks_pending} mergeability={mergeability:?}"
+            );
+        }
+
+        // Merge and ApproveAndMerge strictly reject pending checks even on Mergeable PRs.
+        for kind in [HoldActionKind::Merge, HoldActionKind::ApproveAndMerge] {
+            let mut hold = sample_hold(now, kind);
+            if let Some(ev) = &mut hold.readiness_evidence {
+                ev.checks_passing = false;
+                ev.checks_pending = true;
+                ev.checks_summary = "Required checks running (1 pending)".to_owned();
+            }
+            assert_eq!(
+                hold.validate_for_go("hold-1", 2, "sess-1", full_sha),
+                Err(HoldValidationError::ReadinessNotSatisfied),
+                "{kind:?} must reject pending checks"
+            );
+        }
+
+        // Benign pending -> passing progress helper on Approve holds.
+        let pending_ev = HoldReadinessEvidence {
+            head_sha: full_sha.to_owned(),
+            checks_summary: "Required checks running (1 pending)".to_owned(),
+            checks_passing: false,
+            checks_pending: true,
+            approvers: vec![],
+            unresolved_points: 1,
+            mergeable_clean: false,
+            mergeability: Some(Mergeability::Unstable),
+        };
+        let passed_ev = HoldReadinessEvidence {
+            checks_summary: "Required checks passing".to_owned(),
+            checks_passing: true,
+            checks_pending: false,
+            mergeable_clean: true,
+            mergeability: Some(Mergeability::Mergeable),
+            ..pending_ev.clone()
+        };
+        assert!(pending_ev.is_benign_approve_check_progress(&passed_ev));
+        let failed_ev = HoldReadinessEvidence {
+            checks_summary: "Checks failing".to_owned(),
+            checks_passing: false,
+            checks_pending: false,
+            ..pending_ev.clone()
+        };
+        assert!(!pending_ev.is_benign_approve_check_progress(&failed_ev));
     }
 }
