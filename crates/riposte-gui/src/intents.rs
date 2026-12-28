@@ -243,6 +243,11 @@ impl Inbox {
             Dismiss => self.notice = None,
             DismissUpdate => self.update_dismissed = true,
             CheckUpdates => self.check_updates(true, window, cx),
+            FindRepoFolder(repo_slug) => self.find_repo_folder(repo_slug, window, cx),
+            ChooseRepoFolder(repo_slug) => self.choose_repo_folder(repo_slug, window, cx),
+            LinkRepoFolder(repo_slug, folder) => {
+                self.link_repo_folder(repo_slug, folder, window, cx)
+            }
             ConfigureLaunch(choice) => {
                 if self.can_launch(&choice.key, choice.workflow) {
                     self.launch_choice = Some(choice);

@@ -2089,3 +2089,318 @@ fn stale_skills_warning_clears_when_provider_readiness_updates(cx: &mut TestAppC
         assert!(v.snapshot.provider_readiness.iter().all(|r| r.is_ready()));
     });
 }
+
+fn remove_demo_repo(client: &DemoBackend, repo_slug: &str) {
+    use riposte_app::backend::UiBackend;
+    let doc = client.open_settings().expect("open demo settings");
+    let needle = format!("name = \"{repo_slug}\"");
+    let blocks: Vec<&str> = doc
+        .text()
+        .split("\n\n")
+        .filter(|block| !(block.trim_start().starts_with("[[repo]]") && block.contains(&needle)))
+        .collect();
+    let updated = format!("{}\n", blocks.join("\n\n"));
+    client
+        .save_settings(&doc, &updated)
+        .expect("save modified demo settings");
+}
+
+fn first_idle_pr_for_repo(inbox: &Inbox, repo_slug: &str) -> riposte_core::pull::PrKey {
+    inbox
+        .snapshot
+        .board
+        .items
+        .iter()
+        .find(|item| {
+            item.key.repo_slug().eq_ignore_ascii_case(repo_slug)
+                && !item.eligible_workflows.is_empty()
+                && inbox
+                    .snapshot
+                    .pr_details
+                    .get(&item.key)
+                    .is_some_and(|d| d.session.is_none())
+        })
+        .expect("idle eligible PR for repo")
+        .key
+        .clone()
+}
+
+#[gpui_kit::test]
+fn missing_repo_folder_auto_discovers_and_links_in_one_click(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    remove_demo_repo(&t.client, "acme/design-kit");
+    t.wait(cx, |v, _| {
+        v.snapshot
+            .config
+            .repo_mappings
+            .iter()
+            .all(|r| !r.name.eq_ignore_ascii_case("acme/design-kit"))
+    });
+    let key = t.update(cx, |v, _, _| first_idle_pr_for_repo(v, "acme/design-kit"));
+    t.update(cx, |v, w, cx| {
+        v.repo_finder_override = Some(Arc::new(|slug, _| {
+            slug.eq_ignore_ascii_case("acme/design-kit").then(|| {
+                riposte_app::flows::DiscoveredClone {
+                    repo_slug: "acme/design-kit".to_owned(),
+                    absolute_path: std::path::PathBuf::from("/demo/dev/design-kit"),
+                    config_folder: "~/dev/design-kit".to_owned(),
+                    is_primary_clone: true,
+                }
+            })
+        }));
+        v.act(super::Intent::Select(key.clone()), w, cx);
+    });
+    t.wait(cx, |v, _| {
+        matches!(
+            v.repo_discovery.get("acme/design-kit"),
+            Some(super::repo_folder::RepoFolderState::Found(_))
+        )
+    });
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("Link folder").is_some());
+        assert!(w.try_find("Choose another…").is_some());
+    });
+    t.click(cx, "Link folder");
+    t.wait(cx, |v, _| {
+        matches!(
+            v.snapshot
+                .pr_details
+                .get(&key)
+                .map(|d| &d.repo_diagnostic),
+            Some(riposte_app::agent::RepoFolderDiagnostic::Mapped { folder, .. })
+                if folder == std::path::Path::new("~/dev/design-kit")
+        )
+    });
+    t.update(cx, |v, w, _| {
+        assert!(!v.repo_discovery.contains_key("acme/design-kit"));
+        assert!(w.try_find("Link folder").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn choose_repo_folder_validates_origin_refuses_mismatch_and_supports_link_anyway(
+    cx: &mut TestAppContext,
+) {
+    use riposte_app::flows::LocalFolderInspection;
+    let t = TestInbox::new(cx);
+    remove_demo_repo(&t.client, "acme/design-kit");
+    t.wait(cx, |v, _| {
+        v.snapshot
+            .config
+            .repo_mappings
+            .iter()
+            .all(|r| !r.name.eq_ignore_ascii_case("acme/design-kit"))
+    });
+    let key = t.update(cx, |v, _, _| first_idle_pr_for_repo(v, "acme/design-kit"));
+    t.update(cx, |v, w, cx| {
+        v.repo_inspector_override = Some(Arc::new(|path, expected| {
+            let s = path.to_string_lossy();
+            if s.ends_with("wrong") {
+                LocalFolderInspection::WrongOrigin {
+                    expected_repo_slug: expected.to_owned(),
+                    actual_repo_slug: "acme/web-app".to_owned(),
+                    config_folder: "~/dev/web-app".to_owned(),
+                }
+            } else if s.ends_with("non-git") {
+                LocalFolderInspection::NotGitRepo {
+                    config_folder: "~/plain".to_owned(),
+                }
+            } else {
+                LocalFolderInspection::MissingGitHubOrigin {
+                    expected_repo_slug: expected.to_owned(),
+                    config_folder: "~/work/design-kit".to_owned(),
+                }
+            }
+        }));
+        v.act(super::Intent::Select(key.clone()), w, cx);
+    });
+    t.draw(cx);
+
+    // 1. Wrong-origin clone is refused without modifying config.
+    t.click(cx, "Choose folder…");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|opts| {
+        assert!(opts.directories && !opts.files && !opts.multiple);
+        Some(vec![std::path::PathBuf::from("/tmp/wrong")])
+    });
+    t.wait(cx, |v, _| {
+        matches!(
+            v.repo_discovery.get("acme/design-kit"),
+            Some(super::repo_folder::RepoFolderState::Rejected(msg))
+                if msg.contains("acme/web-app")
+        )
+    });
+    assert!(
+        t.client
+            .current_snapshot()
+            .config
+            .repo_mappings
+            .iter()
+            .all(|r| !r.name.eq_ignore_ascii_case("acme/design-kit"))
+    );
+
+    // 2. Non-Git folder is refused without modifying config.
+    t.click(cx, "Choose folder…");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![std::path::PathBuf::from("/tmp/non-git")]));
+    t.wait(cx, |v, _| {
+        matches!(
+            v.repo_discovery.get("acme/design-kit"),
+            Some(super::repo_folder::RepoFolderState::Rejected(msg))
+                if msg.contains(".git")
+        )
+    });
+
+    // 3. Valid Git repo with unrecognized remote requires explicit "Link anyway".
+    t.click(cx, "Choose folder…");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![std::path::PathBuf::from("/tmp/custom-ssh")]));
+    t.wait(cx, |v, _| {
+        matches!(
+            v.repo_discovery.get("acme/design-kit"),
+            Some(super::repo_folder::RepoFolderState::UnverifiedOrigin { config_folder, .. })
+                if config_folder == "~/work/design-kit"
+        )
+    });
+    assert!(
+        t.client
+            .current_snapshot()
+            .config
+            .repo_mappings
+            .iter()
+            .all(|r| !r.name.eq_ignore_ascii_case("acme/design-kit"))
+    );
+    t.click(cx, "Link anyway");
+    t.wait(cx, |v, _| {
+        matches!(
+            v.snapshot
+                .pr_details
+                .get(&key)
+                .map(|d| &d.repo_diagnostic),
+            Some(riposte_app::agent::RepoFolderDiagnostic::Mapped { folder, .. })
+                if folder == std::path::Path::new("~/work/design-kit")
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn demo_mode_keeps_repo_folder_discovery_off_disk(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    remove_demo_repo(&t.client, "acme/design-kit");
+    t.wait(cx, |v, _| {
+        v.snapshot
+            .config
+            .repo_mappings
+            .iter()
+            .all(|r| !r.name.eq_ignore_ascii_case("acme/design-kit"))
+    });
+    let key = t.update(cx, |v, _, _| first_idle_pr_for_repo(v, "acme/design-kit"));
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::Select(key.clone()), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(
+            v.repo_discovery.is_empty(),
+            "demo mode must not auto-scan disk"
+        );
+        assert!(w.try_find("Link demo folder").is_some());
+        assert!(w.try_find("Open Settings").is_some());
+        assert!(w.try_find("Choose folder…").is_none());
+    });
+    t.click(cx, "Link demo folder");
+    assert!(
+        !cx.did_prompt_for_paths(),
+        "demo mode must not open native OS folder picker"
+    );
+    t.wait(cx, |v, _| {
+        matches!(
+            v.snapshot
+                .pr_details
+                .get(&key)
+                .map(|d| &d.repo_diagnostic),
+            Some(riposte_app::agent::RepoFolderDiagnostic::Mapped { folder, .. })
+                if folder == std::path::Path::new("/demo/acme/design-kit")
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn choose_folder_matched_cancel_and_same_path_relink_do_not_stick(cx: &mut TestAppContext) {
+    use riposte_app::flows::LocalFolderInspection;
+    let t = TestInbox::new(cx);
+    remove_demo_repo(&t.client, "acme/design-kit");
+    t.wait(cx, |v, _| {
+        v.snapshot
+            .config
+            .repo_mappings
+            .iter()
+            .all(|r| !r.name.eq_ignore_ascii_case("acme/design-kit"))
+    });
+    let key = t.update(cx, |v, _, _| first_idle_pr_for_repo(v, "acme/design-kit"));
+    t.update(cx, |v, w, cx| {
+        v.repo_inspector_override =
+            Some(Arc::new(|path, expected| LocalFolderInspection::Matched {
+                repo_slug: expected.to_owned(),
+                absolute_path: path.to_path_buf(),
+                config_folder: "~/dev/design-kit".to_owned(),
+                is_primary_clone: true,
+            }));
+        v.act(super::Intent::Select(key.clone()), w, cx);
+    });
+    t.draw(cx);
+
+    // 1. Cancelling the native folder picker resets choosing_repo_folder cleanly.
+    t.click(cx, "Choose folder…");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    t.wait(cx, |v, _| !v.choosing_repo_folder);
+    assert!(
+        t.client
+            .current_snapshot()
+            .config
+            .repo_mappings
+            .iter()
+            .all(|r| !r.name.eq_ignore_ascii_case("acme/design-kit"))
+    );
+
+    // 2. Picking a matched clone links immediately.
+    t.click(cx, "Choose folder…");
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| Some(vec![std::path::PathBuf::from("/tmp/design-kit")]));
+    t.wait(cx, |v, _| {
+        matches!(
+            v.snapshot
+                .pr_details
+                .get(&key)
+                .map(|d| &d.repo_diagnostic),
+            Some(riposte_app::agent::RepoFolderDiagnostic::Mapped { folder, .. })
+                if folder == std::path::Path::new("~/dev/design-kit")
+        )
+    });
+
+    // 3. Re-linking the exact same path on a MissingFolder (no bytes changed in config.toml)
+    // must clear Linking instead of getting stuck.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        if let Some(d) = s.pr_details.get_mut(&key) {
+            d.repo_diagnostic = riposte_app::agent::RepoFolderDiagnostic::MissingFolder {
+                repo_slug: "acme/design-kit".to_owned(),
+                folder: std::path::PathBuf::from("~/dev/design-kit"),
+            };
+        }
+        v.receive(Arc::new(s), w, cx);
+        v.link_repo_folder(
+            "acme/design-kit".to_owned(),
+            "~/dev/design-kit".to_owned(),
+            w,
+            cx,
+        );
+    });
+    t.wait(cx, |v, _| {
+        !matches!(
+            v.repo_discovery.get("acme/design-kit"),
+            Some(super::repo_folder::RepoFolderState::Linking(_))
+        )
+    });
+}

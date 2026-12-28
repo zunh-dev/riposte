@@ -375,8 +375,11 @@ impl Inbox {
         if item.eligible_workflows.is_empty() {
             return actions;
         }
-        if let Some(remedy) = d.repo_diagnostic.remedy() {
-            actions = actions.child(label(remedy, 13., c.bad));
+        if !matches!(
+            d.repo_diagnostic,
+            riposte_app::agent::RepoFolderDiagnostic::Mapped { .. }
+        ) {
+            actions = actions.child(self.repo_folder_card(&d.repo_diagnostic, cx));
         }
         let choice = self.overrides.get(key).copied();
         let winner = choice.unwrap_or(d.next_launch.provider);

@@ -137,7 +137,7 @@ Teams appear in file order in the desktop sidebar and the terminal tabs. Keys `1
 
 ### `[[repo]]`: local clones
 
-Required only for repositories where you want Riposte to launch coding agent sessions. Pull requests from unmapped repositories still appear on the board.
+Required only for repositories where you want Riposte to launch coding agent sessions. Pull requests from unmapped repositories still appear on the board; in Desktop Details you can link a discovered local clone with one click or pick a folder inline, or run `riposte setup` to discover clones under sibling directories of configured repositories and common developer folders.
 
 | Setting | Default | Meaning |
 |---|---|---|

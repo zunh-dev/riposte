@@ -6,6 +6,7 @@ mod icons;
 mod intents;
 mod keys;
 mod launcher;
+mod repo_folder;
 mod settings;
 mod sidebar;
 mod style;
@@ -848,6 +849,9 @@ enum Intent {
     Dismiss,
     DismissUpdate,
     CheckUpdates,
+    FindRepoFolder(String),
+    ChooseRepoFolder(String),
+    LinkRepoFolder(String, String),
     Send(UserAction),
     Pick(PrKey, Option<AgentProvider>),
     ConfigureLaunch(launcher::Choice),
@@ -895,6 +899,13 @@ struct Inbox {
     overrides: BTreeMap<PrKey, AgentProvider>,
     launch_choice: Option<launcher::Choice>,
     workflow_menu: Entity<gpui_cn::MenuState>,
+    repo_discovery: BTreeMap<String, repo_folder::RepoFolderState>,
+    repo_scan_generation: u64,
+    choosing_repo_folder: bool,
+    #[cfg(test)]
+    repo_finder_override: Option<repo_folder::RepoFinderHook>,
+    #[cfg(test)]
+    repo_inspector_override: Option<repo_folder::RepoInspectorHook>,
     panes: BTreeMap<PrKey, Pane>,
     expanded: bool,
     collapsed: bool,
@@ -1041,6 +1052,13 @@ impl Inbox {
             overrides: BTreeMap::new(),
             launch_choice: None,
             workflow_menu: cx.new(gpui_cn::MenuState::new),
+            repo_discovery: BTreeMap::new(),
+            repo_scan_generation: 0,
+            choosing_repo_folder: false,
+            #[cfg(test)]
+            repo_finder_override: None,
+            #[cfg(test)]
+            repo_inspector_override: None,
             panes: BTreeMap::new(),
             expanded: false,
             collapsed: false,
@@ -1171,7 +1189,9 @@ impl Inbox {
         let pairing = self
             .current_pane()
             .is_some_and(|p| p.state.read(cx).focus_handle().is_focused(window));
+        let prev_repos = self.snapshot.config.repo_mappings.clone();
         self.snapshot = fresh;
+        self.sync_repo_discovery(&prev_repos);
         let changing_session = self.pending.iter().any(|action| match action {
             UserAction::StartWorkflow { pr_key, .. } => Some(pr_key) == self.selected.as_ref(),
             UserAction::StopSession { target, .. } => {
@@ -1268,6 +1288,7 @@ impl Inbox {
         }
         self.sync_launcher(window, cx);
         self.sync_panes(window, cx);
+        self.ensure_repo_folder_discovery(window, cx);
     }
 }
 

@@ -2777,13 +2777,22 @@ async fn run_setup_command(
         Err(err) => return CommandOutput::err(err.to_string()).write_to(stdout, stderr),
     };
 
+    let existing_repos = if config_path.is_file() {
+        Config::load_from_path(&config_path).map_or_default(|cfg| cfg.repos)
+    } else {
+        Vec::new()
+    };
+
     let discovery = match discover_setup(
         reader,
         store,
         runner,
         agent_env,
         clock,
-        &SetupDiscoveryRequest { scan_dirs },
+        &SetupDiscoveryRequest {
+            scan_dirs,
+            existing_repos,
+        },
     )
     .await
     {
