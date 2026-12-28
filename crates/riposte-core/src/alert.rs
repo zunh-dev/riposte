@@ -17,7 +17,7 @@ use crate::agent::{
     AgentProvider, AgentSessionState, HoldActionKind, Role, SessionSignal, resolve_session_signal,
 };
 use crate::board::{AttentionGroup, ClassifiedBoard};
-use crate::clean::clean_single_line;
+use crate::clean::{clean_single_line, truncate_graphemes};
 use crate::pull::{PrKey, PrLifecycleState, PullRequest, Viewer};
 
 /// Validation error for [`QuietWindow`].
@@ -861,6 +861,270 @@ fn sort_alert_events(events: &mut [AlertEvent]) {
     });
 }
 
+/// Stable tag used for multi-PR or quiet-hours summary desktop notifications.
+pub const DESKTOP_SUMMARY_NOTIFICATION_TAG: &str = "summary:riposte";
+
+const MAX_DESKTOP_NOTIFICATION_TITLE_WIDTH: usize = 80;
+const MAX_DESKTOP_NOTIFICATION_BODY_WIDTH: usize = 160;
+const MAX_DESKTOP_SUMMARY_CLAUSE_WIDTH: usize = 48;
+
+/// Strictly read-only interactive action identifiers exposed on native desktop notifications.
+///
+/// Approval, merge, and go-ahead decisions are structurally excluded so OS notifications can
+/// never bypass commit-pinned verification inside Riposte (`docs/security.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopNotificationActionKind {
+    /// Activate Riposte and reveal the target pull request or Inbox summary.
+    OpenInRiposte,
+    /// Open the strictly validated canonical GitHub pull request URL in the browser.
+    OpenOnGitHub,
+}
+
+impl DesktopNotificationActionKind {
+    /// Stable platform action identifier passed to native notification APIs.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OpenInRiposte => "open",
+            Self::OpenOnGitHub => "github",
+        }
+    }
+
+    /// Parses a platform action identifier back into a validated read-only action kind.
+    pub fn from_id(raw: &str) -> Option<Self> {
+        match raw {
+            "open" => Some(Self::OpenInRiposte),
+            "github" => Some(Self::OpenOnGitHub),
+            _ => None,
+        }
+    }
+}
+
+/// One labeled interactive button attached to a [`DesktopNotification`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopNotificationAction {
+    /// Read-only action kind.
+    pub kind: DesktopNotificationActionKind,
+    /// User-visible button label.
+    pub label: String,
+}
+
+/// Validated target parsed from a desktop notification's replacement tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopNotificationTarget {
+    /// Single pull request notification (`pr:<owner>/<repo>#<number>`).
+    PullRequest(PrKey),
+    /// Multi-PR or quiet-hours summary notification (`summary:riposte`).
+    Summary,
+}
+
+/// Sanitized native desktop notification payload derived from a [`CoalescedAlert`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopNotification {
+    /// Stable replacement identifier (`pr:<slug>` or `summary:riposte`).
+    pub tag: String,
+    /// Friendly sanitized notification title without redundant app-name prefix.
+    pub title: String,
+    /// Compact sanitized notification body naming affected PRs.
+    pub body: String,
+    /// Highest-priority interrupt reason carried by this notification.
+    pub reason: AlertReason,
+    /// Target pull request when this notification covers a single PR.
+    pub pr_key: Option<PrKey>,
+    /// Strictly read-only interactive buttons.
+    pub actions: Vec<DesktopNotificationAction>,
+}
+
+/// Returns the stable replacement tag for a single pull request's desktop notification.
+pub fn desktop_notification_tag_for_pr(pr_key: &PrKey) -> String {
+    format!("pr:{}", pr_key.slug())
+}
+
+/// Parses a desktop notification tag strictly into a validated [`DesktopNotificationTarget`].
+pub fn parse_desktop_notification_tag(tag: &str) -> Option<DesktopNotificationTarget> {
+    if tag == DESKTOP_SUMMARY_NOTIFICATION_TAG {
+        return Some(DesktopNotificationTarget::Summary);
+    }
+    let slug = tag.strip_prefix("pr:")?;
+    PrKey::parse(slug)
+        .ok()
+        .map(DesktopNotificationTarget::PullRequest)
+}
+
+/// Formats a [`CoalescedAlert`] into a friendly, sanitized [`DesktopNotification`] suitable for
+/// native desktop OS notification centers (macOS `UNUserNotificationCenter`, Linux XDG D-Bus,
+/// Windows Toasts).
+pub fn format_desktop_notification(alert: &CoalescedAlert) -> DesktopNotification {
+    if alert.pr_keys.len() == 1
+        && let Some(first) = alert.events.first()
+    {
+        let title = format_single_desktop_title(first);
+        let body = format_single_desktop_body(first);
+        return DesktopNotification {
+            tag: desktop_notification_tag_for_pr(&first.pr_key),
+            title: truncate_graphemes(
+                &clean_single_line(&title),
+                MAX_DESKTOP_NOTIFICATION_TITLE_WIDTH,
+                "\u{2026}",
+            ),
+            body: truncate_graphemes(
+                &clean_single_line(&body),
+                MAX_DESKTOP_NOTIFICATION_BODY_WIDTH,
+                "\u{2026}",
+            ),
+            reason: alert.reason,
+            pr_key: Some(first.pr_key.clone()),
+            actions: vec![
+                DesktopNotificationAction {
+                    kind: DesktopNotificationActionKind::OpenInRiposte,
+                    label: "Open in Riposte".to_owned(),
+                },
+                DesktopNotificationAction {
+                    kind: DesktopNotificationActionKind::OpenOnGitHub,
+                    label: "Open on GitHub".to_owned(),
+                },
+            ],
+        };
+    }
+
+    let pr_count = if alert.pr_keys.is_empty() {
+        alert.count
+    } else {
+        alert.pr_keys.len()
+    };
+    let title = format_summary_desktop_title(alert.reason, pr_count, alert.from_quiet_summary);
+
+    let mut seen_prs: BTreeSet<PrKey> = BTreeSet::new();
+    let mut clauses: Vec<String> = Vec::new();
+    for ev in &alert.events {
+        if !seen_prs.insert(ev.pr_key.clone()) {
+            continue;
+        }
+        if clauses.len() < 3 {
+            clauses.push(truncate_graphemes(
+                &format_summary_desktop_clause(ev),
+                MAX_DESKTOP_SUMMARY_CLAUSE_WIDTH,
+                "\u{2026}",
+            ));
+        }
+    }
+    let body = if clauses.is_empty() {
+        clean_single_line(&alert.message)
+    } else {
+        let total_unique = seen_prs.len();
+        if total_unique > clauses.len() {
+            clauses.push(format!("+{} more", total_unique - clauses.len()));
+        }
+        clauses.join(" \u{00B7} ")
+    };
+
+    DesktopNotification {
+        tag: DESKTOP_SUMMARY_NOTIFICATION_TAG.to_owned(),
+        title: truncate_graphemes(
+            &clean_single_line(&title),
+            MAX_DESKTOP_NOTIFICATION_TITLE_WIDTH,
+            "\u{2026}",
+        ),
+        body: truncate_graphemes(
+            &clean_single_line(&body),
+            MAX_DESKTOP_NOTIFICATION_BODY_WIDTH,
+            "\u{2026}",
+        ),
+        reason: alert.reason,
+        pr_key: None,
+        actions: vec![DesktopNotificationAction {
+            kind: DesktopNotificationActionKind::OpenInRiposte,
+            label: "Open Riposte".to_owned(),
+        }],
+    }
+}
+
+fn format_summary_desktop_title(
+    reason: AlertReason,
+    pr_count: usize,
+    from_quiet_summary: bool,
+) -> String {
+    if from_quiet_summary {
+        return match pr_count {
+            0 => "Waiting after quiet hours".to_owned(),
+            1 => "1 PR waiting after quiet hours".to_owned(),
+            n => format!("{n} PRs waiting after quiet hours"),
+        };
+    }
+    match (reason, pr_count) {
+        (AlertReason::PersonNeeded, 0) => "Pull requests need your attention".to_owned(),
+        (AlertReason::PersonNeeded, 1) => "1 PR needs your attention".to_owned(),
+        (AlertReason::PersonNeeded, n) => format!("{n} PRs need your attention"),
+        (AlertReason::New, 0) => "New pull requests".to_owned(),
+        (AlertReason::New, 1) => "1 new pull request".to_owned(),
+        (AlertReason::New, n) => format!("{n} new pull requests"),
+        (AlertReason::Merged, 0) => "Pull requests merged".to_owned(),
+        (AlertReason::Merged, 1) => "1 pull request merged".to_owned(),
+        (AlertReason::Merged, n) => format!("{n} pull requests merged"),
+    }
+}
+
+fn format_single_desktop_title(ev: &AlertEvent) -> String {
+    match ev.reason {
+        AlertReason::PersonNeeded => {
+            let agent = ev.provider.map_or("Agent", AgentProvider::display_name);
+            match ev.needed_kind.as_ref() {
+                Some(PersonNeededKind::Hold {
+                    action_kind: HoldActionKind::Approve,
+                    ..
+                }) => format!("{agent} asks to approve"),
+                Some(PersonNeededKind::Hold {
+                    action_kind: HoldActionKind::Merge,
+                    ..
+                }) => format!("{agent} asks to merge"),
+                Some(PersonNeededKind::Hold {
+                    action_kind: HoldActionKind::ApproveAndMerge,
+                    ..
+                }) => format!("{agent} asks to approve and merge"),
+                Some(PersonNeededKind::Question { .. }) => format!("{agent} needs your input"),
+                Some(PersonNeededKind::Permission) => format!("{agent} needs permission"),
+                Some(PersonNeededKind::SignIn) => format!("{agent} needs sign-in"),
+                Some(PersonNeededKind::Stopped) => format!("{agent} stopped"),
+                None => {
+                    let summary = clean_single_line(&ev.summary);
+                    if summary.is_empty() {
+                        format!("{agent} needs your attention")
+                    } else {
+                        summary
+                    }
+                }
+            }
+        }
+        AlertReason::New => "New pull request".to_owned(),
+        AlertReason::Merged => "Pull request merged".to_owned(),
+    }
+}
+
+fn format_single_desktop_body(ev: &AlertEvent) -> String {
+    let short_pr = format!("{}#{}", ev.pr_key.repo(), ev.pr_key.number());
+    let title = clean_single_line(&ev.title);
+    if !title.is_empty() {
+        return format!("{short_pr} \u{00B7} {title}");
+    }
+    let summary = clean_single_line(&ev.summary);
+    if !summary.is_empty() {
+        return format!("{short_pr} \u{00B7} {summary}");
+    }
+    short_pr
+}
+
+fn format_summary_desktop_clause(ev: &AlertEvent) -> String {
+    let short_pr = format!("{}#{}", ev.pr_key.repo(), ev.pr_key.number());
+    match ev.reason {
+        AlertReason::PersonNeeded => {
+            let summary = format_single_desktop_title(ev);
+            format!("{short_pr} ({summary})")
+        }
+        AlertReason::New => format!("{short_pr} (new)"),
+        AlertReason::Merged => format!("{short_pr} (merged)"),
+    }
+}
+
 /// Formats the dynamic terminal tab title strictly from the unfiltered `Needs you` count and the
 /// `[look].emoji` flag (`docs/design.md#motion-and-feedback`).
 ///
@@ -1486,6 +1750,276 @@ mod tests {
         assert_eq!(format_tab_title(12, false), "(12) Riposte");
     }
 
+    #[test]
+    fn desktop_notification_formats_friendly_sanitized_single_pr_payloads() {
+        let now = ts("2026-03-18T14:30:00Z");
+        let hold_ev = AlertEvent::person_needed(
+            key("acme/api#118"),
+            "API-402 Retry \x1b[31mwebhook\x1b[0m\u{202E} backoff",
+            "Claude asks to approve",
+            "sess-1",
+            AgentProvider::Claude,
+            PersonNeededKind::Hold {
+                hold_id: "hold-1".to_owned(),
+                revision: 1,
+                action_kind: HoldActionKind::Approve,
+            },
+            now,
+        );
+        let coalesced = coalesce_alerts(&[hold_ev], false).expect("single alert");
+        let notif = format_desktop_notification(&coalesced);
+        assert_eq!(notif.tag, "pr:acme/api#118");
+        assert_eq!(notif.title, "Claude asks to approve");
+        assert!(!notif.title.starts_with("Riposte"));
+        assert_eq!(notif.body, "api#118 · API-402 Retry webhook backoff");
+        assert!(!notif.body.contains('\x1b'));
+        assert!(!notif.body.contains('\u{202E}'));
+        assert_eq!(notif.pr_key, Some(key("acme/api#118")));
+        assert_eq!(
+            notif.actions.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            vec![
+                DesktopNotificationActionKind::OpenInRiposte,
+                DesktopNotificationActionKind::OpenOnGitHub,
+            ]
+        );
+        assert_eq!(
+            parse_desktop_notification_tag(&notif.tag),
+            Some(DesktopNotificationTarget::PullRequest(key("acme/api#118")))
+        );
+
+        let ask_ev = AlertEvent::person_needed(
+            key("acme/web-app#95"),
+            "WEB-311 Mark months held",
+            "Codex asks",
+            "sess-2",
+            AgentProvider::Codex,
+            PersonNeededKind::Question {
+                question_id: "q-1".to_owned(),
+                revision: 2,
+            },
+            now,
+        );
+        let ask_notif = format_desktop_notification(
+            &coalesce_alerts(std::slice::from_ref(&ask_ev), false).expect("ask"),
+        );
+        assert_eq!(ask_notif.title, "Codex needs your input");
+        assert_eq!(ask_notif.body, "web-app#95 · WEB-311 Mark months held");
+
+        let new_ev = AlertEvent::new_pr(
+            key("acme/design-kit#42"),
+            "KIT-12 Focus ring contrast",
+            "Needs your review",
+            now,
+        );
+        let new_notif = format_desktop_notification(
+            &coalesce_alerts(std::slice::from_ref(&new_ev), false).expect("new"),
+        );
+        assert_eq!(new_notif.title, "New pull request");
+        assert_eq!(new_notif.body, "design-kit#42 · KIT-12 Focus ring contrast");
+
+        let merged_ev = AlertEvent::merged(
+            key("acme/api#110"),
+            "API-390 Add idempotency key",
+            "Merged",
+            Some(now),
+            "abc",
+            now,
+        );
+        let merged_notif = format_desktop_notification(
+            &coalesce_alerts(std::slice::from_ref(&merged_ev), false).expect("merged"),
+        );
+        assert_eq!(merged_notif.title, "Pull request merged");
+        assert_eq!(merged_notif.body, "api#110 · API-390 Add idempotency key");
+    }
+
+    #[test]
+    fn desktop_notification_summary_and_strict_tag_and_action_parsing() {
+        let now = ts("2026-03-18T14:30:00Z");
+        let ask_ev = AlertEvent::person_needed(
+            key("acme/web-app#95"),
+            "WEB-311 Mark months held",
+            "Codex asks",
+            "sess-2",
+            AgentProvider::Codex,
+            PersonNeededKind::Question {
+                question_id: "q-1".to_owned(),
+                revision: 2,
+            },
+            now,
+        );
+        let new_ev = AlertEvent::new_pr(
+            key("acme/design-kit#42"),
+            "KIT-12 Focus ring contrast",
+            "Needs your review",
+            now,
+        );
+        let merged_ev = AlertEvent::merged(
+            key("acme/api#110"),
+            "API-390 Add idempotency key",
+            "Merged",
+            Some(now),
+            "abc",
+            now,
+        );
+        // Multi-PR coalesced quiet summary uses summary:riposte tag and Open Riposte action only.
+        let summary_coalesced = coalesce_alerts(&[ask_ev, new_ev, merged_ev], true).expect("multi");
+        let summary = format_desktop_notification(&summary_coalesced);
+        assert_eq!(summary.tag, DESKTOP_SUMMARY_NOTIFICATION_TAG);
+        assert_eq!(summary.title, "3 PRs waiting after quiet hours");
+        assert!(summary.body.contains("web-app#95 (Codex needs your input)"));
+        assert!(summary.body.contains("design-kit#42 (new)"));
+        assert!(summary.body.contains("api#110 (merged)"));
+        assert_eq!(summary.pr_key, None);
+        assert_eq!(summary.actions.len(), 1);
+        assert_eq!(
+            summary.actions[0].kind,
+            DesktopNotificationActionKind::OpenInRiposte
+        );
+        assert_eq!(
+            parse_desktop_notification_tag(&summary.tag),
+            Some(DesktopNotificationTarget::Summary)
+        );
+        assert_eq!(parse_desktop_notification_tag("pr:invalid"), None);
+        assert_eq!(parse_desktop_notification_tag("unknown:tag"), None);
+        assert_eq!(DesktopNotificationActionKind::from_id("approve"), None);
+        assert_eq!(DesktopNotificationActionKind::from_id("merge"), None);
+        assert_eq!(
+            DesktopNotificationActionKind::from_id("open"),
+            Some(DesktopNotificationActionKind::OpenInRiposte)
+        );
+        assert_eq!(
+            DesktopNotificationActionKind::from_id("github"),
+            Some(DesktopNotificationActionKind::OpenOnGitHub)
+        );
+        assert_eq!(parse_desktop_notification_tag("pr:acme/api#0"), None);
+        assert_eq!(parse_desktop_notification_tag("pr:acme/api#01"), None);
+        assert_eq!(parse_desktop_notification_tag("pr:acme/../api#1"), None);
+        assert_eq!(parse_desktop_notification_tag("pr:acme/api#1\n"), None);
+    }
+
+    #[test]
+    fn desktop_notification_handles_all_person_needed_kinds() {
+        let now = ts("2026-03-18T14:30:00Z");
+        let cases = [
+            (
+                PersonNeededKind::Hold {
+                    hold_id: "h-m".to_owned(),
+                    revision: 1,
+                    action_kind: HoldActionKind::Merge,
+                },
+                "Claude asks to merge",
+            ),
+            (
+                PersonNeededKind::Hold {
+                    hold_id: "h-am".to_owned(),
+                    revision: 1,
+                    action_kind: HoldActionKind::ApproveAndMerge,
+                },
+                "Claude asks to approve and merge",
+            ),
+            (PersonNeededKind::Permission, "Claude needs permission"),
+            (PersonNeededKind::SignIn, "Claude needs sign-in"),
+            (PersonNeededKind::Stopped, "Claude stopped"),
+        ];
+        for (kind, expected_title) in cases {
+            let ev = AlertEvent::person_needed(
+                key("acme/api#118"),
+                "API-402",
+                "summary",
+                "sess-1",
+                AgentProvider::Claude,
+                kind,
+                now,
+            );
+            let notif = format_desktop_notification(&coalesce_alerts(&[ev], false).expect("one"));
+            assert_eq!(notif.title, expected_title);
+        }
+    }
+
+    #[test]
+    fn desktop_notification_dedupes_pr_counts_pluralizes_and_truncates() {
+        let now = ts("2026-03-18T14:30:00Z");
+
+        // 2 unique PRs producing 3 events must say "2 PRs" (not "3 PRs").
+        let api_needed = AlertEvent::person_needed(
+            key("acme/api#118"),
+            "API-402",
+            "Claude asks to approve",
+            "sess-1",
+            AgentProvider::Claude,
+            PersonNeededKind::Stopped,
+            now,
+        );
+        let api_new = AlertEvent::new_pr(key("acme/api#118"), "API-402", "Needs review", now);
+        let web_new = AlertEvent::new_pr(key("acme/web-app#95"), "WEB-311", "Needs review", now);
+        let two_pr_alert = coalesce_alerts(&[api_needed, api_new, web_new], false).expect("two");
+        assert_eq!(two_pr_alert.count, 3);
+        assert_eq!(two_pr_alert.pr_keys.len(), 2);
+        let two_pr_notif = format_desktop_notification(&two_pr_alert);
+        assert_eq!(two_pr_notif.title, "2 PRs need your attention");
+
+        // >3 PRs with verbose summaries preserve "+1 more" thanks to per-clause bounding.
+        let mut verbose =
+            AlertEvent::new_pr(key("acme/api#1"), "T1", &"very long ".repeat(25), now);
+        verbose.reason = AlertReason::PersonNeeded;
+        verbose.needed_kind = None;
+        let four = coalesce_alerts(
+            &[
+                verbose,
+                AlertEvent::new_pr(key("acme/api#2"), "T2", "New", now),
+                AlertEvent::new_pr(key("acme/api#3"), "T3", "New", now),
+                AlertEvent::new_pr(key("acme/api#4"), "T4", "New", now),
+            ],
+            false,
+        )
+        .expect("four");
+        let four_notif = format_desktop_notification(&four);
+        assert_eq!(four_notif.title, "4 PRs need your attention");
+        assert!(
+            four_notif.body.ends_with("+1 more"),
+            "body: {}",
+            four_notif.body
+        );
+
+        // Singular / zero summary fallback titles avoid broken pluralization ("1 PRs").
+        let empty_events_single = CoalescedAlert {
+            reason: AlertReason::New,
+            title: String::new(),
+            message: "acme/api#1".to_owned(),
+            count: 1,
+            pr_keys: vec![key("acme/api#1")],
+            events: Vec::new(),
+            dedup_keys: Vec::new(),
+            from_quiet_summary: false,
+        };
+        assert_eq!(
+            format_desktop_notification(&empty_events_single).title,
+            "1 new pull request"
+        );
+        let zero_events = CoalescedAlert {
+            count: 0,
+            pr_keys: Vec::new(),
+            ..empty_events_single
+        };
+        assert_eq!(
+            format_desktop_notification(&zero_events).title,
+            "New pull requests"
+        );
+
+        // Long CJK + emoji title truncates safely within width budget.
+        let long_cjk = AlertEvent::new_pr(
+            key("acme/web-app#99"),
+            &"日本語のテスト🚀".repeat(30),
+            "New",
+            now,
+        );
+        let long_notif =
+            format_desktop_notification(&coalesce_alerts(&[long_cjk], false).expect("cjk"));
+        assert!(
+            crate::clean::display_width(&long_notif.body) <= MAX_DESKTOP_NOTIFICATION_BODY_WIDTH
+        );
+    }
+
     proptest! {
         #[test]
         fn tab_title_never_contains_control_or_escape_bytes(count in 0usize..10_000, emoji in any::<bool>()) {
@@ -1535,6 +2069,11 @@ mod tests {
             let coalesced = coalesce_alerts(&[ev], false).expect("one event");
             prop_assert!(!coalesced.title.chars().any(|c| c.is_control() || crate::clean::is_bidi_control(c)));
             prop_assert!(!coalesced.message.chars().any(|c| c.is_control() || crate::clean::is_bidi_control(c)));
+            let desktop = format_desktop_notification(&coalesced);
+            prop_assert!(!desktop.title.chars().any(|c| c.is_control() || crate::clean::is_bidi_control(c)));
+            prop_assert!(!desktop.body.chars().any(|c| c.is_control() || crate::clean::is_bidi_control(c)));
+            prop_assert!(crate::clean::display_width(&desktop.title) <= MAX_DESKTOP_NOTIFICATION_TITLE_WIDTH);
+            prop_assert!(crate::clean::display_width(&desktop.body) <= MAX_DESKTOP_NOTIFICATION_BODY_WIDTH);
         }
     }
 }

@@ -100,8 +100,12 @@ impl Editor {
         }
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.text != self.original.text()
+    }
+
     fn can_save(&self) -> bool {
-        !self.saving && self.config.is_ok() && self.text != self.original.text()
+        !self.saving && self.config.is_ok() && self.is_dirty()
     }
 
     fn update_text(&mut self, text: String) {

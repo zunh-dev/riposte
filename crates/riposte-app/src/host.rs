@@ -1555,6 +1555,43 @@ impl SystemTerminalHost {
         Ok(true)
     }
 
+    /// Plays the platform alert audio cue once without emitting an OS notification banner
+    /// (`afplay` on macOS, synthesized chime via `pw-play`/`paplay`/`aplay` on Linux).
+    ///
+    /// Used by both [`SystemTerminalHost`] and the desktop GUI's native notification host so
+    /// `[alerts].sound` is honored cleanly without double sound.
+    pub async fn play_alert_sound(&self) -> bool {
+        match self.capabilities.platform {
+            HostPlatform::MacOs => {
+                if !self.env.has_binary_on_path("afplay") {
+                    return false;
+                }
+                let play_spec = ProgramSpec::new("afplay")
+                    .arg(MACOS_SYSTEM_SOUND_PATH)
+                    .timeout(Some(HOST_COMMAND_TIMEOUT));
+                matches!(self.runner.run(&play_spec).await, Ok(out) if out.success())
+            }
+            HostPlatform::Linux => {
+                let Some(player) = ["pw-play", "paplay", "aplay"]
+                    .into_iter()
+                    .find(|bin| self.env.has_binary_on_path(bin))
+                else {
+                    return false;
+                };
+                let Ok(temp_wav) = TempWavFile::create_0600(&synthesize_chime_wav()) else {
+                    return false;
+                };
+                let play_spec = ProgramSpec::new(player)
+                    .arg(temp_wav.path().to_string_lossy().into_owned())
+                    .timeout(Some(HOST_COMMAND_TIMEOUT));
+                let ok = matches!(self.runner.run(&play_spec).await, Ok(out) if out.success());
+                drop(temp_wav);
+                ok
+            }
+            HostPlatform::Other => false,
+        }
+    }
+
     async fn dispatch_macos_native(
         &self,
         title: &str,
@@ -1572,17 +1609,11 @@ impl SystemTerminalHost {
             return Ok(None);
         }
 
-        let mut with_sound = false;
-        if sound && self.env.has_binary_on_path("afplay") {
-            let play_spec = ProgramSpec::new("afplay")
-                .arg(MACOS_SYSTEM_SOUND_PATH)
-                .timeout(Some(HOST_COMMAND_TIMEOUT));
-            if let Ok(out) = self.runner.run(&play_spec).await
-                && out.success()
-            {
-                with_sound = true;
-            }
-        }
+        let with_sound = if sound {
+            self.play_alert_sound().await
+        } else {
+            false
+        };
         Ok(Some(AlertDeliveryChannel::OsNative { with_sound }))
     }
 
@@ -1603,24 +1634,11 @@ impl SystemTerminalHost {
             return Ok(None);
         }
 
-        let mut with_sound = false;
-        if sound
-            && let Some(player) = ["pw-play", "paplay", "aplay"]
-                .into_iter()
-                .find(|bin| self.env.has_binary_on_path(bin))
-            && let Ok(temp_wav) = TempWavFile::create_0600(&synthesize_chime_wav())
-        {
-            let play_spec = ProgramSpec::new(player)
-                .arg(temp_wav.path().to_string_lossy().into_owned())
-                .timeout(Some(HOST_COMMAND_TIMEOUT));
-            if let Ok(out) = self.runner.run(&play_spec).await
-                && out.success()
-            {
-                with_sound = true;
-            }
-            drop(temp_wav);
-        }
-
+        let with_sound = if sound {
+            self.play_alert_sound().await
+        } else {
+            false
+        };
         Ok(Some(AlertDeliveryChannel::OsNative { with_sound }))
     }
 
@@ -3329,5 +3347,88 @@ mod tests {
             "https://github.com/zunh-dev/riposte/releases/tag/v0.7.0"
         );
         assert_eq!(recording.recorded_opened_releases(), vec![version]);
+    }
+
+    #[tokio::test]
+    async fn play_alert_sound_runs_platform_audio_without_osascript_or_notify_send() {
+        let mac_runner = Arc::new(FakeRunner::new());
+        let mac_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::MacOs)
+                .with_binaries(["afplay"]),
+        );
+        let mac_caps = HostCapabilities {
+            platform: HostPlatform::MacOs,
+            ..HostCapabilities::default()
+        };
+        let mac_host = SystemTerminalHost::new(
+            mac_caps.clone(),
+            mac_env,
+            mac_runner.clone(),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(io::sink()),
+        );
+        assert!(mac_host.play_alert_sound().await);
+        let calls = mac_runner.recorded();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].program, "afplay");
+        assert_eq!(calls[0].args, vec![MACOS_SYSTEM_SOUND_PATH]);
+
+        let linux_runner = Arc::new(FakeRunner::new());
+        let linux_env = Arc::new(
+            StubHostEnv::default()
+                .with_platform(HostPlatform::Linux)
+                .with_binaries(["pw-play"]),
+        );
+        let linux_caps = HostCapabilities {
+            platform: HostPlatform::Linux,
+            ..HostCapabilities::default()
+        };
+        let linux_host = SystemTerminalHost::new(
+            linux_caps,
+            linux_env,
+            linux_runner.clone(),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(io::sink()),
+        );
+        assert!(linux_host.play_alert_sound().await);
+        let linux_calls = linux_runner.recorded();
+        assert_eq!(linux_calls.len(), 1);
+        assert_eq!(linux_calls[0].program, "pw-play");
+
+        // Negative cases: missing binary, non-zero exit status, and unsupported platform.
+        let missing_host = SystemTerminalHost::new(
+            mac_caps.clone(),
+            Arc::new(StubHostEnv::default().with_platform(HostPlatform::MacOs)),
+            Arc::new(FakeRunner::new()),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(io::sink()),
+        );
+        assert!(!missing_host.play_alert_sound().await);
+
+        let failing_host = SystemTerminalHost::new(
+            mac_caps,
+            Arc::new(
+                StubHostEnv::default()
+                    .with_platform(HostPlatform::MacOs)
+                    .with_binaries(["afplay"]),
+            ),
+            Arc::new(FakeRunner::failing(&["afplay"])),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(io::sink()),
+        );
+        assert!(!failing_host.play_alert_sound().await);
+
+        let other_host = SystemTerminalHost::new(
+            HostCapabilities {
+                platform: HostPlatform::Other,
+                ..HostCapabilities::default()
+            },
+            Arc::new(StubHostEnv::default().with_platform(HostPlatform::Other)),
+            Arc::new(FakeRunner::new()),
+            Arc::new(FakeClock::new(Timestamp::UNIX_EPOCH)),
+            Box::new(io::sink()),
+        );
+        assert!(!other_host.play_alert_sound().await);
     }
 }

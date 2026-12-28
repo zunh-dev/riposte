@@ -374,7 +374,12 @@ impl Inbox {
                         if !quiet {
                             if this.dialog.is_some()
                                 && this.dialog_generation == generation
-                                && !matches!(action, UserAction::EmbeddedClosed { .. })
+                                && !matches!(
+                                    action,
+                                    UserAction::EmbeddedClosed { .. }
+                                        | UserAction::OpenBrowser { .. }
+                                        | UserAction::OpenRelease { .. }
+                                )
                             {
                                 this.dialog = None;
                                 this.focus.focus(w, cx);
