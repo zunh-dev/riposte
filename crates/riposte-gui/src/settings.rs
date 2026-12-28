@@ -244,6 +244,33 @@ impl Editor {
                     "Used for local drafts",
                     Field::Agent("report", cfg.agent.report),
                 );
+                push(
+                    "Watch comment wait",
+                    "Quiet wait after comments or pushes before waking (0s–5m)",
+                    input(
+                        field(&self.text, "watch", "settle")
+                            .unwrap_or_else(|| format_refresh_duration(cfg.watch.settle_secs)),
+                        Edit::Text("watch", "settle", String::new()),
+                    ),
+                );
+                push(
+                    "Watch max wait",
+                    "Upper cap on continuous burst settling (30s–15m)",
+                    input(
+                        field(&self.text, "watch", "max_settle")
+                            .unwrap_or_else(|| format_refresh_duration(cfg.watch.max_settle_secs)),
+                        Edit::Text("watch", "max_settle", String::new()),
+                    ),
+                );
+                push(
+                    "Watch poll interval",
+                    "Fallback GitHub poll while watching (15s–5m)",
+                    input(
+                        field(&self.text, "watch", "poll")
+                            .unwrap_or_else(|| format_refresh_duration(cfg.watch.poll_secs)),
+                        Edit::Text("watch", "poll", String::new()),
+                    ),
+                );
             }
             Hours => {
                 for (key, name, note, default) in [

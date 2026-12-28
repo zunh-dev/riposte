@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 use toml_edit::{Document, Item, TableLike};
 use tracing::debug;
 
+use crate::config::WatchConfig;
 use crate::github::{
     ESTIMATED_SINGLE_DETAIL_COST, EventStreamSupport, GitHubError, GitHubReader,
     WATCH_POLL_FALLBACK_CADENCE, sanitize_pull_request,
@@ -60,17 +61,34 @@ pub use crate::setup_doctor::{
 /// Heartbeat interval emitted into SQLite while `watch` or `hold` waits (`30 s`).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Local SQLite polling interval for user replies (`ask`) and go-ahead decisions (`hold`) (`2 s`).
+/// Local SQLite polling interval for user replies (`ask`), fresher dashboard snapshots (`watch`),
+/// and go-ahead decisions (`hold`) (`2 s`).
 pub const SQLITE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Default burst-settling quiet window during `riposte watch` (`60 s`).
+pub const DEFAULT_WATCH_SETTLE_WINDOW: Duration = Duration::from_secs(60);
+
+/// Default maximum cumulative burst-settling cap during `riposte watch` (`3 min`).
+pub const DEFAULT_WATCH_MAX_SETTLE_WINDOW: Duration = Duration::from_secs(180);
+
 /// Burst-settling window for `author` and `lander` roles during `riposte watch` (`60 s`).
-pub const AUTHOR_SETTLE_WINDOW: Duration = Duration::from_secs(60);
+pub const AUTHOR_SETTLE_WINDOW: Duration = DEFAULT_WATCH_SETTLE_WINDOW;
 
-/// Burst-settling window for `reviewer` role during `riposte watch` (`150 s`).
-pub const REVIEWER_SETTLE_WINDOW: Duration = Duration::from_secs(150);
+/// Burst-settling window for `reviewer` role during `riposte watch` (`60 s`).
+pub const REVIEWER_SETTLE_WINDOW: Duration = DEFAULT_WATCH_SETTLE_WINDOW;
 
-/// Default GitHub polling interval during `riposte watch` when no event stream exists (`90 s`).
+/// Default GitHub polling interval during `riposte watch` when no event stream exists (`60 s`).
 pub const WATCH_POLL_INTERVAL: Duration = WATCH_POLL_FALLBACK_CADENCE;
+
+/// GitHub polling interval used by `riposte hold` for periodic background re-verification (`90 s`).
+pub const HOLD_VERIFY_POLL_INTERVAL: Duration = Duration::from_secs(90);
+
+/// Minimum permitted polling interval accepted by [`run_watch`] (`1 s`, preventing tight loops).
+const MIN_EFFECTIVE_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// If a settling deadline is due within this window when `next_github` fires, skip the redundant
+/// periodic poll and let `SettleVerify` perform the single read.
+const IMMINENT_SETTLE_POLL_GRACE: Duration = Duration::from_secs(5);
 
 /// Safety poll interval used when a verified optional GitHub event stream is active (`5 min`).
 pub const EVENT_STREAM_SAFETY_POLL_INTERVAL: Duration = Duration::from_secs(300);
@@ -83,12 +101,9 @@ pub const MAX_ASK_OPTIONS: usize = 4;
 
 static NEXT_RECORD_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Returns the burst-settling duration for `role` (`60 s` for author/lander, `150 s` for reviewer).
-pub const fn settle_window_for_role(role: Role) -> Duration {
-    match role {
-        Role::Author | Role::Lander => AUTHOR_SETTLE_WINDOW,
-        Role::Reviewer => REVIEWER_SETTLE_WINDOW,
-    }
+/// Returns the default burst-settling duration for `role` (`60 s`).
+pub const fn settle_window_for_role(_role: Role) -> Duration {
+    DEFAULT_WATCH_SETTLE_WINDOW
 }
 
 /// Typed error produced by skill workflow functions, mapping deterministically to CLI exit codes.
@@ -517,6 +532,18 @@ async fn fetch_pr_detail_budgeted(
     pr_key: &PrKey,
     is_hold_verification: bool,
 ) -> Result<PrDetailFetch, FlowError> {
+    let (result, _) =
+        fetch_pr_detail_budgeted_at(reader, store, clock, pr_key, is_hold_verification).await?;
+    Ok(result)
+}
+
+async fn fetch_pr_detail_budgeted_at(
+    reader: &dyn GitHubReader,
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    pr_key: &PrKey,
+    is_hold_verification: bool,
+) -> Result<(PrDetailFetch, Timestamp), FlowError> {
     let now = clock.now();
     let reservation = match store
         .reserve_graphql_points(
@@ -529,7 +556,7 @@ async fn fetch_pr_detail_budgeted(
     {
         BudgetDecision::Reserved(res) => res,
         BudgetDecision::PausedStale { .. } | BudgetDecision::DeferredCap { .. } => {
-            return Ok(PrDetailFetch::BudgetDeferred);
+            return Ok((PrDetailFetch::BudgetDeferred, now));
         }
     };
 
@@ -594,7 +621,7 @@ async fn fetch_pr_detail_budgeted(
         }
     }
 
-    Ok(PrDetailFetch::Fetched(pr.map(Box::new)))
+    Ok((PrDetailFetch::Fetched(pr.map(Box::new)), now))
 }
 
 pub(crate) async fn record_offline(store: &StoreHandle, now: Timestamp) {
@@ -980,12 +1007,44 @@ pub fn format_state_report(report: &StateReport) -> String {
 // 2. riposte watch
 // ---------------------------------------------------------------------------
 
+/// Polling and bounded burst-settling durations for [`run_watch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatchTimings {
+    /// Fallback GitHub polling interval when no verified event stream is active (`default: 60 s`).
+    pub poll_interval: Duration,
+    /// Quiet settling window after comment or push bursts (`default: 60 s`; `0 s` wakes immediately).
+    pub settle_window: Duration,
+    /// Maximum cumulative burst-settling cap before waking (`default: 180 s`).
+    pub max_settle_window: Duration,
+}
+
+impl Default for WatchTimings {
+    fn default() -> Self {
+        Self {
+            poll_interval: WATCH_POLL_INTERVAL,
+            settle_window: DEFAULT_WATCH_SETTLE_WINDOW,
+            max_settle_window: DEFAULT_WATCH_MAX_SETTLE_WINDOW,
+        }
+    }
+}
+
+impl WatchTimings {
+    /// Builds [`WatchTimings`] from a validated `[watch]` configuration section.
+    pub const fn from_config(config: WatchConfig) -> Self {
+        Self {
+            poll_interval: config.poll_duration(),
+            settle_window: config.settle_duration(),
+            max_settle_window: config.max_settle_duration(),
+        }
+    }
+}
+
 /// Input options for [`run_watch`].
 #[derive(Debug, Clone)]
 pub struct WatchRequest {
     /// Pull request to follow.
     pub pr_key: PrKey,
-    /// Role governing news filtering and settling window (`60 s` author/lander, `150 s` reviewer).
+    /// Role governing news filtering.
     pub role: Role,
     /// When `true`, wake immediately once required checks finish passing or failing.
     pub watch_checks: bool,
@@ -995,6 +1054,8 @@ pub struct WatchRequest {
     pub viewer: Viewer,
     /// Provider and session identity from flags/environment.
     pub session_ctx: SessionContext,
+    /// Polling cadence and bounded burst-settling timings (defaults to `60 s` poll/settle, `3 m` cap).
+    pub timings: WatchTimings,
 }
 
 /// Terminal check rollup observed while `--checks` is active.
@@ -1038,10 +1099,13 @@ pub enum WatchOutcome {
 /// Executes `riposte watch <pr> --role <role> [--checks] [--max-hours N]`.
 ///
 /// Registers `watching = true` on the linked session, emits 30-second heartbeats, polls SQLite
-/// every 2 seconds for user replies to `riposte ask`, polls GitHub read-only every 90 seconds (or
-/// 5 minutes when an optional event stream is available), coalesces PR activity bursts over the
-/// role's settling window (`60 s` author/lander, `150 s` reviewer), clears `watching = false` on
-/// every exit path, and exits with [`FlowError::Interrupted`] (exit code `130`) on cancellation.
+/// every 2 seconds for user replies to `riposte ask` and fresher detailed dashboard snapshots,
+/// polls GitHub read-only at `[watch].poll` (default `60 s`, or `5 min` with an optional event
+/// stream), wakes immediately on formal review decisions (`Approved`, `ChangesRequested`,
+/// `Dismissed`), merges/closes, and `--checks` completion, coalesces comment and push bursts over
+/// `[watch].settle` (default `60 s`) bounded by `[watch].max_settle` (default `3 min`), clears
+/// `watching = false` on every exit path, and exits with [`FlowError::Interrupted`] (exit code
+/// `130`) on cancellation.
 ///
 /// # Errors
 /// Returns [`FlowError::InvalidInput`] for `--max-hours 0`, [`FlowError::AuthRequired`] on
@@ -1138,10 +1202,57 @@ enum WatchFetchKind {
 struct WatchPollOutput {
     eval: WatchPollEval,
     resolved_viewer: Option<Viewer>,
+    detail_refreshed_at: Option<Timestamp>,
+}
+
+struct SqliteSnapshotUpdate {
+    eval: WatchPollEval,
+    detail_refreshed_at: Timestamp,
 }
 
 type InFlightWatchFetch<'a> =
     Pin<Box<dyn Future<Output = (WatchFetchKind, Result<WatchPollOutput, FlowError>)> + Send + 'a>>;
+
+struct ActiveWatchFetch<'a> {
+    kind: WatchFetchKind,
+    fut: InFlightWatchFetch<'a>,
+}
+
+fn add_duration_safe(base: TokioInstant, delta: Duration) -> TokioInstant {
+    base.checked_add(delta).unwrap_or_else(|| {
+        // Clamp extreme caller-supplied durations instead of panicking on `Instant` overflow.
+        base.checked_add(Duration::from_hours(8_760))
+            .unwrap_or(base)
+    })
+}
+
+async fn poll_active_watch_fetch(
+    slot: &mut Option<ActiveWatchFetch<'_>>,
+) -> (WatchFetchKind, Result<WatchPollOutput, FlowError>) {
+    if let Some(active) = slot.as_mut() {
+        active.fut.as_mut().await
+    } else {
+        std::future::pending().await
+    }
+}
+
+async fn commit_watch_outcome(
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    request: &WatchRequest,
+    outcome: WatchOutcome,
+) -> Result<WatchOutcome, FlowError> {
+    if let WatchOutcome::News { pr, .. } = &outcome {
+        store
+            .upsert_seen(
+                request.pr_key.clone(),
+                request.role,
+                SeenMarker::from_pr(pr, clock.now()),
+            )
+            .await?;
+    }
+    Ok(outcome)
+}
 
 #[allow(clippy::too_many_lines)]
 async fn run_watch_inner(
@@ -1167,7 +1278,12 @@ async fn run_watch_inner(
     let baseline_seen = store
         .load_seen(request.pr_key.clone(), request.role)
         .await?;
-    let settle_window = settle_window_for_role(request.role);
+    let settle_window = request.timings.settle_window;
+    let max_settle_window = request.timings.max_settle_window.max(settle_window);
+    let configured_poll = request
+        .timings
+        .poll_interval
+        .max(MIN_EFFECTIVE_WATCH_POLL_INTERVAL);
     let event_support = tokio::select! {
         biased;
         () = cancel.cancelled() => return Err(FlowError::Interrupted),
@@ -1175,11 +1291,15 @@ async fn run_watch_inner(
     };
     let github_cadence = match event_support {
         EventStreamSupport::Available { .. } => EVENT_STREAM_SAFETY_POLL_INTERVAL,
-        EventStreamSupport::PollingFallback { interval } => interval,
+        EventStreamSupport::PollingFallback { .. } => configured_poll,
     };
 
+    let start_wall = clock.now();
     let start_tokio = TokioInstant::now();
 
+    // Only pre-populate `resolved_viewer` when the caller explicitly supplied a login. Leaving it
+    // `None` otherwise ensures the initial GitHub fetch calls `resolve_viewer_via_reader` to
+    // discover the active `gh` login and team memberships (merging `RIPOSTE_VIEWER_TEAMS`).
     let mut resolved_viewer: Option<Viewer> = {
         let cleaned_login = clean_single_line(&request.viewer.login);
         (!cleaned_login.is_empty()).then(|| {
@@ -1194,12 +1314,22 @@ async fn run_watch_inner(
         })
     };
 
+    let mut last_observed_detail_at: Timestamp = match baseline_seen.as_ref() {
+        Some(marker) => marker.seen_at,
+        None => store
+            .load_snapshot(request.pr_key.clone())
+            .await?
+            .and_then(|snap| snap.detail_refreshed_at)
+            .map_or(start_wall, |ts| ts.max(start_wall)),
+    };
+
     let mut settling: Option<WatchSettlingState> = None;
     let mut settle_verify_pending: Option<WatchSettlingState> = None;
 
-    // Launch initial read-only GitHub poll as a non-blocking in-flight future so 2 s answer
-    // polling, 30 s heartbeats, --max-hours deadlines, and SIGINT never stall on slow GitHub reads.
-    let mut in_flight: Option<InFlightWatchFetch<'_>> = Some(launch_watch_fetch(
+    // Launch initial read-only GitHub poll as a non-blocking in-flight future so 2 s answer and
+    // snapshot polling, 30 s heartbeats, --max-hours deadlines, and SIGINT never stall on slow
+    // GitHub reads.
+    let mut in_flight: Option<ActiveWatchFetch<'_>> = Some(launch_watch_fetch(
         WatchFetchKind::Initial,
         reader,
         store,
@@ -1209,9 +1339,9 @@ async fn run_watch_inner(
         resolved_viewer.clone(),
     ));
 
-    let mut next_heartbeat = start_tokio + HEARTBEAT_INTERVAL;
-    let mut next_sqlite = start_tokio + SQLITE_POLL_INTERVAL;
-    let mut next_github = start_tokio + github_cadence;
+    let mut next_heartbeat = add_duration_safe(start_tokio, HEARTBEAT_INTERVAL);
+    let mut next_sqlite = add_duration_safe(start_tokio, SQLITE_POLL_INTERVAL);
+    let mut next_github = add_duration_safe(start_tokio, github_cadence);
 
     loop {
         let settle_deadline = settling.as_ref().map(|s| s.deadline);
@@ -1228,27 +1358,16 @@ async fn run_watch_inner(
             () = wait_optional_deadline(max_deadline), if max_deadline.is_some() => {
                 drop(in_flight);
                 if let Some(pending) = settling.or(settle_verify_pending) {
-                    let pr = pending.latest_pr;
-                    let viewer = resolved_viewer.as_ref().unwrap_or(&request.viewer);
-                    let news = compute_final_watch_news(
-                        &pr,
+                    return finalize_settled_watch(
+                        store,
+                        clock,
                         request,
-                        viewer,
                         baseline_seen.as_ref(),
+                        resolved_viewer.as_ref().unwrap_or(&request.viewer),
+                        pending.latest_pr,
                         pending.accumulated_news,
-                    );
-                    store
-                        .upsert_seen(
-                            request.pr_key.clone(),
-                            request.role,
-                            SeenMarker::from_pr(&pr, clock.now()),
-                        )
-                        .await?;
-                    return Ok(WatchOutcome::News {
-                        pr,
-                        news,
-                        checks: None,
-                    });
+                    )
+                    .await;
                 }
                 return Ok(WatchOutcome::TimedOut {
                     pr_key: request.pr_key.clone(),
@@ -1257,14 +1376,14 @@ async fn run_watch_inner(
             }
 
             () = tokio::time::sleep_until(next_heartbeat) => {
-                next_heartbeat = TokioInstant::now() + HEARTBEAT_INTERVAL;
+                next_heartbeat = add_duration_safe(TokioInstant::now(), HEARTBEAT_INTERVAL);
                 let _ = store
                     .update_session_heartbeat(session.session_id.clone(), Some(true), clock.now())
                     .await?;
             }
 
             () = tokio::time::sleep_until(next_sqlite) => {
-                next_sqlite = TokioInstant::now() + SQLITE_POLL_INTERVAL;
+                next_sqlite = add_duration_safe(TokioInstant::now(), SQLITE_POLL_INTERVAL);
                 let _ = store.data_version().await?;
                 if let Some(answered) =
                     find_answered_question(store, &request.pr_key, &session.session_id).await?
@@ -1272,13 +1391,109 @@ async fn run_watch_inner(
                     drop(in_flight);
                     return Ok(WatchOutcome::UserAnswer { question: answered });
                 }
+
+                if let Some(snap_update) = check_sqlite_snapshot_update(
+                    store,
+                    request,
+                    baseline_seen.as_ref(),
+                    resolved_viewer.as_ref(),
+                    &mut last_observed_detail_at,
+                )
+                .await?
+                {
+                    advance_next_github_for_snapshot(
+                        &mut next_github,
+                        github_cadence,
+                        clock.now(),
+                        snap_update.detail_refreshed_at,
+                    );
+                    match snap_update.eval {
+                        WatchPollEval::Immediate(outcome) => {
+                            drop(in_flight);
+                            return commit_watch_outcome(store, clock, request, *outcome).await;
+                        }
+                        WatchPollEval::Burst { pr, news, fingerprint } => {
+                            if let Some(mut pending) = settle_verify_pending.take() {
+                                if fingerprint == pending.fingerprint {
+                                    settle_verify_pending = Some(pending);
+                                } else {
+                                    pending.fingerprint = fingerprint;
+                                    pending.latest_pr = pr;
+                                    pending.accumulated_news = news;
+                                    let now = TokioInstant::now();
+                                    if settle_window.is_zero() {
+                                        drop(in_flight);
+                                        return finalize_settled_watch(
+                                            store,
+                                            clock,
+                                            request,
+                                            baseline_seen.as_ref(),
+                                            resolved_viewer.as_ref().unwrap_or(&request.viewer),
+                                            pending.latest_pr,
+                                            pending.accumulated_news,
+                                        )
+                                        .await;
+                                    } else if now < pending.max_deadline {
+                                        pending.deadline =
+                                            add_duration_safe(now, settle_window)
+                                                .min(pending.max_deadline);
+                                        settling = Some(pending);
+                                        if in_flight
+                                            .as_ref()
+                                            .is_some_and(|a| a.kind == WatchFetchKind::SettleVerify)
+                                        {
+                                            in_flight = None;
+                                        }
+                                    } else {
+                                        // Cap already reached: keep fresher PR so finalization
+                                        // never drops this burst or regresses to older state.
+                                        settle_verify_pending = Some(pending);
+                                    }
+                                }
+                            } else if let Some(outcome) = apply_watch_burst(
+                                store,
+                                clock,
+                                request,
+                                baseline_seen.as_ref(),
+                                resolved_viewer.as_ref().unwrap_or(&request.viewer),
+                                &mut settling,
+                                settle_window,
+                                max_settle_window,
+                                pr,
+                                news,
+                                fingerprint,
+                            )
+                            .await?
+                            {
+                                drop(in_flight);
+                                return Ok(outcome);
+                            }
+                        }
+                        WatchPollEval::Quiet => {}
+                    }
+                }
             }
 
-            (fetch_kind, poll_res) = poll_optional_future(&mut in_flight), if has_in_flight => {
+            (fetch_kind, poll_res) = poll_active_watch_fetch(&mut in_flight), if has_in_flight => {
                 in_flight = None;
                 let output = poll_res?;
                 if let Some(viewer) = output.resolved_viewer {
                     resolved_viewer = Some(viewer);
+                }
+                let is_stale_response = output
+                    .detail_refreshed_at
+                    .is_some_and(|detail_at| detail_at < last_observed_detail_at);
+                if let Some(detail_at) = output.detail_refreshed_at {
+                    last_observed_detail_at = last_observed_detail_at.max(detail_at);
+                }
+                if matches!(fetch_kind, WatchFetchKind::Initial | WatchFetchKind::Periodic)
+                    && !is_stale_response
+                    && output.detail_refreshed_at.is_some()
+                {
+                    let target = add_duration_safe(TokioInstant::now(), github_cadence);
+                    if target > next_github {
+                        next_github = target;
+                    }
                 }
                 let eval = output.eval;
 
@@ -1287,71 +1502,105 @@ async fn run_watch_inner(
                         let Some(mut state) = settle_verify_pending.take() else {
                             continue;
                         };
+                        if is_stale_response {
+                            // A newer SQLite snapshot landed while SettleVerify was in flight.
+                            // Never regress to older PR state: finalize with fresher `state` if
+                            // at the cap, otherwise re-verify with a fresh read.
+                            if TokioInstant::now() >= state.max_deadline {
+                                return finalize_settled_watch(
+                                    store,
+                                    clock,
+                                    request,
+                                    baseline_seen.as_ref(),
+                                    resolved_viewer.as_ref().unwrap_or(&request.viewer),
+                                    state.latest_pr,
+                                    state.accumulated_news,
+                                )
+                                .await;
+                            }
+                            settle_verify_pending = Some(state);
+                            in_flight = Some(launch_watch_fetch(
+                                WatchFetchKind::SettleVerify,
+                                reader,
+                                store,
+                                clock,
+                                request,
+                                baseline_seen.as_ref(),
+                                resolved_viewer.clone(),
+                            ));
+                            continue;
+                        }
                         match eval {
-                            WatchPollEval::Immediate(outcome) => return Ok(*outcome),
+                            WatchPollEval::Immediate(outcome) => {
+                                return commit_watch_outcome(store, clock, request, *outcome).await;
+                            }
                             WatchPollEval::Burst { pr, news, fingerprint } => {
-                                if fingerprint == state.fingerprint {
-                                    let viewer =
-                                        resolved_viewer.as_ref().unwrap_or(&request.viewer);
-                                    let final_news = compute_final_watch_news(
-                                        &pr,
+                                let now = TokioInstant::now();
+                                if fingerprint == state.fingerprint || now >= state.max_deadline {
+                                    return finalize_settled_watch(
+                                        store,
+                                        clock,
                                         request,
-                                        viewer,
                                         baseline_seen.as_ref(),
-                                        state.accumulated_news,
-                                    );
-                                    store
-                                        .upsert_seen(
-                                            request.pr_key.clone(),
-                                            request.role,
-                                            SeenMarker::from_pr(&pr, clock.now()),
-                                        )
-                                        .await?;
-                                    return Ok(WatchOutcome::News {
+                                        resolved_viewer.as_ref().unwrap_or(&request.viewer),
                                         pr,
-                                        news: final_news,
-                                        checks: None,
-                                    });
+                                        news,
+                                    )
+                                    .await;
                                 }
                                 state.fingerprint = fingerprint;
                                 state.latest_pr = pr;
                                 state.accumulated_news = news;
-                                state.deadline = TokioInstant::now() + settle_window;
+                                state.deadline = add_duration_safe(now, settle_window)
+                                    .min(state.max_deadline);
                                 settling = Some(state);
                             }
                             WatchPollEval::Quiet => {
-                                let pr = state.latest_pr;
-                                let viewer = resolved_viewer.as_ref().unwrap_or(&request.viewer);
-                                let final_news = compute_final_watch_news(
-                                    &pr,
+                                return finalize_settled_watch(
+                                    store,
+                                    clock,
                                     request,
-                                    viewer,
                                     baseline_seen.as_ref(),
+                                    resolved_viewer.as_ref().unwrap_or(&request.viewer),
+                                    state.latest_pr,
                                     state.accumulated_news,
-                                );
-                                store
-                                    .upsert_seen(
-                                        request.pr_key.clone(),
-                                        request.role,
-                                        SeenMarker::from_pr(&pr, clock.now()),
-                                    )
-                                    .await?;
-                                return Ok(WatchOutcome::News {
-                                    pr,
-                                    news: final_news,
-                                    checks: None,
-                                });
+                                )
+                                .await;
                             }
                         }
                     }
                     WatchFetchKind::Initial | WatchFetchKind::Periodic => {
+                        if is_stale_response {
+                            // A fresher detailed SQLite snapshot already updated watch state while
+                            // this GitHub read was in flight; ignore the stale response.
+                            if settle_verify_pending.is_some() {
+                                in_flight = Some(launch_watch_fetch(
+                                    WatchFetchKind::SettleVerify,
+                                    reader,
+                                    store,
+                                    clock,
+                                    request,
+                                    baseline_seen.as_ref(),
+                                    resolved_viewer.clone(),
+                                ));
+                            }
+                            continue;
+                        }
                         match eval {
-                            WatchPollEval::Immediate(outcome) => return Ok(*outcome),
+                            WatchPollEval::Immediate(outcome) => {
+                                return commit_watch_outcome(store, clock, request, *outcome).await;
+                            }
                             WatchPollEval::Burst { pr, news, fingerprint } => {
                                 if let Some(mut pending) = settle_verify_pending.take() {
-                                    if fingerprint == pending.fingerprint {
-                                        // Settling window elapsed while a prior fetch was in-flight;
-                                        // run a fresh post-deadline read to verify quietness.
+                                    let now = TokioInstant::now();
+                                    if fingerprint == pending.fingerprint
+                                        || now >= pending.max_deadline
+                                    {
+                                        // Settling window or max cap elapsed while a prior fetch
+                                        // was in-flight; run one final verification read.
+                                        pending.fingerprint = fingerprint;
+                                        pending.latest_pr = pr;
+                                        pending.accumulated_news = news;
                                         settle_verify_pending = Some(pending);
                                         in_flight = Some(launch_watch_fetch(
                                             WatchFetchKind::SettleVerify,
@@ -1366,29 +1615,26 @@ async fn run_watch_inner(
                                         pending.fingerprint = fingerprint;
                                         pending.latest_pr = pr;
                                         pending.accumulated_news = news;
-                                        pending.deadline = TokioInstant::now() + settle_window;
+                                        pending.deadline = add_duration_safe(now, settle_window)
+                                            .min(pending.max_deadline);
                                         settling = Some(pending);
                                     }
-                                } else {
-                                    match &mut settling {
-                                        Some(state) => {
-                                            if fingerprint != state.fingerprint {
-                                                state.fingerprint = fingerprint;
-                                                state.latest_pr = pr;
-                                                state.accumulated_news = news;
-                                                state.deadline =
-                                                    TokioInstant::now() + settle_window;
-                                            }
-                                        }
-                                        None => {
-                                            settling = Some(WatchSettlingState {
-                                                deadline: TokioInstant::now() + settle_window,
-                                                fingerprint,
-                                                latest_pr: pr,
-                                                accumulated_news: news,
-                                            });
-                                        }
-                                    }
+                                } else if let Some(outcome) = apply_watch_burst(
+                                    store,
+                                    clock,
+                                    request,
+                                    baseline_seen.as_ref(),
+                                    resolved_viewer.as_ref().unwrap_or(&request.viewer),
+                                    &mut settling,
+                                    settle_window,
+                                    max_settle_window,
+                                    pr,
+                                    news,
+                                    fingerprint,
+                                )
+                                .await?
+                                {
+                                    return Ok(outcome);
                                 }
                             }
                             WatchPollEval::Quiet => {
@@ -1427,8 +1673,12 @@ async fn run_watch_inner(
             }
 
             () = tokio::time::sleep_until(next_github) => {
-                next_github = TokioInstant::now() + github_cadence;
-                if in_flight.is_none() {
+                let now = TokioInstant::now();
+                next_github = add_duration_safe(now, github_cadence);
+                let imminent_settle = settling.as_ref().is_some_and(|s| {
+                    s.deadline <= add_duration_safe(now, IMMINENT_SETTLE_POLL_GRACE)
+                });
+                if in_flight.is_none() && !imminent_settle {
                     in_flight = Some(launch_watch_fetch(
                         WatchFetchKind::Periodic,
                         reader,
@@ -1444,6 +1694,142 @@ async fn run_watch_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn apply_watch_burst(
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    request: &WatchRequest,
+    baseline_seen: Option<&SeenMarker>,
+    effective_viewer: &Viewer,
+    settling: &mut Option<WatchSettlingState>,
+    settle_window: Duration,
+    max_settle_window: Duration,
+    pr: Box<PullRequest>,
+    news: Vec<PrNews>,
+    fingerprint: String,
+) -> Result<Option<WatchOutcome>, FlowError> {
+    if settle_window.is_zero() {
+        let outcome = finalize_settled_watch(
+            store,
+            clock,
+            request,
+            baseline_seen,
+            effective_viewer,
+            pr,
+            news,
+        )
+        .await?;
+        return Ok(Some(outcome));
+    }
+
+    let now = TokioInstant::now();
+    if let Some(state) = settling {
+        if fingerprint != state.fingerprint {
+            state.fingerprint = fingerprint;
+            state.latest_pr = pr;
+            state.accumulated_news = news;
+            state.deadline = add_duration_safe(now, settle_window).min(state.max_deadline);
+        }
+    } else {
+        let max_deadline = add_duration_safe(now, max_settle_window);
+        let deadline = add_duration_safe(now, settle_window).min(max_deadline);
+        *settling = Some(WatchSettlingState {
+            deadline,
+            max_deadline,
+            fingerprint,
+            latest_pr: pr,
+            accumulated_news: news,
+        });
+    }
+    Ok(None)
+}
+
+async fn finalize_settled_watch(
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    request: &WatchRequest,
+    baseline_seen: Option<&SeenMarker>,
+    effective_viewer: &Viewer,
+    pr: Box<PullRequest>,
+    fallback_news: Vec<PrNews>,
+) -> Result<WatchOutcome, FlowError> {
+    let final_news =
+        compute_final_watch_news(&pr, request, effective_viewer, baseline_seen, fallback_news);
+    commit_watch_outcome(
+        store,
+        clock,
+        request,
+        WatchOutcome::News {
+            pr,
+            news: final_news,
+            checks: None,
+        },
+    )
+    .await
+}
+
+async fn check_sqlite_snapshot_update(
+    store: &StoreHandle,
+    request: &WatchRequest,
+    baseline_seen: Option<&SeenMarker>,
+    resolved_viewer: Option<&Viewer>,
+    last_observed_detail_at: &mut Timestamp,
+) -> Result<Option<SqliteSnapshotUpdate>, FlowError> {
+    let Some(snap) = store.load_snapshot(request.pr_key.clone()).await? else {
+        return Ok(None);
+    };
+    if !snap.pr.detail_loaded {
+        return Ok(None);
+    }
+    let Some(detail_at) = snap.detail_refreshed_at else {
+        return Ok(None);
+    };
+    if detail_at <= *last_observed_detail_at {
+        return Ok(None);
+    }
+
+    // Use live resolved viewer when available; fall back temporarily to cached metadata (merging
+    // any caller-supplied `RIPOSTE_VIEWER_TEAMS`) without bypassing live viewer resolution.
+    let effective_viewer = if let Some(viewer) = resolved_viewer {
+        viewer.clone()
+    } else if let Some(cached) = store.load_refresh_metadata().await?.cached_viewer() {
+        let mut teams = cached.teams;
+        for team in &request.viewer.teams {
+            let cleaned = clean_single_line(team);
+            if !cleaned.is_empty() && !teams.iter().any(|t| t.eq_ignore_ascii_case(&cleaned)) {
+                teams.push(cleaned);
+            }
+        }
+        Viewer::with_teams(cached.login, teams)
+    } else {
+        return Ok(None);
+    };
+
+    *last_observed_detail_at = detail_at;
+    let clean_pr = sanitize_pull_request(snap.pr);
+    let eval = evaluate_watch_pr(request, baseline_seen, &effective_viewer, clean_pr);
+    Ok(Some(SqliteSnapshotUpdate {
+        eval,
+        detail_refreshed_at: detail_at,
+    }))
+}
+
+fn advance_next_github_for_snapshot(
+    next_github: &mut TokioInstant,
+    github_cadence: Duration,
+    now_wall: Timestamp,
+    detail_refreshed_at: Timestamp,
+) {
+    let age =
+        Duration::try_from(now_wall.duration_since(detail_refreshed_at)).unwrap_or(Duration::ZERO);
+    if let Some(remaining) = github_cadence.checked_sub(age) {
+        let target = add_duration_safe(TokioInstant::now(), remaining);
+        if target > *next_github {
+            *next_github = target;
+        }
+    }
+}
+
 fn launch_watch_fetch<'a>(
     kind: WatchFetchKind,
     reader: &'a dyn GitHubReader,
@@ -1452,16 +1838,21 @@ fn launch_watch_fetch<'a>(
     request: &'a WatchRequest,
     baseline_seen: Option<&'a SeenMarker>,
     cached_viewer: Option<Viewer>,
-) -> InFlightWatchFetch<'a> {
-    Box::pin(async move {
-        let res =
-            poll_watch_github(reader, store, clock, request, baseline_seen, cached_viewer).await;
-        (kind, res)
-    })
+) -> ActiveWatchFetch<'a> {
+    ActiveWatchFetch {
+        kind,
+        fut: Box::pin(async move {
+            let res =
+                poll_watch_github(reader, store, clock, request, baseline_seen, cached_viewer)
+                    .await;
+            (kind, res)
+        }),
+    }
 }
 
 struct WatchSettlingState {
     deadline: TokioInstant,
+    max_deadline: TokioInstant,
     fingerprint: String,
     latest_pr: Box<PullRequest>,
     accumulated_news: Vec<PrNews>,
@@ -1504,6 +1895,53 @@ async fn find_answered_question(
         .find(|q| q.state == QuestionState::Answered))
 }
 
+fn evaluate_watch_pr(
+    request: &WatchRequest,
+    baseline_seen: Option<&SeenMarker>,
+    effective_viewer: &Viewer,
+    pr: PullRequest,
+) -> WatchPollEval {
+    let news = detect_news(&pr, request.role, effective_viewer, baseline_seen);
+    let immediate_decision = news.iter().any(PrNews::is_immediate_watch_decision);
+
+    if immediate_decision {
+        let terminal_lifecycle = news
+            .iter()
+            .any(|item| matches!(item, PrNews::Merged { .. } | PrNews::Closed));
+        let checks = if request.watch_checks && !terminal_lifecycle {
+            evaluate_watch_checks(&pr)
+        } else {
+            None
+        };
+        return WatchPollEval::Immediate(Box::new(WatchOutcome::News {
+            pr: Box::new(pr),
+            news,
+            checks,
+        }));
+    }
+
+    if request.watch_checks
+        && let Some(check_outcome) = evaluate_watch_checks(&pr)
+    {
+        return WatchPollEval::Immediate(Box::new(WatchOutcome::News {
+            pr: Box::new(pr),
+            news,
+            checks: Some(check_outcome),
+        }));
+    }
+
+    if news.is_empty() {
+        return WatchPollEval::Quiet;
+    }
+
+    let fingerprint = pr_activity_fingerprint(&pr);
+    WatchPollEval::Burst {
+        pr: Box::new(pr),
+        news,
+        fingerprint,
+    }
+}
+
 async fn poll_watch_github(
     reader: &dyn GitHubReader,
     store: &StoreHandle,
@@ -1521,6 +1959,7 @@ async fn poll_watch_github(
                 return Ok(WatchPollOutput {
                     eval: WatchPollEval::Quiet,
                     resolved_viewer: None,
+                    detail_refreshed_at: None,
                 });
             }
             Err(FlowError::AuthRequired(msg)) => return Err(FlowError::AuthRequired(msg)),
@@ -1529,18 +1968,28 @@ async fn poll_watch_github(
                 return Ok(WatchPollOutput {
                     eval: WatchPollEval::Quiet,
                     resolved_viewer: None,
+                    detail_refreshed_at: None,
                 });
             }
             Err(other) => return Err(other),
         }
     };
 
-    let pr = match fetch_pr_detail_budgeted(reader, store, clock, &request.pr_key, false).await {
-        Ok(PrDetailFetch::Fetched(Some(pr))) => *pr,
-        Ok(PrDetailFetch::Fetched(None) | PrDetailFetch::BudgetDeferred) => {
+    let (pr, detail_refreshed_at) = match fetch_pr_detail_budgeted_at(
+        reader,
+        store,
+        clock,
+        &request.pr_key,
+        false,
+    )
+    .await
+    {
+        Ok((PrDetailFetch::Fetched(Some(pr)), fetched_at)) => (*pr, fetched_at),
+        Ok((PrDetailFetch::Fetched(None) | PrDetailFetch::BudgetDeferred, _)) => {
             return Ok(WatchPollOutput {
                 eval: WatchPollEval::Quiet,
                 resolved_viewer: Some(effective_viewer),
+                detail_refreshed_at: None,
             });
         }
         Err(FlowError::AuthRequired(msg)) => return Err(FlowError::AuthRequired(msg)),
@@ -1549,69 +1998,17 @@ async fn poll_watch_github(
             return Ok(WatchPollOutput {
                 eval: WatchPollEval::Quiet,
                 resolved_viewer: Some(effective_viewer),
+                detail_refreshed_at: None,
             });
         }
         Err(other) => return Err(other),
     };
 
-    let news = detect_news(&pr, request.role, &effective_viewer, baseline_seen);
-    let terminal_lifecycle = news
-        .iter()
-        .any(|item| matches!(item, PrNews::Merged { .. } | PrNews::Closed));
-
-    if terminal_lifecycle {
-        store
-            .upsert_seen(
-                request.pr_key.clone(),
-                request.role,
-                SeenMarker::from_pr(&pr, clock.now()),
-            )
-            .await?;
-        return Ok(WatchPollOutput {
-            eval: WatchPollEval::Immediate(Box::new(WatchOutcome::News {
-                pr: Box::new(pr),
-                news,
-                checks: None,
-            })),
-            resolved_viewer: Some(effective_viewer),
-        });
-    }
-
-    if request.watch_checks
-        && let Some(check_outcome) = evaluate_watch_checks(&pr)
-    {
-        store
-            .upsert_seen(
-                request.pr_key.clone(),
-                request.role,
-                SeenMarker::from_pr(&pr, clock.now()),
-            )
-            .await?;
-        return Ok(WatchPollOutput {
-            eval: WatchPollEval::Immediate(Box::new(WatchOutcome::News {
-                pr: Box::new(pr),
-                news,
-                checks: Some(check_outcome),
-            })),
-            resolved_viewer: Some(effective_viewer),
-        });
-    }
-
-    if news.is_empty() {
-        return Ok(WatchPollOutput {
-            eval: WatchPollEval::Quiet,
-            resolved_viewer: Some(effective_viewer),
-        });
-    }
-
-    let fingerprint = pr_activity_fingerprint(&pr);
+    let eval = evaluate_watch_pr(request, baseline_seen, &effective_viewer, pr);
     Ok(WatchPollOutput {
-        eval: WatchPollEval::Burst {
-            pr: Box::new(pr),
-            news,
-            fingerprint,
-        },
+        eval,
         resolved_viewer: Some(effective_viewer),
+        detail_refreshed_at: Some(detail_refreshed_at),
     })
 }
 
@@ -4164,7 +4561,7 @@ async fn run_hold_loop(
     let start_tokio = TokioInstant::now();
     let mut next_heartbeat = start_tokio + HEARTBEAT_INTERVAL;
     let mut next_sqlite = start_tokio + SQLITE_POLL_INTERVAL;
-    let mut next_github = start_tokio + WATCH_POLL_INTERVAL;
+    let mut next_github = start_tokio + HOLD_VERIFY_POLL_INTERVAL;
 
     loop {
         let has_in_flight = in_flight.is_some();
@@ -4311,7 +4708,7 @@ async fn run_hold_loop(
             }
 
             () = tokio::time::sleep_until(next_github) => {
-                next_github = TokioInstant::now() + WATCH_POLL_INTERVAL;
+                next_github = TokioInstant::now() + HOLD_VERIFY_POLL_INTERVAL;
                 if in_flight.is_none() {
                     in_flight = Some(Box::pin(fetch_and_verify_hold_revision(
                         reader, store, clock, saved, tracker,

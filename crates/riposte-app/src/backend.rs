@@ -53,7 +53,7 @@ use crate::agent::{
 use crate::config::{
     AutoExposure, Config, ConfigDiagnostic, ConfigError, ConfigReloader,
     DEFAULT_REFRESH_FOCUSED_SECS, DEFAULT_REFRESH_UNFOCUSED_SECS, DEFAULT_RELOAD_POLL_INTERVAL,
-    Keymap, ReloadOutcome, RepoConfig,
+    Keymap, ReloadOutcome, RepoConfig, WatchConfig,
 };
 use crate::flows::{
     FlowError, HoldReadObservation, HoldReadResult, HoldVerificationTracker,
@@ -191,6 +191,9 @@ pub struct ConfigSnapshot {
     /// Steady-state refresh interval in seconds while unfocused (`[refresh].unfocused`).
     #[serde(default = "default_refresh_unfocused_secs")]
     pub refresh_unfocused_secs: u64,
+    /// Watch polling and burst-settling configuration (`[watch]`).
+    #[serde(default)]
+    pub watch: WatchConfig,
     /// Overdue threshold in working seconds (`[me].respond_within`).
     pub respond_within_secs: u64,
     /// Personal working schedule (`[me]`).
@@ -218,6 +221,7 @@ impl ConfigSnapshot {
             updates_check: config.updates.check,
             refresh_focused_secs: config.refresh.focused_secs,
             refresh_unfocused_secs: config.refresh.unfocused_secs,
+            watch: config.watch,
             respond_within_secs: config.me.respond_within_secs,
             working_schedule: config.me.working_schedule(),
             reload_error: reload_error.map(ConfigReloadErrorSnapshot::from),

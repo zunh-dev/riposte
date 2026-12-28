@@ -29,7 +29,7 @@ use riposte_app::demo::{
 use riposte_app::flows::{
     AskRequest, AskSettledRequest, BudgetedPrDetail, BudgetedViewerResolve, DoneRequest, FlowError,
     HistoryRequest, HoldRequest, SessionContext, SetupDiscoveryRequest, StateRequest, WatchRequest,
-    apply_setup_plan, build_setup_plan, discover_setup, fetch_pr_detail_for_workflow,
+    WatchTimings, apply_setup_plan, build_setup_plan, discover_setup, fetch_pr_detail_for_workflow,
     format_doctor_report, format_done_report, format_history_report, format_hold_outcome,
     format_setup_preview, format_state_report, format_watch_outcome, parse_hold_plan_file,
     parse_pr_arg, parse_question_file, resolve_viewer_budgeted, run_ask, run_ask_settled,
@@ -787,6 +787,10 @@ async fn execute_skill_command(
                 Err(err) => return CommandOutput::from_flow_error(&err).write_to(stdout, stderr),
             };
             let hint_provider = active_provider_for_hint(&session_ctx, deps);
+            let timings = load_optional_config(deps.config_override.as_deref(), env)
+                .map_or_else(WatchTimings::default, |cfg| {
+                    WatchTimings::from_config(cfg.watch)
+                });
             let req = WatchRequest {
                 pr_key,
                 role: role.into(),
@@ -794,6 +798,7 @@ async fn execute_skill_command(
                 max_hours,
                 viewer: deps.viewer.clone(),
                 session_ctx,
+                timings,
             };
             let out = match run_watch(
                 deps.reader.as_ref(),
@@ -6251,5 +6256,64 @@ summary = "Squash WEB-311 into main."
             .map(|item| item["pr"].as_str().expect("pr slug").to_owned())
             .collect();
         assert_eq!(min_slugs, vec!["acme/other-tool#4"]);
+    }
+
+    #[tokio::test]
+    async fn cli_watch_honors_watch_config_zero_settle_immediately() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = Timestamp::from_second(1_766_320_000).expect("ts");
+        let head = "a".repeat(40);
+        let cfg_path = dir.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            "owners = [\"acme\"]\n\n[watch]\npoll = \"15s\"\nsettle = \"0s\"\nmax_settle = \"2m\"\n",
+        )
+        .expect("write cfg");
+
+        let (mut deps, reader) = test_deps(dir.path(), now).await;
+        deps.config_override = Some(cfg_path);
+        let env = CliEnv::default();
+
+        let mut pr = sample_ready_pr("acme/web-app#95", &head, now);
+        pr.reviews.clear();
+        pr.total_threads = 1;
+        pr.resolved_threads = 0;
+        pr.timeline.push(riposte_core::pull::PrEvent {
+            id: "ev-cli-c1".to_owned(),
+            at: Timestamp::from_second(now.as_second() + 10).expect("ts"),
+            kind: riposte_core::pull::PrEventKind::CommentAdded {
+                author: "Mina".to_owned(),
+                is_bot: false,
+            },
+        });
+        reader.set_detail(pr.clone());
+
+        // Record a prior seen marker so the comment arrives as fresh news.
+        let mut baseline = pr;
+        baseline.total_threads = 0;
+        baseline.timeline.clear();
+        deps.store
+            .upsert_seen(
+                baseline.key.clone(),
+                Role::Author,
+                riposte_core::pull::SeenMarker::from_pr(&baseline, now),
+            )
+            .await
+            .expect("seed seen");
+
+        // With `[watch].settle = "0s"`, `riposte watch` returns immediately on initial poll
+        // without waiting 60 seconds.
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            run_cli_async(
+                &["riposte", "watch", "acme/web-app#95", "--role", "author"],
+                &env,
+                &deps,
+            ),
+        )
+        .await
+        .expect("must wake immediately with settle = 0s");
+        assert_eq!(out.exit, CliExit::Ok);
+        assert!(out.stdout.contains("NEWS acme/web-app#95"));
     }
 }

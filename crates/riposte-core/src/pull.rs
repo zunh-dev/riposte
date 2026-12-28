@@ -1115,6 +1115,27 @@ pub enum PrNews {
     ReadyToMerge,
 }
 
+impl PrNews {
+    /// Returns `true` when this news item represents a terminal pull request lifecycle state or
+    /// formal review decision that should wake `riposte watch` immediately without burst settling.
+    ///
+    /// Comment-only reviews (`ReviewVerdict::Commented`), standalone comments, and commit pushes
+    /// return `false` so rapid bursts can still coalesce cleanly.
+    pub const fn is_immediate_watch_decision(&self) -> bool {
+        matches!(
+            self,
+            Self::Merged { .. }
+                | Self::Closed
+                | Self::ReviewSubmitted {
+                    verdict: ReviewVerdict::Approved
+                        | ReviewVerdict::ChangesRequested
+                        | ReviewVerdict::Dismissed,
+                    ..
+                }
+        )
+    }
+}
+
 /// Returns `true` if `author` is Renovate, Dependabot, or listed in `update_bots`.
 ///
 /// Comparison is ASCII case-insensitive and normalizes GitHub's optional `[bot]` suffix and `app/`
@@ -2255,15 +2276,25 @@ fn detect_initial_news(pr: &PullRequest, role: Role, viewer: &Viewer) -> Vec<PrN
 
     match role {
         Role::Author => {
-            for review in &pr.reviews {
-                if !review.author.eq_ignore_ascii_case(&pr.author)
-                    && review.verdict == ReviewVerdict::ChangesRequested
+            let summary = summarize_reviews(pr);
+            for reviewer in &summary.changes_requested_by {
+                if reviewer.eq_ignore_ascii_case(&pr.author) {
+                    continue;
+                }
+                if let Some(latest_cr) = pr
+                    .reviews
+                    .iter()
+                    .filter(|r| {
+                        r.author.eq_ignore_ascii_case(reviewer)
+                            && r.verdict == ReviewVerdict::ChangesRequested
+                    })
+                    .max_by_key(|r| r.submitted_at)
                 {
                     news.push(PrNews::ReviewSubmitted {
-                        author: clean_single_line(&review.author),
-                        verdict: review.verdict,
-                        is_bot: review.is_bot,
-                        at: review.submitted_at,
+                        author: clean_single_line(&latest_cr.author),
+                        verdict: latest_cr.verdict,
+                        is_bot: latest_cr.is_bot,
+                        at: latest_cr.submitted_at,
                     });
                 }
             }
@@ -2426,6 +2457,35 @@ fn detect_incremental_news(
 
     let (saw_commit_event, new_comment_count) =
         collect_timeline_news(pr, role, viewer, marker, &mut news);
+
+    // Supplement with fresh reviews from `pr.reviews` in case heavy timeline churn pushed a
+    // review event out of `timelineItems(last: 50)` or only `pr.reviews` was populated.
+    let mut fresh_reviews: Vec<&Review> = pr
+        .reviews
+        .iter()
+        .filter(|r| r.submitted_at > marker.seen_at && !r.author.eq_ignore_ascii_case(&pr.author))
+        .collect();
+    fresh_reviews.sort_by_key(|r| r.submitted_at);
+    for review in fresh_reviews {
+        let clean_author = clean_single_line(&review.author);
+        let already_reported = news.iter().any(|item| {
+            matches!(
+                item,
+                PrNews::ReviewSubmitted { author, verdict, at, .. }
+                    if author.eq_ignore_ascii_case(&clean_author)
+                        && *verdict == review.verdict
+                        && *at == review.submitted_at
+            )
+        });
+        if !already_reported {
+            news.push(PrNews::ReviewSubmitted {
+                author: clean_author,
+                verdict: review.verdict,
+                is_bot: review.is_bot,
+                at: review.submitted_at,
+            });
+        }
+    }
 
     // Detect head commit changes even when timeline events were omitted.
     let clean_head = clean_single_line(&pr.head_sha);
@@ -3376,6 +3436,157 @@ mod tests {
                 head_sha: clean_sha.to_owned(),
                 author: Some("Jonas".to_owned()),
             }]
+        );
+    }
+
+    #[test]
+    fn pr_news_immediate_watch_decision_distinguishes_formal_decisions_from_bursts() {
+        let now = ts(1_766_300_500);
+
+        assert!(PrNews::Merged { at: Some(now) }.is_immediate_watch_decision());
+        assert!(PrNews::Closed.is_immediate_watch_decision());
+        for verdict in [
+            ReviewVerdict::Approved,
+            ReviewVerdict::ChangesRequested,
+            ReviewVerdict::Dismissed,
+        ] {
+            assert!(
+                PrNews::ReviewSubmitted {
+                    author: "Mina".to_owned(),
+                    verdict,
+                    is_bot: false,
+                    at: now,
+                }
+                .is_immediate_watch_decision(),
+                "{verdict:?} must wake watch immediately"
+            );
+            assert!(
+                PrNews::ReviewSubmitted {
+                    author: "acme-bot".to_owned(),
+                    verdict,
+                    is_bot: true,
+                    at: now,
+                }
+                .is_immediate_watch_decision(),
+                "bot {verdict:?} must wake watch immediately"
+            );
+        }
+
+        assert!(
+            !PrNews::ReviewSubmitted {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                at: now,
+            }
+            .is_immediate_watch_decision()
+        );
+        assert!(!PrNews::NewComments { count: 2 }.is_immediate_watch_decision());
+        assert!(
+            !PrNews::NewCommits {
+                head_sha: "a".repeat(40),
+                author: Some("Jonas".to_owned()),
+            }
+            .is_immediate_watch_decision()
+        );
+        assert!(
+            !PrNews::ChecksFailed {
+                failed_checks: vec!["ci".to_owned()],
+            }
+            .is_immediate_watch_decision()
+        );
+        assert!(!PrNews::MergeConflicts.is_immediate_watch_decision());
+        assert!(!PrNews::ReviewRequested { direct: true }.is_immediate_watch_decision());
+        assert!(!PrNews::ReadyToMerge.is_immediate_watch_decision());
+    }
+
+    #[test]
+    fn detect_news_handles_superseded_initial_changes_and_reviews_fallback() {
+        let viewer = Viewer::new("jonas");
+        let t0 = ts(1_766_300_200);
+
+        // 1. Initial news must not re-emit a historical ChangesRequested superseded by Approved.
+        let mut pr = base_pr();
+        pr.reviews = vec![
+            Review {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::ChangesRequested,
+                submitted_at: ts(t0.as_second() - 120),
+                is_bot: false,
+                commit_sha: None,
+            },
+            Review {
+                author: "Mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                submitted_at: ts(t0.as_second() - 60),
+                is_bot: false,
+                commit_sha: None,
+            },
+        ];
+        let initial = detect_news(&pr, Role::Author, &viewer, None);
+        assert!(
+            !initial.iter().any(|n| matches!(
+                n,
+                PrNews::ReviewSubmitted {
+                    verdict: ReviewVerdict::ChangesRequested,
+                    ..
+                }
+            )),
+            "superseded ChangesRequested must not appear in initial news: {initial:?}"
+        );
+
+        // 2. Incremental news detects a fresh review from `pr.reviews` even if absent from timeline,
+        //    and deduplicates when also present in timeline.
+        let marker = SeenMarker::from_pr(&pr, t0);
+        let new_review_at = ts(t0.as_second() + 30);
+        pr.reviews.push(Review {
+            author: "Aiko".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: new_review_at,
+            is_bot: false,
+            commit_sha: None,
+        });
+        let inc_reviews_only = detect_news(&pr, Role::Author, &viewer, Some(&marker));
+        assert_eq!(
+            inc_reviews_only
+                .iter()
+                .filter(|n| matches!(
+                    n,
+                    PrNews::ReviewSubmitted {
+                        author,
+                        verdict: ReviewVerdict::Approved,
+                        ..
+                    } if author == "Aiko"
+                ))
+                .count(),
+            1
+        );
+
+        pr.timeline.push(PrEvent {
+            id: "ev-aiko-approve".to_owned(),
+            at: new_review_at,
+            kind: PrEventKind::ReviewSubmitted {
+                author: "Aiko".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                is_bot: false,
+                points_raised: 0,
+            },
+        });
+        let inc_both = detect_news(&pr, Role::Author, &viewer, Some(&marker));
+        assert_eq!(
+            inc_both
+                .iter()
+                .filter(|n| matches!(
+                    n,
+                    PrNews::ReviewSubmitted {
+                        author,
+                        verdict: ReviewVerdict::Approved,
+                        ..
+                    } if author == "Aiko"
+                ))
+                .count(),
+            1,
+            "duplicate timeline + reviews entry must be deduplicated"
         );
     }
 
