@@ -1368,7 +1368,6 @@ impl Inbox {
         self.snapshot = fresh;
         self.sync_repo_discovery(&prev_repos);
         self.prune_resolved_notifications(cx);
-        self.ingest_alert_feed(window, cx);
         if self
             .team
             .as_ref()
@@ -1379,6 +1378,8 @@ impl Inbox {
         if let Some(previous) = previous_group {
             self.follow_selection(previous);
         }
+        // Alerts for the PR we just followed are already in view.
+        self.ingest_alert_feed(window, cx);
         self.check_dialog();
         self.reselect(window, cx);
         cx.notify();

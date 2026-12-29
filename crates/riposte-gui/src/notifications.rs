@@ -649,7 +649,11 @@ pub(crate) fn to_gpui_notification(notif: &DesktopNotification) -> SystemNotific
     // Keep multi-PR summaries intact and leave room for the number after a long repo name.
     if let Some(key) = &notif.pr_key {
         let identifier = format!("{}#{}", key.repo(), key.number());
-        let width = PREVIEW_WIDTH.max(identifier.len() + 1);
+        let width = if body.starts_with(&identifier) {
+            PREVIEW_WIDTH.max(identifier.len() + 1)
+        } else {
+            PREVIEW_WIDTH
+        };
         body = riposte_core::clean::truncate_graphemes(&body, width, "…");
     }
     SystemNotification {
@@ -789,11 +793,26 @@ pub(super) struct NotificationCopy<'a> {
 
 // Prefer the agent's own wording. A terminal message is not evidence of a PR state change.
 fn lead_sentence(message: &str) -> (&str, &str) {
+    let mut next_marker = None;
     for (index, mark) in message.match_indices(['.', '!', '?']) {
         let (lead, rest) = message.split_at(index + mark.len());
-        if rest.starts_with(char::is_whitespace) {
-            return (lead, rest.trim_start());
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
         }
+        // Sanitizing terminal text flattens numbered items onto a single line.
+        // Keep the first marker with its item and the next marker with the detail.
+        if mark == "."
+            && let Ok(n) = message[..index].parse::<u32>()
+        {
+            next_marker = n.checked_add(1).map(|next| format!(" {next}."));
+            continue;
+        }
+        if let Some(marker) = &next_marker
+            && let Some(item) = lead.strip_suffix(marker)
+        {
+            return (item, message[item.len()..].trim_start());
+        }
+        return (lead, rest.trim_start());
     }
     (message, "")
 }
@@ -835,6 +854,10 @@ impl NotificationEntry {
             }
         }
         copy
+    }
+
+    fn has_footer(&self, copy: &NotificationCopy<'_>) -> bool {
+        self.action.is_some() || self.pr_key.is_some() || copy.provider.is_some()
     }
 
     fn glyph(&self) -> Glyph {
@@ -1726,29 +1749,23 @@ impl Inbox {
         entry: &NotificationEntry,
         prefix: &str,
         cx: &Context<Self>,
-    ) -> Div {
-        let mut actions = row().gap(px(8.)).flex_shrink_0();
-        match &entry.action {
-            Some(NotificationAction::OpenPr(key)) => {
-                actions = actions.child(self.control(
-                    format!("{prefix}-open-{}", entry.id),
-                    bold("Open PR", 12.5, self.colors.accent).whitespace_nowrap(),
-                    Intent::OpenNotificationPr(entry.id, key.clone()),
+    ) -> Option<Div> {
+        let actions = row().gap(px(8.)).flex_shrink_0();
+        Some(match entry.action.as_ref()? {
+            NotificationAction::OpenPr(key) => actions.child(self.control(
+                format!("{prefix}-open-{}", entry.id),
+                bold("Open PR", 12.5, self.colors.accent).whitespace_nowrap(),
+                Intent::OpenNotificationPr(entry.id, key.clone()),
+                cx,
+            )),
+            NotificationAction::OpenRelease(version) => actions
+                .child(self.link(
+                    "What's new",
+                    Intent::Show(Dialog::ReleaseNotes(*version)),
                     cx,
-                ));
-            }
-            Some(NotificationAction::OpenRelease(version)) => {
-                actions = actions
-                    .child(self.link(
-                        "What's new",
-                        Intent::Show(Dialog::ReleaseNotes(*version)),
-                        cx,
-                    ))
-                    .child(self.link("Hide", Intent::DismissUpdate, cx));
-            }
-            None => {}
-        }
-        actions
+                ))
+                .child(self.link("Hide", Intent::DismissUpdate, cx)),
+        })
     }
 
     fn toast_card(
@@ -1791,7 +1808,7 @@ impl Inbox {
                         cx,
                     )),
             );
-        if entry.action.is_some() || !copy.detail.is_empty() || copy.provider.is_some() {
+        if entry.has_footer(&copy) || !copy.detail.is_empty() {
             card = card.child(
                 row()
                     .pl(px(24.))
@@ -1802,13 +1819,15 @@ impl Inbox {
                     .when_some(copy.provider, |e, name| {
                         e.child(label(name, 12., c.sub).flex_shrink_0())
                     })
-                    .child(
-                        label(preview(copy.detail), 12.5, c.second)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                    )
-                    .child(self.notification_actions(entry, "toast", cx)),
+                    .when(!copy.detail.is_empty() || entry.action.is_some(), |e| {
+                        e.child(
+                            label(preview(copy.detail), 12.5, c.second)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                    })
+                    .children(self.notification_actions(entry, "toast", cx)),
             );
         }
         card
@@ -1940,7 +1959,7 @@ impl Inbox {
                     .when(!copy.detail.is_empty(), |e| {
                         e.child(label(copy.detail, 13., c.second))
                     })
-                    .when(entry.action.is_some(), |e| {
+                    .when(entry.has_footer(&copy), |e| {
                         e.child(
                             row()
                                 .gap(px(8.))
@@ -1950,8 +1969,10 @@ impl Inbox {
                                 .when_some(copy.provider, |e, name| {
                                     e.child(label(name, 12., c.sub))
                                 })
-                                .child(space())
-                                .child(self.notification_actions(entry, "notif", cx)),
+                                .when_some(
+                                    self.notification_actions(entry, "notif", cx),
+                                    |e, actions| e.child(space()).child(actions),
+                                ),
                         )
                     });
 

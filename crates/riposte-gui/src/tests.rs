@@ -233,6 +233,11 @@ fn hold_copy_names_the_permission_method_and_clean_destination(cx: &mut TestAppC
             decisions::hold_action(hold),
             "approve, then squash-merge into main"
         );
+        hold.merge_plan.as_mut().unwrap().base_branch = " \u{202e}\t".into();
+        assert_eq!(
+            decisions::hold_action(hold),
+            "approve, then squash-merge this PR"
+        );
         hold.action_kind = HoldActionKind::Approve;
         assert_eq!(
             decisions::hold_action(hold),
@@ -259,6 +264,56 @@ fn hold_copy_names_the_permission_method_and_clean_destination(cx: &mut TestAppC
     });
     t.click(cx, "Review merge…");
     t.update(cx, |_, w, _| assert!(w.try_find("Confirm merge").is_some()));
+}
+
+#[gpui_kit::test]
+fn session_and_defer_dialog_name_the_requested_permission(cx: &mut TestAppContext) {
+    use riposte_core::agent::{HoldActionKind, SessionSignal};
+    let t = TestInbox::new(cx);
+    for (kind, status, action) in [
+        (
+            HoldActionKind::Approve,
+            "Approve?",
+            "approve this PR without merging",
+        ),
+        (HoldActionKind::Merge, "Merge?", "squash-merge into main"),
+        (
+            HoldActionKind::ApproveAndMerge,
+            "Approve & merge?",
+            "approve, then squash-merge into main",
+        ),
+    ] {
+        t.update(cx, |v, w, cx| {
+            let mut s = (*v.snapshot).clone();
+            let d = s.pr_details.get_mut(v.selected.as_ref().unwrap()).unwrap();
+            d.open_hold.as_mut().unwrap().action_kind = kind;
+            let SessionSignal::Hold { action_kind, .. } = &mut d.session.as_mut().unwrap().signal
+            else {
+                panic!("expected a hold");
+            };
+            *action_kind = kind;
+            v.receive(Arc::new(s), w, cx);
+        });
+        t.draw(cx);
+        t.update(cx, |_, w, _| {
+            assert_eq!(
+                w.find("session-acme/web-app#95").label().unwrap(),
+                format!("Claude #95 · {status}")
+            );
+        });
+        t.click(cx, "Not yet");
+        t.update(cx, |_, w, _| {
+            assert_eq!(
+                w.find("dialog-heading").label().unwrap(),
+                format!("Claude asks to {action}")
+            );
+            assert_eq!(
+                w.try_find("hold-target").is_some(),
+                kind != HoldActionKind::Approve
+            );
+        });
+        t.keys(cx, "escape");
+    }
 }
 
 #[gpui_kit::test]
@@ -1002,6 +1057,37 @@ fn refresh_follows_the_selected_pr_across_queues_and_past_the_done_limit(cx: &mu
 }
 
 #[gpui_kit::test]
+fn alert_for_the_pr_followed_in_the_same_refresh_is_already_read(cx: &mut TestAppContext) {
+    use riposte_app::backend::AlertFeedItem;
+    use riposte_core::alert::AlertEvent;
+
+    let t = TestInbox::new(cx);
+    t.update(cx, |v, w, cx| {
+        w.activate_window();
+        v.window_active
+            .store(true, std::sync::atomic::Ordering::Release);
+        let key = v.selected.clone().unwrap();
+        move_pr(v, w, cx, key.number(), AttentionGroup::WithAgent);
+        let mut s = (*v.snapshot).clone();
+        let item = s.board.items.iter_mut().find(|i| i.key == key).unwrap();
+        item.group = AttentionGroup::NeedsYou;
+        s.board.items.sort_by_key(|i| i.group);
+        s.alerts.alert_feed.push(AlertFeedItem {
+            seq: 1,
+            batch_id: 1,
+            event: AlertEvent::new_pr(key.clone(), "Add search", "Needs review", s.captured_at),
+            recorded_at: s.captured_at,
+        });
+        v.receive(Arc::new(s), w, cx);
+        assert_eq!(v.category, Some(AttentionGroup::NeedsYou));
+        assert_eq!(v.selected.as_ref(), Some(&key));
+        let entry = v.notifications.latest_entry().unwrap();
+        assert_eq!(entry.pr_key.as_ref(), Some(&key));
+        assert!(!entry.unread && !entry.toast_visible);
+    });
+}
+
+#[gpui_kit::test]
 fn refresh_respects_all_prs_search_and_unselected_queues(cx: &mut TestAppContext) {
     use AttentionGroup::*;
     let t = TestInbox::new(cx);
@@ -1564,15 +1650,15 @@ fn stop_session_closes_owned_pane_immediately(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn confirm_shortcut_explains_when_plan_is_not_scrolled_to_bottom(cx: &mut TestAppContext) {
     let t = TestInbox::new(cx);
+    cx.simulate_window_resize(t.window, size(px(960.), px(680.)));
     t.update(cx, |v, w, cx| {
         let mut s = (*v.snapshot).clone();
-        let hold = s
-            .pr_details
-            .get_mut(v.selected.as_ref().unwrap())
-            .unwrap()
-            .open_hold
-            .as_mut()
-            .unwrap();
+        let detail = s.pr_details.get_mut(v.selected.as_ref().unwrap()).unwrap();
+        detail.session.as_mut().unwrap().session.provider = super::AgentProvider::Antigravity;
+        let hold = detail.open_hold.as_mut().unwrap();
+        let plan = hold.merge_plan.as_mut().unwrap();
+        plan.method = riposte_core::agent::MergeMethod::Rebase;
+        plan.base_branch = "release/東京/weekly-2026-12-29-candidate".into();
         hold.review_lines = (1..=40)
             .map(|i| format!("Line {i}: verify idempotent handling"))
             .collect();
@@ -1588,7 +1674,32 @@ fn confirm_shortcut_explains_when_plan_is_not_scrolled_to_bottom(cx: &mut TestAp
                 .as_deref()
                 .is_some_and(|m| m.contains("Scroll to the bottom"))
         );
-        assert!(w.try_find("dialog-inline-feedback").is_some());
+        let heading = w.find("dialog-heading");
+        assert_eq!(
+            heading.label(),
+            Some("Let Antigravity approve, then rebase and merge into release/東京/weekly-2026-12-29-…?")
+        );
+        assert_eq!(
+            w.find("hold-target").label(),
+            Some("Target · release/東京/weekly-2026-12-29-candidate")
+        );
+        let header = heading.bounds();
+        let feedback = w.find("dialog-inline-feedback").bounds();
+        let content = v.dialog_scroll.bounds();
+        let card = w.find("dialog-card").bounds();
+        assert!(header.size.height > px(32.));
+        assert_eq!(header.origin.y, w.find("Cancel").bounds().origin.y);
+        assert!(header.bottom() <= feedback.origin.y);
+        assert!(feedback.bottom() <= content.origin.y);
+        assert!(content.bottom() <= card.bottom() - px(22.));
+        assert!(v.dialog_scroll.max_offset().y > px(0.));
+        v.dialog_scroll.scroll_to_bottom();
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        let confirm = w.find("Confirm approval & merge").bounds();
+        let content = v.dialog_scroll.bounds();
+        assert!(confirm.origin.y >= content.origin.y && confirm.bottom() <= content.bottom());
     });
 }
 
@@ -3567,6 +3678,35 @@ fn demo_mode_never_posts_or_handles_os_notifications(cx: &mut TestAppContext) {
     assert!(cx.delivered_system_notifications().is_empty());
 }
 
+#[test]
+fn native_previews_only_expand_for_a_leading_pr_identifier() {
+    use super::notifications::to_gpui_notification;
+    use riposte_core::alert::{
+        AlertEvent, coalesce_alerts, format_agent_desktop_notification, format_desktop_notification,
+    };
+
+    let identifier = format!("{}#12345", "a".repeat(85));
+    let key = super::PrKey::parse(&format!("acme/{identifier}")).unwrap();
+    let agent = format_agent_desktop_notification(&key, "Claude", &"x".repeat(140));
+    assert_eq!(
+        to_gpui_notification(&agent).body.as_ref(),
+        format!("{}…", "x".repeat(79))
+    );
+
+    let event = AlertEvent::new_pr(
+        key,
+        "Add search",
+        "Needs review",
+        jiff::Timestamp::UNIX_EPOCH,
+    );
+    let alert = coalesce_alerts(&[event], false).unwrap();
+    let pr = format_desktop_notification(&alert);
+    assert_eq!(
+        to_gpui_notification(&pr).body.as_ref(),
+        format!("{identifier}…")
+    );
+}
+
 #[gpui_kit::test]
 fn notification_previews_preserve_context_in_history(cx: &mut TestAppContext) {
     use super::notifications::{NotificationTone, to_gpui_notification};
@@ -3582,11 +3722,32 @@ fn notification_previews_preserve_context_in_history(cx: &mut TestAppContext) {
         assert!(riposte_core::clean::display_width(&banner.body) <= 80);
         let parsed =
             super::terminal::parse_terminal_notification("Claude", Some(&key), "", &body).unwrap();
-        v.push_agent_notification(key, parsed, w, cx);
+        v.push_agent_notification(key.clone(), parsed, w, cx);
         let entry = v.notifications.latest_entry().unwrap();
         let text = entry.display_text();
         assert_eq!(text.headline, "Tests passed on v1.2.3.");
         assert_eq!(text.detail, "日本語 🚀 ".repeat(20).trim_end());
+
+        let parsed = super::terminal::parse_terminal_notification(
+            "Claude",
+            Some(&key),
+            "",
+            "1. Fixed clippy warning\n2. Pushed commit",
+        )
+        .unwrap();
+        v.push_agent_notification(key, parsed, w, cx);
+        let text = v.notifications.latest_entry().unwrap().display_text();
+        assert_eq!(text.headline, "1. Fixed clippy warning");
+        assert_eq!(text.detail, "2. Pushed commit");
+
+        v.push_feedback(
+            "1. Fixed issue 42. Tests passed.",
+            NotificationTone::Info,
+            cx,
+        );
+        let text = v.notifications.latest_entry().unwrap().display_text();
+        assert_eq!(text.headline, "1. Fixed issue 42.");
+        assert_eq!(text.detail, "Tests passed.");
 
         v.push_feedback("Decision sent to Claude.", NotificationTone::Info, cx);
         let text = v.notifications.latest_entry().unwrap().display_text();
