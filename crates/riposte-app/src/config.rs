@@ -620,7 +620,7 @@ pub struct AlertsConfig {
     pub phone: bool,
     /// Optional quiet-hours window (may cross midnight).
     pub quiet: Option<QuietWindow>,
-    /// Show floating bottom-right notification popups while the desktop window is focused.
+    /// Show floating notification popups while the desktop window is focused.
     #[serde(default = "default_true")]
     pub in_app: bool,
     /// Auto-hide duration in seconds for floating desktop popups (`None` = stay until dismissed).

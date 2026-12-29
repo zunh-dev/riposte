@@ -36,7 +36,7 @@ pub const NOTIFICATION_CHANNEL_CAPACITY: usize = 32;
 /// Maximum number of history entries retained in the in-app Notification Center.
 pub const MAX_NOTIFICATION_HISTORY: usize = 50;
 
-/// Maximum number of floating toast cards rendered simultaneously above the session strip.
+/// Maximum number of floating toast cards below the toolbar.
 pub const MAX_VISIBLE_TOASTS: usize = 3;
 
 /// Window within which identical consecutive notifications coalesce instead of duplicating.
@@ -107,11 +107,11 @@ pub enum NotificationAction {
     OpenRelease(ReleaseVersion),
 }
 
-/// Maximum width in graphemes for floating toast body previews (full text stays in history).
-const MAX_TOAST_BODY_PREVIEW_WIDTH: usize = 140;
+/// A short banner preview leaves the complete message available in Notification Center.
+const PREVIEW_WIDTH: usize = 80;
 
 /// Conservative vertical estimate (including gap) per floating toast card for viewport fitting.
-const ESTIMATED_TOAST_CARD_HEIGHT: f32 = 128.0;
+const ESTIMATED_TOAST_CARD_HEIGHT: f32 = 96.0;
 
 /// Single entry inside Riposte's unified Notification Center.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -645,10 +645,21 @@ pub(crate) fn native_notifications_available() -> bool {
 
 /// Converts a pure sanitized [`DesktopNotification`] into a GPUI [`SystemNotification`].
 pub(crate) fn to_gpui_notification(notif: &DesktopNotification) -> SystemNotification {
+    let mut body = clean(&notif.body);
+    // Keep multi-PR summaries intact and leave room for the number after a long repo name.
+    if let Some(key) = &notif.pr_key {
+        let identifier = format!("{}#{}", key.repo(), key.number());
+        let width = if body.starts_with(&identifier) {
+            PREVIEW_WIDTH.max(identifier.len() + 1)
+        } else {
+            PREVIEW_WIDTH
+        };
+        body = riposte_core::clean::truncate_graphemes(&body, width, "…");
+    }
     SystemNotification {
         tag: SharedString::from(notif.tag.clone()),
         title: SharedString::from(clean(&notif.title)),
-        body: SharedString::from(clean(&notif.body)),
+        body: SharedString::from(body),
         actions: notif
             .actions
             .iter()
@@ -774,13 +785,98 @@ fn tone_for_alert_reason(reason: AlertReason) -> NotificationTone {
     }
 }
 
-fn tone_color(c: Palette, tone: NotificationTone) -> u32 {
-    match tone {
-        NotificationTone::Info => c.accent,
-        NotificationTone::Attention => c.need,
-        NotificationTone::Success => c.good,
-        NotificationTone::Error => c.bad,
+pub(super) struct NotificationCopy<'a> {
+    pub headline: &'a str,
+    pub detail: &'a str,
+    pub provider: Option<&'a str>,
+}
+
+// Prefer the agent's own wording. A terminal message is not evidence of a PR state change.
+fn lead_sentence(message: &str) -> (&str, &str) {
+    let mut next_marker = None;
+    for (index, mark) in message.match_indices(['.', '!', '?']) {
+        let (lead, rest) = message.split_at(index + mark.len());
+        if !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        // Sanitizing terminal text flattens numbered items onto a single line.
+        // Keep the first marker with its item and the next marker with the detail.
+        if mark == "."
+            && let Ok(n) = message[..index].parse::<u32>()
+        {
+            next_marker = n.checked_add(1).map(|next| format!(" {next}."));
+            continue;
+        }
+        if let Some(marker) = &next_marker
+            && let Some(item) = lead.strip_suffix(marker)
+        {
+            return (item, message[item.len()..].trim_start());
+        }
+        return (lead, rest.trim_start());
     }
+    (message, "")
+}
+
+impl NotificationEntry {
+    pub(super) fn display_text(&self) -> NotificationCopy<'_> {
+        let title = self.title.as_str();
+        let body = self.body.as_str();
+        let mut copy = NotificationCopy {
+            headline: title,
+            detail: body,
+            provider: None,
+        };
+        match self.category {
+            NotificationCategory::Agent => {
+                if let Some((provider, event)) = title.split_once(" · ") {
+                    copy.provider = Some(provider);
+                    copy.headline = event;
+                } else if !body.is_empty() {
+                    copy.provider = Some(title);
+                    (copy.headline, copy.detail) = lead_sentence(body);
+                }
+            }
+            NotificationCategory::PullRequest => {
+                // Native banners prefix the body with the same identifier as our PR pill.
+                if let Some(key) = &self.pr_key {
+                    let short = format!("{}#{}", key.repo(), key.number());
+                    if body == short {
+                        copy.detail = "";
+                    } else if let Some(detail) = body.strip_prefix(&format!("{short} · ")) {
+                        copy.detail = detail;
+                    }
+                }
+            }
+            NotificationCategory::App => {
+                if self.tag.starts_with("feedback:") && !body.is_empty() {
+                    (copy.headline, copy.detail) = lead_sentence(body);
+                }
+            }
+        }
+        copy
+    }
+
+    fn has_footer(&self, copy: &NotificationCopy<'_>) -> bool {
+        self.action.is_some() || self.pr_key.is_some() || copy.provider.is_some()
+    }
+
+    fn glyph(&self) -> Glyph {
+        match (self.category, self.tone) {
+            (NotificationCategory::Agent, _) => Glyph::Terminal,
+            (NotificationCategory::PullRequest, NotificationTone::Success) => Glyph::Merge,
+            (NotificationCategory::PullRequest, NotificationTone::Attention) => Glyph::Review,
+            (NotificationCategory::PullRequest, _) => Glyph::Branch,
+            (_, NotificationTone::Error) => Glyph::Clear,
+            (_, NotificationTone::Success) => Glyph::Approved,
+            (_, NotificationTone::Attention) => Glyph::Bell,
+            (_, NotificationTone::Info) if self.tag == UPDATE_NOTIFICATION_TAG => Glyph::Package,
+            (_, NotificationTone::Info) => Glyph::Inbox,
+        }
+    }
+}
+
+fn preview(text: &str) -> String {
+    riposte_core::clean::truncate_graphemes(text, PREVIEW_WIDTH, "…")
 }
 
 impl Inbox {
@@ -1026,7 +1122,7 @@ impl Inbox {
                 );
                 let active_flag = self.window_active.clone();
                 let title = os_notif.title;
-                let body = os_notif.body;
+                let body = preview(&os_notif.body);
                 let sound = alerts.sound;
                 self.runtime.spawn(async move {
                     if !active_flag.load(Ordering::Acquire) {
@@ -1193,7 +1289,7 @@ impl Inbox {
                 category: NotificationCategory::PullRequest,
                 tone: NotificationTone::Info,
                 title: format!("+{count} more {noun}"),
-                body: "Additional lower-priority pull requests arrived in the same refresh. Check Needs you or All PRs for the full list.".to_owned(),
+                body: "See Needs you or All PRs for the full list.".to_owned(),
                 pr_key: None,
                 action: None,
                 created_at: overflow.recorded_at,
@@ -1628,130 +1724,148 @@ impl Inbox {
             .child(mono(format!("#{}", key.number()), 11.5, c.sub).flex_shrink_0())
     }
 
+    fn notification_close(
+        &self,
+        id: String,
+        action: Intent,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        self.control(
+            id,
+            row()
+                .size(px(22.))
+                .flex_shrink_0()
+                .rounded(px(5.))
+                .justify_center()
+                .hover(|e| e.bg(rgb(self.colors.hover)))
+                .child(Glyph::Close.draw(13., self.colors.sub)),
+            action,
+            cx,
+        )
+    }
+
+    fn notification_actions(
+        &self,
+        entry: &NotificationEntry,
+        prefix: &str,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        let actions = row().gap(px(8.)).flex_shrink_0();
+        Some(match entry.action.as_ref()? {
+            NotificationAction::OpenPr(key) => actions.child(self.control(
+                format!("{prefix}-open-{}", entry.id),
+                bold("Open PR", 12.5, self.colors.accent).whitespace_nowrap(),
+                Intent::OpenNotificationPr(entry.id, key.clone()),
+                cx,
+            )),
+            NotificationAction::OpenRelease(version) => actions
+                .child(self.link(
+                    "What's new",
+                    Intent::Show(Dialog::ReleaseNotes(*version)),
+                    cx,
+                ))
+                .child(self.link("Hide", Intent::DismissUpdate, cx)),
+        })
+    }
+
+    fn toast_card(
+        &self,
+        entry: &NotificationEntry,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let c = self.colors;
+        let copy = entry.display_text();
+        let dismiss = if entry.tag == UPDATE_NOTIFICATION_TAG {
+            Intent::DismissUpdate
+        } else {
+            Intent::DismissToast(entry.id)
+        };
+        let mut card = col()
+            .id(format!("toast-card-{}", entry.id))
+            .test_support()
+            .px(px(12.))
+            .py(px(9.))
+            .gap(px(3.))
+            .rounded(px(10.))
+            .shadow_lg()
+            .bg(rgb(c.paper))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .occlude()
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(entry.glyph().draw(16., c.second))
+                    .child(
+                        bold(preview(copy.headline), 13.5, c.ink)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(self.notification_close(
+                        format!("toast-dismiss-{}", entry.id),
+                        dismiss,
+                        cx,
+                    )),
+            );
+        if entry.has_footer(&copy) || !copy.detail.is_empty() {
+            card = card.child(
+                row()
+                    .pl(px(24.))
+                    .gap(px(7.))
+                    .when_some(entry.pr_key.as_ref(), |e, key| {
+                        e.child(Self::render_pr_pill(key, c).flex_shrink_0())
+                    })
+                    .when_some(copy.provider, |e, name| {
+                        e.child(label(name, 12., c.sub).flex_shrink_0())
+                    })
+                    .when(!copy.detail.is_empty() || entry.action.is_some(), |e| {
+                        e.child(
+                            label(preview(copy.detail), 12.5, c.second)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate(),
+                        )
+                    })
+                    .children(self.notification_actions(entry, "toast", cx)),
+            );
+        }
+        card
+    }
+
     pub(crate) fn toast_overlay(&self, w: &Window, cx: &Context<Self>) -> Div {
         if !self.snapshot.config.alerts.in_app || self.dialog.is_some() {
             return div();
         }
-        let bottom_offset: f32 = if self.week { 180. } else { 66. };
-        let viewport_h = f32::from(w.viewport_size().height);
-        let top_chrome =
-            58. + if self.has_critical_system_alert() {
+        // The overlay is relative to the content below the toolbar and critical notices.
+        // Leave the agent picker and session controls accessible even for sticky toasts.
+        let top = 60.;
+        let chrome = 58.
+            + if self.has_critical_system_alert() {
                 44.
             } else {
                 0.
-            } + 12.;
-        let available_h = (viewport_h - top_chrome - bottom_offset).max(120.);
+            };
+        let available_h = (f32::from(w.viewport_size().height) - chrome - top - 66.).max(0.);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let max_cards = ((available_h / ESTIMATED_TOAST_CARD_HEIGHT).floor() as usize)
-            .clamp(1, MAX_VISIBLE_TOASTS);
+        let max_cards =
+            ((available_h / ESTIMATED_TOAST_CARD_HEIGHT).floor() as usize).min(MAX_VISIBLE_TOASTS);
         let toasts = self.notifications.visible_toasts_up_to(max_cards);
         if toasts.is_empty() {
             return div();
         }
-        let c = self.colors;
-        let now = Timestamp::now();
-        let mut stack = col().id("toast-overlay").test_support().gap(px(8.));
-
-        for entry in toasts {
-            let accent = tone_color(c, entry.tone);
-            let age = format_notification_age(entry.created_at, now);
-            let preview_body = riposte_core::clean::truncate_graphemes(
-                &entry.body,
-                MAX_TOAST_BODY_PREVIEW_WIDTH,
-                "\u{2026}",
-            );
-
-            let mut card_body = col()
-                .flex_1()
-                .min_w_0()
-                .p(px(12.))
-                .gap(px(5.))
-                .child(
-                    row()
-                        .gap(px(6.))
-                        .child(
-                            row()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .gap(px(6.))
-                                .child(bold(&entry.title, 13., c.ink).min_w_0().truncate())
-                                .when_some(entry.pr_key.as_ref(), |e, key| {
-                                    e.child(Self::render_pr_pill(key, c))
-                                }),
-                        )
-                        .child(label(age, 11.5, c.sub).flex_shrink_0())
-                        .child(
-                            self.control(
-                                format!("toast-dismiss-{}", entry.id),
-                                row()
-                                    .w(px(22.))
-                                    .min_w(px(22.))
-                                    .h(px(22.))
-                                    .flex_shrink_0()
-                                    .rounded(px(5.))
-                                    .justify_center()
-                                    .hover(|e| e.bg(rgb(c.hover)))
-                                    .child(Glyph::Close.draw(13., c.sub)),
-                                if entry.tag == UPDATE_NOTIFICATION_TAG {
-                                    Intent::DismissUpdate
-                                } else {
-                                    Intent::DismissToast(entry.id)
-                                },
-                                cx,
-                            ),
-                        ),
-                )
-                .child(label(preview_body, 13., c.second));
-
-            if let Some(action) = &entry.action {
-                let actions = match action {
-                    NotificationAction::OpenPr(pr_key) => {
-                        row().pt(px(2.)).gap(px(10.)).child(self.control(
-                            format!("toast-open-{}", entry.id),
-                            bold("Open PR", 12.5, c.accent),
-                            Intent::OpenNotificationPr(entry.id, pr_key.clone()),
-                            cx,
-                        ))
-                    }
-                    NotificationAction::OpenRelease(version) => row()
-                        .pt(px(4.))
-                        .gap(px(10.))
-                        .child(self.button(
-                            "What's new",
-                            Intent::Show(Dialog::ReleaseNotes(*version)),
-                            cx,
-                        ))
-                        .child(self.link("Hide", Intent::DismissUpdate, cx)),
-                };
-                card_body = card_body.child(actions);
-            }
-
-            stack = stack.child(
-                row()
-                    .id(format!("toast-card-{}", entry.id))
-                    .test_support()
-                    .items_stretch()
-                    .rounded(px(12.))
-                    .overflow_hidden()
-                    .shadow_xl()
-                    .bg(rgb(c.paper))
-                    .border_1()
-                    .border_color(rgb(c.rim))
-                    .occlude()
-                    .child(div().w(px(3.)).flex_shrink_0().bg(rgb(accent)))
-                    .child(card_body),
-            );
-        }
-
         div()
             .absolute()
             .right(px(16.))
-            .bottom(px(bottom_offset))
+            .top(px(top))
             .w(px(380.))
-            .max_h(px(available_h))
-            .overflow_hidden()
-            .child(stack)
+            .child(
+                col()
+                    .id("toast-overlay")
+                    .test_support()
+                    .gap(px(8.))
+                    .children(toasts.into_iter().map(|entry| self.toast_card(entry, cx))),
+            )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1822,70 +1936,45 @@ impl Inbox {
             );
         } else {
             for (idx, entry) in filtered.into_iter().enumerate() {
-                let accent = tone_color(c, entry.tone);
+                let copy = entry.display_text();
                 let age = format_notification_age(entry.created_at, now);
-
-                let mut item_col = col()
+                let item_col = col()
                     .flex_1()
-                    .min_w_0()
                     .gap(px(4.))
                     .child(
                         row()
+                            .items_start()
                             .gap(px(6.))
-                            .child(
-                                row()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .gap(px(6.))
-                                    .child(bold(&entry.title, 13., c.ink).min_w_0().truncate())
-                                    .when_some(entry.pr_key.as_ref(), |e, key| {
-                                        e.child(Self::render_pr_pill(key, c))
-                                    })
-                                    .when(entry.os_tag.is_some(), |e| {
-                                        e.child(chip("OS", c.good, c.side).flex_shrink_0())
-                                    }),
-                            )
+                            .child(bold(copy.headline, 13., c.ink).min_w_0().flex_1())
+                            .when(entry.os_tag.is_some(), |e| {
+                                e.child(chip("OS", c.good, c.side))
+                            })
                             .child(label(age, 11.5, c.sub).flex_shrink_0())
-                            .child(
-                                self.control(
-                                    format!("notif-remove-{}", entry.id),
-                                    row()
-                                        .w(px(22.))
-                                        .min_w(px(22.))
-                                        .h(px(22.))
-                                        .flex_shrink_0()
-                                        .rounded(px(5.))
-                                        .justify_center()
-                                        .hover(|e| e.bg(rgb(c.hover)))
-                                        .child(Glyph::Close.draw(13., c.sub)),
-                                    Intent::RemoveNotification(entry.id),
-                                    cx,
-                                ),
-                            ),
-                    )
-                    .child(label(&entry.body, 13., c.second));
-
-                if let Some(action) = &entry.action {
-                    let row_actions = match action {
-                        NotificationAction::OpenPr(pr_key) => row().pt(px(2.)).child(self.control(
-                            format!("notif-open-{}", entry.id),
-                            bold("Open PR", 12.5, c.accent),
-                            Intent::OpenNotificationPr(entry.id, pr_key.clone()),
-                            cx,
-                        )),
-                        NotificationAction::OpenRelease(version) => row()
-                            .pt(px(2.))
-                            .gap(px(10.))
-                            .child(self.button(
-                                "What's new",
-                                Intent::Show(Dialog::ReleaseNotes(*version)),
+                            .child(self.notification_close(
+                                format!("notif-remove-{}", entry.id),
+                                Intent::RemoveNotification(entry.id),
                                 cx,
-                            ))
-                            .child(self.link("Hide", Intent::DismissUpdate, cx)),
-                    };
-                    item_col = item_col.child(row_actions);
-                }
+                            )),
+                    )
+                    .when(!copy.detail.is_empty(), |e| {
+                        e.child(label(copy.detail, 13., c.second))
+                    })
+                    .when(entry.has_footer(&copy), |e| {
+                        e.child(
+                            row()
+                                .gap(px(8.))
+                                .when_some(entry.pr_key.as_ref(), |e, key| {
+                                    e.child(Self::render_pr_pill(key, c))
+                                })
+                                .when_some(copy.provider, |e, name| {
+                                    e.child(label(name, 12., c.sub))
+                                })
+                                .when_some(
+                                    self.notification_actions(entry, "notif", cx),
+                                    |e, actions| e.child(space()).child(actions),
+                                ),
+                        )
+                    });
 
                 content = content.child(
                     row()
@@ -1899,11 +1988,9 @@ impl Inbox {
                         .hover(|e| e.bg(rgb(c.side)))
                         .child(
                             div()
-                                .mt(px(6.))
-                                .size(px(8.))
-                                .rounded_full()
+                                .mt(px(2.))
                                 .flex_shrink_0()
-                                .bg(rgb(accent)),
+                                .child(entry.glyph().draw(16., c.second)),
                         )
                         .child(item_col),
                 );

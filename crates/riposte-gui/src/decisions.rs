@@ -2,7 +2,8 @@ use super::*;
 use Intent::*;
 use riposte_app::store::{HoldDecision, HoldDecisionRequest, QuestionAnswerRequest};
 use riposte_core::agent::{
-    HoldActionKind, HoldRecord, HoldVerification, QuestionAnswer, QuestionRecord,
+    HoldActionKind, HoldRecord, HoldVerification, MergeMethod, MergePlan, QuestionAnswer,
+    QuestionRecord,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -26,22 +27,63 @@ pub enum Dialog {
     Launch(PrKey, WorkflowKind, AgentProvider),
 }
 
-fn plan_text(h: &HoldRecord) -> String {
-    let merge = h
-        .merge_plan
-        .as_ref()
-        .map(|m| m.method.describe(&m.base_branch))
-        .unwrap_or_else(|| "Merge".into());
-    match h.action_kind {
-        HoldActionKind::Approve => "Approve the pull request".into(),
-        HoldActionKind::Merge => merge,
-        HoldActionKind::ApproveAndMerge => {
-            let mut chars = merge.chars();
-            let first = chars.next().unwrap_or_default().to_ascii_lowercase();
-            format!("Approve and {first}{}", chars.as_str())
-        }
+pub(super) struct HoldLabels {
+    pub status: &'static str,
+    pub permission: &'static str,
+    review: &'static str,
+    confirm: &'static str,
+}
+
+pub(super) fn hold_labels(kind: HoldActionKind) -> HoldLabels {
+    match kind {
+        HoldActionKind::Approve => HoldLabels {
+            status: "Approve?",
+            permission: "approve",
+            review: "Review approval…",
+            confirm: "Confirm approval",
+        },
+        HoldActionKind::Merge => HoldLabels {
+            status: "Merge?",
+            permission: "merge",
+            review: "Review merge…",
+            confirm: "Confirm merge",
+        },
+        HoldActionKind::ApproveAndMerge => HoldLabels {
+            status: "Approve & merge?",
+            permission: "approve and merge",
+            review: "Review approval & merge…",
+            confirm: "Confirm approval & merge",
+        },
     }
 }
+
+fn merge_target(plan: &MergePlan) -> Option<String> {
+    let base = clean(&plan.base_branch);
+    (!base.is_empty()).then_some(base)
+}
+
+// Name the permission even for squash and rebase, which both merge the PR.
+pub(super) fn hold_action(h: &HoldRecord) -> String {
+    let prefix = match h.action_kind {
+        HoldActionKind::Approve => return "approve this PR without merging".into(),
+        HoldActionKind::Merge => "",
+        HoldActionKind::ApproveAndMerge => "approve, then ",
+    };
+    let Some(plan) = &h.merge_plan else {
+        return format!("{prefix}merge this PR");
+    };
+    let method = match plan.method {
+        MergeMethod::Merge => "merge",
+        MergeMethod::Squash => "squash-merge",
+        MergeMethod::Rebase => "rebase and merge",
+    };
+    let Some(base) = merge_target(plan) else {
+        return format!("{prefix}{method} this PR");
+    };
+    let branch = riposte_core::clean::truncate_graphemes(&base, 32, "…");
+    format!("{prefix}{method} into {branch}")
+}
+
 pub const PRESETS: [&str; 3] = ["Wait for me", "After the release", "I want to look first"];
 
 pub fn ordered_options(q: &QuestionRecord) -> Vec<&riposte_core::agent::QuestionOption> {
@@ -303,24 +345,18 @@ impl Inbox {
             };
             return callout
                 .child(bold(
-                    format!("{} is waiting for your go-ahead", agent.display_name()),
+                    format!("{} asks to {}", agent.display_name(), hold_action(plan)),
                     15.,
                     c.ink,
                 ))
-                .child(label(
-                    format!(
-                        "{}. {}",
-                        plan_text(plan),
-                        plan.impact.as_deref().unwrap_or("")
-                    ),
-                    13.5,
-                    c.second,
-                ))
+                .when_some(plan.impact.as_deref(), |e, impact| {
+                    e.child(label(impact, 13.5, c.second))
+                })
                 .child(
                     row()
                         .gap(px(8.))
                         .mt(px(3.))
-                        .child(self.primary("Go ahead…", show(false), cx))
+                        .child(self.primary(hold_labels(plan.action_kind).review, show(false), cx))
                         .child(self.button("Not yet", show(true), cx)),
                 );
         }
@@ -404,6 +440,10 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> Div {
         let c = self.colors;
+        let merge_plan = h
+            .merge_plan
+            .as_ref()
+            .filter(|_| h.action_kind != HoldActionKind::Approve);
         let mut form = col()
             .gap(px(11.))
             .child(bold(
@@ -411,7 +451,17 @@ impl Inbox {
                 14.,
                 c.accent,
             ))
-            .child(bold(plan_text(h), 16., c.ink))
+            .when_some(merge_plan.and_then(merge_target), |e, base| {
+                // The heading can abbreviate the branch, but the plan must show it in full.
+                let target = format!("Target · {base}");
+                e.child(
+                    mono(&target, 13., c.second)
+                        .id("hold-target")
+                        .role(Role::Label)
+                        .aria_label(target)
+                        .test_support(),
+                )
+            })
             .child(
                 mono(&h.head_sha, 13., c.second)
                     .p(px(10.))
@@ -466,7 +516,7 @@ impl Inbox {
                 )));
             }
         } else {
-            if let Some(summary) = h.merge_plan.as_ref().and_then(|p| p.summary.as_ref()) {
+            if let Some(summary) = merge_plan.and_then(|p| p.summary.as_ref()) {
                 form = form.child(label(summary, 14., c.second));
             }
             let ev = self
@@ -534,7 +584,7 @@ impl Inbox {
                 }
                 if !self.decision_pending() {
                     return form.child(row().justify_end().child(self.primary(
-                        "Confirm go-ahead",
+                        hold_labels(h.action_kind).confirm,
                         decide(h, HoldDecision::Go),
                         cx,
                     )));
@@ -798,8 +848,14 @@ impl Inbox {
                     self.pr_action(K::Main),
                 ));
             }
+            if let Some(plan) = active_hold(d, self.snapshot.captured_at) {
+                commands.push((
+                    hold_labels(plan.action_kind).review,
+                    self.hint(K::GoAhead),
+                    self.pr_action(K::GoAhead),
+                ));
+            }
             for (name, k) in [
-                ("Review go-ahead", K::GoAhead),
                 ("Not yet", K::NotYet),
                 ("Pick agent", K::PickAgent),
                 ("Open agent", K::Agent),
@@ -931,16 +987,26 @@ impl Inbox {
                     .child(label(message, 15., c.second))
                     .child(row().justify_end().child(button))
             };
+        let hold_heading;
         let (heading, form) = match d {
             Dialog::Hold {
                 plan,
                 agent,
                 defer,
                 stale,
-            } => (
-                if *defer { "Not yet" } else { "Go ahead?" },
-                self.hold_form(plan, *agent, *defer, *stale, cx),
-            ),
+            } => {
+                let name = agent.display_name();
+                let action = hold_action(plan);
+                hold_heading = if *defer {
+                    format!("{name} asks to {action}")
+                } else {
+                    format!("Let {name} {action}?")
+                };
+                (
+                    hold_heading.as_str(),
+                    self.hold_form(plan, *agent, *defer, *stale, cx),
+                )
+            }
             Dialog::Ask(q, a) => ("Reply to agent", self.question(q, *a, cx)),
             Dialog::Picker(key) => ("Pick agent", self.picker(key, cx)),
             Dialog::Settings => return self.settings_modal(w, cx),
@@ -1005,8 +1071,11 @@ impl Inbox {
             .justify_center()
             .child(
                 col()
+                    .id("dialog-card")
+                    .test_support()
                     .w(px(570.))
                     .max_h(w.viewport_size().height - px(135.))
+                    .overflow_hidden()
                     .shadow_xl()
                     .bg(rgb(c.paper))
                     .border_1()
@@ -1016,8 +1085,18 @@ impl Inbox {
                     .gap(px(16.))
                     .child(
                         row()
-                            .child(bold(heading, 21., c.ink))
-                            .child(space())
+                            .items_start()
+                            .flex_shrink_0()
+                            .gap(px(12.))
+                            .child(
+                                bold(heading, 21., c.ink)
+                                    .id("dialog-heading")
+                                    .role(Role::Heading)
+                                    .aria_label(clean(heading))
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w_0(),
+                            )
                             .child(self.button("Cancel", Cancel, cx)),
                     )
                     .when_some(self.dialog_feedback.as_ref(), |e, msg| {
@@ -1025,6 +1104,7 @@ impl Inbox {
                             row()
                                 .id("dialog-inline-feedback")
                                 .test_support()
+                                .flex_shrink_0()
                                 .px(px(12.))
                                 .py(px(8.))
                                 .rounded(px(8.))
@@ -1037,8 +1117,8 @@ impl Inbox {
                     .child(
                         div()
                             .id("dialog-content")
+                            .flex_auto()
                             .min_h_0()
-                            .max_h(w.viewport_size().height - px(238.))
                             .overflow_y_scroll()
                             .track_scroll(&self.dialog_scroll)
                             .child(form.flex_shrink_0()),

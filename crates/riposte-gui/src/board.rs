@@ -99,7 +99,7 @@ fn history(event: &PrEventKind, c: Palette) -> Div {
 fn status(s: &SessionSnapshot) -> &'static str {
     match s.signal {
         SessionSignal::Question { .. } => "Question",
-        SessionSignal::Hold { .. } => "Go-ahead",
+        SessionSignal::Hold { action_kind, .. } => decisions::hold_labels(action_kind).status,
         SessionSignal::Watching { .. } => "Watching",
         SessionSignal::Stopped { .. } => "Exited",
         SessionSignal::Unconfirmed { .. } => "Status unknown",
@@ -712,12 +712,16 @@ impl Inbox {
                     c.ink,
                 ))
                 .child(label(format!("•  {status}"), 12., color));
-            pills = pills.child(self.control(
-                format!("session-{}", i.key.slug()),
-                body,
-                Select(i.key.clone()),
-                cx,
-            ));
+            pills = pills.child(
+                self.control(
+                    format!("session-{}", i.key.slug()),
+                    body,
+                    Select(i.key.clone()),
+                    cx,
+                )
+                .role(Role::Button)
+                .aria_label(format!("{provider} #{} · {status}", i.key.number())),
+            );
         }
         row()
             .h(px(52.))

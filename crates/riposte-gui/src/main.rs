@@ -1235,13 +1235,7 @@ impl Inbox {
             if force {
                 let msg = "Demo mode does not check the network.".to_owned();
                 self.update_status = Some(msg.clone());
-                self.push_app_notification(
-                    "Updates",
-                    msg,
-                    notifications::NotificationTone::Info,
-                    None,
-                    cx,
-                );
+                self.push_feedback(msg, notifications::NotificationTone::Info, cx);
                 cx.notify();
             }
             return;
@@ -1312,13 +1306,7 @@ impl Inbox {
                 let msg = format!("Riposte {current} is up to date.");
                 self.update_status = Some(msg.clone());
                 if force {
-                    self.push_app_notification(
-                        "Updates",
-                        msg,
-                        notifications::NotificationTone::Success,
-                        None,
-                        cx,
-                    );
+                    self.push_feedback(msg, notifications::NotificationTone::Success, cx);
                 }
             }
             UpdateCheckOutcome::Disabled => {
@@ -1375,26 +1363,11 @@ impl Inbox {
                 self.focus.focus(window, cx);
             }
         }
-        let pairing = self
-            .current_pane()
-            .is_some_and(|p| p.state.read(cx).focus_handle().is_focused(window));
+        let previous_group = self.item().map(|item| item.group);
         let prev_repos = self.snapshot.config.repo_mappings.clone();
         self.snapshot = fresh;
         self.sync_repo_discovery(&prev_repos);
         self.prune_resolved_notifications(cx);
-        self.ingest_alert_feed(window, cx);
-        let changing_session = self.pending.iter().any(|action| match action {
-            UserAction::StartWorkflow { pr_key, .. } => Some(pr_key) == self.selected.as_ref(),
-            UserAction::StopSession { target, .. } => {
-                Some(&target.pr_key) == self.selected.as_ref()
-            }
-            _ => false,
-        });
-        if (pairing || changing_session)
-            && let Some(group) = self.item().map(|i| i.group)
-        {
-            self.reveal(group);
-        }
         if self
             .team
             .as_ref()
@@ -1402,6 +1375,11 @@ impl Inbox {
         {
             self.team = None;
         }
+        if let Some(previous) = previous_group {
+            self.follow_selection(previous);
+        }
+        // Alerts for the PR we just followed are already in view.
+        self.ingest_alert_feed(window, cx);
         self.check_dialog();
         self.reselect(window, cx);
         cx.notify();

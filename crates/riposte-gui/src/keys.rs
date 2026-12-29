@@ -346,7 +346,7 @@ impl Inbox {
             }
             K::GoAhead | K::NotYet => {
                 return decisions::active_hold(d, self.snapshot.captured_at).map_or(
-                    Explain("No go-ahead pending."),
+                    Explain("No approval or merge request pending."),
                     |plan| {
                         Show(Dialog::Hold {
                             plan: Box::new(plan.clone()),

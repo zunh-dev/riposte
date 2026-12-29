@@ -8,13 +8,7 @@ impl Inbox {
     }
 
     fn select_row(&mut self, key: PrKey) {
-        if let Some(i) = self
-            .rows()
-            .iter()
-            .position(|row| matches!(row, sidebar::ListRow::Pr(item) if item.key == key))
-        {
-            self.list_scroll.scroll_to_item(i);
-        }
+        self.scroll_to_row(&key);
         self.last_fold = None;
         self.selected = Some(key);
         self.all_history = false;
@@ -386,6 +380,19 @@ impl Inbox {
         if self.pending.contains(&action) {
             return;
         }
+        // The hold may disappear from the next snapshot before the reply arrives.
+        let permission = match (&action, &self.dialog) {
+            (UserAction::DecideHold { request }, Some(Dialog::Hold { plan, agent, .. }))
+                if matches!(request.decision, riposte_app::store::HoldDecision::Go) =>
+            {
+                let allowed = decisions::hold_labels(plan.action_kind).permission;
+                Some((
+                    format!("{} can now {allowed}", agent.display_name()),
+                    request.pr_key.clone(),
+                ))
+            }
+            _ => None,
+        };
         self.pending.push(action.clone());
         let client = self.client.clone();
         let a = action.clone();
@@ -474,11 +481,21 @@ impl Inbox {
                                 this.dialog_feedback = None;
                                 this.focus.focus(w, cx);
                             }
-                            this.push_feedback(
-                                clean(&message),
-                                notifications::NotificationTone::Info,
-                                cx,
-                            );
+                            if let Some((title, key)) = permission {
+                                this.push_app_notification(
+                                    title,
+                                    "",
+                                    notifications::NotificationTone::Success,
+                                    Some(key),
+                                    cx,
+                                );
+                            } else {
+                                this.push_feedback(
+                                    clean(&message),
+                                    notifications::NotificationTone::Info,
+                                    cx,
+                                );
+                            }
                         }
                         if let UserAction::OpenReport { iso_week, .. } = &action
                             && this.dialog.is_none()
