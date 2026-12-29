@@ -99,7 +99,7 @@ fn history(event: &PrEventKind, c: Palette) -> Div {
 fn status(s: &SessionSnapshot) -> &'static str {
     match s.signal {
         SessionSignal::Question { .. } => "Question",
-        SessionSignal::Hold { .. } => "Go-ahead",
+        SessionSignal::Hold { action_kind, .. } => decisions::hold_labels(action_kind).status,
         SessionSignal::Watching { .. } => "Watching",
         SessionSignal::Stopped { .. } => "Exited",
         SessionSignal::Unconfirmed { .. } => "Status unknown",

@@ -22,6 +22,43 @@ impl Inbox {
             self.category = Some(group);
         }
         self.folded.remove(&group);
+        if self.last_fold == Some(group) {
+            self.last_fold = None;
+        }
+    }
+
+    pub(super) fn scroll_to_row(&self, key: &PrKey) {
+        if let Some(index) = self
+            .rows()
+            .iter()
+            .position(|row| matches!(row, ListRow::Pr(item) if &item.key == key))
+        {
+            self.list_scroll.scroll_to_item(index);
+        }
+    }
+
+    // A refresh moves the row, not keyboard focus or the user's place in Details.
+    pub(super) fn follow_selection(&mut self, previous: AttentionGroup) {
+        let Some(item) = self.item().filter(|item| self.matches(item)) else {
+            return;
+        };
+        let group = item.group;
+        let moved = group != previous;
+        if moved && self.query.is_empty() {
+            self.reveal(group);
+        }
+        let Some(key) = &self.selected else { return };
+        // Later merges can also push the selected row past the initial Done today limit.
+        let expand = group == DoneToday
+            && !self.show_done
+            && self.query.is_empty()
+            && !self.visible().iter().any(|item| &item.key == key);
+        if expand {
+            self.show_done = true;
+        }
+        if moved || expand {
+            self.scroll_to_row(key);
+        }
     }
 
     pub(super) fn sidebar_key(&self, key: &str) -> Option<Intent> {

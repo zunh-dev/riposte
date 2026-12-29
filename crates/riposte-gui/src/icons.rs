@@ -55,6 +55,7 @@ pub enum Glyph {
     Clock,
     File,
     Branch,
+    Merge,
     Sliders,
     Bell,
     Refresh,
@@ -92,6 +93,9 @@ impl Glyph {
             Self::File => path!("M6 2h8l5 5v15H5V2Zm8 0v6h5M9 13h6m-6 4h5"),
             Self::Branch => path!(
                 "M6 4v11m3 3a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM18 9c0 6-4 9-9 9M21 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"
+            ),
+            Self::Merge => path!(
+                "M6 8v8M6 8c0 6 12 2 12 8M9 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM9 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM21 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"
             ),
             Self::Sliders => path!(
                 "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4h4v4H7ZM13 10h4v4h-4ZM7 16h4v4H7Z"
