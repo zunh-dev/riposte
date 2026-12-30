@@ -2352,6 +2352,7 @@ fn classify_reviewer_pr(
         }
         if !pr.in_merge_queue
             && !pr.reviews_truncated
+            && threads.complete
             && pr.review_decision != Some(ReviewDecision::Approved)
             && threads.open == 0
             && !has_changes_requested(pr, &reviews)
@@ -5536,6 +5537,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn maintainer_edge_cases_cover_unapproved_zero_req_queued_truncated_and_read_only_bot() {
         use crate::pull::{AuthorAssociation, ViewerPermission};
 
@@ -5612,8 +5614,28 @@ mod tests {
         ro_bot.required_approvals = 0;
         ro_bot.viewer_permission = Some(ViewerPermission::Read);
 
+        // 5. Maintainer incoming PR with 51 total threads (first 50 resolved, threads_truncated)
+        //    -> IncompleteEvidence (Waiting), NEVER NeedsTriage because unseen threads may be open.
+        let mut trunc_threads = make_pr(
+            "acme/design-kit#805",
+            "Truncated threads PR",
+            "aiko",
+            "2026-12-21T13:00:00Z",
+        );
+        trunc_threads.required_approvals = 0;
+        trunc_threads.resolved_threads = 50;
+        trunc_threads.total_threads = 51;
+        trunc_threads.threads_truncated = true;
+        trunc_threads.viewer_permission = Some(ViewerPermission::Admin);
+
         let board = classify_board(
-            &[commented_zero_req, queued_maint, trunc_maint, ro_bot],
+            &[
+                commented_zero_req,
+                queued_maint,
+                trunc_maint,
+                ro_bot,
+                trunc_threads,
+            ],
             &[],
             &ctx,
         );
@@ -5643,5 +5665,9 @@ mod tests {
         assert_eq!(i4.reason, AttentionReason::WaitingForMaintainerToMerge);
         assert_eq!(i4.status_sentence, "Waiting for maintainer to merge");
         assert!(!i4.viewer_can_land);
+
+        let i5 = find("acme/design-kit#805");
+        assert_eq!(i5.group, AttentionGroup::Waiting);
+        assert_eq!(i5.reason, AttentionReason::IncompleteEvidence);
     }
 }

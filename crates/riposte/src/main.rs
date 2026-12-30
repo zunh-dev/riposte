@@ -870,11 +870,14 @@ async fn execute_skill_command(
                 Err(err) => return CommandOutput::from_flow_error(&err).write_to(stdout, stderr),
             };
             let hint_provider = active_provider_for_hint(&session_ctx, deps);
+            let maintainer_repos = load_optional_config(deps.config_override.as_deref(), env)
+                .map_or_else(Vec::new, |cfg| cfg.maintainer_repos());
             let req = HoldRequest {
                 pr_key,
                 role: role_val,
                 head_sha: head,
                 plan,
+                maintainer_repos,
                 session_ctx,
             };
             let out = match run_hold(
@@ -5780,6 +5783,8 @@ summary = "Squash WEB-311 into main."
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(pr);
 
@@ -5847,6 +5852,8 @@ summary = "Squash WEB-311 into main."
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(teammate_pr);
 

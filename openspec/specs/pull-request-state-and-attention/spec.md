@@ -226,12 +226,13 @@ The system MUST model repository viewer permission, pull request author associat
 
 ### Requirement: Maintainer triage and merge-ready reviewer classification
 
-Open pull requests in `maintainer = true` repositories MUST be included on the board even without a review request or prior review, classifying unreviewed incoming pull requests without active change requests or open threads in "needs you" as `Needs triage`, and classifying approved, merge-ready maintainer-landed pull requests where the viewer has merge permission in "needs you" as `Ready to merge`.
+Open pull requests in `maintainer = true` repositories MUST appear on the board even without prior viewer involvement, classifying unreviewed PRs with complete thread evidence and zero open threads or change requests in "needs you" as `Needs triage`, and classifying approved, merge-ready maintainer-landed PRs with viewer merge access in "needs you" as `Ready to merge`.
 
 #### Scenario: Unreviewed external pull request on a maintainer repository enters needs you for triage
 
-- **WHEN** an external contributor opens an unrequested pull request on a `maintainer = true` repository with zero reviews, zero change requests, and zero open threads
+- **WHEN** an external contributor opens an unrequested pull request on a `maintainer = true` repository with zero reviews, zero change requests, complete review-thread evidence, and zero open threads
 - **THEN** the pull request appears in "needs you" with primary status `Needs triage` (with `Checks failed` or `Merge conflicts` as secondary context when present)
+- **AND** if review threads are truncated (`threads_truncated = true`), the pull request falls through to incomplete evidence rather than `Needs triage`
 - **AND** if another reviewer has already requested changes or opened unresolved threads without viewer involvement, the pull request stays in "waiting"
 
 #### Scenario: Approved maintainer-landed pull request moves to needs you ready to merge

@@ -6639,4 +6639,120 @@ rex_session = "web-app"
         assert!(!parsed[0].stopped);
         assert!(parsed[1].stopped);
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn start_workflow_clamps_pre_upgrade_cached_detailed_pr_to_hold_on_auto_team() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_dir = dir.path().join("api");
+        let home = dir.path().join("home");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&repo_dir).expect("repo dir");
+        let store = SqliteStore::open(dir.path().join("riposte.db"))
+            .await
+            .expect("store");
+        let clock = FakeClock::new(Timestamp::from_second(1_766_350_000).expect("ts"));
+        let skill_env = SkillEnv::new(Some(home.clone()), None, Some(data.clone()));
+        let _ = install_skills(
+            &skill_env,
+            &[AgentProvider::Claude],
+            &load_embedded_skills(),
+            &clock,
+            true,
+            |_, _| Ok(true),
+        )
+        .expect("install skills");
+
+        let cfg = Config::parse_str(
+            &format!(
+                r#"
+owners = ["acme"]
+
+[[team]]
+key = "API"
+repos = ["acme/api"]
+finish = "auto"
+
+[[repo]]
+name = "acme/api"
+folder = "{}"
+rex_session = "api"
+"#,
+                repo_dir.display()
+            ),
+            Path::new("/tmp/config.toml"),
+        )
+        .expect("config");
+
+        let env = StubEnv {
+            home: Some(home),
+            xdg_data_home: Some(data),
+            dirs: BTreeSet::from([repo_dir]),
+            binaries: BTreeSet::from(["claude".to_owned(), "rex".to_owned()]),
+            vars: BTreeMap::from([("REX_BLOCK".to_owned(), "block:riposte-self".to_owned())]),
+            ..StubEnv::default()
+        };
+        let runner = FakeRunner::default();
+        runner.set_response("claude", &["auth", "status"], 0, "{\"loggedIn\":true}", "");
+        runner.set_response(
+            "rex",
+            &["ls", "--json"],
+            0,
+            "{\"sessions\":[{\"id\":\"session:s1\",\"name\":\"api\"}]}",
+            "",
+        );
+        runner.set_prefix_response(
+            "rex",
+            &["run"],
+            0,
+            "{\"window_id\":\"window:w1\",\"block_ids\":[\"block:b1\"]}",
+            "",
+        );
+        runner.set_prefix_response("rex", &["window", "rename"], 0, "", "");
+
+        // Pre-upgrade cached detailed snapshot: detail_loaded = true, author_association = None,
+        // is_cross_repository = false. Must fail closed to Hold even on an `auto` team!
+        let mut legacy_cached = sample_pr("acme/api#301", "aiko", false, PrLifecycleState::Open);
+        legacy_cached.detail_loaded = true;
+        legacy_cached.author_association = None;
+        legacy_cached.is_cross_repository = false;
+
+        let started = start_workflow_session(
+            StartSessionRequest {
+                pr_key: legacy_cached.key.clone(),
+                workflow: WorkflowKind::Attack,
+                picker_override: None,
+                finish_override: None,
+                team_key: Some("API".to_owned()),
+                pull_request: Some(legacy_cached),
+                viewer: Some(Viewer::new("jonas")),
+                skills_override: None,
+            },
+            &cfg,
+            &store,
+            &runner,
+            &env,
+            &clock,
+        )
+        .await
+        .expect("launch succeeds clamped to Hold");
+        let StartSessionOutcome::StartedInRex { session, .. } = started else {
+            assert!(
+                matches!(started, StartSessionOutcome::StartedInRex { .. }),
+                "expected StartedInRex, got {started:?}"
+            );
+            return;
+        };
+        assert_eq!(session.finish_mode, FinishMode::Hold);
+        let rex_run = runner
+            .recorded()
+            .into_iter()
+            .find(|c| c.program == "rex" && c.args.first().map(String::as_str) == Some("run"))
+            .expect("rex run recorded");
+        assert!(
+            !rex_run.args.iter().any(|a| a.contains("--auto")),
+            "clamped launch must not pass --auto: {:?}",
+            rex_run.args
+        );
+    }
 }

@@ -144,9 +144,9 @@ The UI backend MUST support `UserAction::OpenCommit` validating a 7–40 charact
 
 ### Requirement: External-contributor finish-mode safety clamp
 
-When computing next-launch resolution for an open pull request from an external contributor, the UI backend MUST default `effective_finish` to `hold` even if the assigned team configures `finish = "auto"`, while still permitting explicit user-confirmed auto starts.
+When computing next-launch resolution for an open pull request from an external contributor or a non-author, non-bot pull request lacking trust association metadata (including pre-upgrade cached detailed snapshots), Riposte MUST default `effective_finish` to `hold` even if the assigned team configures `finish = "auto"`, while still permitting explicit user-confirmed auto starts.
 
-#### Scenario: External fork pull request defaults to hold on an auto-finish team
+#### Scenario: External fork and legacy cached non-author pull requests default to hold on an auto-finish team
 
-- **WHEN** team `API` sets `finish = "auto"` and an external contributor opens a fork pull request assigned to team `API`
-- **THEN** the published detail snapshot resolves `next_launch.effective_finish` to `hold` rather than `auto`
+- **WHEN** team `API` sets `finish = "auto"` and an external contributor opens a fork pull request assigned to team `API`, or a pre-upgrade cached non-author non-bot snapshot lacks `author_association`
+- **THEN** the resolved `next_launch.effective_finish` defaults to `hold` rather than `auto`

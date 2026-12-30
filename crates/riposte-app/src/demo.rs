@@ -21,10 +21,11 @@ use riposte_core::alert::format_tab_title;
 use riposte_core::board::{BoardContext, DEFAULT_RESPOND_WITHIN_SECS, assign_team, classify_board};
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
-    CheckConclusion, CheckStatus, LandingOwner, Mergeability, PrEvent, PrEventKind, PrKey,
-    PrLifecycleState, PullRequest, RepoMergeMethods, Review, ReviewRequest, ReviewThreadSummary,
-    ReviewVerdict, Viewer, has_effective_approval, is_direct_merge_eligible, is_merge_ready,
-    landing_owner, primary_role, should_clamp_default_finish_to_hold, viewer_can_land,
+    AuthorAssociation, CheckConclusion, CheckStatus, LandingOwner, Mergeability, PrEvent,
+    PrEventKind, PrKey, PrLifecycleState, PullRequest, RepoMergeMethods, Review, ReviewRequest,
+    ReviewThreadSummary, ReviewVerdict, Viewer, has_effective_approval, is_direct_merge_eligible,
+    is_merge_ready, landing_owner, primary_role, should_clamp_default_finish_to_hold,
+    viewer_can_land,
 };
 use riposte_core::week::{
     IsoWeek, ProviderParticipation, StuckPr, TrendDirection as CoreTrendDirection, WeekChartWindow,
@@ -1383,7 +1384,7 @@ fn build_initial_demo_state() -> DemoState {
             merge_queue_enabled: false,
             in_merge_queue: false,
             viewer_permission: None,
-            author_association: None,
+            author_association: Some(AuthorAssociation::Member),
             is_cross_repository: false,
             timeline: vec![
                 PrEvent {
@@ -1594,7 +1595,7 @@ fn build_initial_demo_state() -> DemoState {
             merge_queue_enabled: false,
             in_merge_queue: false,
             viewer_permission: None,
-            author_association: None,
+            author_association: Some(AuthorAssociation::Member),
             is_cross_repository: false,
             timeline: vec![
                 PrEvent {

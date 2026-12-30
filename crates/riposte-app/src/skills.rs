@@ -2518,12 +2518,14 @@ mod tests {
     fn extract_toml_code_blocks(markdown: &str) -> Vec<String> {
         let mut blocks = Vec::new();
         let mut in_toml = false;
+        let mut fence_indent = 0usize;
         let mut current = String::new();
         for line in markdown.lines() {
             let trimmed = line.trim();
             if !in_toml {
                 if trimmed == "```toml" {
                     in_toml = true;
+                    fence_indent = line.len().saturating_sub(line.trim_start().len());
                     current.clear();
                 }
                 continue;
@@ -2533,9 +2535,10 @@ mod tests {
                 blocks.push(std::mem::take(&mut current));
                 continue;
             }
-            // Strip common list-item indentation from fenced code blocks inside bullet items.
-            let unindented = line.strip_prefix("     ").unwrap_or(line);
-            current.push_str(unindented);
+            // Strip up to the opening fence's leading spaces from fenced code blocks in lists.
+            let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+            let strip = leading_spaces.min(fence_indent);
+            current.push_str(&line[strip..]);
             current.push('\n');
         }
         blocks
@@ -2550,13 +2553,17 @@ mod tests {
             (
                 SkillName::Attack,
                 Role::Reviewer,
-                &[HoldActionKind::Approve, HoldActionKind::ApproveAndMerge],
+                &[
+                    HoldActionKind::Approve,
+                    HoldActionKind::ApproveAndMerge,
+                    HoldActionKind::Merge,
+                ],
             ),
             (SkillName::Defend, Role::Author, &[HoldActionKind::Merge]),
             (
                 SkillName::Fleche,
                 Role::Lander,
-                &[HoldActionKind::ApproveAndMerge],
+                &[HoldActionKind::ApproveAndMerge, HoldActionKind::Approve],
             ),
         ];
 
@@ -2589,6 +2596,20 @@ mod tests {
                 assert!(
                     seen.contains(expected),
                     "{skill_name} must document a fenced TOML hold example for {expected:?}"
+                );
+            }
+            if skill_name == SkillName::Fleche {
+                assert!(
+                    asset
+                        .content
+                        .contains("Landing: maintainer (read-only — you cannot merge)"),
+                    "fleche/SKILL.md must document read-only approval-only handling"
+                );
+            }
+            if skill_name == SkillName::Attack {
+                assert!(
+                    asset.content.contains("omit `review` and `review_lines`"),
+                    "attack/SKILL.md must instruct omitting review fields for merge-only holds"
                 );
             }
         }

@@ -101,20 +101,33 @@ riposte ask acme/api#118 --role reviewer --text-file question.toml
 3. **When `Landing: maintainer (you can merge)` (review, approve, and merge):**
    - **Draft and stacked PR guardrails:** Never merge a draft pull request or a stacked pull request targeting a non-default base branch (`Base` != `default` in `riposte state`) without explicit user confirmation via `riposte ask`.
    - **If mergeability is clean (`Mergeable`), required checks pass, and zero open threads remain:**
-     - In **hold** mode (default), register a combined `action = "approve_and_merge"` hold (or `action = "merge"` if your approval is already recorded) with `impact`, exact `review_lines`, and `[merge]` (`method`, `base_branch`, `summary`):
+     - In **hold** mode (default):
+       - When approving and merging together, write a combined `action = "approve_and_merge"` plan with `impact`, exact `review_lines`, and `[merge]` (`method`, `base_branch`, `summary`):
 
-       ```toml
-       action = "approve_and_merge"
-       impact = "Approves and squash-merges the verified pull request into main."
-       review_lines = [
-         "Verified the changes and passing CI checks.",
-       ]
+         ```toml
+         action = "approve_and_merge"
+         impact = "Approves and squash-merges the verified pull request into main."
+         review_lines = [
+           "Verified the changes and passing CI checks.",
+         ]
 
-       [merge]
-       method = "squash"
-       base_branch = "main"
-       summary = "Approve and squash-merge verified pull request into main."
-       ```
+         [merge]
+         method = "squash"
+         base_branch = "main"
+         summary = "Approve and squash-merge verified pull request into main."
+         ```
+
+       - When your approval is **already recorded** (including step 2 after approving a protected branch), write a merge-only `action = "merge"` plan with `impact` and `[merge]` **only** — omit `review` and `review_lines` (merge-only holds reject approval review text):
+
+         ```toml
+         action = "merge"
+         impact = "Squash-merges the already-approved pull request into main."
+
+         [merge]
+         method = "squash"
+         base_branch = "main"
+         summary = "Squash-merge verified pull request into main."
+         ```
 
      - Run `riposte hold acme/api#118 --role reviewer --head <40-char-sha> --text-file plan.toml`.
      - On `GO <40-char-sha>`, submit the exact planned approval review (when using `approve_and_merge`), then run (omitting `--squash`/`--merge`/`--rebase` on merge-queue-protected branches while keeping `--match-head-commit`):

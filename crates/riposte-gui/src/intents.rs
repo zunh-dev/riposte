@@ -662,7 +662,9 @@ impl Inbox {
                                         | UserAction::OpenCommit { .. }
                                         | UserAction::OpenRelease { .. }
                                 ) || (matches!(action, UserAction::OpenRelease { .. })
-                                    && matches!(this.dialog, Some(Dialog::ReleaseNotes(_)))));
+                                    && matches!(this.dialog, Some(Dialog::ReleaseNotes(_)))))
+                                && !(matches!(action, UserAction::Refresh { .. })
+                                    && matches!(this.dialog, Some(Dialog::Launch(..))));
                             if close_dialog {
                                 this.dialog = None;
                                 this.dialog_feedback = None;

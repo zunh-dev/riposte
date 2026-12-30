@@ -136,7 +136,7 @@ Batched detail GraphQL queries MUST fetch read-only scalar fields `viewerPermiss
 
 ### Requirement: Opt-in maintainer repository overview discovery
 
-When at least one configured `[[repo]]` with `maintainer = true` belongs to configured `owners`, the overview query MUST include an open pull request search bucket scoped to those maintainer repositories, omit those repositories from the separate update-bot bucket to avoid redundant queries, and reserve 3 worst-case overview points when both update-bot and maintainer buckets are active (2 points otherwise).
+When at least one configured `[[repo]]` with `maintainer = true` belongs to configured `owners`, the overview query MUST include a paginated `maintainerPrs` bucket (omitting those repos from `botPrs` and reserving 3 points only when both buckets are active). Follow-up pages MUST stay within rolling budget and page caps; incomplete discovery MUST preserve unseen cached open snapshots in maintained repos as a partial refresh.
 
 #### Scenario: Maintainer repositories discover unrequested external pull requests without flooding other repos
 
@@ -148,3 +148,9 @@ When at least one configured `[[repo]]` with `maintainer = true` belongs to conf
 
 - **WHEN** every configured repository under `owners` sets `maintainer = true`
 - **THEN** the overview query omits the redundant update-bot bucket and stays within 4 buckets (2 worst-case points)
+
+#### Scenario: Paginated and incomplete maintainer discovery preserves open PRs past 50 results
+
+- **WHEN** `maintainerPrs` returns `pageInfo.hasNextPage = true` across maintained repositories
+- **THEN** Riposte fetches follow-up pages within rolling budget and per-refresh page bounds and merges PRs beyond the first 50 results
+- **AND** if pagination stops early due to budget, page limits, or a missing cursor, Riposte preserves unseen active cached snapshots (including bot PRs) in maintained repositories and returns a partial refresh without advancing `last_complete_refresh_at`

@@ -409,7 +409,10 @@ impl Inbox {
                         Some(FinishMode::Hold) => true,
                         Some(FinishMode::Auto) => matches!(&self.dialog,
                             Some(Dialog::Launch(key, kind, agent))
-                            if key == pr_key && kind == workflow && Some(agent) == provider_override.as_ref()),
+                            if key == pr_key
+                                && kind == workflow
+                                && Some(agent) == provider_override.as_ref()
+                                && !launcher::launch_permission_pending(&self.snapshot, key, *kind)),
                         None => false,
                     }
             }
@@ -1564,32 +1567,50 @@ impl Inbox {
                 ("Stop session?", confirmation(message, button))
             }
             Dialog::Launch(key, kind, p) => {
-                let viewer_can_land = self.snapshot.pr_details.get(key).map_or_else(
-                    || {
-                        self.snapshot
-                            .board
-                            .items
-                            .iter()
-                            .find(|i| &i.key == key)
-                            .is_some_and(|i| i.viewer_can_land)
-                    },
-                    |d| launcher::can_land_for_workflow(&self.snapshot, &d.pull_request, *kind),
-                );
-                let permission = launcher::permission(*kind, viewer_can_land);
-                let message = format!(
-                    "{} can {permission} {} without asking you first.",
-                    p.display_name(),
-                    key.slug()
-                );
-                let action = launch(key, *kind, Some(*p), FinishMode::Auto);
-                (
-                    match kind {
-                        WorkflowKind::Attack => "Start Attack with Auto?",
-                        WorkflowKind::Defend => "Start Defend with Auto?",
-                        WorkflowKind::Fleche => "Start Flèche with Auto?",
-                    },
-                    confirmation(message, self.primary("Start with Auto", action, cx)),
-                )
+                let title = match kind {
+                    WorkflowKind::Attack => "Start Attack with Auto?",
+                    WorkflowKind::Defend => "Start Defend with Auto?",
+                    WorkflowKind::Fleche => "Start Flèche with Auto?",
+                };
+                let permission_pending =
+                    launcher::launch_permission_pending(&self.snapshot, key, *kind);
+                if permission_pending {
+                    let message = format!(
+                        "Merge permissions for {} are not loaded yet. Refresh before confirming Auto so Riposte can verify whether {} may approve only or also merge.",
+                        key.slug(),
+                        p.display_name(),
+                    );
+                    let refresh = Send(UserAction::Refresh {
+                        force_pr: Some(key.clone()),
+                    });
+                    (
+                        title,
+                        confirmation(message, self.primary("Refresh permissions", refresh, cx)),
+                    )
+                } else {
+                    let viewer_can_land = self.snapshot.pr_details.get(key).map_or_else(
+                        || {
+                            self.snapshot
+                                .board
+                                .items
+                                .iter()
+                                .find(|i| &i.key == key)
+                                .is_some_and(|i| i.viewer_can_land)
+                        },
+                        |d| launcher::can_land_for_workflow(&self.snapshot, &d.pull_request, *kind),
+                    );
+                    let permission = launcher::permission(*kind, viewer_can_land);
+                    let message = format!(
+                        "{} can {permission} {} without asking you first.",
+                        p.display_name(),
+                        key.slug()
+                    );
+                    let action = launch(key, *kind, Some(*p), FinishMode::Auto);
+                    (
+                        title,
+                        confirmation(message, self.primary("Start with Auto", action, cx)),
+                    )
+                }
             }
             Dialog::Quit if self.busy() => (
                 "Quit Riposte?",

@@ -59,8 +59,8 @@ use crate::config::{
 };
 use crate::flows::{
     BudgetedPrDetail, FlowError, HoldReadObservation, HoldReadResult, HoldVerificationTracker,
-    fetch_and_verify_hold_revision, fetch_pr_detail_for_merge_verification,
-    fetch_pr_detail_for_workflow, resolve_viewer_budgeted, verify_hold_revision,
+    fetch_and_verify_hold_revision_with_maintainers, fetch_pr_detail_for_merge_verification,
+    fetch_pr_detail_for_workflow, resolve_viewer_budgeted, verify_hold_revision_with_maintainers,
 };
 use crate::github::{
     BackfillOutcome, BackfillPrHistoryResponse, BackfillResponse, BackfillSearchPageRequest,
@@ -2758,11 +2758,12 @@ impl LiveActor {
                                 is_cached: false,
                                 result: HoldReadResult::Detail(Some(Box::new(snap.pr))),
                             };
-                            let _ = verify_hold_revision(
+                            let _ = verify_hold_revision_with_maintainers(
                                 &store,
                                 &hold,
                                 obs,
                                 Some(hold_tracker.as_ref()),
+                                &maintainer_repos,
                                 observed_at,
                             )
                             .await;
@@ -2890,6 +2891,7 @@ impl LiveActor {
         let store = self.store.clone();
         let clock = self.clock.clone();
         let tracker = self.hold_tracker.clone();
+        let maintainer_repos = self.config_reloader.active_config().maintainer_repos();
         let refresh_gate = self.refresh_gate.clone();
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
@@ -2899,12 +2901,13 @@ impl LiveActor {
                 let _gate_guard = refresh_gate.lock_owned().await;
                 if let Some(hold) = matching_hold {
                     let hold_key = (hold.id.clone(), hold.revision);
-                    match fetch_and_verify_hold_revision(
+                    match fetch_and_verify_hold_revision_with_maintainers(
                         reader.as_ref(),
                         &store,
                         clock.as_ref(),
                         &hold,
                         tracker.as_ref(),
+                        &maintainer_repos,
                     )
                     .await
                     {
@@ -4257,18 +4260,20 @@ impl LiveActor {
             let store = self.store.clone();
             let clock = self.clock.clone();
             let tracker = self.hold_tracker.clone();
+            let maintainer_repos = self.config_reloader.active_config().maintainer_repos();
             let tx = bg_tx.clone();
 
             tokio::spawn(async move {
                 let res = tokio::select! {
                     biased;
                     () = child_cancel.cancelled() => return,
-                    outcome = fetch_and_verify_hold_revision(
+                    outcome = fetch_and_verify_hold_revision_with_maintainers(
                         reader.as_ref(),
                         &store,
                         clock.as_ref(),
                         &hold_clone,
                         tracker.as_ref(),
+                        &maintainer_repos,
                     ) => outcome,
                 };
                 let event = ActorEvent::HoldVerification {
@@ -5777,6 +5782,8 @@ quiet = "18:00-08:30"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(teammate_pr);
 
@@ -6261,6 +6268,8 @@ finish = "hold"
                         remaining: 4_900,
                         reset_at: None,
                     },
+                    maintainer_next_cursor: None,
+                    maintainer_discovery_incomplete: false,
                 })
             })
         }
@@ -6509,6 +6518,8 @@ finish = "hold"
                 remaining: 4_890,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader1.set_detail(mina_pr.clone());
 
@@ -6807,6 +6818,7 @@ finish = "hold"
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn serialized_full_and_targeted_refreshes_preserve_newest_pr_detail() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
@@ -6849,6 +6861,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         inner.set_detail(old_pr);
 
@@ -7106,6 +7120,8 @@ finish = "hold"
                         remaining: 4_900,
                         reset_at: None,
                     },
+                    maintainer_next_cursor: None,
+                    maintainer_discovery_incomplete: false,
                 })
             })
         }
@@ -7885,7 +7901,7 @@ finish = "hold"
 
         // Latch Verified before manual approval arrives.
         let seq1 = store.allocate_refresh_seq().await.expect("seq1");
-        let verified = verify_hold_revision(
+        let verified = crate::flows::verify_hold_revision(
             &store,
             &saved,
             HoldReadObservation {
@@ -7943,6 +7959,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(pr_approved);
 
@@ -8314,6 +8332,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         let mut cfg = LiveBackendConfig::new(
@@ -8430,6 +8450,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(pr1.clone());
         reader.set_detail(pr2.clone());
@@ -8495,6 +8517,8 @@ finish = "hold"
                 remaining: 4_899,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         clock.advance(Duration::from_secs(60));
         backend
@@ -8564,6 +8588,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(pr1.clone());
         reader.set_detail(pr2.clone());
@@ -8603,6 +8629,8 @@ finish = "hold"
                 remaining: 4_899,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         clock.advance(Duration::from_secs(60));
         backend
@@ -8683,6 +8711,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         let mut cfg = LiveBackendConfig::new(
@@ -8736,6 +8766,8 @@ finish = "hold"
                 remaining: 4_899,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         clock.advance(Duration::from_secs(60));
         backend
@@ -9193,6 +9225,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         let mut cfg = LiveBackendConfig::new(

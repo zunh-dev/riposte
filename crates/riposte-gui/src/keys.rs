@@ -542,7 +542,11 @@ impl Inbox {
                 Send(UserAction::StopSession { target: t.clone() })
             }
             (Dialog::Launch(key, kind, p), K::Confirm) => {
-                launch(key, *kind, Some(*p), FinishMode::Auto)
+                if launcher::launch_permission_pending(&self.snapshot, key, *kind) {
+                    Explain("Refresh PR permissions before starting Attack with Auto.")
+                } else {
+                    launch(key, *kind, Some(*p), FinishMode::Auto)
+                }
             }
             (Dialog::Quit, K::Confirm) if !self.busy() => ConfirmQuit,
             (Dialog::Notices, K::Acknowledge) => {

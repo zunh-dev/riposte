@@ -6728,3 +6728,167 @@ fn maintainer_landed_direct_merge_uses_attack_fallback_and_read_only_author_hide
         ));
     });
 }
+
+#[gpui_kit::test]
+fn attack_auto_launch_requires_permission_refresh_before_confirming(cx: &mut TestAppContext) {
+    use super::{FinishMode, WorkflowKind};
+    use riposte_core::pull::{AuthorAssociation, PrKey, ViewerPermission};
+
+    let t = TestInbox::new(cx);
+    t.click(cx, "category-All PRs");
+    t.draw(cx);
+
+    // Stop DemoBackend's pre-seeded Codex session on acme/api#118 so launching Attack creates a
+    // brand-new session rather than focusing the pre-seeded demo session.
+    let ext_key = PrKey::parse("acme/api#118").expect("key");
+    t.update(cx, |v, w, cx| {
+        if let Some(sess) = v
+            .snapshot
+            .pr_details
+            .get(&ext_key)
+            .and_then(|d| d.session.as_ref())
+        {
+            v.dispatch(
+                super::UserAction::StopSession {
+                    target: riposte_app::agent::SessionTarget {
+                        pr_key: ext_key.clone(),
+                        session_id: sess.session.session_id.clone(),
+                    },
+                },
+                w,
+                cx,
+            );
+        }
+    });
+    t.wait(cx, |v, _| {
+        v.snapshot
+            .pr_details
+            .get(&ext_key)
+            .and_then(|d| d.session.as_ref())
+            .is_none_or(|s| s.session.stopped)
+    });
+
+    // Configure an overview-only external fork PR with viewer_permission = None.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.is_demo = false;
+        let d = s.pr_details.get_mut(&ext_key).expect("detail 118");
+        d.session = None;
+        d.open_hold = None;
+        d.open_question = None;
+        d.pull_request.detail_loaded = false;
+        d.pull_request.viewer_permission = None;
+        d.pull_request.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        d.pull_request.is_cross_repository = true;
+        if let Some(item) = s.board.items.iter_mut().find(|i| i.key == ext_key) {
+            item.viewer_can_land = false;
+            item.is_external_contributor = true;
+        }
+        v.receive(Arc::new(s), w, cx);
+        v.act(super::Intent::Select(ext_key.clone()), w, cx);
+    });
+    t.draw(cx);
+
+    // Switch finish to Auto and open the Launch confirmation dialog.
+    t.click(cx, "Auto");
+    t.click(cx, "Start Attack");
+    t.draw(cx);
+
+    // Must block Start with Auto, refuse `y` and `can_submit`, and offer Refresh permissions.
+    t.update(cx, |v, w, _| {
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::Launch(k, WorkflowKind::Attack, _)) if k == &ext_key
+        ));
+        let modal = w.within("dialog-card");
+        assert!(modal.try_find("Start with Auto").is_none());
+        assert!(modal.try_find("Refresh permissions").is_some());
+        let d = v.current().expect("current");
+        let super::Intent::Send(auto_action) = super::decisions::launch(
+            &ext_key,
+            WorkflowKind::Attack,
+            Some(d.next_launch.provider),
+            FinishMode::Auto,
+        ) else {
+            panic!("expected launch action");
+        };
+        assert!(!v.can_submit(&auto_action));
+    });
+
+    t.keys(cx, "y");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(v.current().expect("current").session.is_none());
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::Launch(k, WorkflowKind::Attack, _)) if k == &ext_key
+        ));
+    });
+
+    // Clicking Refresh permissions keeps Dialog::Launch open while details load.
+    t.click(cx, "Refresh permissions");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::Launch(k, WorkflowKind::Attack, _)) if k == &ext_key
+        ));
+    });
+
+    // Once refreshed details arrive with Read permission, dialog offers Start with Auto
+    // promising approval only (not merge).
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.is_demo = false;
+        let d = s.pr_details.get_mut(&ext_key).expect("detail 118");
+        d.session = None;
+        d.open_hold = None;
+        d.open_question = None;
+        d.pull_request.detail_loaded = true;
+        d.pull_request.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        d.pull_request.is_cross_repository = true;
+        d.pull_request.viewer_permission = Some(ViewerPermission::Read);
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        let modal = w.within("dialog-card");
+        assert!(modal.try_find("Refresh permissions").is_none());
+        assert!(modal.try_find("Start with Auto").is_some());
+        assert!(!super::launcher::can_land_for_workflow(
+            &v.snapshot,
+            &v.snapshot.pr_details.get(&ext_key).unwrap().pull_request,
+            WorkflowKind::Attack,
+        ));
+    });
+
+    // If refreshed details instead report Write permission, dialog reflects approve and merge
+    // and confirming launches Attack with Auto.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.is_demo = false;
+        let d = s.pr_details.get_mut(&ext_key).expect("detail 118");
+        d.pull_request.detail_loaded = true;
+        d.pull_request.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        d.pull_request.is_cross_repository = true;
+        d.pull_request.viewer_permission = Some(ViewerPermission::Write);
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        let modal = w.within("dialog-card");
+        assert!(modal.try_find("Start with Auto").is_some());
+        assert!(super::launcher::can_land_for_workflow(
+            &v.snapshot,
+            &v.snapshot.pr_details.get(&ext_key).unwrap().pull_request,
+            WorkflowKind::Attack,
+        ));
+    });
+    t.click(cx, "Start with Auto");
+    t.wait(cx, |v, _| {
+        v.current().unwrap().session.as_ref().is_some_and(|s| {
+            s.session.role == riposte_core::agent::Role::Reviewer
+                && s.session.finish_mode == FinishMode::Auto
+        })
+    });
+}

@@ -21,6 +21,7 @@ mod tests {
         format_state_report, format_watch_outcome, link_or_update_session, parse_hold_plan_input,
         parse_pr_arg, parse_question_input, run_ask, run_ask_settled, run_done, run_history,
         run_hold, run_state, run_watch, verify_hold_revision,
+        verify_hold_revision_with_maintainers,
     };
     use riposte_app::github::{
         DetailResponse, EventStreamSupport, FixtureReader, GitHubError, GitHubReader,
@@ -2337,6 +2338,7 @@ mod tests {
                         role: Role::Author,
                         head_sha: head,
                         plan,
+                        maintainer_repos: Vec::new(),
                         session_ctx: SessionContext {
                             provider: Some(AgentProvider::Claude),
                             session_id: Some("sess-hold".to_owned()),
@@ -2425,6 +2427,7 @@ mod tests {
                     role: Role::Lander,
                     head_sha: head,
                     plan,
+                    maintainer_repos: Vec::new(),
                     session_ctx: ctx,
                 },
             )
@@ -2700,6 +2703,7 @@ mod tests {
                         role: Role::Author,
                         head_sha,
                         plan,
+                        maintainer_repos: Vec::new(),
                         session_ctx: SessionContext {
                             provider: Some(AgentProvider::Claude),
                             session_id: Some("sess-race".to_owned()),
@@ -3020,6 +3024,7 @@ mod tests {
                         role: Role::Author,
                         head_sha,
                         plan,
+                        maintainer_repos: Vec::new(),
                         session_ctx: SessionContext {
                             provider: Some(AgentProvider::Claude),
                             session_id: Some("sess-e2e-fp".to_owned()),
@@ -3108,6 +3113,7 @@ mod tests {
                         role: Role::Author,
                         head_sha,
                         plan,
+                        maintainer_repos: Vec::new(),
                         session_ctx: SessionContext {
                             provider: Some(AgentProvider::Claude),
                             session_id: Some("sess-cancel-final".to_owned()),
@@ -3515,6 +3521,7 @@ mod tests {
                         role: Role::Author,
                         head_sha,
                         plan,
+                        maintainer_repos: Vec::new(),
                         session_ctx: SessionContext {
                             provider: Some(AgentProvider::Claude),
                             session_id: Some("sess-hold-stalled".to_owned()),
@@ -5250,6 +5257,7 @@ mod tests {
                         role: Role::Reviewer,
                         head_sha: head,
                         plan,
+                        maintainer_repos: Vec::new(),
                         session_ctx: SessionContext {
                             provider: Some(AgentProvider::Claude),
                             session_id: Some("sess-no-ci-go".to_owned()),
@@ -5736,6 +5744,7 @@ mod tests {
                         role: Role::Reviewer,
                         head_sha: head,
                         plan,
+                        maintainer_repos: Vec::new(),
                         session_ctx: SessionContext {
                             provider: Some(AgentProvider::Claude),
                             session_id: Some("sess-pending-go".to_owned()),
@@ -6675,5 +6684,251 @@ mod tests {
             .expect("verify approve");
             assert_eq!(res.verification, HoldVerification::Verified);
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn reviewer_merge_holds_require_maintainer_landing_and_recheck_before_go() {
+        use riposte_core::pull::{AuthorAssociation, ViewerPermission};
+
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_520_000);
+        let head = sha('e');
+
+        // Seed a Reviewer session in SQLite so verify_hold_revision_with_maintainers resolves Role::Reviewer.
+        let reviewer_session = link_or_update_session(
+            &store,
+            &PrKey::parse("acme/api#206").expect("key"),
+            Role::Reviewer,
+            &SessionContext {
+                session_id: Some("sess-rev-guard".to_owned()),
+                provider: Some(AgentProvider::Claude),
+                ..SessionContext::default()
+            },
+            false,
+            t0,
+        )
+        .await
+        .expect("link reviewer session");
+
+        // 1. Author-landed Member PR with Write permission on a NON-maintainer repo:
+        //    reviewer Merge & ApproveAndMerge MUST supersede; Approve still verifies.
+        let mut member_pr = make_pr("acme/api#206", "aiko", &head, t0);
+        member_pr.viewer_permission = Some(ViewerPermission::Write);
+        member_pr.author_association = Some(AuthorAssociation::Member);
+        member_pr.is_cross_repository = false;
+        member_pr.mergeability = Mergeability::Mergeable;
+        member_pr.reviews = vec![Review {
+            author: "mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: t0,
+            is_bot: false,
+            commit_sha: Some(head.clone()),
+        }];
+
+        for action_kind in [HoldActionKind::Merge, HoldActionKind::ApproveAndMerge] {
+            let mut hold = make_merge_hold(
+                &format!("h-rev-member-{action_kind:?}"),
+                &reviewer_session.session_id,
+                member_pr.key.clone(),
+                &head,
+                t0,
+            );
+            hold.action_kind = action_kind;
+            if action_kind == HoldActionKind::ApproveAndMerge {
+                hold.review_lines = vec!["LGTM".to_owned()];
+            }
+            let saved = store
+                .upsert_hold_replacing_open(hold, t0)
+                .await
+                .expect("save");
+            let res = verify_hold_revision_with_maintainers(
+                &store,
+                &saved,
+                obs(
+                    20,
+                    t0 + SignedDuration::from_secs(5),
+                    false,
+                    HoldReadResult::Detail(Some(Box::new(member_pr.clone()))),
+                ),
+                None,
+                &[],
+                t0 + SignedDuration::from_secs(6),
+            )
+            .await
+            .expect("verify member");
+            assert_eq!(
+                res.verification,
+                HoldVerification::Superseded {
+                    reason: StaleReason::PlanChanged,
+                },
+                "reviewer {action_kind:?} must fail closed on author-landed member PR"
+            );
+        }
+
+        // 2. External fork PR with missing viewer_permission: reviewer merge holds MUST supersede;
+        //    Approve-only hold STILL verifies cleanly.
+        let mut ext_unknown_perm = member_pr.clone();
+        ext_unknown_perm.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        ext_unknown_perm.is_cross_repository = true;
+        ext_unknown_perm.viewer_permission = None;
+
+        let mut ext_hold = make_merge_hold(
+            "h-rev-ext-noperm",
+            &reviewer_session.session_id,
+            ext_unknown_perm.key.clone(),
+            &head,
+            t0,
+        );
+        ext_hold.action_kind = HoldActionKind::ApproveAndMerge;
+        ext_hold.review_lines = vec!["LGTM".to_owned()];
+        let saved_ext = store
+            .upsert_hold_replacing_open(ext_hold, t0)
+            .await
+            .expect("save ext");
+        let res_ext = verify_hold_revision_with_maintainers(
+            &store,
+            &saved_ext,
+            obs(
+                21,
+                t0 + SignedDuration::from_secs(5),
+                false,
+                HoldReadResult::Detail(Some(Box::new(ext_unknown_perm.clone()))),
+            ),
+            None,
+            &[],
+            t0 + SignedDuration::from_secs(6),
+        )
+        .await
+        .expect("verify ext missing perm");
+        assert_eq!(
+            res_ext.verification,
+            HoldVerification::Superseded {
+                reason: StaleReason::PlanChanged,
+            }
+        );
+
+        let mut ext_approve = make_merge_hold(
+            "h-rev-ext-approve",
+            &reviewer_session.session_id,
+            ext_unknown_perm.key.clone(),
+            &head,
+            t0,
+        );
+        ext_approve.action_kind = HoldActionKind::Approve;
+        ext_approve.review_lines = vec!["Looks good.".to_owned()];
+        ext_approve.merge_plan = None;
+        let saved_approve = store
+            .upsert_hold_replacing_open(ext_approve, t0)
+            .await
+            .expect("save ext approve");
+        let res_approve = verify_hold_revision_with_maintainers(
+            &store,
+            &saved_approve,
+            obs(
+                22,
+                t0 + SignedDuration::from_secs(5),
+                false,
+                HoldReadResult::Detail(Some(Box::new(ext_unknown_perm))),
+            ),
+            None,
+            &[],
+            t0 + SignedDuration::from_secs(6),
+        )
+        .await
+        .expect("verify ext approve");
+        assert_eq!(res_approve.verification, HoldVerification::Verified);
+
+        // 3. End-to-end run_hold on maintainer repo with Write permission: verifies cleanly, and
+        //    if permission drops to Read right before final GO recheck, returns Stale (never GO!).
+        tokio::time::pause();
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        let mut maint_pr = member_pr.clone();
+        maint_pr.viewer_permission = Some(ViewerPermission::Write);
+        reader.set_detail(maint_pr.clone());
+
+        let clock = Arc::new(TokioSyncedClock::new(t0));
+        let cancel = CancellationToken::new();
+        let plan = parse_hold_plan_input(
+            r#"
+action = "approve_and_merge"
+impact = "Approves and squash-merges."
+review_lines = ["LGTM"]
+
+[merge]
+method = "squash"
+base_branch = "main"
+summary = "Squash-merge into main."
+"#,
+            Role::Reviewer,
+        )
+        .expect("parse plan");
+
+        let hold_handle = tokio::spawn({
+            let reader = reader.clone();
+            let store = store.clone();
+            let clock = clock.clone();
+            let cancel = cancel.clone();
+            let pr_key = maint_pr.key.clone();
+            let head = head.clone();
+            async move {
+                run_hold(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &cancel,
+                    HoldRequest {
+                        pr_key,
+                        role: Role::Reviewer,
+                        head_sha: head,
+                        plan,
+                        session_ctx: SessionContext {
+                            session_id: Some("sess-rev-guard".to_owned()),
+                            provider: Some(AgentProvider::Claude),
+                            ..SessionContext::default()
+                        },
+                        maintainer_repos: vec!["acme/api".to_owned()],
+                    },
+                )
+                .await
+            }
+        });
+
+        let open_verified = wait_for_open_verified_hold(&store).await;
+        assert_eq!(open_verified.verification, HoldVerification::Verified);
+
+        // Downgrade permission to Read before user confirms Go -> final recheck MUST return Stale!
+        let mut downgraded = maint_pr.clone();
+        downgraded.viewer_permission = Some(ViewerPermission::Read);
+        reader.set_detail(downgraded);
+
+        let dec = store
+            .decide_hold(
+                HoldDecisionRequest {
+                    hold_id: open_verified.id.clone(),
+                    revision: open_verified.revision,
+                    session_id: open_verified.session_id.clone(),
+                    pr_key: open_verified.pr_key.clone(),
+                    head_sha: open_verified.head_sha.clone(),
+                    decision: HoldDecision::Go,
+                },
+                clock.now(),
+            )
+            .await
+            .expect("apply go");
+        assert!(matches!(dec, HoldDecisionOutcome::Accepted(_)));
+
+        advance_and_settle(Duration::from_secs(3)).await;
+        let outcome = hold_handle.await.expect("join").expect("hold outcome");
+        assert!(
+            matches!(
+                outcome,
+                HoldOutcome::Stale {
+                    reason: StaleReason::PlanChanged,
+                    ..
+                }
+            ),
+            "permission drop before final GO recheck must emit Stale(PlanChanged), got {outcome:?}"
+        );
     }
 }

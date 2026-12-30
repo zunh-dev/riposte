@@ -1396,9 +1396,10 @@ pub const fn is_external_contributor_pr(pr: &PullRequest) -> bool {
 /// Returns `true` when launching an agent on `pr` MUST clamp the default finish mode to
 /// [`FinishMode::Hold`] even on a `finish = "auto"` team.
 ///
-/// Clamps external-contributor PRs and fails closed on overview-only non-author PRs whose trust
-/// metadata (`author_association`) has not yet been loaded, while preserving `finish = "auto"` for
-/// the viewer's own PRs and in-repo update bots.
+/// Clamps external-contributor PRs and fails closed whenever non-author, non-bot trust metadata
+/// (`author_association`) is absent — including pre-upgrade cached detailed snapshots and
+/// overview-only snapshots — while preserving `finish = "auto"` for the viewer's own PRs,
+/// in-repo update bots, and affirmatively trusted org members/collaborators.
 pub fn should_clamp_default_finish_to_hold(
     pr: &PullRequest,
     viewer: &Viewer,
@@ -1413,7 +1414,7 @@ pub fn should_clamp_default_finish_to_hold(
     if is_external_contributor_pr(pr) {
         return true;
     }
-    !pr.detail_loaded && pr.author_association.is_none()
+    pr.author_association.is_none()
 }
 
 /// Determines who is responsible for merging `pr` once approved and green.
@@ -5504,14 +5505,23 @@ mod tests {
             &custom_bots
         ));
 
-        // 4. Overview-only non-author PR without author_association fails CLOSED to Hold,
-        //    while overview-only Member PR and viewer's own PR do not clamp.
-        let mut ov_unknown = base_pr();
-        ov_unknown.key = PrKey::parse("acme/api#503").expect("k");
-        ov_unknown.author = "aiko".to_owned();
+        // 4. Non-author, non-bot PRs without `author_association` fail CLOSED to Hold even when
+        //    `detail_loaded = true` (pre-upgrade cached snapshot) or `detail_loaded = false`,
+        //    while affirmatively trusted Member PRs and viewer's own PRs do not clamp.
+        let mut legacy_cached_detailed = base_pr();
+        legacy_cached_detailed.key = PrKey::parse("acme/api#503").expect("k");
+        legacy_cached_detailed.author = "aiko".to_owned();
+        legacy_cached_detailed.detail_loaded = true;
+        legacy_cached_detailed.author_association = None;
+        legacy_cached_detailed.is_cross_repository = false;
+        assert!(should_clamp_default_finish_to_hold(
+            &legacy_cached_detailed,
+            &viewer,
+            &custom_bots
+        ));
+
+        let mut ov_unknown = legacy_cached_detailed;
         ov_unknown.detail_loaded = false;
-        ov_unknown.author_association = None;
-        ov_unknown.is_cross_repository = false;
         assert!(should_clamp_default_finish_to_hold(
             &ov_unknown,
             &viewer,

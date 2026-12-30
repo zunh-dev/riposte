@@ -426,6 +426,7 @@ When an idle open PR is eligible for direct merge (authored or approved maintain
 
 - **WHEN** an idle approved maintainer-landed pull request with merge access is merge-ready
 - **THEN** Desktop Details displays a primary **Merge…** callout above a secondary **Start Attack** launcher whose explanation and auto-launch confirmation state that the agent can approve and merge
+- **AND** when `Attack` with `Auto` is opened on a pull request whose landing permissions are not yet loaded (for example an overview-only external or maintainer-repo pull request with absent `viewer_permission`), the confirmation dialog MUST require refreshing PR permissions before enabling **Start with Auto** so the agent never merges beyond the confirmed scope
 
 #### Scenario: Confirm merge modal pins SHA, filters allowed methods, freezes on stale updates, and falls back to Defend on error
 

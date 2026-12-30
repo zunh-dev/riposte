@@ -173,10 +173,10 @@ Hold verification MUST treat cached/pre-hold reads as lagging cache, discard out
 - **AND** when a routine refresh fetches fresh details for a pull request with an open hold showing a new commit, new approval or review change, or check failure, the hold is immediately re-verified and permanently superseded without extra GitHub requests
 - **AND** starting `riposte watch` for a session closes any open hold belonging to that session as gone, while `riposte state` closes any expired open hold (>= 90 seconds without a heartbeat) for that session as gone
 
-#### Scenario: Merge and approve_and_merge holds fail closed on read-only or triage repository permission
+#### Scenario: Merge and approve_and_merge holds fail closed on ineligible or read-only permission
 
-- **WHEN** a `Merge` or `ApproveAndMerge` hold is verified against a pull request whose repository `viewerPermission` is `Read` or `Triage`
-- **THEN** verification permanently supersedes the hold with `PlanChanged`
+- **WHEN** a `Merge` or `ApproveAndMerge` hold is verified against a pull request whose repository `viewerPermission` is `Read` or `Triage`, or when a `Role::Reviewer` merge or `ApproveAndMerge` hold fails `viewer_can_land` (such as an author-landed member PR on a non-maintainer repository or an external PR with missing `viewerPermission`)
+- **THEN** verification permanently supersedes the hold with `PlanChanged` both before enabling confirmation and during the final pre-`GO` re-check
 - **AND** an `Approve` hold on the same pull request still verifies cleanly
 
 ### Requirement: Hold decision polling, final GitHub re-check, and cancellation

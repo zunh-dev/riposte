@@ -18,6 +18,43 @@ pub fn can_land_for_workflow(
     riposte_core::pull::viewer_can_land(pr, kind.role(), &maintainer_repos)
 }
 
+/// Returns `true` when starting `Attack` with `Auto` cannot yet guarantee whether the agent will
+/// only approve or also merge (for example, an overview-only external PR whose `viewerPermission`
+/// has not been fetched yet, or a live cached PR missing `authorAssociation`).
+pub fn auto_permission_pending(
+    snapshot: &DashboardSnapshot,
+    pr: &riposte_core::pull::PullRequest,
+    kind: WorkflowKind,
+) -> bool {
+    if kind != WorkflowKind::Attack {
+        return false;
+    }
+    if pr.viewer_permission.is_some_and(|perm| !perm.can_merge()) {
+        return false;
+    }
+    let maintainer_repos = snapshot.config.maintainer_repos();
+    let maintainer_landing = riposte_core::pull::landing_owner(pr, kind.role(), &maintainer_repos)
+        == riposte_core::pull::LandingOwner::Maintainer;
+    if maintainer_landing {
+        return pr.viewer_permission.is_none();
+    }
+    !snapshot.is_demo && !pr.author_is_bot && pr.author_association.is_none()
+}
+
+/// Checks whether an `Auto` launch confirmation for `key` must wait for fresh PR permissions.
+pub fn launch_permission_pending(
+    snapshot: &DashboardSnapshot,
+    key: &PrKey,
+    kind: WorkflowKind,
+) -> bool {
+    snapshot
+        .pr_details
+        .get(key)
+        .map_or(kind == WorkflowKind::Attack, |d| {
+            auto_permission_pending(snapshot, &d.pull_request, kind)
+        })
+}
+
 pub fn permission(kind: WorkflowKind, viewer_can_land: bool) -> &'static str {
     match (kind, viewer_can_land) {
         (WorkflowKind::Attack | WorkflowKind::Fleche, true) => "approve and merge",
@@ -32,12 +69,16 @@ fn explanation(
     kind: WorkflowKind,
     finish: FinishMode,
     viewer_can_land: bool,
+    permission_pending: bool,
 ) -> String {
     let name = agent.display_name();
     if kind == WorkflowKind::Defend && !viewer_can_land {
         return format!("{name} will address review feedback without merging.");
     }
     if finish == FinishMode::Auto {
+        if permission_pending {
+            return format!("Refresh permissions before letting {name} run Attack with Auto.");
+        }
         return format!(
             "{name} can {} without asking.",
             permission(kind, viewer_can_land)
@@ -271,6 +312,7 @@ impl Inbox {
                     workflow,
                     finish,
                     can_land_for_workflow(&self.snapshot, &d.pull_request, workflow),
+                    auto_permission_pending(&self.snapshot, &d.pull_request, workflow),
                 ),
                 13.,
                 if finish == FinishMode::Auto {
