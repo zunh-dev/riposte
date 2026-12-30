@@ -25,10 +25,10 @@ rows:
 17 |│ f / F Flèche hold/auto                 │|
 18 |│ p Pick agent                           │|
 19 |│ g Go ahead                             │|
-20 |│ n Not yet                              │|
-21 |│ t Open agent                           │|
-22 |│ x Stop session                         │|
-23 |│ o Open browser                         │|
+20 |│ M Merge ready PR                       │|
+21 |│ n Not yet                              │|
+22 |│ t Open agent                           │|
+23 |│ x Stop session                         │|
 style_runs:
 00: [0..2:fg=#A3ACBA bg=- mod=-] [2..16:fg=#EBEDF2 bg=- mod=B] [16..42:fg=#A3ACBA bg=- mod=-]
 01: [0..1:fg=#A3ACBA bg=- mod=-] [4..10:fg=#EBEDF2 bg=- mod=-] [17..23:fg=#B5BDCA bg=- mod=-] [31..37:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
@@ -50,9 +50,9 @@ style_runs:
 17: [0..1:fg=#A3ACBA bg=- mod=-] [2..24:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 18: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 19: [0..1:fg=#A3ACBA bg=- mod=-] [2..12:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-20: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-21: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
-22: [0..1:fg=#A3ACBA bg=- mod=-] [2..16:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+20: [0..1:fg=#A3ACBA bg=- mod=-] [2..18:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+21: [0..1:fg=#A3ACBA bg=- mod=-] [2..11:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
+22: [0..1:fg=#A3ACBA bg=- mod=-] [2..14:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 23: [0..1:fg=#A3ACBA bg=- mod=-] [2..16:fg=#EBEDF2 bg=- mod=-] [41..42:fg=#A3ACBA bg=- mod=-]
 hit_rects:
 [1, 14) x [0, 3) Overlay -> ModalBack

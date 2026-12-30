@@ -354,6 +354,7 @@ impl Editor {
             }
             Shortcuts => {
                 for (binding, name) in [
+                    (Binding::Merge, "Direct merge ready PR"),
                     (Binding::Browser, "Open in browser"),
                     (Binding::Find, "Find pull requests"),
                     (Binding::PickAgent, "Pick agent"),

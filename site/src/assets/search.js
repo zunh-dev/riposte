@@ -45,7 +45,7 @@
     "cfg-keys": "keymap rebind shortcuts",
     keymap: "keys shortcuts bindings",
     "decision-keys": "confirm_stop confirm acknowledge option_1 reply delegate note reset_agent",
-    "board-keys": "go_ahead not_yet pick_agent start_auto fleche_auto previous_team next_team team_0",
+    "board-keys": "go_ahead merge not_yet pick_agent start_auto fleche_auto previous_team next_team team_0",
     "editing-keys": "backtab apply_filter previous_result next_result scroll_up scroll_down page_up page_down",
     cli: "commands flags exit codes",
     "cli-protocol": "--session-id --agent heartbeat watch hold ask state history done",

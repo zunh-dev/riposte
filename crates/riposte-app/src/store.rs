@@ -6150,6 +6150,9 @@ mod tests {
             review_threads: vec![],
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![],
         }
     }

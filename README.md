@@ -212,7 +212,7 @@ Choose a numbered option, press `r` to write a reply, or press `l` to let the ag
 
 </details>
 
-**Riposte only reads GitHub.** The agent runs with your permissions and can post reviews, push fixes, approve, or merge. Holds rely on the agent following instructions. Keep [branch protection](docs/security.md#residual-risks) in place.
+**Riposte’s GitHub GraphQL queries are strictly read-only.** The sole direct GitHub write is an explicitly confirmed, commit-pinned merge for an idle, ready-to-merge PR you authored. Agents run with your permissions and can post reviews, push fixes, approve, or merge. Holds rely on the agent following instructions. Keep [branch protection](docs/security.md#residual-risks) in place.
 
 ## On a phone
 

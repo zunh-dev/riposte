@@ -1603,6 +1603,7 @@ impl Inbox {
                 .is_some_and(|editor| editor.saving || editor.is_dirty()),
             Some(
                 Dialog::Hold { .. }
+                | Dialog::Merge { .. }
                 | Dialog::Ask(..)
                 | Dialog::Session(_)
                 | Dialog::Launch(..)

@@ -24,8 +24,8 @@ use riposte_app::config::KeyAction as Binding;
 use riposte_app::{
     agent::{SessionHost, SessionTarget},
     backend::{
-        ActionOutcome, DashboardSnapshot, LiveBackend, LiveBackendConfig, PrDetailSnapshot,
-        SessionSnapshot, UiBackend, UserAction,
+        ActionOutcome, DashboardSnapshot, DirectMergeRequest, LiveBackend, LiveBackendConfig,
+        PrDetailSnapshot, SessionSnapshot, UiBackend, UserAction,
     },
     config::{ConfigReloader, resolve_config_path},
     demo::DemoBackend,
@@ -984,6 +984,8 @@ enum Intent {
     Send(UserAction),
     Pick(PrKey, Option<AgentProvider>),
     ConfigureLaunch(launcher::Choice),
+    SelectMergeMethod(riposte_core::agent::MergeMethod),
+    FallbackDefendFromMerge(PrKey),
     Focus,
     Expand,
     Collapse,

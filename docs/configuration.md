@@ -203,7 +203,7 @@ Controls `riposte watch` polling and burst settling while coding agents wait for
 
 Both interfaces use the same board bindings. [Desktop shortcuts](gui-design.md#keyboard-and-decisions) also let you leave the embedded terminal and open Settings. Use the action names and defaults in the [keymap](design.md#default-keymap). Bind an action to a single character (case sensitive) or a named key (`enter`, `space`, `tab`, `backtab`, `up`, `down`, `left`, `right`, `pageup`, `pagedown`, `esc`). Each override replaces that action's defaults. For example, `browser = "b"` frees `o` on the board.
 
-Reject duplicate bindings within a focus context, including collisions with retained defaults. A shared key across mutually exclusive contexts is valid. Reserve physical Enter for `main`, `send`, `apply_filter` and `write_report`. In particular, reject it for `go_ahead`, `confirm`, `confirm_stop`, `start_auto` and `fleche_auto`.
+Reject duplicate bindings within a focus context, including collisions with retained defaults. A shared key across mutually exclusive contexts is valid. Reserve physical Enter for `main`, `send`, `apply_filter` and `write_report`. In particular, reject it for `go_ahead`, `merge`, `confirm`, `confirm_stop`, `start_auto` and `fleche_auto`.
 
 Printable characters, including space, must always reach the text field. Require named non-printable keys for every action active in Editor or Search, including shared actions (`back`, `send`, `apply_filter`, `previous_result`, `next_result`, `page_up`, `page_down`). For example, reject `back = "z"` and `send = "space"`. Keep the last valid map on reload errors.
 

@@ -3831,6 +3831,9 @@ mod tests {
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![
                 PrEvent {
                     id: "ev-1".to_owned(),
@@ -6033,6 +6036,9 @@ summary = "Squash WEB-311 into main."
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: Vec::new(),
         };
         reader.set_backfill_prs("acme", vec![pr]);

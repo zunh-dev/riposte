@@ -351,6 +351,36 @@ pub enum MergeMethod {
 }
 
 impl MergeMethod {
+    /// Canonical display order for repository merge strategies.
+    pub const ALL: [Self; 3] = [Self::Squash, Self::Merge, Self::Rebase];
+
+    /// Short display label for buttons and selectors.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Squash => "Squash",
+            Self::Merge => "Merge",
+            Self::Rebase => "Rebase",
+        }
+    }
+
+    /// Plain-English verb phrase matching confirmation headings.
+    pub const fn action_phrase(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::Squash => "squash-merge",
+            Self::Rebase => "rebase and merge",
+        }
+    }
+
+    /// Exact `gh pr merge` strategy flag.
+    pub const fn gh_flag(self) -> &'static str {
+        match self {
+            Self::Merge => "--merge",
+            Self::Squash => "--squash",
+            Self::Rebase => "--rebase",
+        }
+    }
+
     /// Plain-English action phrase for the merge target branch.
     pub fn describe(self, base_branch: &str) -> String {
         let clean_base = clean_single_line(base_branch);

@@ -10,11 +10,13 @@ use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use riposte_core::agent::MergeMethod;
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-    PullRequest, Review, ReviewDecision, ReviewRequest, ReviewTarget, ReviewThreadSummary,
-    ReviewVerdict, Viewer, is_update_bot, is_valid_github_login, is_valid_github_owner,
+    PullRequest, RepoMergeMethods, Review, ReviewDecision, ReviewRequest, ReviewTarget,
+    ReviewThreadSummary, ReviewVerdict, Viewer, is_update_bot, is_valid_github_login,
+    is_valid_github_owner,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -596,6 +598,9 @@ impl OverviewItem {
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: Vec::new(),
         })
     }
@@ -2875,6 +2880,8 @@ fragment DetailPrFields on PullRequest {
   mergeable
   mergeStateStatus
   reviewDecision
+  isMergeQueueEnabled
+  isInMergeQueue
   author {
     __typename
     login
@@ -3022,6 +3029,10 @@ pub fn build_batched_detail_query(keys: &[PrKey]) -> Result<ReadOnlyQuery, ReadO
             body,
             r#"  pr{idx}: repository(owner: "{}", name: "{}") {{
     defaultBranchRef {{ name }}
+    mergeCommitAllowed
+    squashMergeAllowed
+    rebaseMergeAllowed
+    viewerDefaultMergeMethod
     pullRequest(number: {num}) {{
       ...DetailPrFields
       commits(last: 1) {{
@@ -3425,13 +3436,46 @@ pub fn parse_details_payload(
             .and_then(Value::as_str)
             .unwrap_or("main");
 
-        let pr = parse_detail_pr_node(key.clone(), default_branch, pr_node)?;
+        let mut pr = parse_detail_pr_node(key.clone(), default_branch, pr_node)?;
+        pr.repo_merge_methods = parse_repo_merge_methods(repo_obj);
         pull_requests.push(sanitize_pull_request(pr));
     }
 
     Ok(DetailResponse {
         pull_requests,
         rate_limit,
+    })
+}
+
+fn parse_graphql_merge_method(raw: Option<&str>) -> Option<MergeMethod> {
+    match raw {
+        Some("MERGE") => Some(MergeMethod::Merge),
+        Some("SQUASH") => Some(MergeMethod::Squash),
+        Some("REBASE") => Some(MergeMethod::Rebase),
+        _ => None,
+    }
+}
+
+fn parse_repo_merge_methods(repo_obj: &Value) -> Option<RepoMergeMethods> {
+    let merge_commit_allowed = repo_obj
+        .get("mergeCommitAllowed")
+        .and_then(Value::as_bool)?;
+    let squash_merge_allowed = repo_obj
+        .get("squashMergeAllowed")
+        .and_then(Value::as_bool)?;
+    let rebase_merge_allowed = repo_obj
+        .get("rebaseMergeAllowed")
+        .and_then(Value::as_bool)?;
+    let default_method = parse_graphql_merge_method(
+        repo_obj
+            .get("viewerDefaultMergeMethod")
+            .and_then(Value::as_str),
+    );
+    Some(RepoMergeMethods {
+        merge_commit_allowed,
+        squash_merge_allowed,
+        rebase_merge_allowed,
+        default_method,
     })
 }
 
@@ -3675,6 +3719,15 @@ fn parse_detail_pr_node(
         .max()
         .or_else(|| (state != PrLifecycleState::Draft).then_some(created_at));
 
+    let merge_queue_enabled = node
+        .get("isMergeQueueEnabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let in_merge_queue = node
+        .get("isInMergeQueue")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Ok(PullRequest {
         key,
         title,
@@ -3704,6 +3757,9 @@ fn parse_detail_pr_node(
         review_threads,
         threads_truncated,
         reviews_truncated,
+        repo_merge_methods: None,
+        merge_queue_enabled,
+        in_merge_queue,
         timeline,
     })
 }
@@ -5512,6 +5568,9 @@ mod tests {
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: Vec::new(),
         }
     }
@@ -7625,6 +7684,9 @@ mod tests {
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: Vec::new(),
         }
     }
@@ -9676,5 +9738,71 @@ mod tests {
         assert!(!pr_empty_rr.review_requests_truncated);
         assert_eq!(pr_empty_rr.review_requests_total, Some(0));
         assert_eq!(pr_empty_rr.review_requests.len(), 0);
+    }
+
+    #[test]
+    fn batched_detail_query_and_parser_capture_merge_methods_and_queue_flags() {
+        let key = PrKey::parse("acme/web-app#95").expect("valid key");
+        let query = build_batched_detail_query(std::slice::from_ref(&key)).expect("read-only");
+        let doc = query.as_str();
+        for field in [
+            "mergeCommitAllowed",
+            "squashMergeAllowed",
+            "rebaseMergeAllowed",
+            "viewerDefaultMergeMethod",
+            "isMergeQueueEnabled",
+            "isInMergeQueue",
+        ] {
+            assert!(doc.contains(field), "detail query missing {field}");
+        }
+
+        let payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-03-18T15:00:00Z" },
+                "pr0": {
+                    "defaultBranchRef": { "name": "main" },
+                    "mergeCommitAllowed": false,
+                    "squashMergeAllowed": true,
+                    "rebaseMergeAllowed": false,
+                    "viewerDefaultMergeMethod": "SQUASH",
+                    "pullRequest": {
+                        "number": 95,
+                        "title": "WEB-311 Ready PR",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-03-18T10:00:00Z",
+                        "updatedAt": "2026-03-18T14:00:00Z",
+                        "mergedAt": null,
+                        "baseRefName": "main",
+                        "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": "APPROVED",
+                        "isMergeQueueEnabled": true,
+                        "isInMergeQueue": false,
+                        "author": { "__typename": "User", "login": "jonas" },
+                        "reviews": { "pageInfo": { "hasPreviousPage": false }, "nodes": [] },
+                        "reviewRequests": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                        "reviewThreads": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
+                        "timelineItems": { "nodes": [] },
+                        "commits": { "nodes": [{ "commit": { "committedDate": "2026-03-18T13:00:00Z", "statusCheckRollup": null } }] }
+                    }
+                }
+            }
+        });
+        let resp = parse_details_payload(&payload, std::slice::from_ref(&key)).expect("parsed");
+        assert_eq!(resp.pull_requests.len(), 1);
+        let pr = &resp.pull_requests[0];
+        assert_eq!(
+            pr.repo_merge_methods,
+            Some(RepoMergeMethods {
+                merge_commit_allowed: false,
+                squash_merge_allowed: true,
+                rebase_merge_allowed: false,
+                default_method: Some(MergeMethod::Squash),
+            })
+        );
+        assert!(pr.merge_queue_enabled);
+        assert!(!pr.in_merge_queue);
     }
 }

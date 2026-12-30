@@ -139,6 +139,8 @@ pub enum DetailsActionKind {
     },
     /// Open the coding agent provider picker for the next launch.
     PickAgent,
+    /// Open the commit-pinned direct Merge confirmation modal for an idle ready author PR.
+    DirectMerge,
 }
 
 /// Stable identity-carrying target recorded in [`HitMap`] during rendering.
@@ -235,6 +237,27 @@ pub enum HitTarget {
         pr_key: PrKey,
         /// Full 40-character lowercase hex commit SHA.
         head_sha: String,
+    },
+    /// Explicit direct merge confirmation targeting the exact viewed commit SHA and base branch.
+    ModalConfirmDirectMerge {
+        /// Target pull request key.
+        pr_key: PrKey,
+        /// Full 40-character lowercase hex commit SHA.
+        head_sha: String,
+        /// Target base branch.
+        base_branch: String,
+        /// Selected merge method (`None` for merge queue).
+        method: Option<riposte_core::agent::MergeMethod>,
+    },
+    /// Switch allowed merge method inside the direct Merge confirmation dialog.
+    ModalSelectMergeMethod {
+        /// Chosen allowed merge strategy.
+        method: riposte_core::agent::MergeMethod,
+    },
+    /// Launch Defend as a fallback when direct merge fails.
+    ModalMergeFallbackDefend {
+        /// Target pull request key.
+        pr_key: PrKey,
     },
     /// Explicit Stop-session confirmation targeting the exact viewed session identity.
     ModalConfirmStop {
@@ -5070,6 +5093,7 @@ fn render_wide_details(
     lines.extend(build_desktop_secondary_action_lines(
         item,
         detail,
+        snapshot.captured_at,
         &snapshot.config.keymap,
         theme,
     ));
@@ -5352,6 +5376,7 @@ fn render_medium_details(
     lines.extend(build_medium_action_lines(
         item,
         detail,
+        snapshot.captured_at,
         &snapshot.config.keymap,
         inner_w,
         theme,
@@ -5591,10 +5616,37 @@ fn build_hold_button_line(
     }
 }
 
+pub(crate) fn can_direct_merge(
+    item: &BoardItem,
+    detail: Option<&PrDetailSnapshot>,
+    now: jiff::Timestamp,
+) -> bool {
+    let Some(d) = detail else {
+        return false;
+    };
+    let has_active_session = d.session.as_ref().is_some_and(|s| !s.session.stopped);
+    let has_open_question = d
+        .open_question
+        .as_ref()
+        .is_some_and(riposte_core::agent::QuestionRecord::is_open);
+    let has_open_hold = d
+        .open_hold
+        .as_ref()
+        .is_some_and(|h| h.is_open() && h.is_heartbeat_fresh(now));
+    riposte_core::pull::is_direct_merge_eligible(
+        &d.pull_request,
+        item.role,
+        has_active_session,
+        has_open_question,
+        has_open_hold,
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_desktop_secondary_action_lines(
     item: &BoardItem,
     detail: Option<&PrDetailSnapshot>,
+    captured_at: jiff::Timestamp,
     keymap: &Keymap,
     theme: &Theme,
 ) -> Vec<DetailLine> {
@@ -5670,6 +5722,27 @@ fn build_desktop_secondary_action_lines(
         }
     } else if item.group != AttentionGroup::DoneToday {
         let g = theme.glyphs();
+        if can_direct_merge(item, detail, captured_at) {
+            let merge_key = format_primary_key(keymap, KeyAction::Merge);
+            let merge_label = if detail.is_some_and(|d| d.pull_request.merge_queue_enabled) {
+                "Add to merge queue"
+            } else {
+                "Merge"
+            };
+            let merge_txt = format!("[ {merge_key} {merge_label} ]");
+            let merge_w = theme.display_width(&merge_txt);
+            lines.push(DetailLine {
+                runs: vec![StyledRun {
+                    text: merge_txt,
+                    style: theme.bold(ThemeRole::Good),
+                }],
+                hits: vec![DetailActionHit {
+                    start_col: 0,
+                    width: merge_w,
+                    action: DetailsActionKind::DirectMerge,
+                }],
+            });
+        }
         // Expose separate Hold and Auto workflow starts for every eligible workflow plus Pick agent
         // and Open browser (`docs/design.md#hit-testing-and-safe-decisions`).
         for &wf in &item.eligible_workflows {
@@ -5791,6 +5864,7 @@ fn build_desktop_secondary_action_lines(
 fn build_medium_action_lines(
     item: &BoardItem,
     detail: Option<&PrDetailSnapshot>,
+    captured_at: jiff::Timestamp,
     keymap: &Keymap,
     inner_w: usize,
     theme: &Theme,
@@ -5870,6 +5944,21 @@ fn build_medium_action_lines(
         let has_session = detail
             .and_then(|d| d.session.as_ref())
             .is_some_and(|s| !s.session.stopped);
+        let direct_merge = can_direct_merge(item, detail, captured_at);
+        if direct_merge {
+            let mk = format_primary_key(keymap, KeyAction::Merge);
+            let mlabel = if detail.is_some_and(|d| d.pull_request.merge_queue_enabled) {
+                "Merge queue"
+            } else {
+                "Merge"
+            };
+            push_item(
+                format!("[ {mk} {mlabel} ]"),
+                theme.bold(ThemeRole::Good),
+                DetailsActionKind::DirectMerge,
+                0,
+            );
+        }
         for (wf_idx, &wf) in item.eligible_workflows.iter().enumerate() {
             let (k, label) = start_key_and_label(keymap, wf);
             push_item(
@@ -5879,7 +5968,7 @@ fn build_medium_action_lines(
                     workflow: wf,
                     finish: FinishMode::Hold,
                 },
-                if wf_idx == 0 { 0 } else { 2 },
+                if wf_idx == 0 && !direct_merge { 0 } else { 2 },
             );
             if !has_session {
                 let (ak, _) = start_auto_key_and_label(keymap, wf);
@@ -6018,6 +6107,17 @@ fn render_desktop_footer(
         .selected_pr
         .and_then(|k| snapshot.pr_details.get(k))
         .is_some_and(|d| d.open_hold.is_some());
+    let has_direct_merge = !has_open_hold
+        && ctx.selected_pr.is_some_and(|k| {
+            snapshot
+                .board
+                .items
+                .iter()
+                .find(|i| &i.key == k)
+                .is_some_and(|item| {
+                    can_direct_merge(item, snapshot.pr_details.get(k), snapshot.captured_at)
+                })
+        });
 
     let move_hint = format!("{}{} Move", g.arrow_up, g.arrow_down);
     let team_hint = format!("{}{} Team", g.arrow_left, g.arrow_right);
@@ -6044,6 +6144,11 @@ fn render_desktop_footer(
         hints.push((
             KeyAction::NotYet,
             format!("{} Not yet", format_primary_key(keymap, KeyAction::NotYet)),
+        ));
+    } else if is_wide && has_direct_merge {
+        hints.push((
+            KeyAction::Merge,
+            format!("{} Merge", format_primary_key(keymap, KeyAction::Merge)),
         ));
     }
     hints.push((KeyAction::Find, find_hint));
@@ -7492,6 +7597,18 @@ fn render_phone_details_surface(
                 }),
             });
         } else if it.group != AttentionGroup::DoneToday {
+            if can_direct_merge(it, detail, snapshot.captured_at) {
+                let merge_lbl = if detail.is_some_and(|d| d.pull_request.merge_queue_enabled) {
+                    "Add to merge queue"
+                } else {
+                    "Merge"
+                };
+                blocks.push(PhoneDetailBlock::Button {
+                    label: merge_lbl.to_owned(),
+                    role: ThemeRole::Good,
+                    action: Some(DetailsActionKind::DirectMerge),
+                });
+            }
             for &wf in &it.eligible_workflows {
                 let hold_lbl = format!("{} {} hold", wf.display_name(), g.mid_dot);
                 let auto_lbl = format!("{} {} auto", wf.display_name(), g.mid_dot);

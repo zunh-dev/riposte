@@ -1027,6 +1027,8 @@ pub enum KeyAction {
     FlecheAuto,
     /// Open commit-pinned Go ahead review dialog.
     GoAhead,
+    /// Open commit-pinned direct Merge dialog for an idle ready-to-merge author PR.
+    Merge,
     /// Open Not yet sheet.
     NotYet,
     /// Open Stop session confirmation dialog.
@@ -1103,7 +1105,7 @@ pub enum KeyAction {
 
 impl KeyAction {
     /// All configurable key actions.
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::Up,
         Self::Down,
         Self::PreviousTeam,
@@ -1125,6 +1127,7 @@ impl KeyAction {
         Self::Fleche,
         Self::FlecheAuto,
         Self::GoAhead,
+        Self::Merge,
         Self::NotYet,
         Self::Stop,
         Self::PickAgent,
@@ -1187,6 +1190,7 @@ impl KeyAction {
             Self::Fleche => "fleche",
             Self::FlecheAuto => "fleche_auto",
             Self::GoAhead => "go_ahead",
+            Self::Merge => "merge",
             Self::NotYet => "not_yet",
             Self::Stop => "stop",
             Self::PickAgent => "pick_agent",
@@ -1259,6 +1263,7 @@ impl KeyAction {
             | Self::Fleche
             | Self::FlecheAuto
             | Self::GoAhead
+            | Self::Merge
             | Self::NotYet
             | Self::Stop
             | Self::PickAgent
@@ -1313,6 +1318,7 @@ impl KeyAction {
             Self::Fleche => &[Char('f')],
             Self::FlecheAuto => &[Char('F')],
             Self::GoAhead => &[Char('g')],
+            Self::Merge => &[Char('M')],
             Self::NotYet => &[Char('n')],
             Self::Stop => &[Char('x')],
             Self::PickAgent => &[Char('p')],
@@ -4230,5 +4236,44 @@ folder = "~/dev/cli-helper"
         let diag = bad_key.diagnostic().expect("diag");
         assert_eq!(diag.line, 4);
         assert_eq!(diag.suggestion.as_deref(), Some("Did you mean \"in_app\"?"));
+    }
+
+    #[test]
+    fn merge_keybinding_defaults_to_uppercase_m_supports_override_and_rejects_enter() {
+        let default_cfg =
+            Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml")).expect("valid");
+        assert_eq!(
+            default_cfg.keys.keys_for(KeyAction::Merge),
+            &[KeyCode::Char('M')]
+        );
+        assert_eq!(
+            default_cfg
+                .keys
+                .action_for(FocusContext::Board, KeyCode::Char('M')),
+            Some(KeyAction::Merge)
+        );
+
+        let custom_cfg = Config::parse_str(
+            "owners = [\"acme\"]\n\n[keys]\nmerge = \"L\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("custom merge key valid");
+        assert_eq!(
+            custom_cfg.keys.keys_for(KeyAction::Merge),
+            &[KeyCode::Char('L')]
+        );
+        assert_eq!(
+            custom_cfg
+                .keys
+                .action_for(FocusContext::Board, KeyCode::Char('M')),
+            None
+        );
+
+        let enter_err = Config::parse_str(
+            "owners = [\"acme\"]\n\n[keys]\nmerge = \"enter\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("merge = enter must be rejected");
+        assert!(enter_err.diagnostic().is_some());
     }
 }

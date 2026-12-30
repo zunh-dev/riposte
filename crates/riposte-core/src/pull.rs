@@ -10,7 +10,7 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 
-use crate::agent::{Role, WorkflowKind};
+use crate::agent::{MergeMethod, Role, WorkflowKind, is_valid_full_sha};
 use crate::clean::clean_single_line;
 
 const GITHUB_URL_PREFIX: &str = "https://github.com/";
@@ -710,8 +710,78 @@ pub struct PullRequest {
     /// Whether GitHub truncated the `reviews` page (`pageInfo.hasPreviousPage`).
     #[serde(default)]
     pub reviews_truncated: bool,
+    /// Repository merge strategy capabilities and viewer default reported by GitHub.
+    #[serde(default)]
+    pub repo_merge_methods: Option<RepoMergeMethods>,
+    /// Whether the target branch requires GitHub's merge queue (`isMergeQueueEnabled`).
+    #[serde(default)]
+    pub merge_queue_enabled: bool,
+    /// Whether this pull request is already queued in GitHub's merge queue (`isInMergeQueue`).
+    #[serde(default)]
+    pub in_merge_queue: bool,
     /// Ordered or unordered timeline events (rules sort stably by timestamp).
     pub timeline: Vec<PrEvent>,
+}
+
+/// Repository merge strategies and viewer default reported by GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RepoMergeMethods {
+    /// Whether standard merge commits (`--merge`) are allowed.
+    pub merge_commit_allowed: bool,
+    /// Whether squash merges (`--squash`) are allowed.
+    pub squash_merge_allowed: bool,
+    /// Whether rebase merges (`--rebase`) are allowed.
+    pub rebase_merge_allowed: bool,
+    /// Viewer's default merge method reported by GitHub (`viewerDefaultMergeMethod`), when known.
+    #[serde(default)]
+    pub default_method: Option<MergeMethod>,
+}
+
+impl RepoMergeMethods {
+    /// Convenience constructor allowing all three merge methods with an optional default.
+    pub const fn all_allowed(default_method: Option<MergeMethod>) -> Self {
+        Self {
+            merge_commit_allowed: true,
+            squash_merge_allowed: true,
+            rebase_merge_allowed: true,
+            default_method,
+        }
+    }
+
+    /// Returns `true` when `method` is permitted by the repository.
+    pub const fn allows(self, method: MergeMethod) -> bool {
+        match method {
+            MergeMethod::Merge => self.merge_commit_allowed,
+            MergeMethod::Squash => self.squash_merge_allowed,
+            MergeMethod::Rebase => self.rebase_merge_allowed,
+        }
+    }
+
+    /// Returns all allowed merge strategies in canonical order (`Squash`, `Merge`, `Rebase`).
+    pub fn allowed_methods(self) -> Vec<MergeMethod> {
+        MergeMethod::ALL
+            .into_iter()
+            .filter(|&method| self.allows(method))
+            .collect()
+    }
+
+    /// Returns the preferred allowed strategy, favoring `default_method` when permitted.
+    pub const fn preferred_method(self) -> Option<MergeMethod> {
+        if let Some(default) = self.default_method
+            && self.allows(default)
+        {
+            return Some(default);
+        }
+        if self.squash_merge_allowed {
+            Some(MergeMethod::Squash)
+        } else if self.merge_commit_allowed {
+            Some(MergeMethod::Merge)
+        } else if self.rebase_merge_allowed {
+            Some(MergeMethod::Rebase)
+        } else {
+            None
+        }
+    }
 }
 
 /// Completeness of pending review assignment data on a pull request.
@@ -2062,12 +2132,14 @@ fn push_review_readiness_items(
 /// Returns `true` when an open PR satisfies every fail-closed merge-readiness gate.
 ///
 /// Requires a non-draft, non-stacked PR with complete review and thread evidence, passing (or no)
-/// required checks, clean merge status, met approvals, zero change requests, and zero open threads.
+/// required checks, clean merge status, met approvals, zero change requests, zero open threads,
+/// and not already enqueued in a merge queue.
 pub fn is_merge_ready(pr: &PullRequest) -> bool {
     if !pr.detail_loaded
         || pr.reviews_truncated
         || pr.threads_truncated
         || pr.state != PrLifecycleState::Open
+        || pr.in_merge_queue
         || is_stacked_base(pr)
     {
         return false;
@@ -2088,6 +2160,30 @@ pub fn is_merge_ready(pr: &PullRequest) -> bool {
     pr.review_decision != Some(ReviewDecision::ChangesRequested)
         && reviews.changes_requested_by.is_empty()
         && approval_count >= pr.required_approvals
+}
+
+/// Returns `true` when an idle, author-owned pull request is eligible for direct commit-pinned
+/// merging without launching a coding agent session.
+pub fn is_direct_merge_eligible(
+    pr: &PullRequest,
+    role: Role,
+    has_active_session: bool,
+    has_open_question: bool,
+    has_open_hold: bool,
+) -> bool {
+    if role != Role::Author
+        || has_active_session
+        || has_open_question
+        || has_open_hold
+        || !is_merge_ready(pr)
+        || !is_valid_full_sha(&pr.head_sha)
+    {
+        return false;
+    }
+    pr.merge_queue_enabled
+        || pr
+            .repo_merge_methods
+            .is_none_or(|methods| methods.preferred_method().is_some())
 }
 
 /// Maximum gap in seconds between consecutive same-author comment-only reviews with inline
@@ -2571,6 +2667,9 @@ mod tests {
             review_threads: vec![],
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![],
         }
     }
@@ -4053,5 +4152,158 @@ mod tests {
             classify_unstable_checks(&unexplained),
             Some(UnstableChecksState::Failing)
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn repo_merge_methods_and_direct_merge_eligibility_rules() {
+        let squash_only = RepoMergeMethods {
+            merge_commit_allowed: false,
+            squash_merge_allowed: true,
+            rebase_merge_allowed: false,
+            default_method: Some(MergeMethod::Squash),
+        };
+        assert_eq!(squash_only.allowed_methods(), vec![MergeMethod::Squash]);
+        assert_eq!(squash_only.preferred_method(), Some(MergeMethod::Squash));
+        assert!(squash_only.allows(MergeMethod::Squash));
+        assert!(!squash_only.allows(MergeMethod::Merge));
+
+        // Disallowed default falls back to allowed method in canonical order.
+        let merge_rebase = RepoMergeMethods {
+            merge_commit_allowed: true,
+            squash_merge_allowed: false,
+            rebase_merge_allowed: true,
+            default_method: Some(MergeMethod::Squash),
+        };
+        assert_eq!(
+            merge_rebase.allowed_methods(),
+            vec![MergeMethod::Merge, MergeMethod::Rebase]
+        );
+        assert_eq!(merge_rebase.preferred_method(), Some(MergeMethod::Merge));
+
+        let mut pr = base_pr();
+        pr.head_sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned();
+        pr.repo_merge_methods = Some(squash_only);
+        pr.reviews.push(Review {
+            author: "mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: ts(1_000),
+            is_bot: false,
+            commit_sha: Some(pr.head_sha.clone()),
+        });
+        assert!(is_merge_ready(&pr));
+        assert!(is_direct_merge_eligible(
+            &pr,
+            Role::Author,
+            false,
+            false,
+            false
+        ));
+
+        // Non-author roles are ineligible.
+        assert!(!is_direct_merge_eligible(
+            &pr,
+            Role::Reviewer,
+            false,
+            false,
+            false
+        ));
+        assert!(!is_direct_merge_eligible(
+            &pr,
+            Role::Lander,
+            false,
+            false,
+            false
+        ));
+
+        // Active session, open question, or open hold blocks direct merge.
+        assert!(!is_direct_merge_eligible(
+            &pr,
+            Role::Author,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_direct_merge_eligible(
+            &pr,
+            Role::Author,
+            false,
+            true,
+            false
+        ));
+        assert!(!is_direct_merge_eligible(
+            &pr,
+            Role::Author,
+            false,
+            false,
+            true
+        ));
+
+        // Already in merge queue fails closed on both merge-ready and direct merge.
+        let mut queued = pr.clone();
+        queued.in_merge_queue = true;
+        assert!(!is_merge_ready(&queued));
+        assert!(!is_direct_merge_eligible(
+            &queued,
+            Role::Author,
+            false,
+            false,
+            false
+        ));
+
+        // Short/invalid SHA fails closed.
+        let mut short_sha = pr.clone();
+        short_sha.head_sha = "3f9c2ab".to_owned();
+        assert!(!is_direct_merge_eligible(
+            &short_sha,
+            Role::Author,
+            false,
+            false,
+            false
+        ));
+
+        // Draft or stacked fails closed.
+        let mut draft = pr.clone();
+        draft.state = PrLifecycleState::Draft;
+        assert!(!is_direct_merge_eligible(
+            &draft,
+            Role::Author,
+            false,
+            false,
+            false
+        ));
+        let mut stacked = pr.clone();
+        stacked.base_branch = "feature/parent".to_owned();
+        assert!(!is_direct_merge_eligible(
+            &stacked,
+            Role::Author,
+            false,
+            false,
+            false
+        ));
+
+        // Zero allowed merge methods without merge queue fails closed, while merge queue allows it.
+        let mut none_allowed = pr.clone();
+        none_allowed.repo_merge_methods = Some(RepoMergeMethods {
+            merge_commit_allowed: false,
+            squash_merge_allowed: false,
+            rebase_merge_allowed: false,
+            default_method: None,
+        });
+        assert!(!is_direct_merge_eligible(
+            &none_allowed,
+            Role::Author,
+            false,
+            false,
+            false
+        ));
+        none_allowed.merge_queue_enabled = true;
+        assert!(is_direct_merge_eligible(
+            &none_allowed,
+            Role::Author,
+            false,
+            false,
+            false
+        ));
     }
 }

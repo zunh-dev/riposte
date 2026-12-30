@@ -3767,6 +3767,9 @@ folder = "~/code/web-app"
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: Vec::new(),
         }
     }

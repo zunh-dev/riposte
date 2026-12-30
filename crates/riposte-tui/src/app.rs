@@ -20,29 +20,31 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::{Frame, Terminal};
 use riposte_app::agent::{AttachOutcome, SessionTarget};
-use riposte_app::backend::{ActionOutcome, BackendError, DashboardSnapshot, UiBackend, UserAction};
+use riposte_app::backend::{
+    ActionOutcome, BackendError, DashboardSnapshot, DirectMergeRequest, UiBackend, UserAction,
+};
 use riposte_app::config::{FocusContext, KeyAction, KeyCode};
 use riposte_app::host::{HostCapabilities, PendingOscState, TerminalHost};
 use riposte_app::program::{BoxFuture, ProgramRunner};
 use riposte_app::store::{HoldDecision, HoldDecisionRequest, QuestionAnswerRequest};
 use riposte_core::agent::{
-    AgentProvider, FinishMode, HoldState, HoldVerification, QuestionAnswer, Role, SessionSignal,
-    StaleReason, TerminalPrompt, WorkflowKind,
+    AgentProvider, FinishMode, HoldState, HoldVerification, MergeMethod, QuestionAnswer, Role,
+    SessionSignal, StaleReason, TerminalPrompt, WorkflowKind,
 };
 use riposte_core::board::AttentionGroup;
 use riposte_core::clean::clean_single_line;
-use riposte_core::pull::PrKey;
+use riposte_core::pull::{PrKey, PrLifecycleState, RepoMergeMethods};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::interaction::{
-    FeedbackState, FindFilter, FrozenHoldInfo, GoAheadModalState, HelpModalState,
-    InFlightActionKey, InFlightTracker, ModalCaller, ModalFrame, ModalKind, ModalWrapLayout,
-    MotionHighlightTracker, NOT_YET_PRESETS, NotYetModalState, NoticesModalState, PhoneMenuAction,
-    PickerModalState, PointerActivation, PointerTracker, QuestionModalState, SearchModalState,
-    StopModalState, SurfaceSignature, TextEditorState, WHEEL_SCROLL_LINES, WeekModalState,
-    rect_contains,
+    DirectMergeModalState, FeedbackState, FindFilter, FrozenHoldInfo, GoAheadModalState,
+    HelpModalState, InFlightActionKey, InFlightTracker, ModalCaller, ModalFrame, ModalKind,
+    ModalWrapLayout, MotionHighlightTracker, NOT_YET_PRESETS, NotYetModalState, NoticesModalState,
+    PhoneMenuAction, PickerModalState, PointerActivation, PointerTracker, QuestionModalState,
+    SearchModalState, StopModalState, SurfaceSignature, TextEditorState, WHEEL_SCROLL_LINES,
+    WeekModalState, rect_contains,
 };
 use crate::terminal::{
     CrosstermOps, TerminalGuard, TerminalOps, TuiError, clear_without_cursor_query,
@@ -51,7 +53,7 @@ use crate::terminal::{
 use crate::theme::{Theme, ThemeInput};
 use crate::views::{
     BoardLayout, DetailsActionKind, FocusedPane, HitMap, HitTarget, InteractiveRenderResult,
-    LayoutBreakpoint, Osc8Link, OverlayContext, PhoneSurface, ViewContext,
+    LayoutBreakpoint, Osc8Link, OverlayContext, PhoneSurface, ViewContext, can_direct_merge,
     hold_verification_notice, phone_list_pr_at_scroll, render_dashboard_with_state,
     visible_board_items_filtered,
 };
@@ -1036,6 +1038,78 @@ impl UiState {
                         sr.preview_selected_pr = matches.first().map(|m| m.key.clone());
                     }
                 }
+                ModalKind::DirectMerge(dm) => {
+                    if dm.frozen_reason.is_some() {
+                        continue;
+                    }
+                    let Some(detail) = snapshot.pr_details.get(&dm.pr_key) else {
+                        dm.frozen_reason = Some("Pull request is no longer available.".to_owned());
+                        continue;
+                    };
+                    let Some(item) = snapshot.board.items.iter().find(|i| i.key == dm.pr_key)
+                    else {
+                        dm.frozen_reason = Some("Pull request is no longer available.".to_owned());
+                        continue;
+                    };
+                    let pr = &detail.pull_request;
+                    match pr.state {
+                        PrLifecycleState::Merged => {
+                            dm.frozen_reason = Some("Pull request is already merged.".to_owned());
+                            continue;
+                        }
+                        PrLifecycleState::Closed => {
+                            dm.frozen_reason =
+                                Some("Pull request is closed. Nothing merged.".to_owned());
+                            continue;
+                        }
+                        PrLifecycleState::Draft => {
+                            dm.frozen_reason =
+                                Some("Pull request is a draft. Nothing merged.".to_owned());
+                            continue;
+                        }
+                        PrLifecycleState::Open => {}
+                    }
+                    if pr.head_sha != dm.head_sha {
+                        dm.latest_sha = Some(clean_single_line(&pr.head_sha));
+                        dm.frozen_reason = Some("New commit pushed. Nothing merged.".to_owned());
+                        continue;
+                    }
+                    if pr.base_branch != dm.base_branch {
+                        dm.frozen_reason =
+                            Some("Target branch changed. Nothing merged.".to_owned());
+                        continue;
+                    }
+                    if pr.merge_queue_enabled != dm.merge_queue {
+                        dm.frozen_reason = Some(
+                            "Merge queue settings changed. Close and reopen to review.".to_owned(),
+                        );
+                        continue;
+                    }
+                    if !can_direct_merge(item, Some(detail), snapshot.captured_at) {
+                        dm.frozen_reason = Some(
+                            "Pull request is no longer ready to merge. Nothing merged.".to_owned(),
+                        );
+                        continue;
+                    }
+                    if !dm.merge_queue
+                        && let Some(allowed) = pr.repo_merge_methods
+                    {
+                        let next_allowed = allowed.allowed_methods();
+                        if dm.allowed_methods != next_allowed {
+                            dm.allowed_methods = next_allowed;
+                            dm.seen_end = false;
+                            frame.scroll = 0;
+                            frame.next_page = None;
+                            frame.prev_page = None;
+                        }
+                        if dm.method.is_some_and(|m| !allowed.allows(m)) {
+                            dm.frozen_reason =
+                                Some("Selected merge method is no longer allowed.".to_owned());
+                        } else if dm.method.is_none() {
+                            dm.method = allowed.preferred_method();
+                        }
+                    }
+                }
                 ModalKind::Picker(_)
                 | ModalKind::Help(_)
                 | ModalKind::PhoneMenu
@@ -1093,6 +1167,7 @@ impl UiState {
     /// Renders one full interactive frame at explicit monotonic instant `now`, updating `hit_map`,
     /// `pointer` stability tracking, `motion` rendered PRs, modal scroll/end-seen flags, and
     /// verified-host `OSC 8` links.
+    #[allow(clippy::too_many_lines)]
     pub fn render_at(
         &mut self,
         frame: &mut Frame<'_>,
@@ -1170,6 +1245,11 @@ impl UiState {
                 ModalKind::GoAhead(ga) => {
                     if ms.reached_end && ga.verification.can_confirm() && ga.frozen.is_none() {
                         ga.seen_end = true;
+                    }
+                }
+                ModalKind::DirectMerge(dm) => {
+                    if ms.reached_end && dm.frozen_reason.is_none() {
+                        dm.seen_end = true;
                     }
                 }
                 ModalKind::Notices(nt)
@@ -1487,6 +1567,9 @@ impl UiState {
                         self.open_picker_for_selected(Some(rect), snapshot, now);
                         None
                     }
+                    DetailsActionKind::DirectMerge => {
+                        self.open_direct_merge_for_selected(snapshot, now)
+                    }
                 }
             }
             HitTarget::FooterAction { action } => {
@@ -1559,6 +1642,26 @@ impl UiState {
                 pr_key,
                 head_sha,
             } => self.confirm_go_ahead_exact(hold_id, revision, session_id, pr_key, head_sha, now),
+            HitTarget::ModalConfirmDirectMerge {
+                pr_key,
+                head_sha,
+                base_branch,
+                method,
+            } => self.confirm_direct_merge_exact(
+                pr_key,
+                head_sha,
+                base_branch,
+                method,
+                snapshot,
+                now,
+            ),
+            HitTarget::ModalSelectMergeMethod { method } => {
+                self.select_direct_merge_method(method);
+                None
+            }
+            HitTarget::ModalMergeFallbackDefend { pr_key } => {
+                self.fallback_defend_from_direct_merge(&pr_key, snapshot, now)
+            }
             HitTarget::ModalConfirmStop { session_id, pr_key } => {
                 self.confirm_stop_exact(session_id, pr_key, now)
             }
@@ -1874,6 +1977,69 @@ impl UiState {
                     KeyAction::Confirm => self.confirm_top_go_ahead(now),
                     _ => None,
                 }
+            }
+            14 => {
+                // DirectMerge confirmation (`Enter` is STRICTLY INERT!).
+                if let Some(action) = keymap.action_for(FocusContext::GoAhead, mapped) {
+                    if is_repeat && !is_repeatable_navigation(action) {
+                        return None;
+                    }
+                    return match action {
+                        KeyAction::Back => {
+                            self.pop_modal(snapshot, now);
+                            None
+                        }
+                        KeyAction::ScrollUp => {
+                            self.scroll_top_modal(-1);
+                            None
+                        }
+                        KeyAction::ScrollDown => {
+                            self.scroll_top_modal(1);
+                            None
+                        }
+                        KeyAction::PageUp => {
+                            self.page_top_modal(false);
+                            None
+                        }
+                        KeyAction::PageDown => {
+                            self.page_top_modal(true);
+                            None
+                        }
+                        KeyAction::Confirm => self.confirm_top_direct_merge(snapshot, now),
+                        _ => None,
+                    };
+                }
+                if is_repeat {
+                    return None;
+                }
+                if let Some(ModalFrame {
+                    kind: ModalKind::DirectMerge(dm),
+                    ..
+                }) = self.modal_stack.last().cloned()
+                {
+                    if dm.frozen_reason.is_none()
+                        && !dm.merge_queue
+                        && let Some(opt_action) = keymap.action_for(FocusContext::Picker, mapped)
+                    {
+                        let idx = match opt_action {
+                            KeyAction::Option1 => Some(0),
+                            KeyAction::Option2 => Some(1),
+                            KeyAction::Option3 => Some(2),
+                            _ => None,
+                        };
+                        if let Some(method) = idx.and_then(|i| dm.allowed_methods.get(i).copied()) {
+                            self.select_direct_merge_method(method);
+                            return None;
+                        }
+                    }
+                    if dm.error_fallback.is_some()
+                        && crate::dialogs::can_defend_fallback_for_pr(snapshot, &dm.pr_key)
+                        && crate::dialogs::direct_merge_defend_fallback_key(keymap) == Some(mapped)
+                    {
+                        return self.fallback_defend_from_direct_merge(&dm.pr_key, snapshot, now);
+                    }
+                }
+                None
             }
             3 => {
                 // NotYet (not editing; `Enter` is STRICTLY INERT!).
@@ -2367,6 +2533,7 @@ impl UiState {
                 self.open_go_ahead_for_selected(snapshot, now);
                 None
             }
+            KeyAction::Merge => self.open_direct_merge_for_selected(snapshot, now),
             KeyAction::NotYet => {
                 self.open_not_yet_for_selected(snapshot, now);
                 None
@@ -2494,8 +2661,12 @@ impl UiState {
                 self.open_question_for_selected(snapshot, now);
                 return None;
             }
-            // 3. Active hold or merged PR -> inspect in Details (read-only; NEVER opens Go ahead!).
-            if d.open_hold.is_some() || item.group == AttentionGroup::DoneToday {
+            // 3. Active hold, merged PR, or direct-merge-ready idle PR -> inspect in Details
+            //    (read-only; NEVER opens Go ahead / Merge or auto-launches Defend!).
+            if d.open_hold.is_some()
+                || item.group == AttentionGroup::DoneToday
+                || can_direct_merge(item, Some(d), snapshot.captured_at)
+            {
                 if self.last_breakpoint != LayoutBreakpoint::Narrow
                     && self.focused_pane != FocusedPane::Details
                 {
@@ -2862,6 +3033,199 @@ impl UiState {
             cancel_underlined: true,
             wrap_layout: None,
         }));
+    }
+
+    fn open_direct_merge_for_selected(
+        &mut self,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let Some(pr_key) = self.selected_pr.clone() else {
+            self.show_feedback("No pull request selected.", now);
+            return None;
+        };
+        let Some(item) = snapshot.board.items.iter().find(|it| it.key == pr_key) else {
+            self.show_feedback("No pull request selected.", now);
+            return None;
+        };
+        if item.group == AttentionGroup::DoneToday {
+            self.show_feedback("This PR is already merged.", now);
+            return None;
+        }
+        let Some(detail) = snapshot.pr_details.get(&pr_key) else {
+            self.show_feedback("Pull request details are still loading.", now);
+            return None;
+        };
+        if !can_direct_merge(item, Some(detail), snapshot.captured_at) {
+            if detail.session.as_ref().is_some_and(|s| !s.session.stopped) {
+                self.show_feedback("An active agent session is already handling this PR.", now);
+            } else if item.role != Role::Author {
+                self.show_feedback("Direct merge is only available for your own PRs.", now);
+            } else {
+                self.show_feedback("This PR is not ready to merge yet.", now);
+            }
+            return None;
+        }
+
+        let pr = &detail.pull_request;
+        let allowed_methods = pr
+            .repo_merge_methods
+            .map_or_default(RepoMergeMethods::allowed_methods);
+        let method = if pr.merge_queue_enabled {
+            None
+        } else {
+            pr.repo_merge_methods
+                .and_then(RepoMergeMethods::preferred_method)
+        };
+        self.push_modal(ModalKind::DirectMerge(DirectMergeModalState {
+            pr_key: pr_key.clone(),
+            head_sha: pr.head_sha.clone(),
+            base_branch: pr.base_branch.clone(),
+            merge_queue: pr.merge_queue_enabled,
+            method,
+            allowed_methods,
+            frozen_reason: None,
+            latest_sha: None,
+            error_fallback: None,
+            seen_end: false,
+            cancel_underlined: true,
+            wrap_layout: None,
+        }));
+        if snapshot.is_demo {
+            None
+        } else {
+            Some(PendingEffect::Dispatch(UserAction::Refresh {
+                force_pr: Some(pr_key),
+            }))
+        }
+    }
+
+    fn select_direct_merge_method(&mut self, chosen: MergeMethod) {
+        let pr_key = match self.modal_stack.last() {
+            Some(ModalFrame {
+                kind: ModalKind::DirectMerge(dm),
+                ..
+            }) if dm.frozen_reason.is_none()
+                && !dm.merge_queue
+                && dm.allowed_methods.contains(&chosen) =>
+            {
+                dm.pr_key.clone()
+            }
+            _ => return,
+        };
+        if self
+            .in_flight
+            .is_key_in_flight(&InFlightActionKey::DirectMerge { pr_key })
+        {
+            return;
+        }
+        if let Some(ModalFrame {
+            kind: ModalKind::DirectMerge(dm),
+            ..
+        }) = self.modal_stack.last_mut()
+        {
+            dm.method = Some(chosen);
+            self.dirty = true;
+        }
+    }
+
+    fn confirm_top_direct_merge(
+        &mut self,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let Some(ModalFrame {
+            kind: ModalKind::DirectMerge(dm),
+            ..
+        }) = self.modal_stack.last().cloned()
+        else {
+            return None;
+        };
+        if let Some(reason) = dm.frozen_reason {
+            self.show_feedback(reason, now);
+            return None;
+        }
+        if !dm.seen_end {
+            self.show_feedback("Scroll to review the merge details first.", now);
+            return None;
+        }
+        self.confirm_direct_merge_exact(
+            dm.pr_key,
+            dm.head_sha,
+            dm.base_branch,
+            dm.method,
+            snapshot,
+            now,
+        )
+    }
+
+    fn confirm_direct_merge_exact(
+        &mut self,
+        pr_key: PrKey,
+        head_sha: String,
+        base_branch: String,
+        method: Option<MergeMethod>,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        let (mismatch_or_blocked, frozen_msg, seen_end) = match self.modal_stack.last() {
+            Some(ModalFrame {
+                kind: ModalKind::DirectMerge(dm),
+                ..
+            }) => {
+                let blocked = dm.pr_key != pr_key
+                    || dm.head_sha != head_sha
+                    || dm.base_branch != base_branch
+                    || dm.method != method
+                    || !dm.can_confirm_now()
+                    || snapshot.refresh.signed_out
+                    || snapshot.refresh.offline_since.is_some();
+                (blocked, dm.frozen_reason.clone(), dm.seen_end)
+            }
+            _ => return None,
+        };
+        if mismatch_or_blocked {
+            if let Some(msg) = frozen_msg {
+                self.show_feedback(msg, now);
+            } else if !seen_end {
+                self.show_feedback("Scroll to review the merge details first.", now);
+            }
+            return None;
+        }
+        let key = InFlightActionKey::DirectMerge {
+            pr_key: pr_key.clone(),
+        };
+        if self.in_flight.is_key_in_flight(&key) {
+            return None;
+        }
+        Some(PendingEffect::Dispatch(UserAction::MergePullRequest {
+            request: DirectMergeRequest {
+                pr_key,
+                head_sha,
+                base_branch,
+                method,
+            },
+        }))
+    }
+
+    fn fallback_defend_from_direct_merge(
+        &mut self,
+        pr_key: &PrKey,
+        snapshot: &DashboardSnapshot,
+        now: Instant,
+    ) -> Option<PendingEffect> {
+        if !crate::dialogs::can_defend_fallback_for_pr(snapshot, pr_key) {
+            self.show_feedback("Defend is not available for this pull request.", now);
+            return None;
+        }
+        self.pop_modal(snapshot, now);
+        self.dispatch_start_workflow(
+            pr_key,
+            WorkflowKind::Defend,
+            Some(FinishMode::Hold),
+            snapshot,
+            now,
+        )
     }
 
     /// Opens the Not-yet deferral modal for the currently selected PR.
@@ -3639,6 +4003,9 @@ impl UiState {
                 hold_id: request.hold_id.clone(),
                 revision: request.revision,
             },
+            UserAction::MergePullRequest { request } => InFlightActionKey::DirectMerge {
+                pr_key: request.pr_key.clone(),
+            },
             UserAction::StopSession { target } => InFlightActionKey::StopSession {
                 session_id: target.session_id.clone(),
             },
@@ -3723,6 +4090,13 @@ impl UiState {
                 self.show_feedback(message, now);
             }
             Ok(ActionOutcome::Refused { message }) => {
+                for frame in &mut self.modal_stack {
+                    if modal_matches_action(&frame.kind, action, target_key)
+                        && let ModalKind::DirectMerge(dm) = &mut frame.kind
+                    {
+                        dm.error_fallback = Some(message.clone());
+                    }
+                }
                 self.show_feedback(message, now);
             }
             Ok(ActionOutcome::Stale { message }) => {
@@ -3740,6 +4114,10 @@ impl UiState {
                                 latest_sha: None,
                             });
                         }
+                        ModalKind::DirectMerge(dm) => {
+                            dm.frozen_reason = Some(message.clone());
+                            dm.error_fallback = Some(message.clone());
+                        }
                         ModalKind::NotYet(ny) => ny.frozen_reason = Some(message.clone()),
                         ModalKind::Stop(st) => st.frozen_reason = Some(message.clone()),
                         _ => {}
@@ -3751,7 +4129,15 @@ impl UiState {
                 handoff_spec = Some(spec);
             }
             Err(err) => {
-                self.show_feedback(clean_single_line(&err.to_string()), now);
+                let clean_err = clean_single_line(&err.to_string());
+                for frame in &mut self.modal_stack {
+                    if modal_matches_action(&frame.kind, action, target_key)
+                        && let ModalKind::DirectMerge(dm) = &mut frame.kind
+                    {
+                        dm.error_fallback = Some(clean_err.clone());
+                    }
+                }
+                self.show_feedback(clean_err, now);
             }
         }
 
@@ -3838,6 +4224,17 @@ impl UiState {
                     let changed = ga.wrap_layout.is_some_and(|prev| prev != layout);
                     ga.wrap_layout = Some(layout);
                     if changed && !ga.seen_end {
+                        frame.scroll = 0;
+                        frame.max_scroll = 0;
+                        frame.next_page = None;
+                        frame.prev_page = None;
+                        self.dirty = true;
+                    }
+                }
+                ModalKind::DirectMerge(dm) => {
+                    let changed = dm.wrap_layout.is_some_and(|prev| prev != layout);
+                    dm.wrap_layout = Some(layout);
+                    if changed && !dm.seen_end {
                         frame.scroll = 0;
                         frame.max_scroll = 0;
                         frame.next_page = None;
@@ -4191,6 +4588,18 @@ fn modal_matches_action(
                 && ga.hold.session_id == request.session_id
                 && ga.pr_key == request.pr_key
                 && ga.hold.head_sha == request.head_sha
+        }
+        (ModalKind::DirectMerge(dm), UserAction::MergePullRequest { request }) => {
+            let key_ok = target_key.is_none_or(|k| {
+                matches!(
+                    k,
+                    InFlightActionKey::DirectMerge { pr_key } if *pr_key == request.pr_key
+                )
+            });
+            key_ok
+                && dm.pr_key == request.pr_key
+                && dm.head_sha == request.head_sha
+                && dm.base_branch == request.base_branch
         }
         (ModalKind::NotYet(ny), UserAction::DecideHold { request }) => {
             let key_ok = target_key.is_none_or(|k| {
@@ -6257,5 +6666,414 @@ back = "left"
             );
             assert!(ga_after.can_confirm_now());
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_merge_modal_supports_method_choice_inert_enter_stale_freeze_and_defend_fallback()
+     {
+        let demo = riposte_app::demo::DemoBackend::new();
+        let rx = demo.subscribe();
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+
+        // Stop the linked session on #95 so it becomes an idle ready-to-merge author PR.
+        let sess_id = rx
+            .borrow()
+            .pr_details
+            .get(&pr_key)
+            .and_then(|d| d.session.as_ref())
+            .expect("session")
+            .session
+            .session_id
+            .clone();
+        let _ = demo
+            .dispatch(UserAction::StopSession {
+                target: SessionTarget {
+                    pr_key: pr_key.clone(),
+                    session_id: sess_id,
+                },
+            })
+            .await
+            .expect("stop");
+
+        let snap = (*rx.borrow()).clone();
+        let mut ui = UiState::new(
+            ThemeInput::from_capabilities(dark_caps(), true),
+            TimeZone::UTC,
+        );
+        let now = Instant::now();
+        ui.sync_with_snapshot_at(&snap, now);
+        ui.select_pr_key(&pr_key, &snap);
+
+        // Render wide board & verify DirectMerge hit target exists.
+        let mut wide_term =
+            Terminal::new(ratatui::backend::TestBackend::new(120, 36)).expect("wide terminal");
+        let _ = wide_term
+            .draw(|f| {
+                let _ = ui.render_at(f, &snap, now);
+            })
+            .expect("draw");
+        assert!(ui.hit_map.entries().iter().any(|r| matches!(
+            &r.target,
+            HitTarget::DetailsAction {
+                pr_key: k,
+                action: DetailsActionKind::DirectMerge
+            } if *k == pr_key
+        )));
+
+        // Plain Enter focuses Details read-only (never launches Defend or opens Merge).
+        let enter_eff = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE)),
+            &snap,
+            now,
+        );
+        assert!(enter_eff.is_none());
+        assert_eq!(ui.modal_stack.len(), 0);
+        assert_eq!(ui.focused_pane, FocusedPane::Details);
+
+        // Pressing `M` opens the DirectMerge confirmation modal.
+        let open_eff = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('M'), KeyModifiers::SHIFT)),
+            &snap,
+            now,
+        );
+        assert!(open_eff.is_none());
+        assert!(matches!(
+            ui.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::DirectMerge(dm)) if dm.pr_key == pr_key && dm.method == Some(MergeMethod::Squash)
+        ));
+
+        // Render desktop and phone DirectMerge modals cleanly (also sets `seen_end = true`).
+        let _ = wide_term
+            .draw(|f| {
+                let _ = ui.render_at(f, &snap, now);
+            })
+            .expect("draw desktop modal");
+        let mut phone_term =
+            Terminal::new(ratatui::backend::TestBackend::new(42, 24)).expect("phone terminal");
+        let _ = phone_term
+            .draw(|f| {
+                let _ = ui.render_at(f, &snap, now);
+            })
+            .expect("draw phone modal");
+        let _ = wide_term
+            .draw(|f| {
+                let _ = ui.render_at(f, &snap, now);
+            })
+            .expect("restore wide modal");
+
+        // Plain Enter is strictly inert inside DirectMerge.
+        let inert = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Enter, KeyModifiers::NONE)),
+            &snap,
+            now,
+        );
+        assert!(inert.is_none());
+        assert!(matches!(
+            ui.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::DirectMerge(_))
+        ));
+
+        // Pressing `2` switches method from Squash to Merge.
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('2'), KeyModifiers::NONE)),
+            &snap,
+            now,
+        );
+        assert!(matches!(
+            ui.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::DirectMerge(dm)) if dm.method == Some(MergeMethod::Merge)
+        ));
+
+        // Pressing `y` dispatches UserAction::MergePullRequest with exact SHA, base, and Merge method.
+        let confirm = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('y'), KeyModifiers::NONE)),
+            &snap,
+            now,
+        );
+        let expected_sha = snap
+            .pr_details
+            .get(&pr_key)
+            .expect("detail")
+            .pull_request
+            .head_sha
+            .clone();
+        assert!(matches!(
+            confirm,
+            Some(PendingEffect::Dispatch(UserAction::MergePullRequest { ref request }))
+                if request.pr_key == pr_key
+                    && request.head_sha == expected_sha
+                    && request.base_branch == "main"
+                    && request.method == Some(MergeMethod::Merge)
+        ));
+
+        // Refused merge populates error_fallback and enables `d` Start Defend fallback.
+        let merge_action = UserAction::MergePullRequest {
+            request: DirectMergeRequest {
+                pr_key: pr_key.clone(),
+                head_sha: expected_sha,
+                base_branch: "main".to_owned(),
+                method: Some(MergeMethod::Merge),
+            },
+        };
+        let dispatch_id = ui.begin_dispatch(&merge_action).expect("begin");
+        let _ = ui.complete_dispatch(
+            dispatch_id,
+            &merge_action,
+            Ok(ActionOutcome::Refused {
+                message: "Branch is out of date with main.".to_owned(),
+            }),
+            &snap,
+            now,
+        );
+        assert!(matches!(
+            ui.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::DirectMerge(dm)) if dm.error_fallback.as_deref() == Some("Branch is out of date with main.")
+        ));
+
+        // New commit freezes modal without auto-closing and blocks confirmation while keeping `d` fallback working.
+        let mut stale_snap = (*snap).clone();
+        stale_snap
+            .pr_details
+            .get_mut(&pr_key)
+            .expect("detail")
+            .pull_request
+            .head_sha = "ffffffffffffffffffffffffffffffffffffffff".to_owned();
+        ui.sync_with_snapshot_at(&stale_snap, now + Duration::from_secs(1));
+        assert!(matches!(
+            ui.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::DirectMerge(dm))
+                if dm.frozen_reason.is_some()
+                    && dm.latest_sha.as_deref() == Some("ffffffffffffffffffffffffffffffffffffffff")
+        ));
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char('y'), KeyModifiers::NONE)),
+                &stale_snap,
+                now + Duration::from_secs(1),
+            )
+            .is_none()
+        );
+
+        let fallback = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('d'), KeyModifiers::NONE)),
+            &stale_snap,
+            now + Duration::from_secs(1),
+        );
+        assert!(matches!(
+            fallback,
+            Some(PendingEffect::Dispatch(UserAction::StartWorkflow {
+                pr_key: k,
+                workflow: WorkflowKind::Defend,
+                finish_override: Some(FinishMode::Hold),
+                ..
+            })) if k == pr_key
+        ));
+        assert_eq!(ui.modal_stack.len(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn direct_merge_modal_handles_rebound_fallback_stale_in_flight_lock_and_phone_overflow() {
+        let demo = DemoBackend::new();
+        let rx = demo.subscribe();
+        let pr_key = PrKey::parse("acme/web-app#95").expect("key");
+        let now = Instant::now();
+
+        let base_snap = rx.borrow().clone();
+        let mut snap = (*base_snap).clone();
+        if let Some(detail) = snap.pr_details.get_mut(&pr_key) {
+            detail.session = None;
+            detail.open_hold = None;
+            detail.hold_verification = None;
+            // Start with legacy cache (`repo_merge_methods: None`) to test async population reset.
+            detail.pull_request.repo_merge_methods = None;
+        }
+        if let Some(item) = snap.board.items.iter_mut().find(|i| i.key == pr_key) {
+            item.row_status.activity = None;
+        }
+        // Rebind `[keys].start` to `["s"]` so fallback key must follow `s` (not hardcoded `d`).
+        let mut key_overrides = std::collections::BTreeMap::new();
+        key_overrides.insert(
+            KeyAction::Start,
+            (vec![riposte_app::config::KeyCode::Char('s')], 1),
+        );
+        snap.config.keymap = riposte_app::config::Keymap::from_overrides(
+            &key_overrides,
+            std::path::Path::new("config.toml"),
+        )
+        .expect("rebound keymap");
+
+        // Verify collision suppression when `[keys].start` binds `y` (which is Confirm in GoAhead).
+        let mut colliding_overrides = std::collections::BTreeMap::new();
+        colliding_overrides.insert(
+            KeyAction::Start,
+            (
+                vec![
+                    riposte_app::config::KeyCode::Char('a'),
+                    riposte_app::config::KeyCode::Char('y'),
+                ],
+                1,
+            ),
+        );
+        let colliding_keymap = riposte_app::config::Keymap::from_overrides(
+            &colliding_overrides,
+            std::path::Path::new("config.toml"),
+        )
+        .expect("colliding keymap");
+        assert_eq!(
+            crate::dialogs::direct_merge_defend_fallback_key(&colliding_keymap),
+            None
+        );
+
+        let mut ui = UiState::new(
+            ThemeInput::from_capabilities(dark_caps(), true),
+            TimeZone::UTC,
+        );
+        ui.sync_with_snapshot_at(&snap, now);
+        ui.selected_pr = Some(pr_key.clone());
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('M'), KeyModifiers::SHIFT)),
+            &snap,
+            now,
+        );
+        if let Some(frame) = ui.modal_stack.last_mut()
+            && let ModalKind::DirectMerge(dm) = &mut frame.kind
+        {
+            dm.seen_end = true;
+            frame.scroll = 3;
+        }
+
+        // 1. Async population of `repo_merge_methods` resets `seen_end` and `scroll`.
+        let mut loaded_snap = snap.clone();
+        loaded_snap
+            .pr_details
+            .get_mut(&pr_key)
+            .expect("detail")
+            .pull_request
+            .repo_merge_methods = Some(riposte_core::pull::RepoMergeMethods::all_allowed(Some(
+            MergeMethod::Squash,
+        )));
+        ui.sync_with_snapshot_at(&loaded_snap, now + Duration::from_secs(1));
+        assert!(matches!(
+            ui.modal_stack.last(),
+            Some(ModalFrame {
+                scroll: 0,
+                kind: ModalKind::DirectMerge(dm),
+                ..
+            }) if !dm.seen_end && dm.allowed_methods.len() == 3 && dm.method == Some(MergeMethod::Squash)
+        ));
+
+        // 2. Method switching is blocked while `InFlightActionKey::DirectMerge` is in flight.
+        let sha = loaded_snap
+            .pr_details
+            .get(&pr_key)
+            .expect("detail")
+            .pull_request
+            .head_sha
+            .clone();
+        let merge_action = UserAction::MergePullRequest {
+            request: DirectMergeRequest {
+                pr_key: pr_key.clone(),
+                head_sha: sha,
+                base_branch: "main".to_owned(),
+                method: Some(MergeMethod::Squash),
+            },
+        };
+        let dispatch_id = ui.begin_dispatch(&merge_action).expect("begin");
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('2'), KeyModifiers::NONE)),
+            &loaded_snap,
+            now + Duration::from_secs(1),
+        );
+        assert!(matches!(
+            ui.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::DirectMerge(dm)) if dm.method == Some(MergeMethod::Squash)
+        ));
+
+        // 3. Stale outcome sets BOTH `frozen_reason` and `error_fallback` for Start Defend fallback.
+        let _ = ui.complete_dispatch(
+            dispatch_id,
+            &merge_action,
+            Ok(ActionOutcome::Stale {
+                message: "Pull request is no longer ready to merge. Nothing merged.".to_owned(),
+            }),
+            &loaded_snap,
+            now + Duration::from_secs(2),
+        );
+        assert!(matches!(
+            ui.modal_stack.last().map(|m| &m.kind),
+            Some(ModalKind::DirectMerge(dm))
+                if dm.frozen_reason.is_some()
+                    && dm.error_fallback.as_deref()
+                        == Some("Pull request is no longer ready to merge. Nothing merged.")
+        ));
+
+        // Render desktop and narrow phone sheet with fallback & offline reason without panic,
+        // confirming dynamic `[ s Start Defend ]` on desktop and slug prepending on overflowing phone.
+        let mut wide_term =
+            Terminal::new(ratatui::backend::TestBackend::new(120, 36)).expect("wide");
+        let _ = wide_term
+            .draw(|f| {
+                let _ = ui.render_at(f, &loaded_snap, now + Duration::from_secs(2));
+            })
+            .expect("draw wide");
+        let wide_text: String = wide_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            wide_text.contains("[ s Start Defend ]"),
+            "expected dynamic rebound fallback keycap, got: {wide_text}"
+        );
+
+        let mut phone_term =
+            Terminal::new(ratatui::backend::TestBackend::new(42, 16)).expect("phone");
+        let _ = phone_term
+            .draw(|f| {
+                let _ = ui.render_at(f, &loaded_snap, now + Duration::from_secs(2));
+            })
+            .expect("draw phone");
+        let phone_text: String = phone_term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            phone_text.contains("acme/web-app#95"),
+            "overflowing phone DirectMerge sheet must prepend PR slug"
+        );
+
+        // Hardcoded `d` MUST NOT trigger fallback when `[keys].start` is rebound to `s`.
+        assert!(
+            ui.handle_event_at(
+                &Event::Key(KeyEvent::new(CtKeyCode::Char('d'), KeyModifiers::NONE)),
+                &loaded_snap,
+                now + Duration::from_secs(2),
+            )
+            .is_none()
+        );
+        assert_eq!(ui.modal_stack.len(), 1);
+
+        // Rebound `s` triggers Start Defend cleanly.
+        let eff = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('s'), KeyModifiers::NONE)),
+            &loaded_snap,
+            now + Duration::from_secs(2),
+        );
+        assert!(matches!(
+            eff,
+            Some(PendingEffect::Dispatch(UserAction::StartWorkflow {
+                pr_key: k,
+                workflow: WorkflowKind::Defend,
+                ..
+            })) if k == pr_key
+        ));
+        assert_eq!(ui.modal_stack.len(), 0);
     }
 }
