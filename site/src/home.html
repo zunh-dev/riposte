@@ -64,7 +64,7 @@
       <h2 id="workflows-heading">One dashboard.<br><span>Many agents.</span></h2>
       <p>Select a PR in either interface. Start a workflow from the desktop or use the same keys in both.</p>
       <ul class="workflow-keys">
-        <li><kbd>a</kbd> <p><strong>Attack</strong> reviews a teammate’s PR. <span>They merge it.</span></p></li>
+        <li><kbd>a</kbd> <p><strong>Attack</strong> reviews a teammate’s or external PR. <span>They merge it—or you do as maintainer.</span></p></li>
         <li><kbd>d</kbd> <p><strong>Defend</strong> addresses feedback on your PR.</p></li>
         <li><kbd>f</kbd> <p><strong>Flèche</strong> reviews a bot’s package update. <span>You approve and merge it.</span></p></li>
       </ul>
@@ -115,7 +115,7 @@
         </div>
         <figure>
           <a class="capture" href="/assets/go-ahead-light.png" data-capture="go-ahead" aria-label="Enlarge confirmation"><img data-shot="go-ahead" src="/assets/go-ahead-light.png" alt="A sample plan for web-app #95 with the complete commit ID, checks, and proposed actions." width="1216" height="748" loading="lazy"></a>
-          <figcaption>Combined demo plan. Defend holds for merge only. Flèche can combine approval and merge for bot updates.</figcaption>
+          <figcaption>Combined demo plan. Defend holds for merge only. Attack (for maintainer-landed PRs) and Flèche can combine approval and merge.</figcaption>
         </figure>
       </div>
       <div id="phone" role="tabpanel" class="split">
@@ -273,7 +273,7 @@
     <div>
       <details open>
         <summary>Who can write to GitHub?</summary>
-        <p>Riposte reads GitHub through <code>gh</code> (strictly read-only GraphQL), and only runs a commit-pinned <code>gh pr merge --match-head-commit</code> when you explicitly confirm merging your own ready PR. For review rounds, your agent runs with your permissions and Riposte signals it after a final read-only check. Keep branch protection enabled. <a href="/docs/#security">Security model</a></p>
+        <p>Riposte reads GitHub through <code>gh</code> (strictly read-only GraphQL), and only runs a commit-pinned <code>gh pr merge --match-head-commit</code> when you explicitly confirm merging an eligible ready PR you can land (your own PR or an approved maintainer-landed PR). For review rounds, your agent runs with your permissions and Riposte signals it after a final read-only check. Keep branch protection enabled. <a href="/docs/#security">Security model</a></p>
       </details>
       <details>
         <summary>Why does macOS warn when I open Riposte.app?</summary>

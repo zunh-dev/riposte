@@ -37,7 +37,7 @@ Use this workflow when the user asks you to maintain their Riposte `config.toml`
 
 1. Preserve all existing comments, section order, blank lines, and unrelated settings.
 2. Make only the exact change requested by the user (for example:
-   - Adding a `[[repo]]` entry for `acme/api` with `folder = "~/code/api"`
+   - Adding a `[[repo]]` entry for `acme/api` with `folder = "~/code/api"` (and optional `maintainer = true` for open-source or inner-source repositories you maintain)
    - Adding ISO dates to `[me].days_off`
    - Setting `[agent].default`, `[[team]].agent`, or `[[repo]].agent` to `"claude"`, `"antigravity"`, `"codex"`, or `"grok"`
    - Updating `[alerts].quiet` or `[keys]` bindings).

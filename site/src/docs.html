@@ -226,11 +226,11 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
         <a class="anchor-link" href="#desktop-launch" aria-label="Link to starting a round"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <ol class="docs-list">
-        <li>In the demo, choose <strong>Waiting → Sidebar width</strong>. This is your PR, so the button says <strong>Start Defend</strong>. On a teammate’s PR, use Attack. On <strong>Update tokens to 4.2.1</strong>, choose Flèche or Attack.</li>
-        <li>Choose an agent with the picker or <kbd>p</kbd>. Under Finish, <strong>Ask first</strong> means hold before approval or merge. <strong>Auto</strong> lets the agent finish without a later go-ahead. The text below the selector spells out the permission.</li>
+        <li>In the demo, choose <strong>Waiting → Sidebar width</strong>. This is your PR, so the button says <strong>Start Defend</strong>. On a teammate’s or external contributor’s PR, use Attack. On <strong>Update tokens to 4.2.1</strong>, choose Flèche or Attack.</li>
+        <li>Choose an agent with the picker or <kbd>p</kbd>. Under Finish, <strong>Ask first</strong> means hold before approval or merge (external-contributor PRs always start on <strong>Ask first</strong>). <strong>Auto</strong> lets the agent finish without a later go-ahead. The text below the selector spells out the permission.</li>
         <li>Click <strong>Start</strong> or press <kbd>Enter</kbd>. Auto requires a separate launch confirmation. Switching PRs or workflows restores the configured finish mode. Refreshing or changing agents keeps your choice.</li>
       </ol>
-      <p>For an existing session, press <kbd>t</kbd> to focus or attach. On a held PR, <kbd>g</kbd> opens the <a href="#hold">commit and plan</a> for review. On a question, <kbd>Enter</kbd> opens the <a href="#ask">reply options</a>.</p>
+      <p>For an idle ready-to-merge PR you can land (your own PR or an approved maintainer-landed PR with merge access), Details puts a primary <strong>Merge…</strong> callout (<kbd>M</kbd>) above <strong>Start Defend</strong> or <strong>Start Attack</strong>. For an existing session, press <kbd>t</kbd> to focus or attach. On a held PR, <kbd>g</kbd> opens the <a href="#hold">commit and plan</a> for review. On a question, <kbd>Enter</kbd> opens the <a href="#ask">reply options</a>.</p>
 
       <h3 id="desktop-keys" class="docs-subhead">
         Commands and terminal focus
@@ -342,7 +342,7 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
         <a class="anchor-link" href="#scope" aria-label="Link to Which pull requests appear"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Riposte tracks open pull requests inside your configured <code>owners</code> when you are the author, your individual or team review is requested, or you previously submitted a review. Package updates opened by Renovate, Dependabot, or a configured <code>update_bots</code> login appear unrequested only for repositories listed under <code>[[team]].repos</code> or <code>[[repo]]</code>. A minimal <code>owners</code>-only config omits org-wide unrequested bot updates while still showing bot PRs when your review is requested, you already reviewed them, or an active linked session exists—including in cached reads (<code>riposte list --known</code>).
+        Riposte tracks open pull requests inside your configured <code>owners</code> when you are the author, your individual or team review is requested, or you previously submitted a review. Repositories opted in with <code>[[repo]].maintainer = true</code> also discover incoming unrequested pull requests (starting in <strong>Needs you</strong> as <code>Needs triage</code>) so maintainers never miss external open-source contributions. Package updates opened by Renovate, Dependabot, or a configured <code>update_bots</code> login appear unrequested only for repositories listed under <code>[[team]].repos</code> or <code>[[repo]]</code>. A minimal <code>owners</code>-only config omits org-wide unrequested bot updates while still showing bot PRs when your review is requested, you already reviewed them, or an active linked session exists—including in cached reads (<code>riposte list --known</code>).
       </p>
       <p>
         A PR maps to a team by matching a configured <code>[[team]].key</code> prefix in its title (such as <code>WEB-311 Mark months held</code> → <code>WEB</code>), falling back to <code>[[team]].repos</code> when no key matches. Unmatched PRs stay under <code>All</code>. Header tabs appear once two or more teams exist, and every tab’s <strong>Needs you</strong> count stays live regardless of the selected team or active filter.
@@ -365,7 +365,7 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
           <tbody>
             <tr>
               <th scope="row"><span class="tone-need">Needs you</span></th>
-              <td>Waiting on your review, re-check, reply, fix, merge, go-ahead, permission, sign-in, or stopped agent. Longest wait leads.</td>
+              <td>Waiting on your review, triage, re-check, reply, fix, merge, go-ahead, permission, sign-in, or stopped agent. Longest wait leads.</td>
               <td><code>Claude asks to merge</code> · <code>Overdue · 9h</code></td>
             </tr>
             <tr>
@@ -375,7 +375,7 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
             </tr>
             <tr>
               <th scope="row">Waiting</th>
-              <td>Waiting on a teammate, running checks, stacked base, or draft completion.</td>
+              <td>Waiting on a teammate, maintainer merge, running checks, stacked base, or draft completion.</td>
               <td><code>Checks running</code> · <code>Waiting for Aiko</code></td>
             </tr>
             <tr>
@@ -540,7 +540,7 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
       </h3>
       <div class="callout callout-need">
         <p class="callout-title"><svg aria-hidden="true"><use href="#note"/></svg>Before enabling auto</p>
-        <p>With <code>finish = "auto"</code> or uppercase launch keys, the coding agent approves or merges as soon as checks and repository rules pass without pausing for go-ahead. Any config reload newly exposing <code>auto</code> pins a yellow warning banner across every screen until you inspect all affected scopes with <kbd>!</kbd> and confirm with <kbd>y</kbd>.</p>
+        <p>With <code>finish = "auto"</code> or uppercase launch keys, the coding agent approves or merges as soon as checks and repository rules pass without pausing for go-ahead (external-contributor PRs still clamp their default finish mode to <code>hold</code> even on <code>finish = "auto"</code> teams). Any config reload newly exposing <code>auto</code> pins a yellow warning banner across every screen until you inspect all affected scopes with <kbd>!</kbd> and confirm with <kbd>y</kbd>.</p>
       </div>
       <div class="table-scroll" tabindex="0" role="region" aria-label="Finish mode triggers">
         <table class="data-table">
@@ -582,7 +582,7 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
         <a class="anchor-link" href="#ask" aria-label="Link to Calling you in"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Agents resolve routine nits, clean conflicts, and flaky CI on their own, calling you in only when product intent is ambiguous, reviewers conflict or loop for a third round, a change carries irreversible risk, an external manual step is required, or a bot update needed an agent-authored code fix. Questions present 2–4 options (recommendation first by convention); answer with <kbd>1</kbd>–<kbd>4</kbd> or a tap, press <kbd>r</kbd> to write a custom reply, or press <kbd>l</kbd> to delegate. Unrelated agent work may continue while waiting. Terminal permission or login prompts offer only <strong>Open agent</strong>. If an agent replaces an open question, answers targeting the older revision are rejected so you never reply to stale context. <a href="/#question">See the question example</a> and <a href="#cli-files">question file format</a>.
+        Agents resolve routine nits, clean conflicts, and flaky CI on their own, calling you in only when product intent is ambiguous, reviewers conflict or loop for a third round, a change carries irreversible risk, an external manual step is required, running local builds or tests on an untrusted external fork needs confirmation, or a bot update needed an agent-authored code fix. Questions present 2–4 options (recommendation first by convention); answer with <kbd>1</kbd>–<kbd>4</kbd> or a tap, press <kbd>r</kbd> to write a custom reply, or press <kbd>l</kbd> to delegate. Unrelated agent work may continue while waiting. Terminal permission or login prompts offer only <strong>Open agent</strong>. If an agent replaces an open question, answers targeting the older revision are rejected so you never reply to stale context. <a href="/#question">See the question example</a> and <a href="#cli-files">question file format</a>.
       </p>
 
       <h3 id="hold" class="docs-subhead">
@@ -1186,12 +1186,12 @@ finish = "auto"</code></pre>
             <tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td>Jump to team 1–9 in config order</td><td><code>team_1</code>, <code>team_2</code>, <code>team_3</code>, <code>team_4</code>, <code>team_5</code>, <code>team_6</code>, <code>team_7</code>, <code>team_8</code>, <code>team_9</code></td></tr>
             <tr><td><kbd>Enter</kbd></td><td>Contextual main action</td><td><code>main</code></td></tr>
             <tr><td><kbd>Space</kbd></td><td>Focus Details pane</td><td><code>details</code></td></tr>
-            <tr><td><kbd>a</kbd> / <kbd>d</kbd></td><td>Start Attack (teammate/bot) or Defend (own) in hold mode</td><td><code>start</code></td></tr>
+            <tr><td><kbd>a</kbd> / <kbd>d</kbd></td><td>Start Attack (teammate/external/bot) or Defend (own) in hold mode</td><td><code>start</code></td></tr>
             <tr><td><kbd>A</kbd> / <kbd>D</kbd></td><td>Start Attack or Defend in auto mode</td><td><code>start_auto</code></td></tr>
             <tr><td><kbd>f</kbd></td><td>Start Flèche on bot PR in hold mode</td><td><code>fleche</code></td></tr>
             <tr><td><kbd>F</kbd></td><td>Start Flèche on bot PR in auto mode</td><td><code>fleche_auto</code></td></tr>
             <tr><td><kbd>g</kbd></td><td>Open commit-pinned Go ahead review</td><td><code>go_ahead</code></td></tr>
-            <tr><td><kbd>M</kbd></td><td>Open commit-pinned direct Merge for your own ready PR</td><td><code>merge</code></td></tr>
+            <tr><td><kbd>M</kbd></td><td>Open commit-pinned direct Merge for an eligible ready PR you can land</td><td><code>merge</code></td></tr>
             <tr><td><kbd>n</kbd></td><td>Open Not yet deferral dialog</td><td><code>not_yet</code></td></tr>
             <tr><td><kbd>x</kbd></td><td>Open Stop session confirmation</td><td><code>stop</code></td></tr>
             <tr><td><kbd>p</kbd></td><td>Pick agent for next launch</td><td><code>pick_agent</code></td></tr>
@@ -1535,7 +1535,7 @@ acme/api#121	Needs you	API-408 Export history	Antigravity asks — Include archi
         riposte state PR --role ROLE [--all] [--agent PROVIDER] [--session-id ID]
         <a class="anchor-link" href="#cli-state" aria-label="Link to riposte state"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h4>
-      <p>Prints outstanding PR items (incremental since last seen, or full with <code>--all</code>), links the session, and marks items seen for that role.</p>
+      <p>Prints outstanding PR items (incremental since last seen, or full with <code>--all</code>), reports <code>Landing:</code> ownership and untrusted <code>Origin: external fork</code> context when applicable, links the session, and marks items seen for that role.</p>
       <div class="code-box">
         <div class="code-box-head"><span class="code-lang">sh · updates local seen markers</span></div>
         <div class="code-box-row">
@@ -1632,7 +1632,7 @@ explanation = "Matches Mina's request."</code></pre>
         </div>
       </div>
       <p>
-        Hold plan files pair with a 40-character lowercase hex <code>--head</code> argument and require <code>action</code> (<code>"approve"</code> for Attack, <code>"merge"</code> for Defend, <code>"approve_and_merge"</code> for Flèche) plus <code>impact</code>. Supply exact <code>review_lines</code> (or multiline <code>review</code>) for approvals, <code>[merge]</code> (<code>method</code>: <code>"squash"</code>, <code>"merge"</code>, or <code>"rebase"</code>; <code>base_branch</code>; <code>summary</code>) for merges, and both for combined holds. Unsafe preview text that would differ after sanitization is rejected.
+        Hold plan files pair with a 40-character lowercase hex <code>--head</code> argument and require <code>action</code> (<code>"approve"</code> by default for Attack, plus <code>"approve_and_merge"</code> or <code>"merge"</code> for maintainer-landed PRs; <code>"merge"</code> for Defend; <code>"approve_and_merge"</code> for Flèche) plus <code>impact</code>. Supply exact <code>review_lines</code> (or multiline <code>review</code>) for approvals, <code>[merge]</code> (<code>method</code>: <code>"squash"</code>, <code>"merge"</code>, or <code>"rebase"</code>; <code>base_branch</code>; <code>summary</code>) for merges, and both for combined holds. Merge holds fail closed when GitHub reports read-only or triage repository permission, and unsafe preview text that would differ after sanitization is rejected.
       </p>
       <div class="code-box" data-copy-scope>
         <div class="code-box-head"><span class="code-lang">toml · Attack (approve)</span></div>
