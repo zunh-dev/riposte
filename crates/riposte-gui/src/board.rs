@@ -758,6 +758,32 @@ impl Inbox {
     fn detail(&self, compact: bool, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let Some(d) = self.current() else {
+            if self.is_initial_loading() {
+                return col()
+                    .flex_1()
+                    .justify_center()
+                    .items_center()
+                    .px(px(28.))
+                    .child(
+                        col()
+                            .id("inbox-loading-state")
+                            .test_support()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                Spinner::new("inbox-loading-spinner")
+                                    .size(px(26.))
+                                    .text_color(rgb(c.accent))
+                                    .accessibility_label("Loading pull requests"),
+                            )
+                            .child(bold("Loading your pull requests…", 18., c.ink))
+                            .child(label(
+                                "Fetching open reviews, checks, and history from GitHub.",
+                                14.,
+                                c.sub,
+                            )),
+                    );
+            }
             let empty = self.snapshot.board.items.is_empty();
             let folded = self
                 .snapshot
@@ -770,53 +796,88 @@ impl Inbox {
                         && self.folded.contains(&i.group)
                 })
                 .map(|i| i.group);
+            let refreshing = self.shows_refresh_spinner();
             let title = if folded.is_some() {
                 "Queue collapsed"
             } else if !empty && self.query.is_empty() {
                 "This queue is empty"
             } else if !empty {
                 "No matching pull requests"
-            } else if self.snapshot.refresh.refreshing {
+            } else if self.snapshot.refresh.signed_out && !self.snapshot.refresh.has_cache {
+                "Signed out of GitHub"
+            } else if self.snapshot.refresh.offline_since.is_some()
+                && !self.snapshot.refresh.has_cache
+            {
+                "Offline"
+            } else if refreshing {
                 "Loading pull requests…"
             } else if !self.snapshot.refresh.has_cache {
                 "Refresh to load pull requests"
             } else {
                 "No open pull requests"
             };
-            return col()
-                .flex_1()
-                .justify_center()
-                .items_center()
-                .gap(px(12.))
-                .child(bold(title, 18., c.sub))
-                .when(empty && !self.snapshot.refresh.refreshing, |e| {
-                    e.when(self.snapshot.refresh.has_cache, |e| {
-                        e.child(label(
-                            "You can check which repositories are listed in Settings.",
-                            14.,
-                            c.sub,
+            let subtitle = if empty && !refreshing {
+                if self.snapshot.refresh.has_cache {
+                    Some("You can check which repositories are listed in Settings.")
+                } else if self.snapshot.refresh.signed_out {
+                    Some("Run gh auth login, then refresh.")
+                } else if self.snapshot.refresh.offline_since.is_some() {
+                    Some("Reconnect and refresh to load pull requests.")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return col().flex_1().justify_center().items_center().child(
+                col()
+                    .id("inbox-empty-state")
+                    .test_support()
+                    .items_center()
+                    .gap(px(12.))
+                    .when(empty && refreshing, |e| {
+                        e.child(
+                            Spinner::new("inbox-empty-refresh-spinner")
+                                .size(px(22.))
+                                .text_color(rgb(c.accent))
+                                .accessibility_label("Loading pull requests"),
+                        )
+                    })
+                    .child(bold(title, 18., c.sub))
+                    .when_some(subtitle, |e, text| e.child(label(text, 14., c.sub)))
+                    .when(empty && !refreshing, |e| {
+                        e.child(
+                            row()
+                                .gap(px(10.))
+                                .child(self.button(
+                                    "Refresh",
+                                    Send(UserAction::Refresh { force_pr: None }),
+                                    cx,
+                                ))
+                                .when(self.snapshot.refresh.has_cache, |e| {
+                                    e.child(self.button(
+                                        "Open Settings",
+                                        Show(Dialog::Settings),
+                                        cx,
+                                    ))
+                                }),
+                        )
+                    })
+                    .when_some(folded, |e, group| {
+                        e.child(self.button(
+                            format!("Expand {}", group.label()),
+                            Fold(group, false),
+                            cx,
                         ))
                     })
-                    .child(self.button(
-                        "Refresh",
-                        Send(UserAction::Refresh { force_pr: None }),
-                        cx,
-                    ))
-                })
-                .when_some(folded, |e, group| {
-                    e.child(self.button(
-                        format!("Expand {}", group.label()),
-                        Fold(group, false),
-                        cx,
-                    ))
-                })
-                .when(!empty && folded.is_none(), |e| {
-                    if self.query.is_empty() {
-                        e.child(self.button("View all PRs", Category(None), cx))
-                    } else {
-                        e.child(self.button("Clear search", ClearSearch, cx))
-                    }
-                });
+                    .when(!empty && folded.is_none(), |e| {
+                        if self.query.is_empty() {
+                            e.child(self.button("View all PRs", Category(None), cx))
+                        } else {
+                            e.child(self.button("Clear search", ClearSearch, cx))
+                        }
+                    }),
+            );
         };
         let Some(item) = self.snapshot.board.items.iter().find(|i| i.key == d.pr_key) else {
             return div();
@@ -970,7 +1031,20 @@ impl Inbox {
             );
         }
         if item.readiness.is_empty() {
-            checklist = checklist.child(label("Loading PR details…", 13., c.sub));
+            checklist = checklist.child(
+                row()
+                    .gap(px(8.))
+                    .child(
+                        Spinner::new(SharedString::from(format!(
+                            "pr-details-spinner-{}",
+                            item.key.slug()
+                        )))
+                        .size(px(13.))
+                        .text_color(rgb(c.accent))
+                        .accessibility_label("Loading PR details"),
+                    )
+                    .child(label("Loading PR details…", 13., c.sub)),
+            );
         }
         details = details.child(checklist).child(line(c));
         let brief_cap = if compact { 3 } else { 5 };

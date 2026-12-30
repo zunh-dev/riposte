@@ -4292,6 +4292,8 @@ fn render_desktop_list(
                     "Signed out. Run gh auth login, then refresh."
                 } else if snapshot.refresh.offline_since.is_some() && !snapshot.refresh.has_cache {
                     "No saved PRs. Refresh when online."
+                } else if snapshot.refresh.refreshing && !snapshot.refresh.has_cache {
+                    "Loading pull requests..."
                 } else {
                     "No open pull requests."
                 };
@@ -6672,6 +6674,8 @@ fn render_phone_list_surface(
                 "Signed out. Run gh auth login."
             } else if snapshot.refresh.offline_since.is_some() && !snapshot.refresh.has_cache {
                 "No saved PRs. Refresh when online."
+            } else if snapshot.refresh.refreshing && !snapshot.refresh.has_cache {
+                "Loading pull requests..."
             } else {
                 "No open pull requests."
             };
@@ -10706,5 +10710,51 @@ mod tests {
             !phone_history.contains("Mina reviewed"),
             "phone History must not render inline comments as reviewed:\n{phone_history}"
         );
+    }
+
+    #[test]
+    fn first_run_uncached_refresh_shows_loading_message_on_desktop_and_phone() {
+        let demo = DemoBackend::new();
+        let mut snap = (*demo.current_snapshot()).clone();
+        snap.board.items.clear();
+        snap.pr_details.clear();
+        snap.refresh.has_cache = false;
+        snap.refresh.refreshing = true;
+        snap.refresh.signed_out = false;
+        snap.refresh.offline_since = None;
+
+        let theme = test_theme(false, true);
+        for (width, height) in [(120_u16, 36_u16), (48_u16, 24_u16)] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, width, height));
+            let mut hits = HitMap::default();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .expect("term");
+            term.draw(|frame| {
+                let ctx = ViewContext {
+                    active_team_index: 0,
+                    selected_pr: None,
+                    focused_pane: FocusedPane::List,
+                    phone_surface: PhoneSurface::List,
+                    list_scroll: 0,
+                    details_scroll: 0,
+                    done_today_expanded: false,
+                    theme: &theme,
+                    time_zone: &TimeZone::UTC,
+                };
+                render_dashboard(frame, &snap, &ctx, &mut hits);
+                buf = frame.buffer_mut().clone();
+            })
+            .expect("draw");
+            let rendered = buffer_rect_text(&buf, Rect::new(0, 0, width, height));
+            assert!(
+                rendered.contains("Loading pull requests..."),
+                "expected loading message at {width}x{height}:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("No open pull requests."),
+                "must not claim no open PRs while initial uncached refresh runs at {width}x{height}:\n{rendered}"
+            );
+        }
     }
 }

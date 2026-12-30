@@ -209,7 +209,6 @@ pub struct SetupPlan {
 /// Returns [`FlowError::AuthRequired`] (exit 3) when `gh` authentication is required, or
 /// [`FlowError::Store`] if SQLite budget reservation fails. Non-auth GitHub or Rex probe errors
 /// and rolling budget deferral degrade cleanly into [`SetupDiscovery::warnings`].
-#[allow(clippy::too_many_lines)]
 pub async fn discover_setup(
     reader: &dyn GitHubReader,
     store: &StoreHandle,
@@ -218,9 +217,31 @@ pub async fn discover_setup(
     clock: &dyn Clock,
     request: &SetupDiscoveryRequest,
 ) -> Result<SetupDiscovery, FlowError> {
+    discover_setup_with_progress(reader, store, runner, env, clock, request, |_| {}).await
+}
+
+/// Strictly read-only first-run discovery with per-stage progress callbacks so CLI and embedded
+/// desktop setup flows can show live feedback before each slow I/O step.
+///
+/// # Errors
+///
+/// Returns [`FlowError::AuthRequired`] when `gh` is not authenticated or
+/// [`FlowError::Store`] if SQLite budget reservation fails. Non-auth GitHub or Rex probe errors
+/// and rolling budget deferral degrade cleanly into [`SetupDiscovery::warnings`].
+#[allow(clippy::too_many_lines)]
+pub async fn discover_setup_with_progress(
+    reader: &dyn GitHubReader,
+    store: &StoreHandle,
+    runner: &dyn ProgramRunner,
+    env: &dyn AgentEnvProbe,
+    clock: &dyn Clock,
+    request: &SetupDiscoveryRequest,
+    mut on_progress: impl FnMut(&str),
+) -> Result<SetupDiscovery, FlowError> {
     let mut warnings = Vec::new();
 
     // 1. Recent PRs over the last 90 days (strictly read-only, gated by rolling GraphQL ledger).
+    on_progress("Checking GitHub pull requests from the last 90 days...");
     let now = clock.now();
     let lookback = SignedDuration::from_hours(DISCOVERY_LOOKBACK_DAYS * 24);
     let since_ts = now.checked_sub(lookback).unwrap_or(now);
@@ -287,6 +308,7 @@ pub async fn discover_setup(
     let (mut owners, teams, active_repos) = infer_from_recent_prs(&recent_prs);
 
     // 2. Local Git clones (blocking directory walk isolated from Tokio async workers).
+    on_progress("Scanning local Git repositories...");
     let home = env.home_dir();
     let scan_roots = if request.scan_dirs.is_empty() {
         let existing_repos = request.existing_repos.clone();
@@ -315,6 +337,7 @@ pub async fn discover_setup(
     }
 
     // 3. Installed coding agent CLIs in canonical picker order.
+    on_progress("Checking installed coding agents...");
     let installed_agents: Vec<AgentProvider> = AgentProvider::ALL
         .into_iter()
         .filter(|provider| env.has_binary_on_path(provider.binary_name()))
@@ -325,6 +348,7 @@ pub async fn discover_setup(
         .unwrap_or(AgentProvider::Claude);
 
     // 4. Available Rex sessions (best-effort when Rex is installed).
+    on_progress("Checking Rex sessions...");
     let rex_sessions = if let Some(rex_bin) = env.resolve_rex_binary() {
         list_rex_sessions(runner, &rex_bin)
             .await
@@ -3729,6 +3753,46 @@ folder = "~/code/plain-folder"
                 .await
                 .is_none(),
             "must not discover clones under ~/Documents"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_setup_with_progress_reports_each_discovery_stage_in_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        make_fake_git_repo(&home.join("code/api"), "git@github.com:acme/api.git");
+        let clock = FakeClock::new(Timestamp::from_second(1_766_320_000).expect("ts"));
+        let env = TestEnv {
+            home: Some(home),
+            ..TestEnv::default()
+        };
+        let runner = TestRunner::default();
+        let store = crate::store::SqliteStore::open(dir.path().join("progress.db"))
+            .await
+            .expect("open store");
+        let reader = FixtureReader::new(Viewer::new("Mina"));
+
+        let mut stages = Vec::new();
+        let _ = discover_setup_with_progress(
+            &reader,
+            &store,
+            &runner,
+            &env,
+            &clock,
+            &SetupDiscoveryRequest::default(),
+            |step| stages.push(step.to_owned()),
+        )
+        .await
+        .expect("discover setup with progress");
+
+        assert_eq!(
+            stages,
+            vec![
+                "Checking GitHub pull requests from the last 90 days...",
+                "Scanning local Git repositories...",
+                "Checking installed coding agents...",
+                "Checking Rex sessions...",
+            ]
         );
     }
 }

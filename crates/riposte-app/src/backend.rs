@@ -1395,7 +1395,9 @@ impl LiveBackend {
             next_action_id: 1,
             pending_action_id: None,
             last_outcome: None,
-            refreshing: false,
+            // Reflect the immediate startup refresh in generation 1 so cold-start frontends render
+            // loading feedback instead of flashing an idle refresh prompt before the actor starts it.
+            refreshing: cfg.auto_start_network_refresh,
             signed_out: false,
             rate_limited: false,
             provider_readiness: initial_readiness,
@@ -8935,5 +8937,59 @@ finish = "hold"
             .expect("shutdown finished")
             .expect("join shutdown");
         assert!(completed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn cold_startup_with_auto_refresh_reports_refreshing_on_generation_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write config");
+        let store = SqliteStore::open(dir.path().join("cold.db"))
+            .await
+            .expect("open store");
+        let t0 = Timestamp::from_second(1_766_530_000).expect("ts");
+        let clock = Arc::new(FakeClock::new(t0));
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: Vec::new(),
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_900,
+                reset_at: None,
+            },
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader.clone(),
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock,
+            TimeZone::UTC,
+        );
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = true;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let mut rx = backend.subscribe();
+        let gen1 = rx.borrow().clone();
+        assert_eq!(gen1.generation, 1);
+        assert!(
+            gen1.refresh.refreshing,
+            "generation 1 must report refreshing when auto_start_network_refresh is enabled"
+        );
+        assert!(!gen1.refresh.has_cache);
+
+        while reader.overview_calls() < 1 || rx.borrow().refresh.refreshing {
+            rx.changed().await.expect("watch initial refresh");
+        }
+        let settled = rx.borrow().clone();
+        assert!(!settled.refresh.refreshing);
+        assert!(settled.refresh.has_cache);
+        backend.shutdown().await;
     }
 }

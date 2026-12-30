@@ -53,8 +53,8 @@ use crate::store::{
 pub use crate::setup_doctor::{
     DiscoveredClone, DiscoveredTeam, DoctorCheck, DoctorReport, DoctorSeverity,
     LocalFolderInspection, SetupDiscovery, SetupDiscoveryRequest, SetupPlan, apply_setup_plan,
-    build_setup_plan, collect_candidate_scan_roots, discover_setup, extract_title_team_key,
-    find_local_clone_for_repo, format_doctor_report, format_setup_preview,
+    build_setup_plan, collect_candidate_scan_roots, discover_setup, discover_setup_with_progress,
+    extract_title_team_key, find_local_clone_for_repo, format_doctor_report, format_setup_preview,
     inspect_local_repo_folder, parse_github_remote_url, run_doctor,
 };
 

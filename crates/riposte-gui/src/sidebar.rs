@@ -367,6 +367,108 @@ impl Inbox {
             )
     }
 
+    fn loading_skeletons(&self) -> impl IntoElement {
+        let c = self.colors;
+        let rows: [(f32, f32, f32); 4] = [
+            (110., 0.88, 0.62),
+            (126., 0.76, 0.54),
+            (96., 0.92, 0.68),
+            (118., 0.80, 0.50),
+        ];
+        let mut container = col()
+            .id("inbox-loading-skeletons")
+            .test_support()
+            .flex_shrink_0()
+            .pt(px(8.))
+            .gap(px(8.))
+            .child(
+                row()
+                    .px(px(12.))
+                    .py(px(4.))
+                    .gap(px(8.))
+                    .child(
+                        Skeleton::new("sk-group-title")
+                            .w(px(96.))
+                            .h(px(13.))
+                            .rounded(px(4.))
+                            .bg(rgb(c.button)),
+                    )
+                    .child(
+                        Skeleton::new("sk-group-count")
+                            .w(px(22.))
+                            .h(px(13.))
+                            .rounded(px(4.))
+                            .bg(rgb(c.hover)),
+                    ),
+            );
+        for (idx, (slug_w, title_pct, status_pct)) in rows.into_iter().enumerate() {
+            container = container.child(
+                col()
+                    .flex_shrink_0()
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(rgb(c.paper))
+                    .border_1()
+                    .border_color(rgb(c.cut))
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                Skeleton::new(SharedString::from(format!("sk-slug-{idx}")))
+                                    .w(px(slug_w))
+                                    .h(px(11.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(c.hover)),
+                            )
+                            .child(space())
+                            .child(
+                                Skeleton::new(SharedString::from(format!("sk-age-{idx}")))
+                                    .w(px(26.))
+                                    .h(px(11.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(c.hover)),
+                            ),
+                    )
+                    .child(
+                        Skeleton::new(SharedString::from(format!("sk-title-{idx}")))
+                            .w(relative(title_pct))
+                            .h(px(15.))
+                            .rounded(px(4.))
+                            .bg(rgb(c.button)),
+                    )
+                    .child(
+                        Skeleton::new(SharedString::from(format!("sk-status-{idx}")))
+                            .w(relative(status_pct))
+                            .h(px(12.))
+                            .rounded(px(4.))
+                            .bg(rgb(c.hover)),
+                    )
+                    .child(
+                        row()
+                            .pt(px(2.))
+                            .gap(px(8.))
+                            .child(
+                                Skeleton::new(SharedString::from(format!("sk-wf-{idx}")))
+                                    .w(px(64.))
+                                    .h(px(11.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(c.hover)),
+                            )
+                            .child(space())
+                            .child(
+                                Skeleton::new(SharedString::from(format!("sk-author-{idx}")))
+                                    .w(px(52.))
+                                    .h(px(11.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(c.hover)),
+                            ),
+                    ),
+            );
+        }
+        container
+    }
+
     pub(super) fn board(&self, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let mut list = col()
@@ -377,21 +479,30 @@ impl Inbox {
             .track_scroll(&self.list_scroll)
             .px(px(9.))
             .pb(px(14.));
-        let rows = self.rows();
-        if rows.is_empty() {
-            list = list.child(label("No matches. Try a different search.", 13., c.sub).p(px(12.)));
-        }
-        let mut rows = rows.into_iter().peekable();
-        while let Some(row) = rows.next() {
-            list = match row {
-                ListRow::Header(group, n) => list.child(self.heading(group, n, cx)),
-                ListRow::Pr(item) => list.child(self.control(
-                    item.key.slug(),
-                    self.card(item, rows.peek()),
-                    Select(item.key.clone()),
-                    cx,
-                )),
-            };
+        if self.is_initial_loading() {
+            list = list.child(self.loading_skeletons());
+        } else {
+            let rows = self.rows();
+            if rows.is_empty() {
+                let empty_text = if self.query.is_empty() {
+                    "No pull requests to show."
+                } else {
+                    "No matches. Try a different search."
+                };
+                list = list.child(label(empty_text, 13., c.sub).p(px(12.)));
+            }
+            let mut rows = rows.into_iter().peekable();
+            while let Some(row) = rows.next() {
+                list = match row {
+                    ListRow::Header(group, n) => list.child(self.heading(group, n, cx)),
+                    ListRow::Pr(item) => list.child(self.control(
+                        item.key.slug(),
+                        self.card(item, rows.peek()),
+                        Select(item.key.clone()),
+                        cx,
+                    )),
+                };
+            }
         }
         let field = Input::new(&self.search)
             .id("search")
