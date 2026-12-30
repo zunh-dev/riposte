@@ -190,7 +190,7 @@ A dedicated second screen summarizes personal delivery and review flow across a 
 - **Your PRs:** Merged count per team, median time from ready to merged, median wait for first human review, and median review rounds until merge.
 - **Your reviews:** Reviews given and median time to respond to direct review requests.
 - **Agents' share:** Rounds and PR lifecycles handled while an agent session was active (with optional per-agent visibility across Claude, Antigravity, Codex, and Grok) and how often human intervention was needed.
-- **Stuck:** Open PRs quiet for too long and who or what they wait on.
+- **Stuck:** Open PRs you are involved in (authored, requested as reviewer or team, reviewed, or worked with an agent) that have been quiet for too long and who or what they wait on.
 
 ### Counting rules
 

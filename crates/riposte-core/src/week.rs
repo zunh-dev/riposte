@@ -1102,6 +1102,8 @@ pub struct WeeklyMetricsInput<'a> {
     pub calendar: &'a WorkingCalendar,
     /// Authenticated GitHub login of the user (case-insensitive matching).
     pub viewer_login: &'a str,
+    /// Authenticated GitHub team slugs of the user (case-insensitive matching).
+    pub viewer_teams: &'a [String],
     /// Configured GitHub owners; when non-empty, PRs outside these owners are ignored.
     pub owners: &'a [String],
     /// Configured team classification rules in display order.
@@ -1261,8 +1263,17 @@ pub fn compute_weekly_metrics(input: &WeeklyMetricsInput<'_>) -> WeeklyMetrics {
             }
         }
 
-        // 3. Stuck open ready-for-review PRs (exclude Draft, Closed, Merged).
-        if pr.state == PrLifecycleState::Open && stuck_threshold_secs > 0 {
+        // 3. Stuck open ready-for-review PRs where the signed-in viewer is involved (exclude
+        //    Draft, Closed, Merged, and unrelated org PRs cached during historical backfill).
+        if pr.state == PrLifecycleState::Open
+            && stuck_threshold_secs > 0
+            && is_viewer_involved_in_pr(
+                pr,
+                &viewer,
+                input.viewer_teams,
+                sessions_by_pr.contains_key(&pr.key),
+            )
+        {
             let last_activity = last_meaningful_activity_at(pr);
             let intervals = active_ready_intervals(pr, input.now);
             let idle_secs = input.calendar.working_seconds_in_intervals(
@@ -1614,6 +1625,65 @@ fn last_meaningful_activity_at(pr: &PullRequest) -> Timestamp {
     .flatten()
     .max()
     .unwrap_or(pr.created_at)
+}
+
+fn team_slug_matches_for_owner(viewer_team: &str, request_slug: &str, pr_owner: &str) -> bool {
+    let clean_team = clean_single_line(viewer_team);
+    let clean_slug = clean_single_line(request_slug);
+    if clean_team.is_empty() || clean_slug.is_empty() {
+        return false;
+    }
+    if clean_team.eq_ignore_ascii_case(&clean_slug) {
+        return true;
+    }
+    match (clean_team.rsplit_once('/'), clean_slug.rsplit_once('/')) {
+        (Some((team_org, team_tail)), None) => {
+            !team_tail.is_empty()
+                && team_org.eq_ignore_ascii_case(pr_owner)
+                && team_tail.eq_ignore_ascii_case(&clean_slug)
+        }
+        (None, Some((slug_org, slug_tail))) => {
+            !slug_tail.is_empty()
+                && slug_org.eq_ignore_ascii_case(pr_owner)
+                && slug_tail.eq_ignore_ascii_case(&clean_team)
+        }
+        _ => false,
+    }
+}
+
+fn is_viewer_involved_in_pr(
+    pr: &PullRequest,
+    viewer_login: &str,
+    viewer_teams: &[String],
+    has_session: bool,
+) -> bool {
+    if viewer_login.is_empty() {
+        return false;
+    }
+    if pr.author.eq_ignore_ascii_case(viewer_login) || has_session || pr.overview_viewer_involved {
+        return true;
+    }
+    if pr
+        .reviews
+        .iter()
+        .any(|r| r.author.eq_ignore_ascii_case(viewer_login))
+    {
+        return true;
+    }
+    if pr.timeline.iter().any(|ev| {
+        matches!(
+            &ev.kind,
+            PrEventKind::ReviewSubmitted { author, .. } if author.eq_ignore_ascii_case(viewer_login)
+        )
+    }) {
+        return true;
+    }
+    pr.review_requests.iter().any(|req| match req {
+        ReviewRequest::Direct { login, .. } => login.eq_ignore_ascii_case(viewer_login),
+        ReviewRequest::Team { team_slug, .. } => viewer_teams
+            .iter()
+            .any(|team| team_slug_matches_for_owner(team, team_slug, pr.key.owner())),
+    })
 }
 
 fn stuck_waiting_summary(pr: &PullRequest) -> String {
@@ -2200,6 +2270,7 @@ mod tests {
             now,
             calendar: &cal,
             viewer_login: "jonas",
+            viewer_teams: &[],
             owners: &["acme".to_owned()],
             teams: &[],
             prs: &[pr_direct, pr_team],
@@ -2328,6 +2399,7 @@ mod tests {
             now,
             calendar: &cal,
             viewer_login: "jonas",
+            viewer_teams: &[],
             owners: &["acme".to_owned()],
             teams: &teams,
             prs: &[pr],
@@ -2475,6 +2547,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn stuck_prs_exclude_drafts_and_sort_longest_stuck_first() {
         let cal = WorkingCalendar::default_in(TimeZone::UTC);
         let w51 = IsoWeek::parse("2026-W51").expect("w51");
@@ -2522,30 +2595,109 @@ mod tests {
             parse_ts("2026-12-18T09:00:00Z"),
         );
 
+        // Unrelated bot PR in the same org quiet for 5 working days -> MUST be excluded.
+        let mut pr_unrelated_bot = base_pr(
+            "acme/other-repo#2",
+            "ci: bump actions/checkout from 4 to 5",
+            "dependabot[bot]",
+            parse_ts("2026-12-14T09:00:00Z"),
+        );
+        pr_unrelated_bot.author_is_bot = true;
+
+        // Teammate PR requesting viewer's team quiet for 4 working days -> MUST be included.
+        let mut pr_team_requested = base_pr(
+            "acme/api#115",
+            "API-400 Team review",
+            "mina",
+            parse_ts("2026-12-15T09:00:00Z"),
+        );
+        pr_team_requested.review_requests = vec![ReviewRequest::Team {
+            team_slug: "acme/platform".to_owned(),
+            requested_at: Some(parse_ts("2026-12-15T09:00:00Z")),
+        }];
+
+        // Different org with same unqualified team slug `platform` MUST NOT match `other/platform`,
+        // and trailing-slash `acme/` MUST NOT match an empty team entry.
+        let mut pr_cross_org_team = base_pr(
+            "beta/service#9",
+            "Cross-org PR",
+            "mina",
+            parse_ts("2026-12-14T09:00:00Z"),
+        );
+        pr_cross_org_team.review_requests = vec![
+            ReviewRequest::Team {
+                team_slug: "platform".to_owned(),
+                requested_at: Some(parse_ts("2026-12-14T09:00:00Z")),
+            },
+            ReviewRequest::Team {
+                team_slug: "beta/".to_owned(),
+                requested_at: Some(parse_ts("2026-12-14T09:00:00Z")),
+            },
+        ];
+
+        // Timeline-only viewer review (e.g., when `reviews` was truncated) MUST still be included.
+        let mut pr_timeline_reviewed = base_pr(
+            "acme/design-kit#77",
+            "KIT-77 Timeline review",
+            "mina",
+            parse_ts("2026-12-15T12:00:00Z"),
+        );
+        pr_timeline_reviewed.timeline = vec![PrEvent {
+            id: "rev-1".to_owned(),
+            at: parse_ts("2026-12-15T12:00:00Z"),
+            kind: PrEventKind::ReviewSubmitted {
+                author: "jonas".to_owned(),
+                verdict: ReviewVerdict::Commented,
+                is_bot: false,
+                points_raised: 1,
+            },
+        }];
+
         let metrics = compute_weekly_metrics(&WeeklyMetricsInput {
             selected_week: w51,
             current_week: w51,
             now,
             calendar: &cal,
             viewer_login: "jonas",
-            owners: &["acme".to_owned()],
+            viewer_teams: &["acme/platform".to_owned(), String::new()],
+            owners: &["acme".to_owned(), "beta".to_owned()],
             teams: &[],
-            prs: &[pr_mid, pr_old, pr_draft, pr_fresh],
+            prs: &[
+                pr_mid,
+                pr_old,
+                pr_draft,
+                pr_fresh,
+                pr_unrelated_bot,
+                pr_team_requested,
+                pr_cross_org_team,
+                pr_timeline_reviewed,
+            ],
             sessions: &[],
             questions: &[],
             stuck_threshold_working_days: DEFAULT_STUCK_WORKING_DAYS,
             has_historical_data: true,
         });
 
-        assert_eq!(metrics.stuck.len(), 2);
+        assert_eq!(metrics.stuck.len(), 4);
         assert_eq!(metrics.stuck[0].pr_key.slug(), "acme/api#110");
         assert_eq!(
             metrics.stuck[0].waiting_summary,
             "Waiting for Jonas to review"
         );
-        assert_eq!(metrics.stuck[1].pr_key.slug(), "acme/web-app#88");
-        assert_eq!(metrics.stuck[1].waiting_summary, "Checks running");
+        assert_eq!(metrics.stuck[1].pr_key.slug(), "acme/api#115");
+        assert_eq!(metrics.stuck[2].pr_key.slug(), "acme/design-kit#77");
+        assert_eq!(metrics.stuck[3].pr_key.slug(), "acme/web-app#88");
+        assert_eq!(metrics.stuck[3].waiting_summary, "Checks running");
         assert!(metrics.stuck[0].idle_secs > metrics.stuck[1].idle_secs);
+        assert!(metrics.stuck[1].idle_secs > metrics.stuck[2].idle_secs);
+        assert!(metrics.stuck[2].idle_secs > metrics.stuck[3].idle_secs);
+        assert!(
+            metrics
+                .stuck
+                .iter()
+                .all(|s| s.pr_key.slug() != "acme/other-repo#2"
+                    && s.pr_key.slug() != "beta/service#9")
+        );
     }
 
     proptest! {

@@ -965,6 +965,7 @@ enum Intent {
     History,
     Search,
     Board,
+    ToolbarBack,
     Week,
     Theme(ThemeMode),
     Show(Dialog),
@@ -1051,6 +1052,8 @@ struct Inbox {
     detail_scroll: ScrollHandle,
     list_scroll: ScrollHandle,
     colors: Palette,
+    refresh_spin_started: Option<std::time::Instant>,
+    refresh_spin_task: Option<Task<()>>,
     quitting: bool,
 }
 
@@ -1098,8 +1101,12 @@ impl Inbox {
                     } else if !this.query.is_empty() && query.is_empty() {
                         this.selected = this.before_search.take();
                     }
+                    let before_selected = this.selected.clone();
                     this.query = query;
                     this.reselect(window, cx);
+                    if this.selected != before_selected {
+                        this.all_history = false;
+                    }
                     this.list_scroll.set_offset(Point::default());
                     cx.notify();
                 }
@@ -1222,8 +1229,11 @@ impl Inbox {
             detail_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
             colors: Palette::get(cx),
+            refresh_spin_started: None,
+            refresh_spin_task: None,
             quitting: false,
         };
+        inbox.sync_refresh_spin(cx);
         inbox.reselect(window, cx);
         if !inbox.snapshot.is_demo && inbox.snapshot.config.updates_check {
             inbox.check_updates(false, window, cx);
@@ -1340,6 +1350,67 @@ impl Inbox {
         });
     }
 
+    pub(crate) fn is_refreshing(&self) -> bool {
+        self.snapshot.refresh.refreshing
+            || self
+                .pending
+                .iter()
+                .any(|a| matches!(a, UserAction::Refresh { .. }))
+    }
+
+    pub(crate) fn shows_refresh_spinner(&self) -> bool {
+        self.is_refreshing()
+            && !self.snapshot.refresh.signed_out
+            && self.snapshot.refresh.offline_since.is_none()
+    }
+
+    pub(crate) fn refresh_icon_angle(&self, cx: &App) -> Option<Radians> {
+        if !self.shows_refresh_spinner() || cx.reduce_motion() {
+            return None;
+        }
+        let started = self.refresh_spin_started?;
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(started);
+        let phase = (elapsed.as_secs_f64() / 0.9).fract() as f32;
+        Some(radians(phase * std::f32::consts::TAU))
+    }
+
+    pub(crate) fn sync_refresh_spin(&mut self, cx: &mut Context<Self>) {
+        if self.shows_refresh_spinner() && !cx.reduce_motion() {
+            if self.refresh_spin_started.is_none() {
+                self.refresh_spin_started = Some(cx.background_executor().now());
+            }
+            if self.refresh_spin_task.is_none() {
+                self.refresh_spin_task = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(33))
+                            .await;
+                        let keep_going = this
+                            .update(cx, |this, cx| {
+                                let active = this.shows_refresh_spinner() && !cx.reduce_motion();
+                                if !active {
+                                    this.refresh_spin_started = None;
+                                    this.refresh_spin_task = None;
+                                }
+                                cx.notify();
+                                active
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.refresh_spin_started = None;
+            self.refresh_spin_task = None;
+        }
+    }
+
     fn receive(
         &mut self,
         fresh: Arc<DashboardSnapshot>,
@@ -1382,6 +1453,7 @@ impl Inbox {
         }
         // Alerts for the PR we just followed are already in view.
         self.ingest_alert_feed(window, cx);
+        self.sync_refresh_spin(cx);
         self.check_dialog();
         self.reselect(window, cx);
         cx.notify();
@@ -1455,6 +1527,7 @@ impl Inbox {
         let items = self.visible();
         if !items.iter().any(|i| Some(&i.key) == self.selected.as_ref()) {
             self.selected = items.first().map(|i| i.key.clone());
+            self.all_history = false;
             self.detail_scroll.set_offset(Point::default());
         }
         self.sync_launcher(window, cx);

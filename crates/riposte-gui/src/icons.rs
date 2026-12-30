@@ -49,8 +49,14 @@ pub enum Glyph {
     Down,
     External,
     Approved,
+    Resolved,
+    ChangesRequested,
     Commit,
     Review,
+    Comment,
+    ReviewRequested,
+    Dismissed,
+    Ready,
     Terminal,
     Clock,
     File,
@@ -86,8 +92,22 @@ impl Glyph {
             Self::Down => path!("M5 9l7 7 7-7"),
             Self::External => path!("M6 18 18 6H8m10 0v10"),
             Self::Approved => path!("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6"),
+            Self::Resolved => path!("M5 13l4 4L19 7"),
+            Self::ChangesRequested => {
+                path!("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 8v4m0 4h.01")
+            }
             Self::Commit => path!("M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0Z"),
             Self::Review => path!("M4 4h16v13H9l-5 4ZM8 9h8m-8 4h5"),
+            Self::Comment => path!("M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"),
+            Self::ReviewRequested => path!(
+                "M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M8.5 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM20 8v6m3-3h-6"
+            ),
+            Self::Dismissed => path!("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM5.6 5.6l12.8 12.8"),
+            Self::Ready => {
+                path!(
+                    "M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z"
+                )
+            }
             Self::Terminal => path!("m4 5 7 7-7 7m9-1h7"),
             Self::Clock => path!("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 7v5l3 2"),
             Self::File => path!("M6 2h8l5 5v15H5V2Zm8 0v6h5M9 13h6m-6 4h5"),

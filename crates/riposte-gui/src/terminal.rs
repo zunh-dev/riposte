@@ -226,6 +226,7 @@ impl Inbox {
             p.state
                 .update(cx, |s, cx| s.set_colors(self.colors.terminal(), cx));
         }
+        self.sync_refresh_spin(cx);
         cx.notify();
     }
 
