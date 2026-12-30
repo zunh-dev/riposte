@@ -54,8 +54,8 @@ dir = "crates/riposte-gui"
 run = [
   "cargo fmt --check",
   "cargo clippy --locked --all-targets -- -D warnings",
+  "cargo check --locked --bin riposte-gui",
   "cargo test --locked",
-  "cargo build --locked",
   "cargo deny check",
 ]
 
@@ -126,6 +126,10 @@ run = "scripts/bump-version.sh"
 [tasks.release-try]
 description = "Build a release binary without publishing"
 run = "cargo build --release --locked --bin riposte"
+
+[tasks.release-try-macos]
+description = "Build release CLI + Desktop and dry-run macOS DMG locally"
+run = "scripts/release-try-macos.sh"
 
 [tasks.release]
 description = "Release what is on main: mise run release 0.4.0"

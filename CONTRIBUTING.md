@@ -29,6 +29,7 @@ Without mise, install Rust `1.100.0` (matching [`rust-toolchain.toml`](rust-tool
 | `mise run outdated` | Lists available Cargo and mise updates |
 | `mise run update` | Updates Cargo and mise dependencies, refreshes `mise.lock`, and re-runs `check` and `audit` |
 | `mise run release-try` | Builds the release binary locally without publishing |
+| `mise run release-try-macos` | Builds release CLI + Desktop locally and verifies the macOS DMG |
 
 ## AI harness compatibility
 

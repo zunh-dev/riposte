@@ -19,15 +19,12 @@ on:
       - rust-toolchain.toml
       - scripts/install.sh
       - scripts/install-zig.sh
-      - scripts/gui-icon.swift
-      - scripts/package-macos-dmg.sh
       - scripts/package-linux-desktop.sh
       - scripts/release.sh
       - scripts/bump-version.sh
       - crates/riposte-gui/Cargo.toml
       - crates/riposte-gui/Cargo.lock
       - "crates/riposte-gui/assets/**"
-      - "docs/releases/**"
 
 permissions: {}
 
@@ -39,8 +36,8 @@ jobs:
   try:
     name: Try
     if: github.event_name == 'pull_request'
-    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
-    timeout-minutes: 20
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -58,49 +55,6 @@ jobs:
           ./target/release/riposte --version
           ./target/release/riposte list --demo --json | python3 -m json.tool >/dev/null
           ./target/release/riposte week --demo --json | python3 -m json.tool >/dev/null
-      - name: A release needs exactly what is committed
-        run: git diff --exit-code
-
-  try-desktop-macos:
-    name: Try Desktop (macOS)
-    if: github.event_name == 'pull_request'
-    runs-on: ${{ vars.RIPOSTE_BLACKSMITH_MACOS == 'true' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
-    timeout-minutes: 35
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "15.0"
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          cache: false
-          install_args: rust
-      - name: Build release CLI and desktop binaries
-        run: |
-          cargo build --release --locked --bin riposte
-          cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --bin riposte-gui
-      - name: Package and verify macOS DMG (dry-run)
-        run: |
-          version=$(awk '
-            /^\[workspace\.package\]$/ { in_pkg = 1; next }
-            /^\[/ { in_pkg = 0 }
-            in_pkg && /^version = ".*"$/ {
-              sub(/^version = "/, "")
-              sub(/"$/, "")
-              print
-              exit
-            }
-          ' Cargo.toml)
-          scripts/package-macos-dmg.sh \
-            --version "$version" \
-            --gui-bin crates/riposte-gui/target/release/riposte-gui \
-            --cli-bin target/release/riposte \
-            --output dist/Riposte-darwin-arm64.dmg
-          ls -lh dist/Riposte-darwin-arm64.dmg
       - name: A release needs exactly what is committed
         run: git diff --exit-code
 
@@ -171,6 +125,146 @@ jobs:
       - name: A release needs exactly what is committed
         run: git diff --exit-code
 
+  build-macos:
+    name: Build (darwin-arm64)
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ${{ github.event_name == 'push' && vars.RIPOSTE_BLACKSMITH_MACOS == 'true' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      TAG: ${{ inputs.tag || github.ref_name }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select a verified release tag for a manual rebuild
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-rc[.][0-9]+)?$ ]]; then
+            echo "Expected a release tag such as v0.6.2" >&2
+            exit 1
+          fi
+          tag_oid=$(git rev-parse --verify "refs/tags/$TAG^{tag}")
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_oid" \
+            --jq 'select(.verification.verified and .object.type == "commit") | .object.sha')
+          test "$commit" = "$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          git merge-base --is-ancestor "$commit" origin/main
+          git checkout --detach "$commit"
+      - name: Only what is on main gets released
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Verify tag matches workspace, desktop, skills, and installer versions
+        run: |
+          expected="${TAG#v}"
+          cargo_version=$(awk '
+            /^\[workspace\.package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version = ".*"$/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)
+          if [ -z "$cargo_version" ]; then
+            echo "Could not parse workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$cargo_version" != "$expected" ]; then
+            echo "Tag '$TAG' does not match Cargo.toml workspace version 'v$cargo_version'" >&2
+            exit 1
+          fi
+          gui_version=$(awk '
+            /^\[package\]$/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version = ".*"$/ {
+              sub(/^version = "/, "")
+              sub(/"$/, "")
+              print
+              exit
+            }
+          ' crates/riposte-gui/Cargo.toml)
+          if [ "$gui_version" != "$expected" ]; then
+            echo "Tag '$TAG' does not match crates/riposte-gui/Cargo.toml version 'v$gui_version'" >&2
+            exit 1
+          fi
+          plist_short=$(awk '
+            /<key>CFBundleShortVersionString<\/key><string>[^<]*<\/string>/ {
+              sub(/^.*<string>/, "")
+              sub(/<\/string>.*$/, "")
+              print
+              exit
+            }
+          ' crates/riposte-gui/assets/Info.plist)
+          if [ "$plist_short" != "$expected" ]; then
+            echo "Tag '$TAG' does not match Info.plist CFBundleShortVersionString 'v$plist_short'" >&2
+            exit 1
+          fi
+          for skill in attack defend fleche riposte; do
+            path="skills/$skill/SKILL.md"
+            skill_version=$(awk '
+              /^  riposte-version: ".*"$/ {
+                sub(/^  riposte-version: "/, "")
+                sub(/"$/, "")
+                print
+                exit
+              }
+            ' "$path")
+            if [ "$skill_version" != "$expected" ]; then
+              echo "$path riposte-version '$skill_version' does not match tag '$TAG'" >&2
+              exit 1
+            fi
+          done
+          installer_version=$(awk '
+            /^RIPOSTE_VERSION="\$\{RIPOSTE_VERSION:-[^}]+\}"$/ {
+              sub(/^RIPOSTE_VERSION="\$\{RIPOSTE_VERSION:-/, "")
+              sub(/\}"$/, "")
+              print
+              exit
+            }
+          ' scripts/install.sh)
+          if [ "$installer_version" != "$expected" ]; then
+            echo "scripts/install.sh default RIPOSTE_VERSION '$installer_version' does not match tag '$TAG'" >&2
+            exit 1
+          fi
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+          install_args: rust
+      - name: Build release CLI and desktop binaries
+        run: |
+          cargo build --release --locked --bin riposte
+          cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --bin riposte-gui
+      - name: Verify CLI binary version and no-write demo smoke tests
+        run: |
+          expected="riposte ${TAG#v}"
+          actual=$(./target/release/riposte --version)
+          if [ "$actual" != "$expected" ]; then
+            echo "Binary version '$actual' does not match expected '$expected'" >&2
+            exit 1
+          fi
+          ./target/release/riposte list --demo --json | python3 -m json.tool >/dev/null
+          ./target/release/riposte week --demo --json | python3 -m json.tool >/dev/null
+      - name: Package CLI archive and macOS DMG
+        run: |
+          mkdir -p dist
+          tar -czf dist/riposte-darwin-arm64.tar.gz -C target/release riposte
+          scripts/package-macos-dmg.sh \
+            --version "${TAG#v}" \
+            --gui-bin crates/riposte-gui/target/release/riposte-gui \
+            --cli-bin target/release/riposte \
+            --output dist/Riposte-darwin-arm64.dmg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-darwin-arm64
+          path: dist/*
+
   build:
     name: Build (${{ matrix.target }})
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
@@ -178,9 +272,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ${{ github.event_name == 'push' && vars.RIPOSTE_BLACKSMITH_MACOS == 'true' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
-            target: aarch64-apple-darwin
-            archive: riposte-darwin-arm64.tar.gz
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: riposte-linux-amd64.tar.gz
@@ -190,7 +281,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      MACOSX_DEPLOYMENT_TARGET: "15.0"
       TAG: ${{ inputs.tag || github.ref_name }}
     permissions:
       contents: read
@@ -325,22 +415,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ${{ github.event_name == 'push' && vars.RIPOSTE_BLACKSMITH_MACOS == 'true' && 'blacksmith-6vcpu-macos-15' || 'macos-15' }}
-            label: darwin-arm64
-            platform: macos
-            arch: arm64
           - os: ubuntu-24.04
             label: linux-amd64
-            platform: linux
             arch: amd64
           - os: ubuntu-24.04-arm
             label: linux-arm64
-            platform: linux
             arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
-      MACOSX_DEPLOYMENT_TARGET: "15.0"
       TAG: ${{ inputs.tag || github.ref_name }}
     permissions:
       contents: read
@@ -381,6 +464,10 @@ jobs:
               exit
             }
           ' Cargo.toml)
+          if [ -z "$cargo_version" ]; then
+            echo "Could not parse workspace version from Cargo.toml" >&2
+            exit 1
+          fi
           if [ "$cargo_version" != "$expected" ]; then
             echo "Tag '$TAG' does not match Cargo.toml workspace version 'v$cargo_version'" >&2
             exit 1
@@ -412,7 +499,6 @@ jobs:
             exit 1
           fi
       - name: Install Linux desktop build dependencies
-        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -434,7 +520,6 @@ jobs:
             pkg-config \
             xz-utils
       - name: Install pinned Zig 0.17.1 for libghostty-vt
-        if: matrix.platform == 'linux'
         run: |
           zig_bin="$(scripts/install-zig.sh)"
           printf 'ZIG=%s\n' "$zig_bin" >> "$GITHUB_ENV"
@@ -446,16 +531,7 @@ jobs:
         run: |
           cargo build --release --locked --bin riposte
           cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --bin riposte-gui
-      - name: Package macOS DMG
-        if: matrix.platform == 'macos'
-        run: |
-          scripts/package-macos-dmg.sh \
-            --version "${TAG#v}" \
-            --gui-bin crates/riposte-gui/target/release/riposte-gui \
-            --cli-bin target/release/riposte \
-            --output dist/Riposte-darwin-arm64.dmg
       - name: Package Linux AppImage and deb
-        if: matrix.platform == 'linux'
         env:
           ARCH: ${{ matrix.arch }}
         run: |
@@ -473,7 +549,7 @@ jobs:
   publish:
     name: Publish
     if: github.event_name == 'push'
-    needs: [build, build-desktop]
+    needs: [build, build-desktop, build-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
