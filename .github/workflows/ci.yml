@@ -3,7 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
+    # Refresh main's shared Cargo cache and satisfy release gating when build/version inputs
+    # change; normal PRs are already checked against latest main before squash-merging.
+    paths:
+      - .github/workflows/ci.yml
+      - Cargo.toml
+      - Cargo.lock
+      - mise.lock
+      - rust-toolchain.toml
+      - "docs/releases/**"
   pull_request:
+  workflow_dispatch:
 
 permissions: {}
 
@@ -22,8 +32,55 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Detect changed scope
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Require GitHub's 2-parent synthetic PR merge commit (HEAD^1=base, HEAD^2=head);
+          # fail closed to full check on any other checkout shape.
+          if [ "$EVENT_NAME" != "pull_request" ] || ! git rev-parse --verify -q HEAD^2 >/dev/null; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          diff_file="$(mktemp)"
+          trap 'rm -f -- "$diff_file"' EXIT
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$diff_file"
+          rust=false
+          count=0
+          while IFS= read -r -d '' path; do
+            [ -n "$path" ] || continue
+            count=$((count + 1))
+            # docs/configuration.md is embedded via include_str! in riposte-app, and *.toml
+            # files are validated by taplo inside `mise run lint`.
+            if [ "$path" = "docs/configuration.md" ]; then
+              rust=true
+              break
+            fi
+            case "$path" in
+              *.toml)
+                rust=true
+                break
+                ;;
+              README.md|CONTRIBUTING.md|SECURITY.md|AGENTS.md|CLAUDE.md|LICENSE*|.markdownlint*|docs/*|openspec/*|site/*)
+                ;;
+              *)
+                rust=true
+                break
+                ;;
+            esac
+          done < "$diff_file"
+          if [ "$count" -eq 0 ]; then
+            rust=true
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        if: steps.scope.outputs.rust == 'true'
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        if: steps.scope.outputs.rust == 'true'
         with:
           path: |
             ~/.cargo/registry/index
@@ -33,4 +90,17 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'mise.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             cargo-${{ runner.os }}-${{ runner.arch }}-
-      - run: mise run check
+      - name: Run full check
+        if: steps.scope.outputs.rust == 'true'
+        run: mise run check
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        if: steps.scope.outputs.rust != 'true'
+        with:
+          cache_key_prefix: mise-docs-v1
+          install_args: node typos markdownlint-cli2 lychee npm:@fission-ai/openspec
+      - name: Run docs, spec, and site checks
+        if: steps.scope.outputs.rust != 'true'
+        run: |
+          mise run spec
+          mise run docs
+          mise run site-test

@@ -97,7 +97,7 @@ require_latest_workflow() {
     stop "Failed to query GitHub $label workflow ($workflow_file) on this commit."
   latest=$(printf '%s\n' "$runs" | awk 'NF > 0' | sort -n -k1,1 | tail -n 1)
   if [ -z "$latest" ]; then
-    stop "GitHub $label workflow ($workflow_file) on this commit: none yet. It must pass first."
+    stop "GitHub $label workflow ($workflow_file) on this commit: none yet. Run: gh workflow run $workflow_file --ref main"
   fi
   status=$(printf '%s\n' "$latest" | awk -F '\t' '{print $2}')
   conclusion=$(printf '%s\n' "$latest" | awk -F '\t' '{print $3}')
