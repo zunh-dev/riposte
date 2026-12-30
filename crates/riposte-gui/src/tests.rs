@@ -4922,3 +4922,326 @@ fn direct_merge_modal_blocks_cancel_and_method_change_while_pending_and_explains
         ));
     });
 }
+
+#[gpui_kit::test]
+fn toolbar_logo_acts_as_back_and_refresh_button_animates_with_motion_respect(
+    cx: &mut TestAppContext,
+) {
+    let t = TestInbox::new(cx);
+    t.draw(cx);
+
+    // 1. Clicking Riposte logo leaves Week and clears Details focus / active search (same as Esc).
+    t.click(cx, "Week");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.week));
+    t.click(cx, "Riposte");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(!v.week));
+
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::Details, w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.details_focus));
+    t.click(cx, "Riposte");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(!v.details_focus));
+
+    t.update(cx, |v, w, cx| {
+        v.query = "web-app".into();
+        v.reselect(w, cx);
+        cx.notify();
+    });
+    t.draw(cx);
+    t.click(cx, "Riposte");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.query.is_empty()));
+
+    // Focusing Search after saving an existing query and clearing the input restores it on Riposte click (matching Esc).
+    t.update(cx, |v, w, cx| {
+        v.query = "api".into();
+        v.search.update(cx, |s, cx| s.set_value("api", w, cx));
+        v.act(super::Intent::Search, w, cx);
+        v.query.clear();
+        v.search.update(cx, |s, cx| s.set_value("", w, cx));
+    });
+    t.draw(cx);
+    t.click(cx, "Riposte");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert_eq!(v.query, "api");
+    });
+    // Clicking Riposte again on board with active query clears it cleanly.
+    t.click(cx, "Riposte");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.query.is_empty()));
+
+    // 2. Details PR link wraps tightly (does not stretch to touch Pick agent) and Refresh aligns at 32px.
+    t.update(cx, |_, w, _| {
+        let link = w.find("Open in browser").bounds();
+        let picker = w.find("Pick agent").bounds();
+        assert!(
+            link.right() + px(24.) < picker.origin.x,
+            "PR link should tightly wrap slug + icon instead of stretching across header"
+        );
+        let refresh = w.find("Refresh").bounds();
+        let week = w.find("Week").bounds();
+        assert_eq!(refresh.size.height, week.size.height);
+        assert_eq!(refresh.origin.y, week.origin.y);
+    });
+
+    // 3. Refresh icon spins only while refreshing with motion enabled and stops under reduced motion,
+    //    signed-out, or offline states.
+    t.update(cx, |v, _, cx| {
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert!(v.refresh_spin_task.is_none());
+    });
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.refresh.refreshing = true;
+        s.config.motion = true;
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    let angle_a = t.update(cx, |v, _, cx| {
+        assert!(v.refresh_spin_task.is_some());
+        v.refresh_icon_angle(cx)
+            .expect("refresh icon should rotate when refreshing")
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(225));
+    let angle_b = t.update(cx, |v, _, cx| {
+        v.refresh_icon_angle(cx).expect("refresh angle advances")
+    });
+    assert_ne!(angle_a, angle_b);
+
+    // Signed-out or offline state must NOT spin even when a background refresh flag is set.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.refresh.refreshing = true;
+        s.refresh.signed_out = true;
+        s.config.motion = true;
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, cx| {
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert!(v.refresh_spin_task.is_none());
+    });
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.refresh.refreshing = true;
+        s.refresh.signed_out = false;
+        s.refresh.offline_since = Some(s.captured_at);
+        s.config.motion = true;
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, cx| {
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert!(v.refresh_spin_task.is_none());
+    });
+
+    // Reduced motion (`config.motion = false`) immediately stops the spin timer and angle.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.refresh.refreshing = true;
+        s.refresh.signed_out = false;
+        s.refresh.offline_since = None;
+        s.config.motion = false;
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, _, cx| {
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert!(v.refresh_spin_task.is_none());
+    });
+
+    // Completing refresh stops spinning cleanly.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.refresh.refreshing = false;
+        s.config.motion = true;
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.update(cx, |v, _, cx| {
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert!(v.refresh_spin_task.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn week_bars_are_interactive_and_stuck_prs_align_flush_with_heading(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "Week");
+    t.draw(cx);
+
+    let (current_week, target_week, first_stuck_slug) = t.update(cx, |v, _, _| {
+        let wk = riposte_core::week::IsoWeek::parse(&v.snapshot.week.iso_week).expect("iso week");
+        let rolling = wk.rolling_eight_weeks();
+        let slug = v
+            .snapshot
+            .week
+            .stuck
+            .first()
+            .expect("demo has stuck PR")
+            .pr_key
+            .slug();
+        (wk.to_string(), rolling[6].to_string(), slug)
+    });
+
+    // 1. Stuck PR slug aligns flush-left with the "Stuck pull requests" heading.
+    t.update(cx, |_, w, _| {
+        let heading_x = w.find("stuck-prs-heading").bounds().origin.x;
+        let slug_x = w
+            .find(format!("stuck-slug-{first_stuck_slug}"))
+            .bounds()
+            .origin
+            .x;
+        assert_eq!(
+            heading_x, slug_x,
+            "Stuck PR rows must align flush-left with the heading"
+        );
+    });
+
+    // 2. Duration bar tooltips format working seconds accurately (not off by 360x in demo mode),
+    //    and clicking an earlier 8-week chart bar navigates to that ISO week.
+    let duration_bar_id = format!("week-bar-time-to-merge-{current_week}");
+    let bar_id = format!("week-bar-merged-{target_week}");
+    t.update(cx, |_, w, _| {
+        let duration_bar = w.find(duration_bar_id.clone());
+        let duration_label = duration_bar.label().expect("duration bar aria label");
+        assert!(
+            duration_label.contains("4.2h median"),
+            "expected 4.2h median on demo current-week bar, got {duration_label:?}"
+        );
+        assert!(
+            w.try_find(bar_id.clone()).is_some(),
+            "expected interactive bar {bar_id}"
+        );
+    });
+    cx.update_window(t.window, |_, w, cx| w.click(bar_id.clone(), cx))
+        .expect("click week bar");
+    t.draw(cx);
+    t.wait(cx, |v, _| v.snapshot.week.iso_week == target_week);
+    assert_ne!(current_week, target_week);
+}
+
+#[gpui_kit::test]
+fn details_history_shows_requested_reviewer_collapses_commits_and_expands_on_view_all(
+    cx: &mut TestAppContext,
+) {
+    use riposte_core::pull::{PrEvent, PrEventKind, ReviewTarget, ReviewVerdict};
+
+    let t = TestInbox::new(cx);
+    t.update(cx, |v, w, cx| {
+        let key = v.selected.clone().expect("selected PR");
+        let mut s = (*v.snapshot).clone();
+        let now = s.captured_at;
+        let ts = |mins_ago: i64| {
+            jiff::Timestamp::from_second(now.as_second() - mins_ago * 60).expect("ts")
+        };
+        let detail = s.pr_details.get_mut(&key).expect("detail");
+        detail.history = vec![
+            PrEvent {
+                id: "e7".into(),
+                at: ts(2),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "mina".into(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "e6".into(),
+                at: ts(3),
+                kind: PrEventKind::CommitPushed {
+                    sha: "fd65447111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "e5".into(),
+                at: ts(4),
+                kind: PrEventKind::CommitPushed {
+                    sha: "0486626111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "e4".into(),
+                at: ts(5),
+                kind: PrEventKind::CommitPushed {
+                    sha: "607f03f111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "e3".into(),
+                at: ts(9),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Commented,
+                    is_bot: false,
+                    points_raised: 1,
+                },
+            },
+            PrEvent {
+                id: "e2".into(),
+                at: ts(10),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Commented,
+                    is_bot: false,
+                    points_raised: 1,
+                },
+            },
+            PrEvent {
+                id: "e1".into(),
+                at: ts(12),
+                kind: PrEventKind::CommentAdded {
+                    author: "ci-bot".into(),
+                    is_bot: true,
+                },
+            },
+        ];
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(!v.all_history);
+        assert!(w.try_find("View all").is_some());
+        assert_eq!(
+            w.find("history-row-0").label(),
+            Some("Review requested from mina")
+        );
+        assert_eq!(
+            w.find("history-row-1").label(),
+            Some("jonas pushed 3 commits fd65447")
+        );
+        assert_eq!(
+            w.find("history-row-2").label(),
+            Some("mina left a review (2 points)")
+        );
+        assert!(
+            w.try_find("history-row-3").is_none(),
+            "bot-only comment must stay hidden in brief view"
+        );
+    });
+    t.click(cx, "View all");
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.all_history);
+        assert!(w.try_find("Show less").is_some());
+        assert_eq!(
+            w.find("history-row-6").label(),
+            Some("ci-bot bot commented")
+        );
+    });
+    // Switching teams to a different PR resets `all_history` back to brief mode.
+    t.click(cx, "team-API");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(!v.all_history);
+    });
+}

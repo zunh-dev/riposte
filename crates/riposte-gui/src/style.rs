@@ -209,6 +209,7 @@ impl Inbox {
             {
                 Binding::Delegate
             }
+            Send(UserAction::Refresh { .. }) => Binding::Refresh,
             Send(UserAction::OpenReport { .. }) => Binding::OpenReport,
             Send(UserAction::WriteReport { .. }) => Binding::WriteReport,
             Pick(_, None) => Binding::ResetAgent,
@@ -228,6 +229,7 @@ impl Inbox {
         let id = id.into();
         let hint = self.button_hint(&action);
         let tip = match &action {
+            _ if id == "Riposte" => Some(format!("Back   {}", self.hint(Binding::Back))),
             Intent::Theme(_) | Intent::Show(Dialog::Session(_)) => Some(id.to_string()),
             Intent::Show(Dialog::Help) => {
                 Some(format!("Keyboard shortcuts   {}", self.hint(Binding::Help)))
@@ -313,13 +315,16 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
         let title = clean(title.as_ref());
+        let c = self.colors;
         self.control(
             title.clone(),
             row()
                 .h(ACTION_HEIGHT)
                 .flex_shrink_0()
                 .px(px(6.))
-                .child(bold(title, 12.5, self.colors.accent).whitespace_nowrap()),
+                .rounded(px(7.))
+                .hover(|e| e.bg(rgb(c.hover)))
+                .child(bold(title, 12.5, c.accent).whitespace_nowrap()),
             action,
             cx,
         )

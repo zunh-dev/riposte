@@ -1214,7 +1214,7 @@ async fn run_week_command(
     let loaded = match compute_weekly_metrics_from_store(
         &deps.store,
         &config,
-        &viewer.login,
+        &viewer,
         selected_week,
         current_week,
         now,

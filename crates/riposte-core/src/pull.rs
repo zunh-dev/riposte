@@ -2260,6 +2260,139 @@ pub fn condense_history_events(events: &[PrEvent], tz: &TimeZone) -> Vec<PrEvent
     out
 }
 
+/// One condensed newest-first entry for a brief pull request history summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BriefHistoryEntry {
+    /// Representative newest event in this entry.
+    pub event: PrEvent,
+    /// Number of consecutive raw events collapsed into this entry (`>= 1`).
+    pub count: usize,
+}
+
+const fn is_brief_history_milestone(kind: &PrEventKind) -> bool {
+    matches!(
+        kind,
+        PrEventKind::Merged { .. }
+            | PrEventKind::Closed
+            | PrEventKind::ReviewSubmitted {
+                is_bot: false,
+                verdict: ReviewVerdict::Approved
+                    | ReviewVerdict::ChangesRequested
+                    | ReviewVerdict::Commented,
+                ..
+            }
+    )
+}
+
+fn can_collapse_brief_event(prev: &PrEventKind, next: &PrEventKind) -> bool {
+    match (prev, next) {
+        (
+            PrEventKind::CommitPushed {
+                author: prev_author,
+                ..
+            },
+            PrEventKind::CommitPushed {
+                author: next_author,
+                ..
+            },
+        ) => clean_single_line(prev_author).eq_ignore_ascii_case(&clean_single_line(next_author)),
+        (PrEventKind::ThreadResolved { .. }, PrEventKind::ThreadResolved { .. }) => true,
+        (
+            PrEventKind::ReviewRequested {
+                target: ReviewTarget::User { login: prev_login },
+            },
+            PrEventKind::ReviewRequested {
+                target: ReviewTarget::User { login: next_login },
+            },
+        ) => clean_single_line(prev_login).eq_ignore_ascii_case(&clean_single_line(next_login)),
+        (
+            PrEventKind::ReviewRequested {
+                target:
+                    ReviewTarget::Team {
+                        team_slug: prev_team,
+                    },
+            },
+            PrEventKind::ReviewRequested {
+                target:
+                    ReviewTarget::Team {
+                        team_slug: next_team,
+                    },
+            },
+        ) => clean_single_line(prev_team).eq_ignore_ascii_case(&clean_single_line(next_team)),
+        _ => false,
+    }
+}
+
+/// Builds a concise, newest-first summary of PR history for brief display.
+///
+/// - Condenses consecutive same-author inline-comment review bursts via
+///   [`condense_history_events`] first so per-comment bursts do not flood brief slots.
+/// - Omits bot-only comments (`CommentAdded { is_bot: true, .. }`) when non-bot events exist.
+/// - Collapses consecutive same-author commit pushes, consecutive thread resolutions, and
+///   consecutive identical review requests into single counted entries keeping the newest
+///   timestamp and commit SHA.
+/// - Caps output to `max_entries`, preserving the most recent human review or merge milestone
+///   in the final slot when newer activity would otherwise push it below the cap.
+#[must_use]
+pub fn summarize_brief_history(
+    events: &[PrEvent],
+    max_entries: usize,
+    tz: &TimeZone,
+) -> Vec<BriefHistoryEntry> {
+    if events.is_empty() || max_entries == 0 {
+        return Vec::new();
+    }
+
+    let mut ordered: Vec<PrEvent> = events.to_vec();
+    ordered.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
+    let ordered = condense_history_events(&ordered, tz);
+
+    let has_non_bot = ordered
+        .iter()
+        .any(|ev| !matches!(ev.kind, PrEventKind::CommentAdded { is_bot: true, .. }));
+
+    let mut condensed: Vec<BriefHistoryEntry> = Vec::with_capacity(ordered.len());
+    for ev in ordered {
+        if has_non_bot && matches!(ev.kind, PrEventKind::CommentAdded { is_bot: true, .. }) {
+            continue;
+        }
+        if let Some(last) = condensed.last_mut()
+            && can_collapse_brief_event(&last.event.kind, &ev.kind)
+        {
+            last.count = last.count.saturating_add(1);
+            continue;
+        }
+        condensed.push(BriefHistoryEntry {
+            event: ev,
+            count: 1,
+        });
+    }
+
+    if condensed.len() <= max_entries {
+        return condensed;
+    }
+
+    let has_milestone_in_window = condensed
+        .iter()
+        .take(max_entries)
+        .any(|entry| is_brief_history_milestone(&entry.event.kind));
+    if !has_milestone_in_window
+        && max_entries >= 2
+        && let Some(milestone) = condensed
+            .iter()
+            .skip(max_entries)
+            .find(|entry| is_brief_history_milestone(&entry.event.kind))
+            .cloned()
+    {
+        condensed.truncate(max_entries - 1);
+        condensed.push(milestone);
+        return condensed;
+    }
+
+    condensed.truncate(max_entries);
+    condensed
+}
+
 /// Counts completed review rounds on `pr`.
 ///
 /// A round completes whenever a non-author (human or bot) raises review points — via a
@@ -4304,6 +4437,188 @@ mod tests {
             false,
             false,
             false
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn summarize_brief_history_collapses_commits_skips_bots_and_keeps_milestones() {
+        let t = |secs: i64| Timestamp::from_second(1_770_000_000 + secs).expect("ts");
+        let events = vec![
+            PrEvent {
+                id: "12".into(),
+                at: t(700),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "mina".into(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "11".into(),
+                at: t(650),
+                kind: PrEventKind::CommitPushed {
+                    sha: "fd65447111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "10".into(),
+                at: t(640),
+                kind: PrEventKind::CommitPushed {
+                    sha: "0486626111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "9".into(),
+                at: t(630),
+                kind: PrEventKind::CommitPushed {
+                    sha: "607f03f111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "8".into(),
+                at: t(620),
+                kind: PrEventKind::CommitPushed {
+                    sha: "2e0689e111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "7".into(),
+                at: t(500),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Commented,
+                    is_bot: false,
+                    points_raised: 2,
+                },
+            },
+            PrEvent {
+                id: "6".into(),
+                at: t(400),
+                kind: PrEventKind::CommentAdded {
+                    author: "github-actions".into(),
+                    is_bot: true,
+                },
+            },
+            PrEvent {
+                id: "5".into(),
+                at: t(350),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "mina".into(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "4".into(),
+                at: t(340),
+                kind: PrEventKind::CommentAdded {
+                    author: "ci-bot".into(),
+                    is_bot: true,
+                },
+            },
+            PrEvent {
+                id: "3".into(),
+                at: t(330),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "mina".into(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "2".into(),
+                at: t(300),
+                kind: PrEventKind::CommitPushed {
+                    sha: "5b9f378111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "1".into(),
+                at: t(200),
+                kind: PrEventKind::CommitPushed {
+                    sha: "a207457111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+        ];
+
+        let tz = TimeZone::UTC;
+        let brief = summarize_brief_history(&events, 5, &tz);
+        assert_eq!(brief.len(), 5);
+        assert!(matches!(
+            &brief[0].event.kind,
+            PrEventKind::ReviewRequested { target: ReviewTarget::User { login } } if login == "mina"
+        ));
+        assert_eq!(brief[1].count, 4);
+        assert!(matches!(
+            &brief[1].event.kind,
+            PrEventKind::CommitPushed { sha, .. } if sha.starts_with("fd65447")
+        ));
+        assert!(matches!(
+            &brief[2].event.kind,
+            PrEventKind::ReviewSubmitted { author, verdict: ReviewVerdict::Commented, .. } if author == "mina"
+        ));
+        // Duplicate review requests separated only by a bot comment collapse into one entry.
+        assert_eq!(brief[3].count, 2);
+        assert_eq!(brief[4].count, 2);
+
+        // Even with a tight cap (2), a human review milestone behind newer events stays visible.
+        let tiny = summarize_brief_history(&events, 2, &tz);
+        assert_eq!(tiny.len(), 2);
+        assert!(matches!(
+            &tiny[1].event.kind,
+            PrEventKind::ReviewSubmitted { author, .. } if author == "mina"
+        ));
+
+        // Consecutive same-author single-comment review bursts condense into one summed review.
+        let burst = vec![
+            PrEvent {
+                id: "b3".into(),
+                at: t(560),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Commented,
+                    is_bot: false,
+                    points_raised: 1,
+                },
+            },
+            PrEvent {
+                id: "b2".into(),
+                at: t(530),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Commented,
+                    is_bot: false,
+                    points_raised: 1,
+                },
+            },
+            PrEvent {
+                id: "b1".into(),
+                at: t(500),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Commented,
+                    is_bot: false,
+                    points_raised: 1,
+                },
+            },
+        ];
+        let condensed_burst = summarize_brief_history(&burst, 5, &tz);
+        assert_eq!(condensed_burst.len(), 1);
+        assert!(matches!(
+            &condensed_burst[0].event.kind,
+            PrEventKind::ReviewSubmitted {
+                author,
+                verdict: ReviewVerdict::Commented,
+                points_raised: 3,
+                ..
+            } if author == "mina"
         ));
     }
 }

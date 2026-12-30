@@ -1,27 +1,84 @@
 use super::*;
 use Intent::*;
 use riposte_app::backend::{BackfillState, MetricSeriesSnapshot, ReportStatus, TrendDirection};
-use riposte_core::week::{IsoWeek, format_compact_age};
+use riposte_core::week::{
+    IsoWeek, format_compact_age, format_rounds_tenths, format_working_hours_tenths,
+};
 
 fn counted(n: u32, noun: &str) -> String {
     let suffix = if n == 1 { "" } else { "s" };
     format!("{n} {noun}{suffix}")
 }
 
-fn metric(compact: bool, name: &str, series: &MetricSeriesSnapshot, c: Palette) -> Div {
-    let max = series
-        .samples
-        .iter()
-        .flatten()
-        .copied()
-        .max()
-        .unwrap_or(1)
-        .max(1) as f32;
-    let mut bars = row().items_end().gap(px(5.)).w(px(132.)).h(px(38.));
-    for (i, sample) in series.samples.iter().enumerate() {
-        bars = bars.child(
-            div()
-                .flex_1()
+#[derive(Clone, Copy)]
+enum MetricFormat {
+    Merged,
+    Reviews,
+    Duration,
+    Rounds,
+}
+
+impl MetricFormat {
+    fn describe(self, value: u64) -> String {
+        match self {
+            Self::Merged => format!("{value} merged"),
+            Self::Reviews => {
+                if value == 1 {
+                    "1 review".to_owned()
+                } else {
+                    format!("{value} reviews")
+                }
+            }
+            Self::Duration => format!("{} median", format_working_hours_tenths(value)),
+            Self::Rounds => {
+                let formatted = format_rounds_tenths(value);
+                if value == 10 {
+                    format!("{formatted} round")
+                } else {
+                    format!("{formatted} rounds")
+                }
+            }
+        }
+    }
+}
+
+impl Inbox {
+    #[allow(clippy::too_many_arguments)]
+    fn metric(
+        &self,
+        compact: bool,
+        metric_id: &str,
+        name: &str,
+        series: &MetricSeriesSnapshot,
+        format: MetricFormat,
+        rolling_weeks: Option<&[IsoWeek; 8]>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let c = self.colors;
+        let max = series
+            .samples
+            .iter()
+            .flatten()
+            .copied()
+            .max()
+            .unwrap_or(1)
+            .max(1) as f32;
+        let mut bars = row().items_end().gap(px(5.)).w(px(132.)).h(px(38.));
+        for (i, sample) in series.samples.iter().enumerate() {
+            let week = rolling_weeks.map(|wks| wks[i]);
+            let week_label = week.map_or_else(
+                || format!("Week {}", i + 1),
+                |wk| format!("{wk} ({})", wk.format_date_range(false)),
+            );
+            let value_label = sample.map_or_else(|| "No data".to_owned(), |v| format.describe(v));
+            let tip = format!("{week_label}  ·  {value_label}");
+            let bar_id = week.map_or_else(
+                || format!("week-bar-{metric_id}-{i}"),
+                |wk| format!("week-bar-{metric_id}-{wk}"),
+            );
+            let bar_group: SharedString = format!("week-bar-grp-{metric_id}-{i}").into();
+            let bar_fill = div()
+                .w_full()
                 .rounded(px(2.))
                 .bg(rgb(if sample.is_none() {
                     c.cut
@@ -30,37 +87,71 @@ fn metric(compact: bool, name: &str, series: &MetricSeriesSnapshot, c: Palette) 
                 } else {
                     c.rim
                 }))
-                .h(px(sample.map_or(1., |v| 3. + v as f32 / max * 35.))),
+                .group_hover(bar_group.clone(), |s| {
+                    s.bg(rgb(if sample.is_none() { c.sub } else { c.accent }))
+                })
+                .h(px(sample.map_or(1., |v| 3. + v as f32 / max * 35.)));
+            let mut slot = div()
+                .id(bar_id)
+                .group(bar_group)
+                .aria_label(tip.clone())
+                .test_support()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .rounded(px(3.))
+                .hover(|e| e.bg(rgb(c.hover)))
+                .tooltip(move |_, cx| gpui_cn::Tooltip::build(tip.clone(), cx))
+                .child(bar_fill);
+            if i < 7
+                && let Some(target_week) = week
+            {
+                let iso_week = target_week.to_string();
+                slot = slot
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.act(
+                            Send(UserAction::LoadWeek {
+                                iso_week: Some(iso_week.clone()),
+                            }),
+                            w,
+                            cx,
+                        );
+                    }));
+            }
+            bars = bars.child(slot);
+        }
+        let mut values = row().gap(px(10.)).child(
+            mono(series.latest_display.as_deref().unwrap_or("—"), 21., c.ink)
+                .font_weight(FontWeight::SEMIBOLD),
         );
+        if let Some(trend) = series.trend {
+            let (word, color) = match trend {
+                TrendDirection::Faster => ("Improved", c.good),
+                TrendDirection::Slower => ("Slower", c.sub),
+                TrendDirection::Steady => ("Steady", c.sub),
+            };
+            values = values.child(chip(word, color, c.side));
+        }
+        row()
+            .justify_between()
+            .gap(px(10.))
+            .py(px(if compact { 5. } else { 12. }))
+            .border_b_1()
+            .border_color(rgb(c.cut))
+            .child(
+                col()
+                    .gap(px(4.))
+                    .child(label(name, 13., c.sub))
+                    .child(values),
+            )
+            .child(bars)
     }
-    let mut values = row().gap(px(10.)).child(
-        mono(series.latest_display.as_deref().unwrap_or("—"), 21., c.ink)
-            .font_weight(FontWeight::SEMIBOLD),
-    );
-    if let Some(trend) = series.trend {
-        let (word, color) = match trend {
-            TrendDirection::Faster => ("Improved", c.good),
-            TrendDirection::Slower => ("Slower", c.sub),
-            TrendDirection::Steady => ("Steady", c.sub),
-        };
-        values = values.child(chip(word, color, c.side));
-    }
-    row()
-        .justify_between()
-        .gap(px(10.))
-        .py(px(if compact { 5. } else { 12. }))
-        .border_b_1()
-        .border_color(rgb(c.cut))
-        .child(
-            col()
-                .gap(px(4.))
-                .child(label(name, 13., c.sub))
-                .child(values),
-        )
-        .child(bars)
-}
 
-impl Inbox {
     fn report(&self, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let r = &self.snapshot.report;
@@ -162,23 +253,74 @@ impl Inbox {
                 header = header.child(self.button(title, action, cx));
             }
         }
+        let rolling_weeks = IsoWeek::parse(&w.iso_week)
+            .ok()
+            .map(IsoWeek::rolling_eight_weeks);
         let mut left = col()
             .flex_1()
-            .child(bold("Last eight weeks", 16., c.ink))
+            .child(
+                row()
+                    .justify_between()
+                    .items_end()
+                    .gap(px(10.))
+                    .child(bold("Last eight weeks", 16., c.ink))
+                    .when_some(rolling_weeks.as_ref(), |e, wks| {
+                        e.child(
+                            row()
+                                .w(px(132.))
+                                .justify_between()
+                                .child(mono(format!("W{:02}", wks[0].week()), 11., c.sub))
+                                .child(mono(format!("W{:02}", wks[7].week()), 11., c.accent)),
+                        )
+                    }),
+            )
             .child(label(
                 "Median times count working hours only. Merge time excludes drafts.",
                 13.,
                 c.sub,
             ));
-        for (title, series) in [
-            ("Merged", &w.merged_series),
-            ("Time to merge", &w.ready_to_merged_series),
-            ("First human review", &w.first_human_review_series),
-            ("Rounds per PR", &w.rounds_series),
-            ("Reviews given", &w.reviews_given_series),
-            ("Review response", &w.review_response_series),
+        for (id, title, series, format) in [
+            ("merged", "Merged", &w.merged_series, MetricFormat::Merged),
+            (
+                "time-to-merge",
+                "Time to merge",
+                &w.ready_to_merged_series,
+                MetricFormat::Duration,
+            ),
+            (
+                "first-review",
+                "First human review",
+                &w.first_human_review_series,
+                MetricFormat::Duration,
+            ),
+            (
+                "rounds",
+                "Rounds per PR",
+                &w.rounds_series,
+                MetricFormat::Rounds,
+            ),
+            (
+                "reviews-given",
+                "Reviews given",
+                &w.reviews_given_series,
+                MetricFormat::Reviews,
+            ),
+            (
+                "review-response",
+                "Review response",
+                &w.review_response_series,
+                MetricFormat::Duration,
+            ),
         ] {
-            left = left.child(metric(compact, title, series, c));
+            left = left.child(self.metric(
+                compact,
+                id,
+                title,
+                series,
+                format,
+                rolling_weeks.as_ref(),
+                cx,
+            ));
         }
         let mut right = col()
             .flex_1()
@@ -237,20 +379,29 @@ impl Inbox {
                     )),
             );
         }
-        right = right
-            .child(line(c))
-            .child(bold("Stuck pull requests", 16., c.ink));
+        right = right.child(line(c)).child(
+            bold("Stuck pull requests", 16., c.ink)
+                .id("stuck-prs-heading")
+                .test_support(),
+        );
         if w.stuck.is_empty() {
             right = right.child(label("Nothing stuck this week", 13., c.sub));
         }
         for item in &w.stuck {
             let body = col()
                 .gap(px(3.))
-                .rounded(px(6.))
-                .p(px(5.))
+                .rounded(px(7.))
+                .px(px(8.))
+                .py(px(6.))
+                .mx(px(-8.))
+                .hover(|e| e.bg(rgb(c.hover)))
                 .child(
                     row()
-                        .child(mono(item.pr_key.slug(), 12., c.accent))
+                        .child(
+                            mono(item.pr_key.slug(), 12., c.accent)
+                                .id(format!("stuck-slug-{}", item.pr_key.slug()))
+                                .test_support(),
+                        )
                         .child(space())
                         .child(label(format_compact_age(item.idle_secs), 12., c.sub)),
                 )

@@ -45,6 +45,7 @@ impl Inbox {
             self.dialog = None;
             self.focus.focus(window, cx);
         }
+        let before_selected = self.selected.clone();
         match action {
             Preferences(action) => self.settings_action(action, window, cx),
             Explain(message) => {
@@ -226,6 +227,22 @@ impl Inbox {
                 self.remember_search();
                 self.week = false;
                 self.search.focus_handle(cx).focus(window, cx);
+            }
+            ToolbarBack => {
+                let context = if self.dialog.is_some() {
+                    riposte_app::config::FocusContext::Dialog
+                } else if self.search.focus_handle(cx).is_focused(window)
+                    || self.saved_search.is_some()
+                {
+                    riposte_app::config::FocusContext::Search
+                } else if self.week {
+                    riposte_app::config::FocusContext::Week
+                } else {
+                    riposte_app::config::FocusContext::Board
+                };
+                let next = self.back_intent(context);
+                self.act(next, window, cx);
+                return;
             }
             Week => {
                 if self.dialog == Some(Dialog::Notices) {
@@ -424,6 +441,9 @@ impl Inbox {
             ConfirmQuit => self.shutdown(cx),
         }
         self.reselect(window, cx);
+        if self.selected != before_selected {
+            self.all_history = false;
+        }
         cx.notify();
     }
 
@@ -445,6 +465,9 @@ impl Inbox {
             _ => None,
         };
         self.pending.push(action.clone());
+        if matches!(action, UserAction::Refresh { .. }) {
+            self.sync_refresh_spin(cx);
+        }
         let client = self.client.clone();
         let a = action.clone();
         let task = self.runtime.spawn(async move { client.dispatch(a).await });
@@ -467,6 +490,9 @@ impl Inbox {
                 let snapshot = this.client.subscribe().borrow().clone();
                 this.receive(snapshot, w, cx);
                 this.pending.retain(|a| a != &action);
+                if matches!(action, UserAction::Refresh { .. }) {
+                    this.sync_refresh_spin(cx);
+                }
                 match result {
                     Ok(ActionOutcome::InteractiveHandoff { session, spec }) => {
                         this.overrides.remove(&session.pr_key);

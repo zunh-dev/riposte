@@ -3913,7 +3913,7 @@ impl LiveActor {
 
         let store = self.store.clone();
         let config = self.config_reloader.active_config().clone();
-        let viewer_login = self.viewer.login.clone();
+        let viewer = self.viewer.clone();
         let runner = self.runner.clone();
         let agent_env = self.agent_env.clone();
         let clock = self.clock.clone();
@@ -3942,7 +3942,7 @@ impl LiveActor {
                     let loaded = compute_weekly_metrics_from_store(
                         &store,
                         &config,
-                        &viewer_login,
+                        &viewer,
                         target_week,
                         current_week,
                         clock.now(),
@@ -3952,7 +3952,7 @@ impl LiveActor {
                     let facts = build_weekly_report_facts(
                         loaded.metrics,
                         &loaded.prs,
-                        &viewer_login,
+                        &viewer.login,
                         &config,
                         &tz,
                     );
@@ -4673,7 +4673,7 @@ impl LiveActor {
         let loaded_week = compute_weekly_metrics_from_store(
             &self.store,
             config,
-            &self.viewer.login,
+            &self.viewer,
             selected_week,
             current_week,
             now,

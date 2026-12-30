@@ -255,18 +255,22 @@ impl Inbox {
         }
     }
 
+    pub fn back_intent(&self, context: F) -> Intent {
+        match context {
+            F::Editor => EndEdit,
+            F::Search => RestoreSearch,
+            F::Board if self.details_focus || self.expanded => Board,
+            F::Board if !self.query.is_empty() => RestoreSearch,
+            F::Board if self.notifications.has_dismissible_toasts() => Dismiss,
+            F::Board if self.snapshot.config.auto_exposure.is_some() => Show(Dialog::Notices),
+            F::Board | F::Week => Board,
+            _ => Cancel,
+        }
+    }
+
     fn resolve(&self, context: F, action: K, code: Key, cx: &App) -> Option<Intent> {
         Some(match action {
-            K::Back => match context {
-                F::Editor => EndEdit,
-                F::Search => RestoreSearch,
-                F::Board if self.details_focus || self.expanded => Board,
-                F::Board if !self.query.is_empty() => RestoreSearch,
-                F::Board if self.notifications.has_dismissible_toasts() => Dismiss,
-                F::Board if self.snapshot.config.auto_exposure.is_some() => Show(Dialog::Notices),
-                F::Board | F::Week => Board,
-                _ => Cancel,
-            },
+            K::Back => self.back_intent(context),
             K::ScrollUp | K::ScrollDown | K::PageUp | K::PageDown => Scroll(
                 matches!(action, K::ScrollDown | K::PageDown),
                 matches!(action, K::PageUp | K::PageDown),
