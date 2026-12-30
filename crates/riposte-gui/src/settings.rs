@@ -1246,27 +1246,29 @@ impl Inbox {
                 row()
                     .px(px(22.))
                     .h(px(73.))
+                    .gap(px(12.))
                     .flex_shrink_0()
                     .border_b_1()
                     .border_color(rgb(c.cut))
                     .child(
                         col()
                             .flex_1()
+                            .min_w_0()
                             .gap(px(3.))
                             .child(bold("Settings", 20., c.ink))
                             .child(mono(s.original.label(), 11.5, c.sub).truncate()),
                     )
-                    .child(
-                        self.control(
+                    .child(if s.saving {
+                        self.disabled_close_icon_button(
                             "Close settings",
-                            row()
-                                .size(ACTION_HEIGHT)
-                                .justify_center()
-                                .child(Glyph::Close.draw(18., c.sub)),
-                            Intent::Cancel,
-                            cx,
-                        ),
-                    ),
+                            "Close settings",
+                            "Cannot close while saving settings",
+                        )
+                        .into_any_element()
+                    } else {
+                        self.close_icon_button("Close settings", "Close settings", cx)
+                            .into_any_element()
+                    }),
             )
             .child(
                 row().flex_1().min_h_0().child(nav).child(

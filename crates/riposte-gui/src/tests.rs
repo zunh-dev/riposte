@@ -353,7 +353,7 @@ fn confirmation_stays_pinned_and_enter_never_approves(cx: &mut TestAppContext) {
         v.receive(original, w, cx);
         assert!(matches!(&v.dialog,Some(Dialog::Hold{plan:held,stale:true,..}) if held==&plan));
     });
-    t.click(cx, "Cancel");
+    t.click(cx, "dialog-close");
     t.click(cx, "Review approval & merge…");
     t.click(cx, "Confirm approval & merge");
     t.wait(cx, |v, _| {
@@ -395,7 +395,7 @@ fn expired_and_abandoned_holds_do_not_advertise_go_ahead_and_open_dialogs_expire
         );
         assert!(matches!(v.dialog, Some(Dialog::Hold { stale: true, .. })));
     });
-    t.click(cx, "Cancel");
+    t.click(cx, "dialog-close");
 
     // 2. With expired hold in Details, the go-ahead callout and shortcuts are hidden.
     t.update(cx, |v, w, _| {
@@ -1687,8 +1687,13 @@ fn confirm_shortcut_explains_when_plan_is_not_scrolled_to_bottom(cx: &mut TestAp
         let feedback = w.find("dialog-inline-feedback").bounds();
         let content = v.dialog_scroll.bounds();
         let card = w.find("dialog-card").bounds();
+        let close = w.find("dialog-close");
+        let close_bounds = close.bounds();
         assert!(header.size.height > px(32.));
-        assert_eq!(header.origin.y, w.find("Cancel").bounds().origin.y);
+        assert_eq!(close.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(close.label(), Some("Close"));
+        assert_eq!(close_bounds.size, size(px(32.), px(32.)));
+        assert_eq!(header.origin.y, close_bounds.origin.y);
         assert!(header.bottom() <= feedback.origin.y);
         assert!(feedback.bottom() <= content.origin.y);
         assert!(content.bottom() <= card.bottom() - px(22.));
@@ -1697,6 +1702,7 @@ fn confirm_shortcut_explains_when_plan_is_not_scrolled_to_bottom(cx: &mut TestAp
     });
     t.draw(cx);
     t.update(cx, |v, w, _| {
+        assert_action_row(w, &["Cancel", "Confirm approval & merge"]);
         let confirm = w.find("Confirm approval & merge").bounds();
         let content = v.dialog_scroll.bounds();
         assert!(confirm.origin.y >= content.origin.y && confirm.bottom() <= content.bottom());
@@ -2160,6 +2166,10 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
     t.update(cx, |v, w, _| {
         assert!(v.dialog == Some(Dialog::ReleaseNotes(latest)));
         assert!(w.try_find("release-notes-modal").is_some());
+        let close = w.find("release-notes-close");
+        assert_eq!(close.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(close.label(), Some("Close"));
+        assert_eq!(close.bounds().size, size(px(32.), px(32.)));
     });
     t.click(cx, "release-notes-close");
     t.update(cx, |v, _, _| {
@@ -4581,7 +4591,13 @@ fn review_regressions_repeat_permission_priority_layout_and_filter_sync(cx: &mut
     });
     // Bell must still receive clicks cleanly (never intercepted by the toast stack).
     t.click(cx, "Notifications");
-    t.update(cx, |v, _, _| assert!(v.dialog == Some(Dialog::Notices)));
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Notices));
+        let close = w.find("Close notifications");
+        assert_eq!(close.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(close.label(), Some("Close notifications"));
+        assert_eq!(close.bounds().size, size(px(28.), px(28.)));
+    });
     t.click(cx, "Close notifications");
 
     // 7. [P2 · Design] Long 45-char repo + 5-digit PR preserves full 22x22 hit area for dismiss/remove X.
@@ -4755,6 +4771,8 @@ fn ready_author_pr_exposes_direct_merge_callout_modal_stale_freeze_and_defend_fa
         assert!(w.try_find("merge-target").is_some());
         assert!(w.try_find("merge-method-selector").is_some());
         assert!(w.try_find("Confirm merge").is_some());
+        assert_action_row(w, &["Cancel", "Confirm merge"]);
+        assert_eq!(w.find("dialog-close").bounds().size, size(px(32.), px(32.)));
     });
 
     // Plain Enter MUST NOT confirm a direct merge.
@@ -4810,7 +4828,12 @@ fn ready_author_pr_exposes_direct_merge_callout_modal_stale_freeze_and_defend_fa
     t.draw(cx);
     t.update(cx, |_, w, _| {
         assert!(w.try_find("dialog-inline-feedback").is_some());
-        assert!(w.within("dialog-card").try_find("Start Defend").is_some());
+        let modal = w.within("dialog-card");
+        let cancel = modal.find("Cancel").bounds();
+        let defend = modal.find("Start Defend").bounds();
+        assert_eq!(cancel.size.height, px(32.));
+        assert_eq!(defend.size.height, px(32.));
+        assert_eq!(cancel.origin.y, defend.origin.y);
     });
     t.keys(cx, "escape");
 
@@ -6261,18 +6284,122 @@ fn shortcuts_modal_uses_two_column_close_layout_and_updates_menu_opens_updates_t
     let t = TestInbox::new(cx);
     t.draw(cx);
 
-    // 1. Keyboard shortcuts modal uses Close (not Cancel) and renders the 2-column shortcuts grid.
+    // 1. Keyboard shortcuts and Commands modals use a subtle 32x32 header × close icon (no filled
+    //    header Cancel button), and Keyboard shortcuts renders the 2-column shortcuts grid.
     t.click(cx, "Keyboard shortcuts");
     t.draw(cx);
     t.update(cx, |v, w, _| {
         assert!(v.dialog == Some(Dialog::Help));
         assert!(w.try_find("shortcuts-grid").is_some());
-        assert!(w.try_find("Close").is_some());
+        let close = w.find("dialog-close");
+        assert_eq!(close.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(close.bounds().size, size(px(32.), px(32.)));
+        assert_eq!(close.label(), Some("Close"));
         assert!(w.try_find("Cancel").is_none());
     });
-    t.click(cx, "Close");
+    t.click(cx, "dialog-close");
     t.draw(cx);
     t.update(cx, |v, _, _| assert!(v.dialog.is_none()));
+
+    t.click(cx, "Commands");
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Commands));
+        let close = w.find("dialog-close");
+        assert_eq!(close.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(close.bounds().size, size(px(32.), px(32.)));
+        assert_eq!(close.label(), Some("Close"));
+        assert!(w.try_find("Cancel").is_none());
+    });
+    t.click(cx, "dialog-close");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.dialog.is_none()));
+
+    // 1b. Confirmation and decision-submit modals pair footer Cancel beside the primary action and
+    //     keep the 32x32 header × close icon aligned with the heading.
+    t.click(cx, "Not yet");
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(matches!(v.dialog, Some(Dialog::Hold { defer: true, .. })));
+        assert_eq!(w.find("dialog-close").bounds().size, size(px(32.), px(32.)));
+        assert_action_row(w, &["Cancel", "Ask to wait"]);
+    });
+    t.click(cx, "Cancel");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.dialog.is_none()));
+
+    t.update(cx, |v, w, cx| {
+        let key = v.selected.clone().expect("selected PR");
+        v.dialog = Some(Dialog::Launch(
+            key,
+            riposte_core::agent::WorkflowKind::Defend,
+            riposte_core::agent::AgentProvider::Claude,
+        ));
+        cx.notify();
+        let _ = w;
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert_eq!(w.find("dialog-close").bounds().size, size(px(32.), px(32.)));
+        assert_action_row(w, &["Cancel", "Start with Auto"]);
+    });
+    t.click(cx, "Cancel");
+    t.draw(cx);
+
+    t.update(cx, |v, _, cx| {
+        let session = v.current().unwrap().session.as_ref().unwrap();
+        v.dialog = Some(Dialog::Session(super::SessionTarget {
+            pr_key: session.session.pr_key.clone(),
+            session_id: session.session.session_id.clone(),
+        }));
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert_eq!(w.find("dialog-close").bounds().size, size(px(32.), px(32.)));
+        assert_action_row(w, &["Cancel", "Stop session"]);
+    });
+    t.click(cx, "Cancel");
+    t.draw(cx);
+
+    t.update(cx, |v, _, cx| {
+        v.dialog = Some(Dialog::Quit);
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert_eq!(w.find("dialog-close").bounds().size, size(px(32.), px(32.)));
+        assert_action_row(w, &["Cancel", "Quit Riposte"]);
+    });
+    t.click(cx, "Cancel");
+    t.draw(cx);
+
+    // 1c. Opening an Inbox::modal while an exited terminal pane (which mounts its own "Close"
+    //     link) is visible must not collide on element IDs.
+    let exit_target = t.update(cx, |v, _, _| {
+        let session = v.current().unwrap().session.as_ref().unwrap();
+        super::SessionTarget {
+            pr_key: session.session.pr_key.clone(),
+            session_id: session.session.session_id.clone(),
+        }
+    });
+    t.update(cx, |v, w, cx| {
+        v.exited(&exit_target, w, cx);
+    });
+    t.wait(cx, |v, _| v.pending.is_empty());
+    t.click(cx, "Commands");
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Commands));
+        assert!(v.current_pane().is_some_and(|p| p.ended));
+        assert!(w.try_find("Close").is_some());
+        assert_eq!(w.find("dialog-close").bounds().size, size(px(32.), px(32.)));
+    });
+    t.click(cx, "dialog-close");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.dialog.is_none()));
+    t.click(cx, "Close");
+    t.draw(cx);
 
     // 2. macOS "Check for Updates…" app menu intent opens Settings directly to Updates and runs check.
     t.update(cx, |v, w, cx| {
@@ -6282,6 +6409,10 @@ fn shortcuts_modal_uses_two_column_close_layout_and_updates_menu_opens_updates_t
     t.draw(cx);
     t.update(cx, |v, w, _| {
         assert!(v.dialog == Some(Dialog::Settings));
+        let close = w.find("Close settings");
+        assert_eq!(close.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(close.bounds().size, size(px(32.), px(32.)));
+        assert_eq!(close.label(), Some("Close settings"));
         assert!(w.try_find("updates-desktop-card").is_some());
         assert!(w.try_find("updates-skills-card").is_some());
         assert!(w.try_find("toggle-check").is_some());
@@ -6310,7 +6441,38 @@ fn shortcuts_modal_uses_two_column_close_layout_and_updates_menu_opens_updates_t
     t.click(cx, "Cancel");
     t.draw(cx);
 
-    // 4. OpenUpdatesAndCheck is ignored while a direct merge is in flight.
+    // 4. Confirm merge shows footer Cancel (and fallback Start Defend when refused); while a
+    //    direct merge is in flight, OpenUpdatesAndCheck is ignored, footer Cancel is hidden, and
+    //    the header × close icon is disabled in AccessKit and refuses clicks.
+    t.update(cx, |v, w, cx| {
+        let key = v.selected.clone().expect("selected PR");
+        let sha = v
+            .snapshot
+            .pr_details
+            .get(&key)
+            .expect("selected detail")
+            .pull_request
+            .head_sha
+            .clone();
+        v.dialog = Some(Dialog::Merge {
+            pr_key: key.clone(),
+            head_sha: sha.clone(),
+            base_branch: "main".into(),
+            merge_queue: false,
+            method: Some(riposte_core::agent::MergeMethod::Squash),
+            stale: false,
+            error_fallback: Some("Base branch changed".into()),
+        });
+        cx.notify();
+        let _ = w;
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        let close = w.find("dialog-close");
+        assert_eq!(close.role(), Some(gpui_kit::Role::Button));
+        assert_ne!(close.disabled(), Some(true));
+        assert_eq!(close.bounds().size, size(px(32.), px(32.)));
+    });
     t.update(cx, |v, w, cx| {
         let key = v.selected.clone().expect("selected PR");
         let sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned();
@@ -6333,6 +6495,19 @@ fn shortcuts_modal_uses_two_column_close_layout_and_updates_menu_opens_updates_t
                 },
             });
         v.act(super::Intent::OpenUpdatesAndCheck, w, cx);
+        assert!(matches!(v.dialog, Some(Dialog::Merge { .. })));
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("Cancel").is_none());
+        let close = w.find("dialog-close");
+        assert_eq!(close.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(close.disabled(), Some(true));
+        assert_eq!(close.bounds().size, size(px(32.), px(32.)));
+    });
+    t.click(cx, "dialog-close");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
         assert!(matches!(v.dialog, Some(Dialog::Merge { .. })));
     });
 }

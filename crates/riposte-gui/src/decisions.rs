@@ -808,14 +808,20 @@ impl Inbox {
                 .is_some_and(|i| i.eligible_workflows.contains(&WorkflowKind::Defend))
             && detail.is_some_and(|d| d.session.as_ref().is_none_or(|s| s.session.stopped));
 
-        let mut footer = row().gap(px(8.)).justify_end();
-        if can_defend_fallback {
-            footer = footer.child(self.button(
-                "Start Defend",
-                Intent::FallbackDefendFromMerge(pr_key.clone()),
-                cx,
-            ));
-        }
+        let build_footer = || {
+            let mut footer = row()
+                .gap(px(8.))
+                .justify_end()
+                .child(self.button("Cancel", Cancel, cx));
+            if can_defend_fallback {
+                footer = footer.child(self.button(
+                    "Start Defend",
+                    Intent::FallbackDefendFromMerge(pr_key.clone()),
+                    cx,
+                ));
+            }
+            footer
+        };
 
         if merge_pending {
             let pending_btn = primary_body(c)
@@ -856,7 +862,7 @@ impl Inbox {
         if let Err(reason) = live_state {
             form = form.child(bold(reason, 14., c.bad));
             return if can_defend_fallback {
-                form.child(footer)
+                form.child(build_footer())
             } else {
                 form
             };
@@ -880,7 +886,7 @@ impl Inbox {
         } else {
             "Confirm merge"
         };
-        footer = footer.child(self.primary(
+        let footer = build_footer().child(self.primary(
             confirm_label,
             direct_merge_action(pr_key, head_sha, base_branch, method),
             cx,
@@ -962,15 +968,21 @@ impl Inbox {
                         .suffix(mono(self.hint(Binding::Note), 12., c.sub)),
                 );
             if !stale && !self.decision_pending() {
-                return form.child(row().justify_end().child(self.primary(
-                    if note.is_some() {
-                        "Send note"
-                    } else {
-                        "Ask to wait"
-                    },
-                    decide(h, HoldDecision::NotYet { note }),
-                    cx,
-                )));
+                return form.child(
+                    row()
+                        .gap(px(8.))
+                        .justify_end()
+                        .child(self.button("Cancel", Cancel, cx))
+                        .child(self.primary(
+                            if note.is_some() {
+                                "Send note"
+                            } else {
+                                "Ask to wait"
+                            },
+                            decide(h, HoldDecision::NotYet { note }),
+                            cx,
+                        )),
+                );
             }
         } else {
             if let Some(summary) = merge_plan.and_then(|p| p.summary.as_ref()) {
@@ -1040,11 +1052,17 @@ impl Inbox {
                     return form.child(bold(reason, 14., c.bad));
                 }
                 if !self.decision_pending() {
-                    return form.child(row().justify_end().child(self.primary(
-                        hold_labels(h.action_kind).confirm,
-                        decide(h, HoldDecision::Go),
-                        cx,
-                    )));
+                    return form.child(
+                        row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.button("Cancel", Cancel, cx))
+                            .child(self.primary(
+                                hold_labels(h.action_kind).confirm,
+                                decide(h, HoldDecision::Go),
+                                cx,
+                            )),
+                    );
                 }
             }
         }
@@ -1453,7 +1471,13 @@ impl Inbox {
                 col()
                     .gap(px(18.))
                     .child(label(message, 15., c.second))
-                    .child(row().justify_end().child(button))
+                    .child(
+                        row()
+                            .gap(px(8.))
+                            .justify_end()
+                            .child(self.button("Cancel", Cancel, cx))
+                            .child(button),
+                    )
             };
         let hold_heading;
         let merge_heading;
@@ -1562,10 +1586,20 @@ impl Inbox {
         } else {
             px(570.)
         };
-        let dismiss_label = if matches!(d, Dialog::Help | Dialog::Report(_)) {
-            "Close"
+        let merge_pending = matches!(
+            d,
+            Dialog::Merge { pr_key, .. } if self.merge_pending_for(pr_key)
+        );
+        let header_close: AnyElement = if merge_pending {
+            self.disabled_close_icon_button(
+                "dialog-close",
+                "Close",
+                "Cannot close while merge is in progress",
+            )
+            .into_any_element()
         } else {
-            "Cancel"
+            self.close_icon_button("dialog-close", "Close", cx)
+                .into_any_element()
         };
         let card = col()
             .id("dialog-card")
@@ -1594,7 +1628,7 @@ impl Inbox {
                             .flex_1()
                             .min_w_0(),
                     )
-                    .child(self.button(dismiss_label, Cancel, cx)),
+                    .child(header_close),
             )
             .when_some(self.dialog_feedback.as_ref(), |e, msg| {
                 e.child(
@@ -1764,20 +1798,7 @@ impl Inbox {
                                 c.sub,
                             )),
                     )
-                    .child(
-                        self.control(
-                            "release-notes-close",
-                            row()
-                                .w(px(28.))
-                                .h(px(28.))
-                                .rounded(px(6.))
-                                .justify_center()
-                                .hover(|e| e.bg(rgb(c.hover)))
-                                .child(Glyph::Close.draw(15., c.sub)),
-                            Cancel,
-                            cx,
-                        ),
-                    ),
+                    .child(self.close_icon_button("release-notes-close", "Close", cx)),
             )
             .when_some(self.dialog_feedback.as_ref(), |e, msg| {
                 e.child(

@@ -2061,19 +2061,14 @@ impl Inbox {
                             ),
                         )
                     })
-                    .child(
-                        self.control(
-                            "Close notifications",
-                            row()
-                                .size(px(26.))
-                                .rounded(px(6.))
-                                .justify_center()
-                                .hover(|e| e.bg(rgb(c.hover)))
-                                .child(Glyph::Close.draw(15., c.sub)),
-                            Intent::Cancel,
-                            cx,
-                        ),
-                    ),
+                    .child(self.close_icon_button_sized(
+                        "Close notifications",
+                        "Close notifications",
+                        px(28.),
+                        15.,
+                        px(6.),
+                        cx,
+                    )),
             )
             .when(self.has_critical_system_alert(), |e| {
                 e.child(
