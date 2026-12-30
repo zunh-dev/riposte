@@ -250,12 +250,12 @@ impl Inbox {
             ToolbarBack => {
                 let context = if self.dialog.is_some() {
                     riposte_app::config::FocusContext::Dialog
+                } else if self.week {
+                    riposte_app::config::FocusContext::Week
                 } else if self.search.focus_handle(cx).is_focused(window)
                     || self.saved_search.is_some()
                 {
                     riposte_app::config::FocusContext::Search
-                } else if self.week {
-                    riposte_app::config::FocusContext::Week
                 } else {
                     riposte_app::config::FocusContext::Board
                 };
@@ -264,15 +264,23 @@ impl Inbox {
                 return;
             }
             Week => {
+                let target = !self.week;
+                self.act(SetWeek(target), window, cx);
+                return;
+            }
+            SetWeek(target) => {
                 if self.dialog == Some(Dialog::Notices) {
                     self.dialog = None;
                     self.dialog_feedback = None;
                 }
-                self.week = !self.week;
-                self.fold_generations.clear();
+                self.saved_search = None;
                 self.focus.focus(window, cx);
-                if self.week {
-                    self.dispatch(UserAction::LoadWeek { iso_week: None }, window, cx);
+                if self.week != target {
+                    self.week = target;
+                    self.fold_generations.clear();
+                    if self.week {
+                        self.dispatch(UserAction::LoadWeek { iso_week: None }, window, cx);
+                    }
                 }
             }
             Theme(mode) => {
@@ -536,6 +544,7 @@ impl Inbox {
         self.pending.push(action.clone());
         if matches!(action, UserAction::Refresh { .. }) {
             self.sync_refresh_spin(cx);
+            cx.notify();
         }
         let client = self.client.clone();
         let a = action.clone();

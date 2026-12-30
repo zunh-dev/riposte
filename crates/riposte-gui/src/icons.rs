@@ -45,7 +45,6 @@ pub enum Glyph {
     Search,
     Clear,
     Close,
-    Right,
     Down,
     External,
     Approved,
@@ -62,6 +61,7 @@ pub enum Glyph {
     File,
     Branch,
     Merge,
+    Chart,
     Download,
     Sliders,
     Bell,
@@ -89,7 +89,6 @@ impl Glyph {
             Self::Search => path!("M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM15 15l6 6"),
             Self::Clear => path!("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM9 9l6 6m0-6-6 6"),
             Self::Close => path!("M6 6l12 12M6 18 18 6"),
-            Self::Right => path!("M9 5l7 7-7 7"),
             Self::Down => path!("M5 9l7 7 7-7"),
             Self::External => path!("M6 18 18 6H8m10 0v10"),
             Self::Approved => path!("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6"),
@@ -116,6 +115,7 @@ impl Glyph {
             Self::Merge => path!(
                 "M6 8v8M6 8c0 6 12 2 12 8M9 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM9 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM21 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"
             ),
+            Self::Chart => path!("M6 20V14M12 20V4M18 20V10"),
             Self::Download => {
                 path!("M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2")
             }

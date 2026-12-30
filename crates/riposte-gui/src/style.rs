@@ -292,47 +292,71 @@ impl Inbox {
         cx: &Context<Self>,
     ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
         let id = id.into();
-        let hint = self.button_hint(&action);
-        let tip = match &action {
-            Intent::Theme(_) | Intent::Show(Dialog::Session(_)) => Some(id.to_string()),
-            Intent::Show(Dialog::Help) => {
-                Some(format!("Keyboard shortcuts   {}", self.hint(Binding::Help)))
+        let format_tip = |label: &str, key: String| {
+            if key.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label}   {key}")
             }
-            Intent::Show(Dialog::Notices) => {
-                Some(format!("Notifications   {}", self.hint(Binding::Notices)))
-            }
-            Intent::Show(Dialog::Settings) => Some(
-                if cfg!(target_os = "macos") {
-                    "Settings   ⌘,"
-                } else {
-                    "Settings   Ctrl+,"
-                }
-                .into(),
-            ),
-            Intent::Show(Dialog::Commands) => Some(
-                if cfg!(target_os = "macos") {
-                    "Commands   ⌘K"
-                } else {
-                    "Commands   Ctrl+K"
-                }
-                .into(),
-            ),
-            Intent::ClearSearch => Some("Clear search".into()),
-            Intent::Preferences(settings::Action::Save) => Some(
-                if cfg!(target_os = "macos") {
-                    "Save changes   ⌘S"
-                } else {
-                    "Save changes   Ctrl+S"
-                }
-                .into(),
-            ),
-            Intent::Send(UserAction::OpenBrowser { .. }) => {
-                Some(format!("Open in browser   {}", self.hint(Binding::Browser)))
-            }
-            Intent::Send(UserAction::OpenCommit { .. }) => Some("View commit on GitHub".into()),
-            _ => hint.map(|k| format!("{id}   {k}")),
         };
+        let hint = self.button_hint(&action);
+        let live_refresh_tip =
+            matches!(action, Intent::Send(UserAction::Refresh { force_pr: None }));
+        let tip = if live_refresh_tip {
+            None
+        } else {
+            match &action {
+                Intent::Theme(_) | Intent::Show(Dialog::Session(_)) => Some(id.to_string()),
+                Intent::Show(Dialog::Help) => {
+                    Some(format_tip("Keyboard shortcuts", self.hint(Binding::Help)))
+                }
+                Intent::Show(Dialog::Notices) => {
+                    Some(format_tip("Notifications", self.hint(Binding::Notices)))
+                }
+                Intent::Show(Dialog::Settings) => Some(
+                    if cfg!(target_os = "macos") {
+                        "Settings   ⌘,"
+                    } else {
+                        "Settings   Ctrl+,"
+                    }
+                    .into(),
+                ),
+                Intent::Show(Dialog::Commands) => Some("Open command palette".into()),
+                Intent::ClearSearch => Some("Clear search".into()),
+                Intent::Preferences(settings::Action::Save) => Some(
+                    if cfg!(target_os = "macos") {
+                        "Save changes   ⌘S"
+                    } else {
+                        "Save changes   Ctrl+S"
+                    }
+                    .into(),
+                ),
+                Intent::SetWeek(true) => {
+                    (!self.week).then(|| format_tip("Week", self.hint(Binding::Week)))
+                }
+                Intent::SetWeek(false) => self
+                    .week
+                    .then(|| format_tip("Inbox", self.hint(Binding::Week))),
+                Intent::Send(UserAction::OpenBrowser { .. }) => {
+                    Some(format_tip("Open in browser", self.hint(Binding::Browser)))
+                }
+                Intent::Send(UserAction::OpenCommit { .. }) => Some("View commit on GitHub".into()),
+                _ => hint
+                    .filter(|k| !k.is_empty())
+                    .map(|k| format!("{id}   {k}")),
+            }
+        };
+        let weak_entity = live_refresh_tip.then(|| cx.entity().downgrade());
         body.id(id)
+            .when_some(weak_entity, |e, entity| {
+                e.tooltip(move |_, cx| {
+                    let text = entity
+                        .upgrade()
+                        .map(|inbox| inbox.read(cx).refresh_tooltip(cx))
+                        .unwrap_or_else(|| "Refresh".into());
+                    gpui_cn::Tooltip::build(text, cx)
+                })
+            })
             .when_some(tip, |e, text| {
                 e.tooltip(move |_, cx| gpui_cn::Tooltip::build(text.clone(), cx))
             })
