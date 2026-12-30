@@ -977,8 +977,24 @@ impl Inbox {
                         }),
                 );
             }
+        } else if s.health_loading {
+            doctor_card = doctor_card.child(
+                row()
+                    .gap(px(8.))
+                    .child(
+                        Spinner::new("health-diagnostics-spinner")
+                            .size(px(13.))
+                            .text_color(rgb(c.accent))
+                            .accessibility_label("Running diagnostics"),
+                    )
+                    .child(label("Running diagnostics…", 12.5, c.sub)),
+            );
         } else {
-            doctor_card = doctor_card.child(label("Running diagnostics…", 12.5, c.sub));
+            doctor_card = doctor_card.child(label(
+                "Diagnostics unavailable. Select Refresh health to try again.",
+                12.5,
+                c.sub,
+            ));
         }
         out.child(doctor_card)
     }

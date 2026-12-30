@@ -436,7 +436,19 @@ impl Inbox {
             .child(header)
             .when(
                 matches!(w.backfill_state, BackfillState::Loading { .. }),
-                |e| e.child(label("Loading earlier weeks…", 13., c.sub)),
+                |e| {
+                    e.child(
+                        row()
+                            .gap(px(8.))
+                            .child(
+                                Spinner::new("week-backfill-spinner")
+                                    .size(px(13.))
+                                    .text_color(rgb(c.accent))
+                                    .accessibility_label("Loading earlier weeks"),
+                            )
+                            .child(label("Loading earlier weeks…", 13., c.sub)),
+                    )
+                },
             )
             .when(w.backfill_state == BackfillState::DeferredLowQuota, |e| {
                 e.child(label(

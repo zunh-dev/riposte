@@ -100,6 +100,7 @@ impl Inbox {
                 scroll.set_offset(offset);
             }
             Category(category) => {
+                self.awaiting_initial_board = false;
                 self.category = category;
                 self.last_fold = None;
                 if let Some(group) = category {
@@ -108,6 +109,7 @@ impl Inbox {
                 self.act(ClearSearch, window, cx);
             }
             Fold(group, fold) => {
+                self.awaiting_initial_board = false;
                 if fold {
                     self.folded.insert(group);
                     self.last_fold = Some(group);
@@ -154,6 +156,7 @@ impl Inbox {
                 self.select_row(key);
             }
             Team(team) => {
+                self.awaiting_initial_board = false;
                 if self.dialog == Some(Dialog::Notices) {
                     self.dialog = None;
                     self.dialog_feedback = None;

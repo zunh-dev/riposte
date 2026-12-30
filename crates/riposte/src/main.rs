@@ -29,11 +29,11 @@ use riposte_app::demo::{
 use riposte_app::flows::{
     AskRequest, AskSettledRequest, BudgetedPrDetail, BudgetedViewerResolve, DoneRequest, FlowError,
     HistoryRequest, HoldRequest, SessionContext, SetupDiscoveryRequest, StateRequest, WatchRequest,
-    WatchTimings, apply_setup_plan, build_setup_plan, discover_setup, fetch_pr_detail_for_workflow,
-    format_doctor_report, format_done_report, format_history_report, format_hold_outcome,
-    format_setup_preview, format_state_report, format_watch_outcome, parse_hold_plan_file,
-    parse_pr_arg, parse_question_file, resolve_viewer_budgeted, run_ask, run_ask_settled,
-    run_doctor, run_done, run_history, run_hold, run_state, run_watch,
+    WatchTimings, apply_setup_plan, build_setup_plan, discover_setup_with_progress,
+    fetch_pr_detail_for_workflow, format_doctor_report, format_done_report, format_history_report,
+    format_hold_outcome, format_setup_preview, format_state_report, format_watch_outcome,
+    parse_hold_plan_file, parse_pr_arg, parse_question_file, resolve_viewer_budgeted, run_ask,
+    run_ask_settled, run_doctor, run_done, run_history, run_hold, run_state, run_watch,
 };
 use riposte_app::github::{
     BackfillOutcome, GhCliReader, GitHubError, GitHubReader, run_historical_backfill,
@@ -2788,7 +2788,10 @@ async fn run_setup_command(
         Vec::new()
     };
 
-    let discovery = match discover_setup(
+    let _ = writeln!(stderr, "Preparing Riposte setup...");
+    let _ = stderr.flush();
+
+    let discovery = match discover_setup_with_progress(
         reader,
         store,
         runner,
@@ -2797,6 +2800,10 @@ async fn run_setup_command(
         &SetupDiscoveryRequest {
             scan_dirs,
             existing_repos,
+        },
+        |step| {
+            let _ = writeln!(stderr, "  {}", clean_single_line(step));
+            let _ = stderr.flush();
         },
     )
     .await
@@ -4683,6 +4690,7 @@ summary = "Squash WEB-311 into main."
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn cli_setup_and_doctor_end_to_end() {
         let dir = tempfile::tempdir().expect("tempdir");
         let now = ts(1_766_320_000);
@@ -4773,6 +4781,21 @@ summary = "Squash WEB-311 into main."
         assert_eq!(applied.exit, CliExit::Ok);
         assert!(cfg_path.is_file());
         assert!(applied.stdout.contains("Saved configuration"));
+        assert!(
+            !applied.stdout.contains("Preparing Riposte setup..."),
+            "setup progress must stay on stderr so stdout remains clean"
+        );
+        assert!(applied.stderr.contains("Preparing Riposte setup..."));
+        assert!(
+            applied
+                .stderr
+                .contains("Checking GitHub pull requests from the last 90 days...")
+        );
+        assert!(
+            applied
+                .stderr
+                .contains("Scanning local Git repositories...")
+        );
 
         // 3. Doctor reports healthy (exit 0) right after setup!
         let doc_ok = run_cli_async(&["riposte", "doctor"], &env, &deps).await;

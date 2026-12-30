@@ -1805,7 +1805,9 @@ fn startup_recovery_screen_can_enter_demo_mode_and_menu_quit_respects_guard(
     let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
         let s = cx.new(|cx| {
             super::AppShell::new(
-                Err("config.toml not found".into()),
+                Err(super::StartupFailure::MissingConfig(
+                    "config.toml not found".into(),
+                )),
                 None,
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 handle.clone(),
@@ -1841,7 +1843,7 @@ fn startup_recovery_screen_can_enter_demo_mode_and_menu_quit_respects_guard(
     draw(cx);
     let dialog_open = shell.read_with(cx, |s, cx| match &s.state {
         super::ShellState::Ready { inbox, .. } => inbox.read(cx).dialog == Some(Dialog::Quit),
-        super::ShellState::Startup { .. } => false,
+        super::ShellState::Loading | super::ShellState::Startup { .. } => false,
     });
     assert!(
         dialog_open,
@@ -1929,7 +1931,9 @@ fn embedded_setup_enters_inbox_on_zero_exit_and_preserves_failure_output(cx: &mu
     let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
         let s = cx.new(|cx| {
             let mut shell = super::AppShell::new(
-                Err("config.toml not found".into()),
+                Err(super::StartupFailure::MissingConfig(
+                    "config.toml not found".into(),
+                )),
                 None,
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 handle.clone(),
@@ -5244,4 +5248,548 @@ fn details_history_shows_requested_reviewer_collapses_commits_and_expands_on_vie
     t.update(cx, |v, _, _| {
         assert!(!v.all_history);
     });
+}
+
+#[test]
+fn classify_config_startup_error_distinguishes_missing_file_from_broken_symlink() {
+    let root =
+        std::env::temp_dir().join(format!("riposte-startup-classify-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // 1. Truly absent config file classifies as MissingConfig.
+    let missing_path = root.join("config.toml");
+    let err = riposte_app::config::ConfigReloader::load(&missing_path).unwrap_err();
+    let classified = super::classify_config_startup_error(&missing_path, &err);
+    assert!(
+        classified.is_missing_config(),
+        "absent config.toml must classify as MissingConfig, got {classified:?}"
+    );
+
+    // 2. Broken symlink at config.toml also yields Io(NotFound), yet must classify as Error.
+    #[cfg(unix)]
+    {
+        let broken_link = root.join("broken.toml");
+        std::os::unix::fs::symlink(root.join("target-does-not-exist.toml"), &broken_link).unwrap();
+        let err = riposte_app::config::ConfigReloader::load(&broken_link).unwrap_err();
+        let classified = super::classify_config_startup_error(&broken_link, &err);
+        assert!(
+            !classified.is_missing_config(),
+            "dangling symlink must classify as Error, not MissingConfig"
+        );
+    }
+
+    // 3. Invalid TOML syntax classifies as Error even if message text mentions "not found".
+    let invalid_path = root.join("invalid.toml");
+    std::fs::write(&invalid_path, "owners = \"not found\"\n").unwrap();
+    let err = riposte_app::config::ConfigReloader::load(&invalid_path).unwrap_err();
+    let classified = super::classify_config_startup_error(&invalid_path, &err);
+    assert!(!classified.is_missing_config());
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[derive(Debug)]
+struct ColdBackend {
+    tx: tokio::sync::watch::Sender<Arc<super::DashboardSnapshot>>,
+    shutdown_called: Arc<std::sync::atomic::AtomicBool>,
+}
+impl ColdBackend {
+    fn new(tx: tokio::sync::watch::Sender<Arc<super::DashboardSnapshot>>) -> Self {
+        Self {
+            tx,
+            shutdown_called: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+impl super::UiBackend for ColdBackend {
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<Arc<super::DashboardSnapshot>> {
+        self.tx.subscribe()
+    }
+    fn dispatch(
+        &self,
+        _: super::UserAction,
+    ) -> riposte_app::program::BoxFuture<
+        '_,
+        Result<super::ActionOutcome, riposte_app::backend::BackendError>,
+    > {
+        Box::pin(async {
+            Ok(super::ActionOutcome::Accepted {
+                message: "ok".into(),
+            })
+        })
+    }
+    fn attach_handoff<'a>(
+        &'a self,
+        _: &'a super::SessionTarget,
+    ) -> riposte_app::program::BoxFuture<
+        'a,
+        Result<riposte_app::agent::AttachOutcome, riposte_app::backend::BackendError>,
+    > {
+        Box::pin(async { Err(riposte_app::backend::BackendError::ShuttingDown) })
+    }
+    fn shutdown(&self) -> riposte_app::program::BoxFuture<'_, ()> {
+        self.shutdown_called
+            .store(true, std::sync::atomic::Ordering::Release);
+        Box::pin(async {})
+    }
+}
+
+#[gpui_kit::test]
+fn async_startup_loader_transitions_to_welcome_card_and_inbox(cx: &mut TestAppContext) {
+    cx.update(initialize);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+
+    // 1. Live launch starts in ShellState::Loading with startup loader, then transitions to a calm
+    //    missing-config welcome card (no red Details panel) when config.toml is absent.
+    let (tx_missing, rx_missing) = tokio::sync::oneshot::channel();
+    let mut shell = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let s = cx.new(|cx| {
+            super::AppShell::loading_from_receiver(
+                rx_missing,
+                None,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handle.clone(),
+                w,
+                cx,
+            )
+        });
+        shell = Some(s.clone());
+        gpui_kit::base::Root::new(s, w, cx)
+    });
+    let shell = shell.unwrap();
+    let draw = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            runtime.block_on(tokio::task::yield_now());
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+    };
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        assert!(w.try_find("startup-loader").is_some());
+        assert!(w.try_find("startup-loader-spinner").is_some());
+    })
+    .unwrap();
+
+    tx_missing
+        .send(Err(super::StartupFailure::MissingConfig(
+            "could not read configuration file config.toml: No such file or directory (os error 2)"
+                .into(),
+        )))
+        .ok();
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        assert!(w.try_find("startup-loader").is_none());
+        assert!(w.try_find("startup-welcome-note").is_some());
+        assert!(w.try_find("startup-error-details").is_none());
+        assert_action_row(w, &["Run setup", "Retry", "Try demo mode", "Quit"]);
+    })
+    .unwrap();
+
+    // 2. Non-config errors (even containing "No such file") MUST show red Details, never welcome.
+    cx.update_window(window.into(), |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            s.enter_startup(
+                super::StartupFailure::Error(
+                    "local store I/O error: No such file or directory (os error 2)".into(),
+                ),
+                w,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        assert!(w.try_find("startup-welcome-note").is_none());
+        assert!(w.try_find("startup-error-details").is_some());
+    })
+    .unwrap();
+
+    // 3. Resolving ShellState::Loading with Ok(backend) transitions directly into ShellState::Ready.
+    let (tx_ok, rx_ok) = tokio::sync::oneshot::channel();
+    let mut ready_shell = None;
+    let ready_window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let s = cx.new(|cx| {
+            super::AppShell::loading_from_receiver(
+                rx_ok,
+                None,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handle.clone(),
+                w,
+                cx,
+            )
+        });
+        ready_shell = Some(s.clone());
+        gpui_kit::base::Root::new(s, w, cx)
+    });
+    let ready_shell = ready_shell.unwrap();
+    tx_ok
+        .send(Ok(Arc::new(DemoBackend::new()) as Arc<dyn super::UiBackend>))
+        .ok();
+    for _ in 0..3 {
+        runtime.block_on(tokio::task::yield_now());
+        cx.run_until_parked();
+        cx.update_window(ready_window.into(), |_, w, cx| w.render_frame(cx))
+            .unwrap();
+    }
+    let is_ready = ready_shell.read_with(cx, |s, _| {
+        matches!(s.state, super::ShellState::Ready { .. })
+    });
+    assert!(is_ready, "async Ok startup must enter ShellState::Ready");
+
+    // 4. If the shell left Loading before startup resolves, the unconsumed backend shuts down cleanly.
+    let (tx_late, rx_late) = tokio::sync::oneshot::channel();
+    let mut late_shell = None;
+    let late_window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let s = cx.new(|cx| {
+            super::AppShell::loading_from_receiver(
+                rx_late,
+                None,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handle.clone(),
+                w,
+                cx,
+            )
+        });
+        late_shell = Some(s.clone());
+        gpui_kit::base::Root::new(s, w, cx)
+    });
+    let late_shell = late_shell.unwrap();
+    cx.update_window(late_window.into(), |_, w, cx| {
+        late_shell.update(cx, |s, cx| {
+            s.enter_startup(super::StartupFailure::Error("cancelled".into()), w, cx);
+        });
+    })
+    .unwrap();
+    let (snap_tx, _) = tokio::sync::watch::channel(DemoBackend::new().current_snapshot());
+    let spy = Arc::new(ColdBackend::new(snap_tx));
+    let shutdown_flag = spy.shutdown_called.clone();
+    tx_late.send(Ok(spy as Arc<dyn super::UiBackend>)).ok();
+    for _ in 0..3 {
+        cx.run_until_parked();
+        runtime.block_on(tokio::task::yield_now());
+    }
+    assert!(
+        shutdown_flag.load(std::sync::atomic::Ordering::Acquire),
+        "unconsumed startup backend must be shut down cleanly"
+    );
+}
+
+#[gpui_kit::test]
+fn blank_embedded_setup_terminal_shows_loader_until_output_arrives(cx: &mut TestAppContext) {
+    cx.update(initialize);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = runtime.handle().clone();
+    let mut shell = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let s = cx.new(|cx| {
+            super::AppShell::new(
+                Err(super::StartupFailure::MissingConfig(
+                    "config.toml not found".into(),
+                )),
+                None,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                handle.clone(),
+                w,
+                cx,
+            )
+        });
+        shell = Some(s.clone());
+        gpui_kit::base::Root::new(s, w, cx)
+    });
+    let shell = shell.unwrap();
+    let draw = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            runtime.block_on(tokio::task::yield_now());
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+    };
+    draw(cx);
+    // 1. Blank PTY shows overlay loader while terminal keeps keyboard focus.
+    cx.update_window(window.into(), |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            s.start_setup_fixture("", w, cx);
+        });
+    })
+    .unwrap();
+    draw(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        assert!(w.try_find("setup-pty-loader").is_some());
+        assert!(w.try_find("setup-pty-spinner").is_some());
+        let focused = match &shell.read(cx).state {
+            super::ShellState::Startup {
+                setup: Some(term), ..
+            } => term.state.read(cx).focus_handle().is_focused(w),
+            _ => false,
+        };
+        assert!(
+            focused,
+            "setup-pty-loader overlay must not steal keyboard focus from the setup terminal"
+        );
+    })
+    .unwrap();
+
+    // 2. Exiting with zero output hides the overlay loader cleanly.
+    cx.update_window(window.into(), |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            s.handle_setup_exit(Some(1), None, w, cx);
+        });
+    })
+    .unwrap();
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        assert!(w.try_find("setup-pty-loader").is_none());
+    })
+    .unwrap();
+
+    // 3. Once setup emits visible text, the overlay hides and stays hidden even if the screen clears.
+    cx.update_window(window.into(), |_, w, cx| {
+        shell.update(cx, |s, cx| {
+            s.start_setup_fixture("Preparing Riposte setup...\r\n", w, cx);
+        });
+    })
+    .unwrap();
+    draw(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        assert!(w.try_find("setup-pty-loader").is_none());
+        let term_state = match &shell.read(cx).state {
+            super::ShellState::Startup {
+                setup: Some(term), ..
+            } => Some(term.state.clone()),
+            _ => None,
+        };
+        if let Some(term_state) = term_state {
+            let empty_snapshot = gpui_cn::terminal::TerminalSnapshot::default();
+            term_state.update(cx, |ts, cx| ts.apply(&empty_snapshot, cx));
+        }
+    })
+    .unwrap();
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        assert!(
+            w.try_find("setup-pty-loader").is_none(),
+            "clearing the setup viewport after output arrived must not re-show setup-pty-loader"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn cold_start_inbox_shows_skeletons_spinner_and_opens_first_populated_queue(
+    cx: &mut TestAppContext,
+) {
+    cx.update(initialize);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let base = DemoBackend::new().current_snapshot();
+    let waiting_item = base
+        .board
+        .items
+        .iter()
+        .find(|i| i.group == AttentionGroup::Waiting)
+        .expect("demo waiting item")
+        .clone();
+    let waiting_detail = base
+        .pr_details
+        .get(&waiting_item.key)
+        .expect("waiting detail")
+        .clone();
+
+    let mut cold = (*base).clone();
+    cold.is_demo = false;
+    cold.board.items.clear();
+    cold.pr_details.clear();
+    cold.refresh.has_cache = false;
+    cold.refresh.refreshing = true;
+    cold.refresh.signed_out = false;
+    cold.refresh.offline_since = None;
+
+    let (tx, _) = tokio::sync::watch::channel(Arc::new(cold.clone()));
+    let backend: Arc<dyn super::UiBackend> = Arc::new(ColdBackend::new(tx.clone()));
+    let handle = runtime.handle().clone();
+    let mut view = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let v = cx.new(|cx| {
+            Inbox::new(
+                backend.clone(),
+                handle.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                w,
+                cx,
+            )
+        });
+        view = Some(v.clone());
+        gpui_kit::base::Root::new(v, w, cx)
+    });
+    let view = view.unwrap();
+    let draw = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            runtime.block_on(tokio::task::yield_now());
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+    };
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        assert!(w.try_find("inbox-loading-skeletons").is_some());
+        assert!(w.try_find("inbox-loading-state").is_some());
+        assert!(w.try_find("inbox-loading-spinner").is_some());
+    })
+    .unwrap();
+
+    // First refresh delivers a PR only in Waiting: Inbox lands on Waiting and clears loaders.
+    let mut loaded = cold.clone();
+    loaded.generation = 2;
+    loaded.refresh.has_cache = true;
+    loaded.refresh.refreshing = false;
+    loaded.board.items = vec![waiting_item.clone()];
+    loaded
+        .pr_details
+        .insert(waiting_item.key.clone(), waiting_detail);
+    let _ = tx.send(Arc::new(loaded));
+    draw(cx);
+    cx.update_window(window.into(), |_, w, cx| {
+        assert!(w.try_find("inbox-loading-skeletons").is_none());
+        assert!(w.try_find("inbox-loading-state").is_none());
+        let inbox = view.read(cx);
+        assert_eq!(inbox.category, Some(AttentionGroup::Waiting));
+        assert_eq!(inbox.selected.as_ref(), Some(&waiting_item.key));
+    })
+    .unwrap();
+
+    // Completed refresh with zero open PRs shows Refresh and Open Settings.
+    let mut empty_done = cold;
+    empty_done.generation = 3;
+    empty_done.refresh.has_cache = true;
+    empty_done.refresh.refreshing = false;
+    let _ = tx.send(Arc::new(empty_done));
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        let scope = w.within("inbox-empty-state");
+        assert!(scope.try_find("Refresh").is_some());
+        assert!(scope.try_find("Open Settings").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn cold_start_respects_user_filters_reduced_motion_and_offline_empty_state(
+    cx: &mut TestAppContext,
+) {
+    cx.update(initialize);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let base = DemoBackend::new().current_snapshot();
+    let waiting_item = base
+        .board
+        .items
+        .iter()
+        .find(|i| i.group == AttentionGroup::Waiting)
+        .expect("demo waiting item")
+        .clone();
+    let waiting_detail = base
+        .pr_details
+        .get(&waiting_item.key)
+        .expect("waiting detail")
+        .clone();
+
+    let mut cold = (*base).clone();
+    cold.is_demo = false;
+    cold.config.motion = false;
+    cold.board.items.clear();
+    cold.pr_details.clear();
+    cold.refresh.has_cache = false;
+    cold.refresh.refreshing = true;
+    cold.refresh.signed_out = false;
+    cold.refresh.offline_since = None;
+
+    let (tx, _) = tokio::sync::watch::channel(Arc::new(cold.clone()));
+    let backend: Arc<dyn super::UiBackend> = Arc::new(ColdBackend::new(tx.clone()));
+    let handle = runtime.handle().clone();
+    let mut view = None;
+    let window = cx.open_window(size(px(1280.), px(800.)), |w, cx| {
+        let v = cx.new(|cx| {
+            Inbox::new(
+                backend.clone(),
+                handle.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                w,
+                cx,
+            )
+        });
+        view = Some(v.clone());
+        gpui_kit::base::Root::new(v, w, cx)
+    });
+    let view = view.unwrap();
+    let draw = |cx: &mut TestAppContext| {
+        for _ in 0..3 {
+            runtime.block_on(tokio::task::yield_now());
+            cx.run_until_parked();
+            cx.update_window(window.into(), |_, w, cx| w.render_frame(cx))
+                .unwrap();
+        }
+    };
+    draw(cx);
+    // 1. Reduced motion holds still without spawning a refresh spin task while rendering loaders.
+    cx.update_window(window.into(), |_, w, cx| {
+        assert!(gpui_cn::Theme::holds_still(cx));
+        assert!(view.read(cx).refresh_spin_task.is_none());
+        assert!(w.try_find("inbox-loading-skeletons").is_some());
+        assert!(w.try_find("inbox-loading-state").is_some());
+    })
+    .unwrap();
+
+    // 2. Offline empty state during background refresh MUST NOT spin or hide Refresh.
+    let mut offline = cold.clone();
+    offline.generation = 2;
+    offline.refresh.offline_since = Some(jiff::Timestamp::UNIX_EPOCH);
+    offline.refresh.refreshing = true;
+    let _ = tx.send(Arc::new(offline));
+    draw(cx);
+    cx.update_window(window.into(), |_, w, _| {
+        let scope = w.within("inbox-empty-state");
+        assert!(scope.try_find("inbox-empty-refresh-spinner").is_none());
+        assert!(scope.try_find("Refresh").is_some());
+    })
+    .unwrap();
+
+    // 3. Explicit queue selection during cold start takes precedence over initial auto-landing.
+    cx.update_window(window.into(), |_, w, cx| {
+        w.click("category-All PRs", cx);
+    })
+    .unwrap();
+    draw(cx);
+    let mut loaded = cold;
+    loaded.generation = 3;
+    loaded.refresh.has_cache = true;
+    loaded.refresh.refreshing = false;
+    loaded.board.items = vec![waiting_item.clone()];
+    loaded
+        .pr_details
+        .insert(waiting_item.key.clone(), waiting_detail);
+    let _ = tx.send(Arc::new(loaded));
+    draw(cx);
+    let category = view.read_with(cx, |v, _| v.category);
+    assert_eq!(
+        category, None,
+        "explicit All PRs filter chosen during cold start must not be overridden"
+    );
 }
