@@ -279,6 +279,7 @@ impl Inbox {
             Send(UserAction::WriteReport { .. }) => Binding::WriteReport,
             Pick(_, None) => Binding::ResetAgent,
             Week => Binding::Week,
+            Cancel => Binding::Back,
             _ => return None,
         };
         Some(self.hint(key))
@@ -312,6 +313,9 @@ impl Inbox {
                 }
                 Intent::Show(Dialog::Notices) => {
                     Some(format_tip("Notifications", self.hint(Binding::Notices)))
+                }
+                Intent::Cancel if id.as_ref() == "Notifications" => {
+                    Some(format_tip("Close notifications", self.hint(Binding::Back)))
                 }
                 Intent::Show(Dialog::Settings) => Some(
                     if cfg!(target_os = "macos") {
@@ -367,6 +371,69 @@ impl Inbox {
                 cx.stop_propagation();
                 this.act(action.clone(), w, cx);
             }))
+    }
+    pub fn close_icon_button_sized(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        box_size: Pixels,
+        glyph_size: f32,
+        radius: Pixels,
+        cx: &Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        let c = self.colors;
+        let id = id.into();
+        let label = label.into();
+        let hint = self.hint(Binding::Back);
+        let tip = if hint.is_empty() {
+            label.to_string()
+        } else {
+            format!("{label}   {hint}")
+        };
+        row()
+            .size(box_size)
+            .flex_shrink_0()
+            .rounded(radius)
+            .justify_center()
+            .hover(|e| e.bg(rgb(c.hover)))
+            .child(Glyph::Close.draw(glyph_size, c.sub))
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .tooltip(move |_, cx| gpui_cn::Tooltip::build(tip.clone(), cx))
+            .test_support()
+            .cursor_pointer()
+            .active(|e| e.opacity(0.78))
+            .on_click(cx.listener(|this, _, w, cx| {
+                cx.stop_propagation();
+                this.act(Intent::Cancel, w, cx);
+            }))
+    }
+    pub fn close_icon_button(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::base::ObservedElement<Stateful<Div>> {
+        self.close_icon_button_sized(id, label, ACTION_HEIGHT, 16., px(7.), cx)
+    }
+    pub fn disabled_close_icon_button(
+        &self,
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        reason: &'static str,
+    ) -> gpui_kit::base::Button {
+        let c = self.colors;
+        gpui_kit::base::Button::new(id.into())
+            .disabled(true)
+            .focusable(false)
+            .accessibility_label(label)
+            .size(ACTION_HEIGHT)
+            .flex_shrink_0()
+            .rounded(px(7.))
+            .opacity(0.35)
+            .tooltip(move |_, cx| gpui_cn::Tooltip::build(reason, cx))
+            .child(Glyph::Close.draw(16., c.sub))
     }
     pub fn button(
         &self,
