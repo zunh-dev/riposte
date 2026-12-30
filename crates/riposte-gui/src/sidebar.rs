@@ -1,4 +1,4 @@
-use super::board::{ownership, title_parts};
+use super::board::{LiveBadgeState, live_badge_state, ownership, title_parts};
 use super::*;
 use AttentionGroup::*;
 use Intent::*;
@@ -221,14 +221,38 @@ impl Inbox {
         let expanded = self.shown(group);
         let urgent = group == NeedsYou && n > 0;
         let grouped = self.category.is_none() || !self.query.is_empty();
+        let fold_gen = self.fold_generations.get(&group).copied().unwrap_or(0);
+        let chevron: AnyElement = if fold_gen == 0 || gpui_cn::Theme::holds_still(cx) {
+            Glyph::Down
+                .draw(14., c.sub)
+                .rotate(radians(if expanded {
+                    0.
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                }))
+                .into_any_element()
+        } else {
+            let (from, to) = if expanded {
+                (-std::f32::consts::FRAC_PI_2, 0.)
+            } else {
+                (0., -std::f32::consts::FRAC_PI_2)
+            };
+            Glyph::Down
+                .draw(14., c.sub)
+                .with_animation(
+                    SharedString::from(format!("chevron-{}-{fold_gen}", group.label())),
+                    Animation::new(std::time::Duration::from_millis(120))
+                        .with_easing(gpui_kit::base::animation::ease_out_cubic),
+                    move |icon, delta| icon.rotate(radians(from + (to - from) * delta)),
+                )
+                .into_any_element()
+        };
         let title = row()
             .h(ACTION_HEIGHT)
             .gap(px(7.))
             .px(px(9.))
             .flex_1()
-            .when(self.query.is_empty(), |e| {
-                e.child(if expanded { Glyph::Down } else { Glyph::Right }.draw(14., c.sub))
-            })
+            .when(self.query.is_empty(), |e| e.child(chevron))
             .child(bold(group.label(), 14.5, c.ink))
             .child(if urgent {
                 chip(n.to_string(), c.need, c.gold)
@@ -276,7 +300,7 @@ impl Inbox {
         )
     }
 
-    fn card(&self, item: &BoardItem, next: Option<&ListRow<'_>>) -> Div {
+    fn card(&self, item: &BoardItem, next: Option<&ListRow<'_>>, cx: &Context<Self>) -> Div {
         let c = self.colors;
         let selected = Some(&item.key) == self.selected.as_ref();
         let divider = !selected
@@ -296,11 +320,51 @@ impl Inbox {
         if let Some(a) = &item.row_status.activity {
             status.push_str(&format!("  ·  {}", a.dashboard_text()));
         }
-        let (icon, workflow, color) = match item.eligible_workflows.first() {
-            Some(WorkflowKind::Defend) => (Glyph::Shield, "Defend", c.accent),
-            Some(WorkflowKind::Attack) => (Glyph::Review, "Attack", c.second),
+        let session = self
+            .snapshot
+            .pr_details
+            .get(&item.key)
+            .and_then(|d| d.session.as_ref());
+        let ended = self.panes.get(&item.key).is_some_and(|p| p.ended);
+        let badge_state = live_badge_state(session, ended);
+        let active = badge_state != LiveBadgeState::Idle;
+        let display_workflow = if active && !item.eligible_workflows.is_empty() {
+            session
+                .map(|s| match s.session.role {
+                    riposte_core::agent::Role::Author => WorkflowKind::Defend,
+                    riposte_core::agent::Role::Reviewer => WorkflowKind::Attack,
+                    riposte_core::agent::Role::Lander => WorkflowKind::Fleche,
+                })
+                .or_else(|| item.eligible_workflows.first().copied())
+        } else {
+            item.eligible_workflows.first().copied()
+        };
+        let (icon, workflow, base_color) = match display_workflow {
+            Some(WorkflowKind::Defend) => (
+                Glyph::Shield,
+                if active { "Defending" } else { "Defend" },
+                c.accent,
+            ),
+            Some(WorkflowKind::Attack) => (
+                Glyph::Review,
+                if active { "Attacking" } else { "Attack" },
+                c.second,
+            ),
             Some(WorkflowKind::Fleche) => (Glyph::Package, "Flèche", c.good),
             None => (Glyph::Approved, "Merged", c.good),
+        };
+        let color =
+            if badge_state == LiveBadgeState::NeedsYou && !item.eligible_workflows.is_empty() {
+                c.need
+            } else {
+                base_color
+            };
+        let show_dot = active && !item.eligible_workflows.is_empty();
+        let dot_aria = match badge_state {
+            LiveBadgeState::Working if show_dot => format!("{workflow} · active"),
+            LiveBadgeState::Watching if show_dot => format!("{workflow} · watching"),
+            LiveBadgeState::NeedsYou if show_dot => format!("{workflow} · needs you"),
+            _ => workflow.to_owned(),
         };
         let author = match item.role {
             riposte_core::agent::Role::Author => "By you".into(),
@@ -360,8 +424,24 @@ impl Inbox {
                 row()
                     .mt(px(5.))
                     .gap(px(6.))
-                    .child(icon.draw(14., color))
-                    .child(bold(workflow, 12., color))
+                    .child(
+                        row()
+                            .id(format!("workflow-badge-{}", item.key.slug()))
+                            .aria_label(dot_aria)
+                            .test_support()
+                            .gap(px(6.))
+                            .child(icon.draw(14., color))
+                            .child(bold(workflow, 12., color))
+                            .when(show_dot, |e| {
+                                e.child(live_dot(
+                                    SharedString::from(format!("live-dot-{}", item.key.slug())),
+                                    color,
+                                    badge_state == LiveBadgeState::Working,
+                                    badge_state == LiveBadgeState::Watching,
+                                    cx,
+                                ))
+                            }),
+                    )
                     .child(space())
                     .child(label(author, 12., c.sub).truncate()),
             )
@@ -497,7 +577,7 @@ impl Inbox {
                     ListRow::Header(group, n) => list.child(self.heading(group, n, cx)),
                     ListRow::Pr(item) => list.child(self.control(
                         item.key.slug(),
-                        self.card(item, rows.peek()),
+                        self.card(item, rows.peek(), cx),
                         Select(item.key.clone()),
                         cx,
                     )),

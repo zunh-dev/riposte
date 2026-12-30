@@ -26,8 +26,9 @@ use riposte_core::pull::{
     Viewer, is_merge_ready,
 };
 use riposte_core::week::{
-    IsoWeek, ProviderParticipation, StuckPr, TrendDirection as CoreTrendDirection,
-    WeeklyMetricSeries, WeeklyMetrics, WorkingCalendar,
+    IsoWeek, ProviderParticipation, StuckPr, TrendDirection as CoreTrendDirection, WeekChartWindow,
+    WeeklyMetricSeries, WeeklyMetrics, WorkingCalendar, anchored_chart_window,
+    format_rounds_tenths, format_working_hours_tenths,
 };
 use tokio::sync::watch;
 
@@ -339,6 +340,14 @@ impl DemoState {
             UserAction::OpenBrowser { pr_key } => ActionOutcome::FocusedExternal {
                 message: format!("Opened {} (demo)", pr_key.github_url()),
             },
+            UserAction::OpenCommit { pr_key, sha } => pr_key.github_commit_url(&sha).map_or_else(
+                || ActionOutcome::Refused {
+                    message: "Invalid commit SHA for GitHub link.".to_owned(),
+                },
+                |url| ActionOutcome::FocusedExternal {
+                    message: format!("Opened {url} (demo)"),
+                },
+            ),
             UserAction::OpenRelease { version } => ActionOutcome::FocusedExternal {
                 message: format!("Opened {} (demo)", version.github_release_url()),
             },
@@ -2101,6 +2110,70 @@ fn build_demo_config() -> Config {
 /// week and produces realistic navigable older weeks across the 8-week window.
 #[allow(clippy::too_many_lines)]
 pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> WeeklyMetrics {
+    const CURRENT_MERGED: [Option<u64>; 8] = [
+        Some(1),
+        Some(3),
+        Some(2),
+        Some(5),
+        Some(2),
+        Some(8),
+        Some(3),
+        Some(6),
+    ];
+    const CURRENT_READY: [Option<u64>; 8] = [
+        Some(120 * 360),
+        Some(150 * 360),
+        Some(90 * 360),
+        Some(210 * 360),
+        Some(60 * 360),
+        Some(120 * 360),
+        Some(60 * 360),
+        Some(42 * 360),
+    ];
+    const CURRENT_FIRST_REV: [Option<u64>; 8] = [
+        Some(16 * 360),
+        Some(24 * 360),
+        Some(55 * 360),
+        Some(16 * 360),
+        Some(11 * 360),
+        Some(16 * 360),
+        Some(11 * 360),
+        Some(11 * 360),
+    ];
+    const CURRENT_ROUNDS: [Option<u64>; 8] = [
+        Some(32),
+        Some(22),
+        Some(75),
+        Some(22),
+        Some(22),
+        Some(15),
+        Some(15),
+        Some(15),
+    ];
+    const CURRENT_GIVEN: [Option<u64>; 8] = [
+        Some(3),
+        Some(5),
+        Some(3),
+        Some(11),
+        Some(3),
+        Some(8),
+        Some(5),
+        Some(9),
+    ];
+    const CURRENT_RESP: [Option<u64>; 8] = [
+        Some(90 * 360),
+        Some(120 * 360),
+        Some(60 * 360),
+        Some(210 * 360),
+        Some(90 * 360),
+        Some(60 * 360),
+        Some(30 * 360),
+        Some(14 * 360),
+    ];
+
+    let (chart_weeks, chart_selected_index) = anchored_chart_window(selected, current_demo);
+    let in_latest_window = chart_weeks == current_demo.rolling_eight_weeks();
+
     if selected == current_demo {
         return WeeklyMetrics {
             selected_week: selected,
@@ -2118,16 +2191,7 @@ pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> We
             // Merged: `▂▄▃▅▃█▄▆`, Ready: `▅▆▄█▃▅▃▂`, First rev: `▃▄█▃▂▃▂▂`,
             // Rounds: `▄▃█▃▃▂▂▂`, Given: `▃▄▃█▃▆▄▇`, Response: `▄▅▃█▄▃▂▁`.
             merged_series: WeeklyMetricSeries {
-                samples: [
-                    Some(1),
-                    Some(3),
-                    Some(2),
-                    Some(5),
-                    Some(2),
-                    Some(8),
-                    Some(3),
-                    Some(6),
-                ],
+                samples: CURRENT_MERGED,
                 latest_display: Some("6".to_owned()),
                 sample_size: 6,
                 median_display: None,
@@ -2135,84 +2199,49 @@ pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> We
             },
             ready_to_merged_series: WeeklyMetricSeries {
                 // Working seconds (tenths of an hour * 360) matching `WeeklyMetrics`.
-                samples: [
-                    Some(120 * 360),
-                    Some(150 * 360),
-                    Some(90 * 360),
-                    Some(210 * 360),
-                    Some(60 * 360),
-                    Some(120 * 360),
-                    Some(60 * 360),
-                    Some(42 * 360),
-                ],
+                samples: CURRENT_READY,
                 latest_display: Some("4.2h".to_owned()),
                 sample_size: 6,
                 median_display: Some("4.2h".to_owned()),
                 trend: Some(CoreTrendDirection::Faster),
             },
             first_human_review_series: WeeklyMetricSeries {
-                samples: [
-                    Some(16 * 360),
-                    Some(24 * 360),
-                    Some(55 * 360),
-                    Some(16 * 360),
-                    Some(11 * 360),
-                    Some(16 * 360),
-                    Some(11 * 360),
-                    Some(11 * 360),
-                ],
+                samples: CURRENT_FIRST_REV,
                 latest_display: Some("1.1h".to_owned()),
                 sample_size: 6,
                 median_display: Some("1.1h".to_owned()),
                 trend: Some(CoreTrendDirection::Steady),
             },
             rounds_series: WeeklyMetricSeries {
-                samples: [
-                    Some(32),
-                    Some(22),
-                    Some(75),
-                    Some(22),
-                    Some(22),
-                    Some(15),
-                    Some(15),
-                    Some(15),
-                ],
+                samples: CURRENT_ROUNDS,
                 latest_display: Some("1.5".to_owned()),
                 sample_size: 6,
                 median_display: Some("1.5".to_owned()),
                 trend: Some(CoreTrendDirection::Steady),
             },
             reviews_given_series: WeeklyMetricSeries {
-                samples: [
-                    Some(3),
-                    Some(5),
-                    Some(3),
-                    Some(11),
-                    Some(3),
-                    Some(8),
-                    Some(5),
-                    Some(9),
-                ],
+                samples: CURRENT_GIVEN,
                 latest_display: Some("9".to_owned()),
                 sample_size: 9,
                 median_display: None,
                 trend: None,
             },
             review_response_series: WeeklyMetricSeries {
-                samples: [
-                    Some(90 * 360),
-                    Some(120 * 360),
-                    Some(60 * 360),
-                    Some(210 * 360),
-                    Some(90 * 360),
-                    Some(60 * 360),
-                    Some(30 * 360),
-                    Some(14 * 360),
-                ],
+                samples: CURRENT_RESP,
                 latest_display: Some("1.4h".to_owned()),
                 sample_size: 9,
                 median_display: Some("1.4h".to_owned()),
                 trend: Some(CoreTrendDirection::Faster),
+            },
+            chart: WeekChartWindow {
+                weeks: chart_weeks,
+                selected_index: chart_selected_index,
+                merged: CURRENT_MERGED,
+                ready_to_merged: CURRENT_READY,
+                first_human_review: CURRENT_FIRST_REV,
+                rounds: CURRENT_ROUNDS,
+                reviews_given: CURRENT_GIVEN,
+                review_response: CURRENT_RESP,
             },
             handled_rounds: 14,
             total_rounds: 18,
@@ -2259,14 +2288,37 @@ pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> We
     }
 
     // Deterministic older week fixture rotating realistic numbers across history.
+    // Within the latest eight weeks, derive headline metrics directly from the anchored chart slot
+    // so the headline numbers and highlighted bar tooltips always match.
     let offset = u32::from(current_demo.week().saturating_sub(selected.week()));
-    let merged_total = [3u32, 8, 2, 5, 2, 3, 1, 4][(offset.saturating_sub(1) as usize) % 8];
+    let (merged_total, given_n, ready_secs, first_rev_secs, rounds_tenths, resp_secs) =
+        if in_latest_window {
+            (
+                u32::try_from(CURRENT_MERGED[chart_selected_index].unwrap_or(0)).unwrap_or(0),
+                u32::try_from(CURRENT_GIVEN[chart_selected_index].unwrap_or(0)).unwrap_or(0),
+                CURRENT_READY[chart_selected_index].unwrap_or(46 * 360),
+                CURRENT_FIRST_REV[chart_selected_index].unwrap_or(13 * 360),
+                CURRENT_ROUNDS[chart_selected_index].unwrap_or(15),
+                CURRENT_RESP[chart_selected_index].unwrap_or(15 * 360),
+            )
+        } else {
+            let rot = (offset.saturating_sub(1) as usize) % 8;
+            (
+                [3u32, 8, 2, 5, 2, 3, 1, 4][rot],
+                [5u32, 8, 3, 11, 3, 5, 3, 6][rot],
+                [46u64, 55, 41, 78, 48, 62, 54, 50][rot] * 360,
+                13 * 360,
+                15,
+                [15u64, 18, 22, 35, 19, 28, 24, 20][rot] * 360,
+            )
+        };
     let web_n = merged_total.div_ceil(2);
     let api_n = (merged_total.saturating_sub(web_n)).div_ceil(2);
     let kit_n = merged_total.saturating_sub(web_n + api_n);
-    let given_n = [5u32, 8, 3, 11, 3, 5, 3, 6][(offset.saturating_sub(1) as usize) % 8];
-    let ready_tenths = [46u64, 55, 41, 78, 48, 62, 54, 50][(offset.saturating_sub(1) as usize) % 8];
-    let resp_tenths = [15u64, 18, 22, 35, 19, 28, 24, 20][(offset.saturating_sub(1) as usize) % 8];
+    let ready_display = format_working_hours_tenths(ready_secs);
+    let first_rev_display = format_working_hours_tenths(first_rev_secs);
+    let rounds_display = format_rounds_tenths(rounds_tenths);
+    let resp_display = format_working_hours_tenths(resp_secs);
 
     WeeklyMetrics {
         selected_week: selected,
@@ -2305,11 +2357,11 @@ pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> We
                 Some(210 * 360),
                 Some(60 * 360),
                 Some(120 * 360),
-                Some(ready_tenths * 360),
+                Some(ready_secs),
             ],
-            latest_display: Some(format!("{}.{}h", ready_tenths / 10, ready_tenths % 10)),
+            latest_display: Some(ready_display.clone()),
             sample_size: merged_total as usize,
-            median_display: Some(format!("{}.{}h", ready_tenths / 10, ready_tenths % 10)),
+            median_display: Some(ready_display),
             trend: (merged_total >= 3).then_some(CoreTrendDirection::Steady),
         },
         first_human_review_series: WeeklyMetricSeries {
@@ -2321,11 +2373,11 @@ pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> We
                 Some(16 * 360),
                 Some(11 * 360),
                 Some(16 * 360),
-                Some(13 * 360),
+                Some(first_rev_secs),
             ],
-            latest_display: Some("1.3h".to_owned()),
+            latest_display: Some(first_rev_display.clone()),
             sample_size: merged_total as usize,
-            median_display: Some("1.3h".to_owned()),
+            median_display: Some(first_rev_display),
             trend: (merged_total >= 3).then_some(CoreTrendDirection::Steady),
         },
         rounds_series: WeeklyMetricSeries {
@@ -2337,11 +2389,11 @@ pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> We
                 Some(22),
                 Some(22),
                 Some(15),
-                Some(15),
+                Some(rounds_tenths),
             ],
-            latest_display: Some("1.5".to_owned()),
+            latest_display: Some(rounds_display.clone()),
             sample_size: merged_total as usize,
-            median_display: Some("1.5".to_owned()),
+            median_display: Some(rounds_display),
             trend: (merged_total >= 3).then_some(CoreTrendDirection::Steady),
         },
         reviews_given_series: WeeklyMetricSeries {
@@ -2369,12 +2421,45 @@ pub fn build_demo_weekly_metrics(selected: IsoWeek, current_demo: IsoWeek) -> We
                 Some(210 * 360),
                 Some(90 * 360),
                 Some(60 * 360),
-                Some(resp_tenths * 360),
+                Some(resp_secs),
             ],
-            latest_display: Some(format!("{}.{}h", resp_tenths / 10, resp_tenths % 10)),
+            latest_display: Some(resp_display.clone()),
             sample_size: given_n as usize,
-            median_display: Some(format!("{}.{}h", resp_tenths / 10, resp_tenths % 10)),
+            median_display: Some(resp_display),
             trend: (given_n >= 3).then_some(CoreTrendDirection::Steady),
+        },
+        chart: if in_latest_window {
+            WeekChartWindow {
+                weeks: chart_weeks,
+                selected_index: chart_selected_index,
+                merged: CURRENT_MERGED,
+                ready_to_merged: CURRENT_READY,
+                first_human_review: CURRENT_FIRST_REV,
+                rounds: CURRENT_ROUNDS,
+                reviews_given: CURRENT_GIVEN,
+                review_response: CURRENT_RESP,
+            }
+        } else {
+            let extra_shift = offset.saturating_sub(7) as usize;
+            let shift_series = |base: [Option<u64>; 8], oldest_val: u64| -> [Option<u64>; 8] {
+                let mut out = [None; 8];
+                out[0] = Some(oldest_val);
+                for (i, slot) in out.iter_mut().enumerate().skip(1) {
+                    let src = i.saturating_sub(extra_shift);
+                    *slot = base[src.min(7)];
+                }
+                out
+            };
+            WeekChartWindow {
+                weeks: chart_weeks,
+                selected_index: chart_selected_index,
+                merged: shift_series(CURRENT_MERGED, u64::from(merged_total)),
+                ready_to_merged: shift_series(CURRENT_READY, ready_secs),
+                first_human_review: shift_series(CURRENT_FIRST_REV, first_rev_secs),
+                rounds: shift_series(CURRENT_ROUNDS, rounds_tenths),
+                reviews_given: shift_series(CURRENT_GIVEN, u64::from(given_n)),
+                review_response: shift_series(CURRENT_RESP, resp_secs),
+            }
         },
         handled_rounds: merged_total.saturating_mul(2),
         total_rounds: merged_total.saturating_mul(3),

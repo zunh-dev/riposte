@@ -612,6 +612,56 @@ pub fn rolling_eight_weeks(selected: IsoWeek) -> [IsoWeek; 8] {
     selected.rolling_eight_weeks()
 }
 
+/// Returns the anchored 8-week chart window `(weeks, selected_index)` for interactive Week bar
+/// charts.
+///
+/// While `selected` lies within the latest eight weeks ending at `current`
+/// (`current.rolling_eight_weeks()`), the window stays anchored to those eight weeks and only
+/// `selected_index` moves. Once `selected` moves older than that window, the window shifts left
+/// one week at a time with `selected` at index `0` (`[selected, ..., selected + 7]`).
+pub fn anchored_chart_window(selected: IsoWeek, current: IsoWeek) -> ([IsoWeek; 8], usize) {
+    let latest = current.rolling_eight_weeks();
+    if let Some(idx) = latest.iter().position(|w| *w == selected) {
+        return (latest, idx);
+    }
+    if selected < latest[0] {
+        let mut weeks = [selected; 8];
+        for (i, slot) in weeks.iter_mut().enumerate() {
+            if let Ok(offset) = i32::try_from(i)
+                && let Some(wk) = selected.shift(offset)
+            {
+                *slot = wk;
+            }
+        }
+        return (weeks, 0);
+    }
+    (selected.rolling_eight_weeks(), 7)
+}
+
+/// Anchored 8-week chart window for interactive desktop bar charts.
+///
+/// Keeps all eight bars fixed on the latest eight weeks while browsing recent history so moving
+/// to the previous week moves only the highlight bar instead of dropping the current week's bar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeekChartWindow {
+    /// Ordered 8 ISO weeks shown by the chart bars, oldest to newest.
+    pub weeks: [IsoWeek; 8],
+    /// Index (`0..8`) of `selected_week` inside `weeks`.
+    pub selected_index: usize,
+    /// Merged PR counts for each week in `weeks`.
+    pub merged: [Option<u64>; 8],
+    /// Median ready-to-merged working seconds for each week in `weeks`.
+    pub ready_to_merged: [Option<u64>; 8],
+    /// Median first-human-review working seconds for each week in `weeks`.
+    pub first_human_review: [Option<u64>; 8],
+    /// Median review rounds (in tenths) for each week in `weeks`.
+    pub rounds: [Option<u64>; 8],
+    /// Reviews given counts for each week in `weeks`.
+    pub reviews_given: [Option<u64>; 8],
+    /// Median direct review-request response working seconds for each week in `weeks`.
+    pub review_response: [Option<u64>; 8],
+}
+
 // ---------------------------------------------------------------------------
 // Active ready-and-open intervals, rounds, sparklines, trends, and reminder
 // ---------------------------------------------------------------------------
@@ -1150,6 +1200,8 @@ pub struct WeeklyMetrics {
     pub reviews_given_series: WeeklyMetricSeries,
     /// Median direct review-request response time series (samples in working seconds).
     pub review_response_series: WeeklyMetricSeries,
+    /// Anchored 8-week bar chart window for interactive browsing across recent weeks.
+    pub chart: WeekChartWindow,
     /// Completed review rounds handled while an agent session was active in the selected week.
     pub handled_rounds: u32,
     /// Total completed review rounds across merged/active viewer PRs in the selected week.
@@ -1178,12 +1230,26 @@ pub fn compute_weekly_metrics(input: &WeeklyMetricsInput<'_>) -> WeeklyMetrics {
         week_index.insert(*wk, idx);
     }
 
+    let (chart_weeks, chart_selected_index) =
+        anchored_chart_window(input.selected_week, input.current_week);
+    let mut chart_week_index: BTreeMap<IsoWeek, usize> = BTreeMap::new();
+    for (idx, wk) in chart_weeks.iter().enumerate() {
+        chart_week_index.insert(*wk, idx);
+    }
+
     let mut merged_counts = [0u64; 8];
     let mut ready_to_merged_buckets: [Vec<u64>; 8] = std::array::from_fn(|_| Vec::new());
     let mut first_human_review_buckets: [Vec<u64>; 8] = std::array::from_fn(|_| Vec::new());
     let mut rounds_tenths_buckets: [Vec<u64>; 8] = std::array::from_fn(|_| Vec::new());
     let mut reviews_given_counts = [0u64; 8];
     let mut review_response_buckets: [Vec<u64>; 8] = std::array::from_fn(|_| Vec::new());
+
+    let mut chart_merged_counts = [0u64; 8];
+    let mut chart_ready_to_merged_buckets: [Vec<u64>; 8] = std::array::from_fn(|_| Vec::new());
+    let mut chart_first_human_review_buckets: [Vec<u64>; 8] = std::array::from_fn(|_| Vec::new());
+    let mut chart_rounds_tenths_buckets: [Vec<u64>; 8] = std::array::from_fn(|_| Vec::new());
+    let mut chart_reviews_given_counts = [0u64; 8];
+    let mut chart_review_response_buckets: [Vec<u64>; 8] = std::array::from_fn(|_| Vec::new());
 
     let mut team_counts: BTreeMap<String, u32> = BTreeMap::new();
     for team in input.teams {
@@ -1220,17 +1286,36 @@ pub fn compute_weekly_metrics(input: &WeeklyMetricsInput<'_>) -> WeeklyMetrics {
             && let Some(merged_at) = pr.merged_at
         {
             let merge_week = IsoWeek::from_timestamp_in_tz(merged_at, tz);
-            if let Some(&idx) = week_index.get(&merge_week) {
-                merged_counts[idx] = merged_counts[idx].saturating_add(1);
+            let rolling_idx = week_index.get(&merge_week).copied();
+            let chart_idx = chart_week_index.get(&merge_week).copied();
+            if rolling_idx.is_some() || chart_idx.is_some() {
+                let ready_secs = ready_to_merged_working_secs(pr, input.calendar);
+                let first_rev_secs = first_human_review_wait_working_secs(pr, input.calendar);
+                let round_tenths = u64::try_from(completed_rounds(pr).len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(10);
 
-                if let Some(secs) = ready_to_merged_working_secs(pr, input.calendar) {
-                    ready_to_merged_buckets[idx].push(secs);
+                if let Some(idx) = rolling_idx {
+                    merged_counts[idx] = merged_counts[idx].saturating_add(1);
+                    if let Some(secs) = ready_secs {
+                        ready_to_merged_buckets[idx].push(secs);
+                    }
+                    if let Some(secs) = first_rev_secs {
+                        first_human_review_buckets[idx].push(secs);
+                    }
+                    rounds_tenths_buckets[idx].push(round_tenths);
                 }
-                if let Some(secs) = first_human_review_wait_working_secs(pr, input.calendar) {
-                    first_human_review_buckets[idx].push(secs);
+
+                if let Some(idx) = chart_idx {
+                    chart_merged_counts[idx] = chart_merged_counts[idx].saturating_add(1);
+                    if let Some(secs) = ready_secs {
+                        chart_ready_to_merged_buckets[idx].push(secs);
+                    }
+                    if let Some(secs) = first_rev_secs {
+                        chart_first_human_review_buckets[idx].push(secs);
+                    }
+                    chart_rounds_tenths_buckets[idx].push(round_tenths);
                 }
-                let round_count = u64::try_from(completed_rounds(pr).len()).unwrap_or(u64::MAX);
-                rounds_tenths_buckets[idx].push(round_count.saturating_mul(10));
 
                 if merge_week == input.selected_week {
                     if let Some(team_key) = assign_team(&pr.key, &pr.title, input.teams)
@@ -1251,6 +1336,10 @@ pub fn compute_weekly_metrics(input: &WeeklyMetricsInput<'_>) -> WeeklyMetrics {
                 if let Some(&idx) = week_index.get(&rev_week) {
                     reviews_given_counts[idx] = reviews_given_counts[idx].saturating_add(1);
                 }
+                if let Some(&idx) = chart_week_index.get(&rev_week) {
+                    chart_reviews_given_counts[idx] =
+                        chart_reviews_given_counts[idx].saturating_add(1);
+                }
             }
 
             for (resp_at, wait_secs) in
@@ -1259,6 +1348,9 @@ pub fn compute_weekly_metrics(input: &WeeklyMetricsInput<'_>) -> WeeklyMetrics {
                 let resp_week = IsoWeek::from_timestamp_in_tz(resp_at, tz);
                 if let Some(&idx) = week_index.get(&resp_week) {
                     review_response_buckets[idx].push(wait_secs);
+                }
+                if let Some(&idx) = chart_week_index.get(&resp_week) {
+                    chart_review_response_buckets[idx].push(wait_secs);
                 }
             }
         }
@@ -1432,6 +1524,17 @@ pub fn compute_weekly_metrics(input: &WeeklyMetricsInput<'_>) -> WeeklyMetrics {
     let review_response_series =
         build_median_series(&mut review_response_buckets, format_working_hours_tenths);
 
+    let chart = WeekChartWindow {
+        weeks: chart_weeks,
+        selected_index: chart_selected_index,
+        merged: build_count_samples(chart_merged_counts, show_zero_counts),
+        ready_to_merged: build_median_samples(&mut chart_ready_to_merged_buckets),
+        first_human_review: build_median_samples(&mut chart_first_human_review_buckets),
+        rounds: build_median_samples(&mut chart_rounds_tenths_buckets),
+        reviews_given: build_count_samples(chart_reviews_given_counts, show_zero_counts),
+        review_response: build_median_samples(&mut chart_review_response_buckets),
+    };
+
     let team_merged_counts: Vec<(String, u32)> = input
         .teams
         .iter()
@@ -1452,6 +1555,7 @@ pub fn compute_weekly_metrics(input: &WeeklyMetricsInput<'_>) -> WeeklyMetrics {
         rounds_series,
         reviews_given_series,
         review_response_series,
+        chart,
         handled_rounds,
         total_rounds,
         handled_prs,
@@ -1738,6 +1842,24 @@ fn stuck_waiting_summary(pr: &PullRequest) -> String {
     "Ready to merge".to_owned()
 }
 
+fn build_count_samples(counts: [u64; 8], show_zeros: bool) -> [Option<u64>; 8] {
+    if !show_zeros {
+        return [None; 8];
+    }
+    counts.map(Some)
+}
+
+fn build_median_samples(buckets: &mut [Vec<u64>; 8]) -> [Option<u64>; 8] {
+    let mut samples = [None; 8];
+    for (idx, bucket) in buckets.iter_mut().enumerate() {
+        if !bucket.is_empty() {
+            bucket.sort_unstable();
+            samples[idx] = median_sorted_u64(bucket);
+        }
+    }
+    samples
+}
+
 fn build_count_series(counts: [u64; 8], show_zeros: bool) -> WeeklyMetricSeries {
     if !show_zeros {
         return WeeklyMetricSeries::default();
@@ -1757,13 +1879,7 @@ fn build_median_series(
     buckets: &mut [Vec<u64>; 8],
     formatter: fn(u64) -> String,
 ) -> WeeklyMetricSeries {
-    let mut samples = [None; 8];
-    for (idx, bucket) in buckets.iter_mut().enumerate() {
-        if !bucket.is_empty() {
-            bucket.sort_unstable();
-            samples[idx] = median_sorted_u64(bucket);
-        }
-    }
+    let samples = build_median_samples(buckets);
 
     let sample_size = buckets[7].len();
     let latest_val = samples[7];
@@ -2792,5 +2908,69 @@ mod tests {
             }
             prop_assert_eq!(completed_rounds(&pr).len(), count_rounds(&pr) as usize);
         }
+    }
+
+    #[test]
+    fn anchored_chart_window_keeps_latest_eight_weeks_fixed_and_slides_when_older() {
+        let current = IsoWeek::parse("2026-W53").expect("current");
+        let latest = current.rolling_eight_weeks();
+
+        // Within the latest eight weeks, the window stays fixed and only selected_index moves.
+        for (expected_idx, &wk) in latest.iter().enumerate() {
+            let (weeks, idx) = anchored_chart_window(wk, current);
+            assert_eq!(weeks, latest);
+            assert_eq!(idx, expected_idx);
+        }
+
+        // Navigating older than eight weeks ago shifts left one week at a time with index 0.
+        let older_one = latest[0].shift(-1).expect("older 1");
+        let (weeks_1, idx_1) = anchored_chart_window(older_one, current);
+        assert_eq!(idx_1, 0);
+        assert_eq!(weeks_1[0], older_one);
+        assert_eq!(weeks_1[7], latest[6]);
+
+        // compute_weekly_metrics populates chart with all 8 anchored bars when viewing W52
+        // while keeping rolling_weeks anchored to selected_week for TUI/CLI golden stability.
+        let cal = WorkingCalendar::default_in(TimeZone::UTC);
+        let w52 = latest[6];
+        let now = parse_ts("2026-12-30T14:00:00Z");
+        let mut pr_w53 = base_pr(
+            "acme/web-app#53",
+            "WEB-53 Current week merge",
+            "jonas",
+            parse_ts("2026-12-29T09:00:00Z"),
+        );
+        pr_w53.state = PrLifecycleState::Merged;
+        pr_w53.merged_at = Some(parse_ts("2026-12-29T12:00:00Z"));
+        let mut pr_w52 = base_pr(
+            "acme/web-app#52",
+            "WEB-52 Prior week merge",
+            "jonas",
+            parse_ts("2026-12-22T09:00:00Z"),
+        );
+        pr_w52.state = PrLifecycleState::Merged;
+        pr_w52.merged_at = Some(parse_ts("2026-12-22T12:00:00Z"));
+        let prs = [pr_w53, pr_w52];
+        let owners = vec!["acme".to_owned()];
+        let metrics = compute_weekly_metrics(&WeeklyMetricsInput {
+            selected_week: w52,
+            current_week: current,
+            now,
+            calendar: &cal,
+            viewer_login: "jonas",
+            viewer_teams: &[],
+            owners: &owners,
+            teams: &[],
+            prs: &prs,
+            sessions: &[],
+            questions: &[],
+            stuck_threshold_working_days: DEFAULT_STUCK_WORKING_DAYS,
+            has_historical_data: true,
+        });
+        assert_eq!(metrics.rolling_weeks[7], w52);
+        assert_eq!(metrics.chart.weeks, latest);
+        assert_eq!(metrics.chart.selected_index, 6);
+        assert_eq!(metrics.chart.merged[6], Some(1));
+        assert_eq!(metrics.chart.merged[7], Some(1));
     }
 }

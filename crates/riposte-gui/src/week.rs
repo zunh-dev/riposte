@@ -50,13 +50,14 @@ impl Inbox {
         metric_id: &str,
         name: &str,
         series: &MetricSeriesSnapshot,
+        chart_samples: &[Option<u64>; 8],
+        selected_index: usize,
         format: MetricFormat,
-        rolling_weeks: Option<&[IsoWeek; 8]>,
+        chart_weeks: Option<&[IsoWeek; 8]>,
         cx: &Context<Self>,
     ) -> Div {
         let c = self.colors;
-        let max = series
-            .samples
+        let max = chart_samples
             .iter()
             .flatten()
             .copied()
@@ -64,8 +65,9 @@ impl Inbox {
             .unwrap_or(1)
             .max(1) as f32;
         let mut bars = row().items_end().gap(px(5.)).w(px(132.)).h(px(38.));
-        for (i, sample) in series.samples.iter().enumerate() {
-            let week = rolling_weeks.map(|wks| wks[i]);
+        for (i, sample) in chart_samples.iter().enumerate() {
+            let is_selected = i == selected_index;
+            let week = chart_weeks.map(|wks| wks[i]);
             let week_label = week.map_or_else(
                 || format!("Week {}", i + 1),
                 |wk| format!("{wk} ({})", wk.format_date_range(false)),
@@ -82,7 +84,7 @@ impl Inbox {
                 .rounded(px(2.))
                 .bg(rgb(if sample.is_none() {
                     c.cut
-                } else if i == 7 {
+                } else if is_selected {
                     c.fill
                 } else {
                     c.rim
@@ -105,9 +107,7 @@ impl Inbox {
                 .hover(|e| e.bg(rgb(c.hover)))
                 .tooltip(move |_, cx| gpui_cn::Tooltip::build(tip.clone(), cx))
                 .child(bar_fill);
-            if i < 7
-                && let Some(target_week) = week
-            {
+            if !is_selected && let Some(target_week) = week {
                 let iso_week = target_week.to_string();
                 slot = slot
                     .role(Role::Button)
@@ -253,9 +253,24 @@ impl Inbox {
                 header = header.child(self.button(title, action, cx));
             }
         }
-        let rolling_weeks = IsoWeek::parse(&w.iso_week)
-            .ok()
-            .map(IsoWeek::rolling_eight_weeks);
+        let parsed_chart_weeks: Option<[IsoWeek; 8]> = w
+            .chart
+            .weeks
+            .iter()
+            .map(|s| IsoWeek::parse(s).ok())
+            .collect::<Option<Vec<_>>>()
+            .and_then(|v| v.try_into().ok());
+        let use_anchored_chart = parsed_chart_weeks.is_some();
+        let chart_weeks = parsed_chart_weeks.or_else(|| {
+            IsoWeek::parse(&w.iso_week)
+                .ok()
+                .map(IsoWeek::rolling_eight_weeks)
+        });
+        let selected_index = if use_anchored_chart {
+            w.chart.selected_index.min(7)
+        } else {
+            7
+        };
         let mut left = col()
             .flex_1()
             .child(
@@ -264,13 +279,29 @@ impl Inbox {
                     .items_end()
                     .gap(px(10.))
                     .child(bold("Last eight weeks", 16., c.ink))
-                    .when_some(rolling_weeks.as_ref(), |e, wks| {
+                    .when_some(chart_weeks.as_ref(), |e, wks| {
                         e.child(
                             row()
                                 .w(px(132.))
                                 .justify_between()
-                                .child(mono(format!("W{:02}", wks[0].week()), 11., c.sub))
-                                .child(mono(format!("W{:02}", wks[7].week()), 11., c.accent)),
+                                .child(
+                                    mono(
+                                        format!("W{:02}", wks[0].week()),
+                                        11.,
+                                        if selected_index == 0 { c.accent } else { c.sub },
+                                    )
+                                    .id("week-axis-first")
+                                    .test_support(),
+                                )
+                                .child(
+                                    mono(
+                                        format!("W{:02}", wks[7].week()),
+                                        11.,
+                                        if selected_index == 7 { c.accent } else { c.sub },
+                                    )
+                                    .id("week-axis-last")
+                                    .test_support(),
+                                ),
                         )
                     }),
             )
@@ -279,46 +310,64 @@ impl Inbox {
                 13.,
                 c.sub,
             ));
-        for (id, title, series, format) in [
-            ("merged", "Merged", &w.merged_series, MetricFormat::Merged),
+        for (id, title, series, anchored_samples, format) in [
+            (
+                "merged",
+                "Merged",
+                &w.merged_series,
+                &w.chart.merged,
+                MetricFormat::Merged,
+            ),
             (
                 "time-to-merge",
                 "Time to merge",
                 &w.ready_to_merged_series,
+                &w.chart.ready_to_merged,
                 MetricFormat::Duration,
             ),
             (
                 "first-review",
                 "First human review",
                 &w.first_human_review_series,
+                &w.chart.first_human_review,
                 MetricFormat::Duration,
             ),
             (
                 "rounds",
                 "Rounds per PR",
                 &w.rounds_series,
+                &w.chart.rounds,
                 MetricFormat::Rounds,
             ),
             (
                 "reviews-given",
                 "Reviews given",
                 &w.reviews_given_series,
+                &w.chart.reviews_given,
                 MetricFormat::Reviews,
             ),
             (
                 "review-response",
                 "Review response",
                 &w.review_response_series,
+                &w.chart.review_response,
                 MetricFormat::Duration,
             ),
         ] {
+            let samples = if use_anchored_chart {
+                anchored_samples
+            } else {
+                &series.samples
+            };
             left = left.child(self.metric(
                 compact,
                 id,
                 title,
                 series,
+                samples,
+                selected_index,
                 format,
-                rolling_weeks.as_ref(),
+                chart_weeks.as_ref(),
                 cx,
             ));
         }

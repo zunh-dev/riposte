@@ -24,18 +24,20 @@ pub enum Page {
     Hours,
     Teams,
     Shortcuts,
+    Updates,
     Health,
     File,
 }
 use Page::*;
 
-const PAGES: [(Page, &str, Glyph); 8] = [
+const PAGES: [(Page, &str, Glyph); 9] = [
     (General, "General", Glyph::Sliders),
     (Notifications, "Notifications", Glyph::Bell),
     (Agents, "Agents", Glyph::Terminal),
     (Hours, "Working hours", Glyph::Clock),
     (Teams, "Teams", Glyph::Branch),
     (Shortcuts, "Shortcuts", Glyph::Keys),
+    (Updates, "Updates", Glyph::Download),
     (Health, "Health", Glyph::Approved),
     (File, "config.toml", Glyph::File),
 ];
@@ -206,11 +208,6 @@ impl Editor {
                     Field::Toggle("look", "emoji", cfg.look.emoji),
                 );
                 push(
-                    "Check for updates",
-                    "Check GitHub Releases at most once every 24 hours",
-                    Field::Toggle("updates", "check", cfg.updates.check),
-                );
-                push(
                     "Refresh while active",
                     "How often to check PRs while focused (15s–10m)",
                     input(
@@ -375,6 +372,13 @@ impl Editor {
                     }
                 }
             }
+            Updates => {
+                push(
+                    "Automatic update checks",
+                    "Check GitHub Releases at most once every 24 hours",
+                    Field::Toggle("updates", "check", cfg.updates.check),
+                );
+            }
             Health | File => {}
         }
     }
@@ -514,14 +518,16 @@ impl Inbox {
                 match result {
                     Ok(doc) => {
                         let mut editor = Editor::new(doc);
-                        let target = if editor.config.is_ok() {
+                        let target = if editor.config.is_ok()
+                            || matches!(initial_page, File | Health | Updates)
+                        {
                             initial_page
                         } else {
                             File
                         };
                         editor.show(target, w, cx);
                         v.settings = Some(editor);
-                        if target == Health {
+                        if matches!(target, Health | Updates) {
                             v.load_health(w, cx);
                         }
                     }
@@ -631,13 +637,16 @@ impl Inbox {
                 self.dialog_scroll.scroll_to_item(index);
             }
             Action::Page(page) => {
-                if editor.config.is_err() && page != File && page != Health {
+                if editor.config.is_err() && !matches!(page, File | Health | Updates) {
                     return;
                 }
                 self.focus.focus(w, cx);
                 self.dialog_scroll = ScrollHandle::new();
                 editor.show(page, w, cx);
-                if page == Health && editor.health.is_none() && !editor.health_loading {
+                if matches!(page, Health | Updates)
+                    && editor.health.is_none()
+                    && !editor.health_loading
+                {
                     self.load_health(w, cx);
                 }
             }
@@ -820,7 +829,7 @@ impl Inbox {
         .detach();
     }
 
-    fn health_view(&self, s: &Editor, cx: &Context<Self>) -> Div {
+    fn desktop_update_card(&self, s: &Editor, cx: &Context<Self>) -> impl IntoElement + use<> {
         let c = self.colors;
         let version = env!("CARGO_PKG_VERSION");
         let update_detail = self.update_status.clone().unwrap_or_else(|| {
@@ -832,51 +841,68 @@ impl Inbox {
                 "Automatic checks are off. Use Check for updates anytime.".into()
             }
         });
-        let mut out = col().gap(px(14.)).pb(px(10.)).child(
-            col()
-                .gap(px(8.))
-                .p(px(12.))
-                .bg(rgb(c.side))
-                .border_1()
-                .border_color(rgb(c.cut))
-                .rounded(px(8.))
+        let check_button: AnyElement = if self.update_checking {
+            action_body(c)
+                .id("Checking…")
+                .test_support()
+                .opacity(0.8)
                 .child(
-                    row()
-                        .gap(px(10.))
-                        .child(
-                            col()
-                                .flex_1()
-                                .gap(px(2.))
-                                .child(bold(format!("Riposte Desktop v{version}"), 14., c.ink))
-                                .child(label(update_detail, 12.5, c.sub)),
-                        )
-                        .when_some(self.available_update, |e, latest| {
-                            if s.is_dirty() {
-                                e.child(self.primary(
-                                    "View release",
-                                    Intent::Send(UserAction::OpenRelease { version: latest }),
-                                    cx,
-                                ))
-                            } else {
-                                e.child(self.primary(
-                                    "What's new",
-                                    Intent::Show(Dialog::ReleaseNotes(latest)),
-                                    cx,
-                                ))
-                            }
-                        })
-                        .child(self.button(
-                            if self.update_checking {
-                                "Checking…"
-                            } else {
-                                "Check for updates"
-                            },
-                            Preferences(Action::CheckUpdates),
-                            cx,
-                        )),
-                ),
-        );
+                    Spinner::new("updates-check-spinner")
+                        .size(px(13.))
+                        .text_color(rgb(c.accent))
+                        .accessibility_label("Checking for updates"),
+                )
+                .child(bold("Checking…", 13., c.second).whitespace_nowrap())
+                .into_any_element()
+        } else {
+            self.button("Check for updates", Preferences(Action::CheckUpdates), cx)
+                .into_any_element()
+        };
+        col()
+            .id("updates-desktop-card")
+            .test_support()
+            .gap(px(8.))
+            .p(px(12.))
+            .bg(rgb(c.side))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .rounded(px(8.))
+            .child(
+                row()
+                    .gap(px(10.))
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap(px(2.))
+                            .child(bold(format!("Riposte Desktop v{version}"), 14., c.ink))
+                            .child(label(update_detail, 12.5, c.sub)),
+                    )
+                    .when_some(self.available_update, |e, latest| {
+                        if s.is_dirty() {
+                            e.child(self.primary(
+                                "View release",
+                                Intent::Send(UserAction::OpenRelease { version: latest }),
+                                cx,
+                            ))
+                        } else {
+                            e.child(self.primary(
+                                "What's new",
+                                Intent::Show(Dialog::ReleaseNotes(latest)),
+                                cx,
+                            ))
+                        }
+                    })
+                    .child(check_button),
+            )
+    }
+
+    fn skills_card(&self, s: &Editor, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let c = self.colors;
         let mut skills_card = col()
+            .id("updates-skills-card")
+            .test_support()
+            .mt(px(10.))
+            .mb(px(10.))
             .gap(px(8.))
             .p(px(12.))
             .bg(rgb(c.side))
@@ -928,9 +954,15 @@ impl Inbox {
         } else {
             skills_card = skills_card.child(label("Inspecting agent skills…", 12.5, c.sub));
         }
-        out = out.child(skills_card);
+        skills_card
+    }
 
+    fn health_view(&self, s: &Editor, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let c = self.colors;
         let mut doctor_card = col()
+            .id("health-doctor-card")
+            .test_support()
+            .mb(px(10.))
             .gap(px(8.))
             .p(px(12.))
             .bg(rgb(c.side))
@@ -996,7 +1028,7 @@ impl Inbox {
                 c.sub,
             ));
         }
-        out.child(doctor_card)
+        doctor_card
     }
 }
 
@@ -1120,13 +1152,17 @@ impl Inbox {
             );
         };
         let mut nav = col()
+            .id("settings-nav")
             .w(px(171.))
             .h_full()
+            .min_h_0()
+            .overflow_y_scroll()
             .bg(rgb(c.side))
             .border_r_1()
             .border_color(rgb(c.cut))
-            .p(px(11.))
-            .gap(px(4.));
+            .px(px(11.))
+            .py(px(8.))
+            .gap(px(3.));
         let mut heading = "";
         for (page, name, icon) in PAGES {
             let active = s.page == page;
@@ -1138,7 +1174,8 @@ impl Inbox {
                 self.control(
                     format!("settings-{name}"),
                     row()
-                        .h(px(35.))
+                        .h(px(32.))
+                        .flex_shrink_0()
                         .px(px(9.))
                         .gap(px(8.))
                         .rounded(px(7.))
@@ -1157,10 +1194,15 @@ impl Inbox {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.dialog_scroll);
+        if s.page == Updates {
+            form = form.child(self.desktop_update_card(s, cx));
+        }
         for (i, setting) in s.fields.iter().enumerate() {
             form = form.child(self.preference(i, setting, s.cursor == Some(i), cx));
         }
-        if s.page == Health {
+        if s.page == Updates {
+            form = form.child(self.skills_card(s, cx));
+        } else if s.page == Health {
             form = form.child(self.health_view(s, cx));
         } else if let Some(raw) = &s.raw {
             form = form.child(
@@ -1260,6 +1302,12 @@ impl Inbox {
                             .child(self.primary("Save changes", Preferences(Action::Save), cx)),
                     ),
             );
-        backdrop.child(body)
+        backdrop.child(maybe_enter(
+            body,
+            ("settings-enter", self.dialog_generation),
+            120,
+            6.,
+            cx,
+        ))
     }
 }

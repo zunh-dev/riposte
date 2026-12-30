@@ -4,10 +4,36 @@ use riposte_core::{
     agent::SessionSignal,
     pull::{
         BriefHistoryEntry, PrEventKind, ReadinessState, ReviewTarget, ReviewVerdict,
-        summarize_brief_history,
+        normalize_display_history, summarize_brief_history,
     },
     week::format_compact_age,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LiveBadgeState {
+    Idle,
+    Working,
+    Watching,
+    NeedsYou,
+}
+
+pub(super) fn live_badge_state(session: Option<&SessionSnapshot>, ended: bool) -> LiveBadgeState {
+    if ended {
+        return LiveBadgeState::Idle;
+    }
+    let Some(s) = session.filter(|s| !s.session.stopped) else {
+        return LiveBadgeState::Idle;
+    };
+    match s.signal {
+        SessionSignal::Active { .. } | SessionSignal::Unconfirmed { .. } => LiveBadgeState::Working,
+        SessionSignal::Watching { .. } => LiveBadgeState::Watching,
+        SessionSignal::Question { .. }
+        | SessionSignal::Hold { .. }
+        | SessionSignal::PermissionRequired { .. }
+        | SessionSignal::SignInRequired { .. } => LiveBadgeState::NeedsYou,
+        SessionSignal::Stopped { .. } => LiveBadgeState::Idle,
+    }
+}
 
 pub fn ownership(item: &BoardItem) -> &str {
     match item.role {
@@ -47,18 +73,101 @@ fn history_verb_with_actor(actor: &str, with_actor: &str, standalone: &str) -> S
     }
 }
 
-fn history(
-    event: &PrEventKind,
-    count: usize,
-    viewer_login: Option<&str>,
-    c: Palette,
-) -> (Div, String) {
-    use PrEventKind::*;
+fn dismissed_verb(actor: &str, count: usize) -> String {
+    if count > 1 {
+        if actor.is_empty() {
+            format!("{count} reviews dismissed")
+        } else {
+            format!("had {count} reviews dismissed")
+        }
+    } else {
+        history_verb_with_actor(actor, "had a review dismissed", "Review dismissed")
+    }
+}
+
+fn format_review_target(target: &ReviewTarget, viewer_login: Option<&str>) -> String {
     let is_viewer =
         |login: &str| viewer_login.is_some_and(|v| !v.is_empty() && v.eq_ignore_ascii_case(login));
+    match target {
+        ReviewTarget::User { login } => {
+            let cleaned = clean(login);
+            if cleaned.is_empty() {
+                String::new()
+            } else if is_viewer(&cleaned) {
+                "you".to_owned()
+            } else {
+                cleaned
+            }
+        }
+        ReviewTarget::Team { team_slug } => {
+            let cleaned = clean(team_slug);
+            if cleaned.is_empty() {
+                String::new()
+            } else {
+                format!("@{cleaned}")
+            }
+        }
+    }
+}
 
-    let (icon, badge_bg, icon_color, actor, verb, target_actor, text_color, tier, is_bot) =
-        match event {
+fn format_review_targets(
+    primary: &ReviewTarget,
+    grouped: &[ReviewTarget],
+    viewer_login: Option<&str>,
+) -> String {
+    let slice = if grouped.is_empty() {
+        std::slice::from_ref(primary)
+    } else {
+        grouped
+    };
+    let mut labels = Vec::new();
+    for target in slice {
+        let formatted = format_review_target(target, viewer_login);
+        if !formatted.is_empty()
+            && !labels
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&formatted))
+        {
+            labels.push(formatted);
+        }
+    }
+    match labels.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, second] => format!("{first}, {second}"),
+        [first, second, rest @ ..] => format!("{first}, {second} +{}", rest.len()),
+    }
+}
+
+impl Inbox {
+    fn history_row_body(
+        &self,
+        idx: usize,
+        pr_key: &PrKey,
+        entry: &BriefHistoryEntry,
+        viewer_login: Option<&str>,
+        cx: &Context<Self>,
+    ) -> (Div, String) {
+        use PrEventKind::*;
+        let c = self.colors;
+        let dark = c.is_dark();
+        let good_badge = if dark { 0x1b362e } else { 0xe2f6ee };
+        let bad_badge = if dark { 0x3b2125 } else { 0xfdebed };
+        let event = &entry.event.kind;
+        let count = entry.count;
+
+        let (
+            icon,
+            badge_bg,
+            icon_size,
+            icon_color,
+            actor,
+            verb,
+            target_actor,
+            text_color,
+            tier,
+            is_bot,
+        ) = match event {
             CommitPushed { author, .. } => {
                 let actor = clean(author);
                 let verb = if count > 1 {
@@ -72,7 +181,8 @@ fn history(
                 };
                 (
                     Glyph::Commit,
-                    c.side,
+                    None,
+                    14.,
                     c.sub,
                     actor,
                     verb,
@@ -114,20 +224,17 @@ fn history(
                             "Requested changes",
                         ),
                         ReviewVerdict::Commented => review_verb(*points_raised, &actor),
-                        ReviewVerdict::Dismissed => history_verb_with_actor(
-                            &actor,
-                            "had a review dismissed",
-                            "Review dismissed",
-                        ),
+                        ReviewVerdict::Dismissed => dismissed_verb(&actor, count),
                     };
                     (
                         match verdict {
-                            ReviewVerdict::Approved => Glyph::Approved,
-                            ReviewVerdict::ChangesRequested => Glyph::ChangesRequested,
+                            ReviewVerdict::Approved => Glyph::Resolved,
+                            ReviewVerdict::ChangesRequested => Glyph::Alert,
                             ReviewVerdict::Dismissed => Glyph::Dismissed,
                             ReviewVerdict::Commented => Glyph::Review,
                         },
-                        c.side,
+                        None,
+                        13.5,
                         c.sub,
                         actor,
                         verb,
@@ -141,8 +248,9 @@ fn history(
                         ReviewVerdict::Approved => {
                             let verb = history_verb_with_actor(&actor, "approved", "Approved");
                             (
-                                Glyph::Approved,
-                                c.tint,
+                                Glyph::Resolved,
+                                Some(good_badge),
+                                12.,
                                 c.good,
                                 actor,
                                 verb,
@@ -159,8 +267,9 @@ fn history(
                                 "Requested changes",
                             );
                             (
-                                Glyph::ChangesRequested,
-                                c.gold,
+                                Glyph::Alert,
+                                Some(c.gold),
+                                12.,
                                 c.need,
                                 actor,
                                 verb,
@@ -174,7 +283,8 @@ fn history(
                             let verb = review_verb(*points_raised, &actor);
                             (
                                 Glyph::Review,
-                                c.tint,
+                                None,
+                                14.,
                                 c.accent,
                                 actor,
                                 verb,
@@ -185,14 +295,11 @@ fn history(
                             )
                         }
                         ReviewVerdict::Dismissed => {
-                            let verb = history_verb_with_actor(
-                                &actor,
-                                "had a review dismissed",
-                                "Review dismissed",
-                            );
+                            let verb = dismissed_verb(&actor, count);
                             (
                                 Glyph::Dismissed,
-                                c.side,
+                                None,
+                                13.5,
                                 c.sub,
                                 actor,
                                 verb,
@@ -205,27 +312,33 @@ fn history(
                     }
                 }
             }
-            ReviewDismissed { reviewer, .. } => (
-                Glyph::Dismissed,
-                c.side,
-                c.sub,
-                reviewer
+            ReviewDismissed { reviewer, .. } => {
+                let actor = reviewer
                     .as_deref()
                     .map(clean)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Reviewer".to_owned()),
-                "had a review dismissed".to_owned(),
-                String::new(),
-                c.sub,
-                HistoryTier::Quiet,
-                false,
-            ),
+                    .unwrap_or_else(|| "Reviewer".to_owned());
+                let verb = dismissed_verb(&actor, count);
+                (
+                    Glyph::Dismissed,
+                    None,
+                    13.5,
+                    c.sub,
+                    actor,
+                    verb,
+                    String::new(),
+                    c.sub,
+                    HistoryTier::Quiet,
+                    false,
+                )
+            }
             CommentAdded { author, is_bot } => {
                 let actor = clean(author);
                 let verb = history_verb_with_actor(&actor, "commented", "Commented");
                 (
                     Glyph::Comment,
-                    if *is_bot { c.side } else { c.hover },
+                    None,
+                    14.,
                     if *is_bot { c.sub } else { c.second },
                     actor,
                     verb,
@@ -240,26 +353,8 @@ fn history(
                 )
             }
             ReviewRequested { target } => {
-                let target_label = match target {
-                    ReviewTarget::User { login } => {
-                        let cleaned = clean(login);
-                        if cleaned.is_empty() {
-                            String::new()
-                        } else if is_viewer(&cleaned) {
-                            "you".to_owned()
-                        } else {
-                            cleaned
-                        }
-                    }
-                    ReviewTarget::Team { team_slug } => {
-                        let cleaned = clean(team_slug);
-                        if cleaned.is_empty() {
-                            String::new()
-                        } else {
-                            format!("@{cleaned}")
-                        }
-                    }
-                };
+                let target_label =
+                    format_review_targets(target, &entry.grouped_targets, viewer_login);
                 let verb = if target_label.is_empty() {
                     "Review requested".to_owned()
                 } else {
@@ -267,7 +362,8 @@ fn history(
                 };
                 (
                     Glyph::ReviewRequested,
-                    c.tint,
+                    None,
+                    14.,
                     c.accent,
                     String::new(),
                     verb,
@@ -285,7 +381,8 @@ fn history(
                 };
                 (
                     Glyph::Resolved,
-                    c.hover,
+                    None,
+                    14.,
                     c.good,
                     String::new(),
                     verb,
@@ -297,7 +394,8 @@ fn history(
             }
             MarkedReadyForReview => (
                 Glyph::Ready,
-                c.tint,
+                None,
+                14.,
                 c.accent,
                 String::new(),
                 "Ready for review".to_owned(),
@@ -308,7 +406,8 @@ fn history(
             ),
             ConvertedToDraft => (
                 Glyph::File,
-                c.side,
+                None,
+                13.5,
                 c.sub,
                 String::new(),
                 "Moved back to draft".to_owned(),
@@ -326,7 +425,8 @@ fn history(
                 };
                 (
                     Glyph::Merge,
-                    c.tint,
+                    Some(good_badge),
+                    12.,
                     c.good,
                     actor,
                     verb,
@@ -337,8 +437,9 @@ fn history(
                 )
             }
             Closed => (
-                Glyph::Clear,
-                c.hover,
+                Glyph::Close,
+                Some(bad_badge),
+                11.5,
                 c.bad,
                 String::new(),
                 "Closed".to_owned(),
@@ -349,7 +450,8 @@ fn history(
             ),
             Reopened => (
                 Glyph::Branch,
-                c.hover,
+                None,
+                14.,
                 c.accent,
                 String::new(),
                 "Reopened".to_owned(),
@@ -360,74 +462,89 @@ fn history(
             ),
         };
 
-    let short_sha = match event {
-        CommitPushed { sha, .. } => {
-            let cleaned = clean(sha);
-            let short: String = cleaned.chars().take(7).collect();
-            (!short.is_empty()).then_some(short)
+        let commit_sha = match event {
+            CommitPushed { sha, .. } => {
+                let cleaned = clean(sha);
+                let short: String = cleaned.chars().take(7).collect();
+                (!short.is_empty()).then_some((cleaned, short))
+            }
+            _ => None,
+        };
+
+        let mut summary_parts = Vec::new();
+        if !actor.is_empty() {
+            summary_parts.push(actor.clone());
         }
-        _ => None,
-    };
+        if is_bot {
+            summary_parts.push("bot".to_owned());
+        }
+        summary_parts.push(verb.clone());
+        if !target_actor.is_empty() {
+            summary_parts.push(target_actor.clone());
+        }
+        if let Some((_, short)) = &commit_sha {
+            summary_parts.push(short.clone());
+        }
+        let summary = summary_parts.join(" ");
 
-    let mut summary_parts = Vec::new();
-    if !actor.is_empty() {
-        summary_parts.push(actor.clone());
-    }
-    if is_bot {
-        summary_parts.push("bot".to_owned());
-    }
-    summary_parts.push(verb.clone());
-    if !target_actor.is_empty() {
-        summary_parts.push(target_actor.clone());
-    }
-    if let Some(sha) = &short_sha {
-        summary_parts.push(sha.clone());
-    }
-    let summary = summary_parts.join(" ");
+        let verb_el = if tier == HistoryTier::Milestone && target_actor.is_empty() {
+            bold(verb, 13., text_color)
+        } else {
+            label(verb, 13., text_color)
+        };
 
-    let verb_el = if tier == HistoryTier::Milestone && target_actor.is_empty() {
-        bold(verb, 13., text_color)
-    } else {
-        label(verb, 13., text_color)
-    };
+        let icon_slot = row()
+            .size(px(22.))
+            .rounded_full()
+            .flex_shrink_0()
+            .justify_center()
+            .when_some(badge_bg, |e, bg| e.bg(rgb(bg)))
+            .child(icon.draw(icon_size, icon_color));
 
-    let element = row()
-        .flex_1()
-        .gap(px(7.))
-        .child(
-            row()
-                .size(px(23.))
-                .rounded_full()
+        let mut text_row = row()
+            .flex_1()
+            .gap(px(4.5))
+            .when(!actor.is_empty(), |e| {
+                let actor_el = match tier {
+                    HistoryTier::Milestone => bold(&actor, 13., c.ink),
+                    HistoryTier::Normal => bold(&actor, 13., c.second),
+                    HistoryTier::Quiet => label(&actor, 13., c.sub),
+                };
+                e.child(actor_el.truncate().max_w(px(162.)))
+            })
+            .when(is_bot, |e| e.child(chip("bot", c.sub, c.side).mx(px(1.5))))
+            .child(verb_el)
+            .when(!target_actor.is_empty(), |e| {
+                e.child(bold(&target_actor, 13., c.ink).truncate().max_w(px(260.)))
+            });
+
+        if let Some((full_sha, short)) = commit_sha {
+            let chip_body = mono(short, 11.5, c.accent)
                 .flex_shrink_0()
-                .justify_center()
-                .bg(rgb(badge_bg))
-                .child(icon.draw(14.5, icon_color)),
-        )
-        .when(!actor.is_empty(), |e| {
-            let actor_el = match tier {
-                HistoryTier::Milestone => bold(&actor, 13., c.ink),
-                HistoryTier::Normal => bold(&actor, 13., c.second),
-                HistoryTier::Quiet => label(&actor, 13., c.sub),
-            };
-            e.child(actor_el.truncate().max_w(px(162.)))
-        })
-        .when(is_bot, |e| e.child(chip("bot", c.sub, c.side)))
-        .child(verb_el)
-        .when(!target_actor.is_empty(), |e| {
-            e.child(bold(&target_actor, 13., c.ink).truncate().max_w(px(162.)))
-        })
-        .when_some(short_sha, |e, sha| {
-            e.child(
-                mono(sha, 11.5, c.accent)
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px(px(6.))
-                    .py(px(1.))
-                    .bg(rgb(c.soft))
-                    .rounded(px(5.)),
-            )
-        });
-    (element, summary)
+                .whitespace_nowrap()
+                .ml(px(2.))
+                .px(px(6.))
+                .py(px(1.))
+                .bg(rgb(c.soft))
+                .rounded(px(5.));
+            if pr_key.github_commit_url(&full_sha).is_some() {
+                text_row = text_row.child(self.control(
+                    format!("history-commit-{idx}"),
+                    chip_body.hover(|e| e.underline()),
+                    Send(UserAction::OpenCommit {
+                        pr_key: pr_key.clone(),
+                        sha: full_sha,
+                    }),
+                    cx,
+                ));
+            } else {
+                text_row = text_row.child(chip_body);
+            }
+        }
+
+        let element = row().flex_1().gap(px(9.)).child(icon_slot).child(text_row);
+        (element, summary)
+    }
 }
 
 fn status(s: &SessionSnapshot) -> &'static str {
@@ -553,21 +670,21 @@ impl Inbox {
             .border_b_1()
             .border_color(rgb(c.cut))
             .child(
-                self.control(
-                    "Riposte",
-                    row()
-                        .h(ACTION_HEIGHT)
-                        .px(px(6.))
-                        .ml(px(-6.))
-                        .mr(px(if compact { 10. } else { 32. }))
-                        .gap(px(7.))
-                        .rounded(px(7.))
-                        .hover(|e| e.bg(rgb(c.hover)))
-                        .child(logo)
-                        .child(bold("Riposte", 17., c.ink)),
-                    ToolbarBack,
-                    cx,
-                ),
+                row()
+                    .id("Riposte")
+                    .role(Role::Button)
+                    .aria_label("Riposte")
+                    .test_support()
+                    .cursor_pointer()
+                    .h(ACTION_HEIGHT)
+                    .mr(px(if compact { 10. } else { 32. }))
+                    .gap(px(7.))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.act(ToolbarBack, w, cx);
+                    }))
+                    .child(logo)
+                    .child(bold("Riposte", 17., c.ink)),
             )
             .child(label(if self.week { "Week" } else { "Inbox" }, 13., c.sub))
             .when(!self.week, |e| {
@@ -900,11 +1017,8 @@ impl Inbox {
                         row()
                             .h(ACTION_HEIGHT)
                             .max_w_full()
-                            .px(px(6.))
-                            .ml(px(-6.))
                             .gap(px(5.))
-                            .rounded(px(7.))
-                            .hover(|e| e.bg(rgb(c.hover)).underline())
+                            .hover(|e| e.underline())
                             .child(mono(d.pr_key.slug(), 12.5, c.accent).truncate())
                             .child(Glyph::External.draw(14., c.accent)),
                         Send(UserAction::OpenBrowser {
@@ -941,6 +1055,28 @@ impl Inbox {
                 cx,
             ));
         }
+        let short_head_sha: String = clean(&pr.head_sha).chars().take(8).collect();
+        let head_sha_el: AnyElement =
+            if !short_head_sha.is_empty() && d.pr_key.github_commit_url(&pr.head_sha).is_some() {
+                row()
+                    .gap(px(7.))
+                    .child(mono("·", 12., c.sub))
+                    .child(
+                        self.control(
+                            "open-head-commit",
+                            mono(short_head_sha, 12., c.sub)
+                                .hover(|e| e.text_color(rgb(c.accent)).underline()),
+                            Send(UserAction::OpenCommit {
+                                pr_key: d.pr_key.clone(),
+                                sha: pr.head_sha.clone(),
+                            }),
+                            cx,
+                        ),
+                    )
+                    .into_any_element()
+            } else {
+                mono(format!("·  {short_head_sha}"), 12., c.sub).into_any_element()
+            };
         let mut details = col()
             .gap(px(if compact { 10. } else { 14. }))
             .p(px(if compact { 14. } else { 21. }))
@@ -963,11 +1099,7 @@ impl Inbox {
                                 13.,
                                 c.sub,
                             ))
-                            .child(mono(
-                                format!("·  {}", pr.head_sha.chars().take(8).collect::<String>()),
-                                12.,
-                                c.sub,
-                            )),
+                            .child(head_sha_el),
                     ),
             )
             .child(self.actions(d, item, cx));
@@ -1047,16 +1179,21 @@ impl Inbox {
             );
         }
         details = details.child(checklist).child(line(c));
+        let display_history = normalize_display_history(&d.history);
         let brief_cap = if compact { 3 } else { 5 };
         let brief_tz = jiff::tz::TimeZone::system();
-        let brief_entries = summarize_brief_history(&d.history, brief_cap, &brief_tz);
-        let has_more_history =
-            brief_entries.len() < d.history.len() || brief_entries.iter().any(|e| e.count > 1);
+        let brief_entries = summarize_brief_history(&display_history, brief_cap, &brief_tz);
+        let has_more_history = brief_entries.len() < display_history.len()
+            || brief_entries.iter().any(|e| e.count > 1);
         let mut timeline = col().gap(px(7.)).child(
             row()
                 .gap(px(8.))
                 .child(bold("History", 15., c.ink))
-                .child(label(d.history.len().to_string(), 12., c.sub))
+                .child(
+                    label(display_history.len().to_string(), 12., c.sub)
+                        .id("history-count")
+                        .test_support(),
+                )
                 .child(space())
                 .when(has_more_history, |e| {
                     e.child(self.link(
@@ -1072,19 +1209,24 @@ impl Inbox {
         );
         let viewer_login = self.snapshot.refresh.viewer_login.as_deref();
         let entries: Vec<BriefHistoryEntry> = if self.all_history {
-            let mut raw = d.history.clone();
-            raw.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
-            raw.into_iter()
-                .map(|event| BriefHistoryEntry { event, count: 1 })
+            display_history
+                .iter()
+                .cloned()
+                .map(|event| BriefHistoryEntry {
+                    event,
+                    count: 1,
+                    grouped_targets: Vec::new(),
+                })
                 .collect()
         } else {
             brief_entries
         };
+        let mut history_rows = col().gap(px(7.));
         for (idx, entry) in entries.iter().enumerate() {
             let age =
                 (self.snapshot.captured_at.as_second() - entry.event.at.as_second()).max(0) as u64;
-            let (body, summary) = history(&entry.event.kind, entry.count, viewer_login, c);
-            timeline = timeline.child(
+            let (body, summary) = self.history_row_body(idx, &d.pr_key, entry, viewer_login, cx);
+            history_rows = history_rows.child(
                 row()
                     .id(format!("history-row-{idx}"))
                     .aria_label(summary)
@@ -1098,7 +1240,19 @@ impl Inbox {
                     ),
             );
         }
-        if d.history.is_empty() {
+        if !entries.is_empty() {
+            if self.all_history {
+                timeline = timeline.child(maybe_enter(
+                    history_rows,
+                    ("history-expand", self.history_expand_gen),
+                    120,
+                    0.,
+                    cx,
+                ));
+            } else {
+                timeline = timeline.child(history_rows);
+            }
+        } else {
             timeline = timeline.child(label("No recorded events yet", 13., c.sub));
         }
         col().flex_1().min_h_0().child(
@@ -1140,10 +1294,12 @@ impl Inbox {
             } else {
                 session.map_or("Exited", status)
             };
-            let color = if i.group == AttentionGroup::NeedsYou {
-                c.need
-            } else {
-                c.sub
+            let badge_state = live_badge_state(session, ended);
+            let (dot_color, text_color, breathing, muted) = match badge_state {
+                LiveBadgeState::NeedsYou => (c.need, c.need, false, false),
+                LiveBadgeState::Working => (c.accent, c.second, true, false),
+                LiveBadgeState::Watching => (c.sub, c.sub, false, true),
+                LiveBadgeState::Idle => (c.sub, c.sub, false, true),
             };
             let body = row()
                 .h(ACTION_HEIGHT)
@@ -1159,7 +1315,14 @@ impl Inbox {
                     12.5,
                     c.ink,
                 ))
-                .child(label(format!("•  {status}"), 12., color));
+                .child(live_dot(
+                    SharedString::from(format!("session-dot-{}", i.key.slug())),
+                    dot_color,
+                    breathing,
+                    muted,
+                    cx,
+                ))
+                .child(label(status, 12., text_color));
             pills = pills.child(
                 self.control(
                     format!("session-{}", i.key.slug()),

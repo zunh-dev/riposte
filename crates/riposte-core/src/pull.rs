@@ -1,7 +1,7 @@
 //! Pull request identifiers (`PrKey`), domain model, blockers, readiness, news detection, review
 //! rounds, and progress rules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -151,6 +151,22 @@ impl PrKey {
             "{GITHUB_URL_PREFIX}{}/{}/pull/{}",
             self.owner, self.repo, self.number
         )
+    }
+
+    /// Canonical browser URL for a commit within this pull request
+    /// (`https://github.com/<owner>/<repo>/pull/<number>/commits/<sha>`).
+    ///
+    /// Returns `None` unless `sha` is 7..=40 ASCII hexadecimal characters.
+    pub fn github_commit_url(&self, sha: &str) -> Option<String> {
+        let trimmed = sha.trim();
+        if !(7..=40).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let normalized = trimmed.to_ascii_lowercase();
+        Some(format!(
+            "{GITHUB_URL_PREFIX}{}/{}/pull/{}/commits/{}",
+            self.owner, self.repo, self.number, normalized
+        ))
     }
 }
 
@@ -2267,6 +2283,67 @@ pub struct BriefHistoryEntry {
     pub event: PrEvent,
     /// Number of consecutive raw events collapsed into this entry (`>= 1`).
     pub count: usize,
+    /// Distinct review targets grouped into a single review-request burst (populated for
+    /// `ReviewRequested` entries).
+    pub grouped_targets: Vec<ReviewTarget>,
+}
+
+const MERGE_CLOSED_WINDOW_SECS: i64 = 5;
+const REVIEW_REQUEST_BURST_SECS: i64 = 600;
+
+/// Normalizes raw pull request timeline events for display (newest-first) by removing synthetic
+/// `Closed` events co-emitted by GitHub alongside a `Merged` event.
+#[must_use]
+pub fn normalize_display_history(events: &[PrEvent]) -> Vec<PrEvent> {
+    let mut ordered: Vec<PrEvent> = events.to_vec();
+    ordered.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
+
+    let merged_times: Vec<i64> = ordered
+        .iter()
+        .filter_map(|ev| matches!(ev.kind, PrEventKind::Merged { .. }).then_some(ev.at.as_second()))
+        .collect();
+
+    if merged_times.is_empty() {
+        return ordered;
+    }
+
+    ordered.retain(|ev| {
+        !matches!(ev.kind, PrEventKind::Closed)
+            || !merged_times
+                .iter()
+                .any(|&m| (ev.at.as_second() - m).abs() <= MERGE_CLOSED_WINDOW_SECS)
+    });
+    ordered
+}
+
+fn review_target_key(target: &ReviewTarget) -> String {
+    match target {
+        ReviewTarget::User { login } => format!("u:{}", clean_single_line(login).to_lowercase()),
+        ReviewTarget::Team { team_slug } => {
+            format!("t:{}", clean_single_line(team_slug).to_lowercase())
+        }
+    }
+}
+
+fn dismissed_reviewer_key(kind: &PrEventKind) -> Option<String> {
+    match kind {
+        PrEventKind::ReviewDismissed {
+            reviewer: Some(login),
+            ..
+        } => {
+            let cleaned = clean_single_line(login);
+            (!cleaned.is_empty()).then(|| cleaned.to_lowercase())
+        }
+        PrEventKind::ReviewSubmitted {
+            author,
+            verdict: ReviewVerdict::Dismissed,
+            ..
+        } => {
+            let cleaned = clean_single_line(author);
+            (!cleaned.is_empty()).then(|| cleaned.to_lowercase())
+        }
+        _ => None,
+    }
 }
 
 const fn is_brief_history_milestone(kind: &PrEventKind) -> bool {
@@ -2297,43 +2374,29 @@ fn can_collapse_brief_event(prev: &PrEventKind, next: &PrEventKind) -> bool {
             },
         ) => clean_single_line(prev_author).eq_ignore_ascii_case(&clean_single_line(next_author)),
         (PrEventKind::ThreadResolved { .. }, PrEventKind::ThreadResolved { .. }) => true,
-        (
-            PrEventKind::ReviewRequested {
-                target: ReviewTarget::User { login: prev_login },
-            },
-            PrEventKind::ReviewRequested {
-                target: ReviewTarget::User { login: next_login },
-            },
-        ) => clean_single_line(prev_login).eq_ignore_ascii_case(&clean_single_line(next_login)),
-        (
-            PrEventKind::ReviewRequested {
-                target:
-                    ReviewTarget::Team {
-                        team_slug: prev_team,
-                    },
-            },
-            PrEventKind::ReviewRequested {
-                target:
-                    ReviewTarget::Team {
-                        team_slug: next_team,
-                    },
-            },
-        ) => clean_single_line(prev_team).eq_ignore_ascii_case(&clean_single_line(next_team)),
-        _ => false,
+        _ => match (dismissed_reviewer_key(prev), dismissed_reviewer_key(next)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        },
     }
 }
 
-/// Builds a concise, newest-first summary of PR history for brief display.
+/// Builds a concise, newest-first narrative summary of PR history for brief display.
 ///
+/// - Removes synthetic `Closed` events co-emitted alongside `Merged` via
+///   [`normalize_display_history`].
 /// - Condenses consecutive same-author inline-comment review bursts via
-///   [`condense_history_events`] first so per-comment bursts do not flood brief slots.
-/// - Omits bot-only comments (`CommentAdded { is_bot: true, .. }`) when non-bot events exist.
-/// - Collapses consecutive same-author commit pushes, consecutive thread resolutions, and
-///   consecutive identical review requests into single counted entries keeping the newest
-///   timestamp and commit SHA.
-/// - Caps output to `max_entries`, preserving the most recent human review or merge milestone
-///   in the final slot when newer activity would otherwise push it below the cap.
+///   [`condense_history_events`].
+/// - Omits superseded `ReviewRequested` (once that reviewer submitted a newer review), superseded
+///   `ReviewDismissed` (once that reviewer later approved), bot-only comments, and draft/ready
+///   toggles when substantive events exist.
+/// - Collapses consecutive same-author commit pushes, consecutive thread resolutions, consecutive
+///   same-reviewer dismissals, and review-request bursts into grouped entries.
+/// - When more entries remain than `max_entries`, selects key lifecycle beats (latest outcome,
+///   latest verdict, prior review feedback, intervening fix push, active review request) in
+///   newest-first chronological order rather than blindly slicing the top N items.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn summarize_brief_history(
     events: &[PrEvent],
     max_entries: usize,
@@ -2343,19 +2406,139 @@ pub fn summarize_brief_history(
         return Vec::new();
     }
 
-    let mut ordered: Vec<PrEvent> = events.to_vec();
-    ordered.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| b.id.cmp(&a.id)));
+    let ordered = normalize_display_history(events);
     let ordered = condense_history_events(&ordered, tz);
 
-    let has_non_bot = ordered
+    let latest_merged_at = ordered
         .iter()
-        .any(|ev| !matches!(ev.kind, PrEventKind::CommentAdded { is_bot: true, .. }));
+        .find_map(|ev| matches!(ev.kind, PrEventKind::Merged { .. }).then_some(ev.at));
+
+    let mut latest_human_review_by_author: BTreeMap<String, Timestamp> = BTreeMap::new();
+    let mut latest_human_approval_by_author: BTreeMap<String, Timestamp> = BTreeMap::new();
+    for ev in &ordered {
+        if let PrEventKind::ReviewSubmitted {
+            author,
+            verdict,
+            is_bot: false,
+            ..
+        } = &ev.kind
+        {
+            let key = clean_single_line(author).to_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            if matches!(
+                verdict,
+                ReviewVerdict::Approved
+                    | ReviewVerdict::ChangesRequested
+                    | ReviewVerdict::Commented
+            ) {
+                latest_human_review_by_author
+                    .entry(key.clone())
+                    .and_modify(|ts| {
+                        if ev.at > *ts {
+                            *ts = ev.at;
+                        }
+                    })
+                    .or_insert(ev.at);
+            }
+            if *verdict == ReviewVerdict::Approved {
+                latest_human_approval_by_author
+                    .entry(key)
+                    .and_modify(|ts| {
+                        if ev.at > *ts {
+                            *ts = ev.at;
+                        }
+                    })
+                    .or_insert(ev.at);
+            }
+        }
+    }
+
+    let is_bot_chatter = |kind: &PrEventKind| {
+        matches!(
+            kind,
+            PrEventKind::CommentAdded { is_bot: true, .. }
+                | PrEventKind::ReviewSubmitted {
+                    is_bot: true,
+                    verdict: ReviewVerdict::Commented,
+                    ..
+                }
+        )
+    };
+    let has_non_bot = ordered.iter().any(|ev| !is_bot_chatter(&ev.kind));
+    let has_substantive = ordered.iter().any(|ev| {
+        !is_bot_chatter(&ev.kind)
+            && !matches!(
+                ev.kind,
+                PrEventKind::ConvertedToDraft | PrEventKind::MarkedReadyForReview
+            )
+    });
 
     let mut condensed: Vec<BriefHistoryEntry> = Vec::with_capacity(ordered.len());
     for ev in ordered {
-        if has_non_bot && matches!(ev.kind, PrEventKind::CommentAdded { is_bot: true, .. }) {
+        if has_non_bot && is_bot_chatter(&ev.kind) {
             continue;
         }
+        if has_substantive
+            && matches!(
+                ev.kind,
+                PrEventKind::ConvertedToDraft | PrEventKind::MarkedReadyForReview
+            )
+        {
+            continue;
+        }
+        if matches!(ev.kind, PrEventKind::ReviewRequested { .. })
+            && latest_merged_at.is_some_and(|merged_at| merged_at >= ev.at)
+        {
+            continue;
+        }
+        if let PrEventKind::ReviewRequested {
+            target: ReviewTarget::User { login },
+        } = &ev.kind
+        {
+            let key = clean_single_line(login).to_lowercase();
+            if latest_human_review_by_author
+                .get(&key)
+                .is_some_and(|&rev_at| rev_at >= ev.at)
+            {
+                continue;
+            }
+        }
+        if let Some(reviewer_key) = dismissed_reviewer_key(&ev.kind)
+            && latest_human_approval_by_author
+                .get(&reviewer_key)
+                .is_some_and(|&app_at| app_at >= ev.at)
+        {
+            continue;
+        }
+
+        if let PrEventKind::ReviewRequested { target } = &ev.kind {
+            if let Some(last) = condensed.last_mut()
+                && matches!(last.event.kind, PrEventKind::ReviewRequested { .. })
+                && (last.event.at.as_second() - ev.at.as_second()).abs()
+                    <= REVIEW_REQUEST_BURST_SECS
+            {
+                let key = review_target_key(target);
+                if !last
+                    .grouped_targets
+                    .iter()
+                    .any(|existing| review_target_key(existing) == key)
+                {
+                    last.grouped_targets.push(target.clone());
+                }
+                last.count = last.count.saturating_add(1);
+                continue;
+            }
+            let grouped_targets = vec![target.clone()];
+            condensed.push(BriefHistoryEntry {
+                event: ev,
+                count: 1,
+                grouped_targets,
+            });
+            continue;
+        }
+
         if let Some(last) = condensed.last_mut()
             && can_collapse_brief_event(&last.event.kind, &ev.kind)
         {
@@ -2365,6 +2548,7 @@ pub fn summarize_brief_history(
         condensed.push(BriefHistoryEntry {
             event: ev,
             count: 1,
+            grouped_targets: Vec::new(),
         });
     }
 
@@ -2372,25 +2556,99 @@ pub fn summarize_brief_history(
         return condensed;
     }
 
-    let has_milestone_in_window = condensed
-        .iter()
-        .take(max_entries)
-        .any(|entry| is_brief_history_milestone(&entry.event.kind));
-    if !has_milestone_in_window
-        && max_entries >= 2
-        && let Some(milestone) = condensed
-            .iter()
-            .skip(max_entries)
-            .find(|entry| is_brief_history_milestone(&entry.event.kind))
-            .cloned()
+    // Select high-signal narrative beats across the PR's lifecycle while preserving newest-first
+    // chronological order.
+    let mut selected: BTreeSet<usize> = BTreeSet::new();
+    selected.insert(0);
+
+    // Latest substantive human verdict (Approved or ChangesRequested).
+    let latest_verdict_idx = condensed.iter().position(|e| {
+        matches!(
+            e.event.kind,
+            PrEventKind::ReviewSubmitted {
+                is_bot: false,
+                verdict: ReviewVerdict::Approved | ReviewVerdict::ChangesRequested,
+                ..
+            }
+        )
+    });
+    if let Some(idx) = latest_verdict_idx
+        && selected.len() < max_entries
     {
-        condensed.truncate(max_entries - 1);
-        condensed.push(milestone);
-        return condensed;
+        selected.insert(idx);
     }
 
-    condensed.truncate(max_entries);
-    condensed
+    // Earlier human review feedback (changes requested, review comments, or human comment) older
+    // than the latest verdict so prior review rounds stay visible.
+    let search_from = latest_verdict_idx.map_or(1, |i| i + 1);
+    let earlier_review_idx = condensed
+        .iter()
+        .enumerate()
+        .skip(search_from)
+        .find_map(|(i, e)| {
+            matches!(
+                e.event.kind,
+                PrEventKind::ReviewSubmitted {
+                    is_bot: false,
+                    verdict: ReviewVerdict::ChangesRequested | ReviewVerdict::Commented,
+                    ..
+                } | PrEventKind::CommentAdded { is_bot: false, .. }
+            )
+            .then_some(i)
+        });
+    if let Some(idx) = earlier_review_idx
+        && selected.len() < max_entries
+    {
+        selected.insert(idx);
+    }
+
+    // Most recent fix push between that earlier review and the latest verdict (or latest push).
+    if selected.len() < max_entries {
+        let fix_push_idx = earlier_review_idx
+            .and_then(|rev_idx| {
+                let start = latest_verdict_idx.map_or(0, |v| v + 1);
+                (start..rev_idx)
+                    .find(|&i| matches!(condensed[i].event.kind, PrEventKind::CommitPushed { .. }))
+            })
+            .or_else(|| {
+                condensed
+                    .iter()
+                    .position(|e| matches!(e.event.kind, PrEventKind::CommitPushed { .. }))
+            });
+        if let Some(idx) = fix_push_idx {
+            selected.insert(idx);
+        }
+    }
+
+    // Active (still-pending) review request, if any.
+    if selected.len() < max_entries
+        && let Some(idx) = condensed
+            .iter()
+            .position(|e| matches!(e.event.kind, PrEventKind::ReviewRequested { .. }))
+    {
+        selected.insert(idx);
+    }
+
+    // Fill remaining slots with newest milestones first, then newest remaining events.
+    for (idx, entry) in condensed.iter().enumerate() {
+        if selected.len() >= max_entries {
+            break;
+        }
+        if is_brief_history_milestone(&entry.event.kind) {
+            selected.insert(idx);
+        }
+    }
+    for idx in 0..condensed.len() {
+        if selected.len() >= max_entries {
+            break;
+        }
+        selected.insert(idx);
+    }
+
+    selected
+        .into_iter()
+        .map(|idx| condensed[idx].clone())
+        .collect()
 }
 
 /// Counts completed review rounds on `pr`.
@@ -4550,7 +4808,7 @@ mod tests {
 
         let tz = TimeZone::UTC;
         let brief = summarize_brief_history(&events, 5, &tz);
-        assert_eq!(brief.len(), 5);
+        assert_eq!(brief.len(), 4);
         assert!(matches!(
             &brief[0].event.kind,
             PrEventKind::ReviewRequested { target: ReviewTarget::User { login } } if login == "mina"
@@ -4564,9 +4822,9 @@ mod tests {
             &brief[2].event.kind,
             PrEventKind::ReviewSubmitted { author, verdict: ReviewVerdict::Commented, .. } if author == "mina"
         ));
-        // Duplicate review requests separated only by a bot comment collapse into one entry.
+        // Earlier review requests already fulfilled by mina's review are omitted, leaving the
+        // collapsed initial commits right behind the review.
         assert_eq!(brief[3].count, 2);
-        assert_eq!(brief[4].count, 2);
 
         // Even with a tight cap (2), a human review milestone behind newer events stays visible.
         let tiny = summarize_brief_history(&events, 2, &tz);
@@ -4620,5 +4878,243 @@ mod tests {
                 ..
             } if author == "mina"
         ));
+    }
+
+    #[test]
+    fn github_commit_url_validates_hex_sha_and_rejects_malformed_inputs() {
+        let key = PrKey::parse("acme/web-app#42").expect("key");
+        assert_eq!(
+            key.github_commit_url("3f9c2ab49786adc0a21b56c0a556ea2193eb5d10")
+                .as_deref(),
+            Some(
+                "https://github.com/acme/web-app/pull/42/commits/3f9c2ab49786adc0a21b56c0a556ea2193eb5d10"
+            )
+        );
+        assert_eq!(
+            key.github_commit_url("  E2F26DF  ").as_deref(),
+            Some("https://github.com/acme/web-app/pull/42/commits/e2f26df")
+        );
+        assert!(key.github_commit_url("123456").is_none());
+        assert!(key.github_commit_url(&"a".repeat(41)).is_none());
+        assert!(key.github_commit_url("e2f26df/../../evil").is_none());
+        assert!(key.github_commit_url("zzzzzzz").is_none());
+    }
+
+    #[test]
+    fn normalize_display_history_strips_phantom_closed_on_merge_and_keeps_unmerged_closed() {
+        let t = |secs: i64| Timestamp::from_second(1_773_840_000 + secs).expect("ts");
+
+        // Co-emitted Closed within 5s of Merged is stripped; earlier Closed-before-reopen stays.
+        let merged_events = vec![
+            PrEvent {
+                id: "m".into(),
+                at: t(500),
+                kind: PrEventKind::Merged {
+                    by: Some("jonas".into()),
+                },
+            },
+            PrEvent {
+                id: "c-phantom".into(),
+                at: t(499),
+                kind: PrEventKind::Closed,
+            },
+            PrEvent {
+                id: "reopen".into(),
+                at: t(200),
+                kind: PrEventKind::Reopened,
+            },
+            PrEvent {
+                id: "c-earlier".into(),
+                at: t(100),
+                kind: PrEventKind::Closed,
+            },
+        ];
+        let normalized = normalize_display_history(&merged_events);
+        assert_eq!(normalized.len(), 3);
+        assert!(normalized.iter().all(|e| e.id != "c-phantom"));
+        assert!(normalized.iter().any(|e| e.id == "c-earlier"));
+
+        // Unmerged Closed PR keeps its Closed event.
+        let closed_only = vec![PrEvent {
+            id: "c-only".into(),
+            at: t(100),
+            kind: PrEventKind::Closed,
+        }];
+        let normalized_closed = normalize_display_history(&closed_only);
+        assert_eq!(normalized_closed.len(), 1);
+        assert!(matches!(normalized_closed[0].kind, PrEventKind::Closed));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn summarize_brief_history_preserves_lifecycle_story_and_groups_active_review_requests() {
+        let t = |secs: i64| Timestamp::from_second(1_773_840_000 + secs).expect("ts");
+        let tz = TimeZone::UTC;
+
+        // 1. Merged PR: drops phantom Closed, superseded ReviewDismissed, pre-merge
+        //    ReviewRequested, and bot comments while keeping the full narrative arc.
+        let merged_story = vec![
+            PrEvent {
+                id: "10".into(),
+                at: t(1000),
+                kind: PrEventKind::Merged {
+                    by: Some("jonas".into()),
+                },
+            },
+            PrEvent {
+                id: "9".into(),
+                at: t(999),
+                kind: PrEventKind::Closed,
+            },
+            PrEvent {
+                id: "8".into(),
+                at: t(950),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Approved,
+                    is_bot: false,
+                    points_raised: 0,
+                },
+            },
+            PrEvent {
+                id: "7".into(),
+                at: t(800),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "mina".into(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "6".into(),
+                at: t(790),
+                kind: PrEventKind::ReviewDismissed {
+                    reviewer: Some("mina".into()),
+                    dismissed_by: Some("jonas".into()),
+                    previous_verdict: None,
+                },
+            },
+            PrEvent {
+                id: "5".into(),
+                at: t(780),
+                kind: PrEventKind::CommitPushed {
+                    sha: "e2f26df111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "4".into(),
+                at: t(600),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::ChangesRequested,
+                    is_bot: false,
+                    points_raised: 2,
+                },
+            },
+            PrEvent {
+                id: "3".into(),
+                at: t(500),
+                kind: PrEventKind::CommentAdded {
+                    author: "ci-bot".into(),
+                    is_bot: true,
+                },
+            },
+            PrEvent {
+                id: "2".into(),
+                at: t(400),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "aiko".into(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "1".into(),
+                at: t(100),
+                kind: PrEventKind::CommitPushed {
+                    sha: "69ed1c1111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+        ];
+        let brief = summarize_brief_history(&merged_story, 5, &tz);
+        assert_eq!(brief.len(), 5);
+        assert!(matches!(brief[0].event.kind, PrEventKind::Merged { .. }));
+        assert!(matches!(
+            brief[1].event.kind,
+            PrEventKind::ReviewSubmitted {
+                verdict: ReviewVerdict::Approved,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &brief[2].event.kind,
+            PrEventKind::CommitPushed { sha, .. } if sha.starts_with("e2f26df")
+        ));
+        assert!(matches!(
+            brief[3].event.kind,
+            PrEventKind::ReviewSubmitted {
+                verdict: ReviewVerdict::ChangesRequested,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &brief[4].event.kind,
+            PrEventKind::CommitPushed { sha, .. } if sha.starts_with("69ed1c1")
+        ));
+
+        // 2. Open PR: groups unfulfilled review-request burst into grouped_targets while dropping
+        //    fulfilled requests.
+        let open_burst = vec![
+            PrEvent {
+                id: "r4".into(),
+                at: t(500),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Commented,
+                    is_bot: false,
+                    points_raised: 1,
+                },
+            },
+            PrEvent {
+                id: "r3".into(),
+                at: t(400),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "mina".into(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "r2".into(),
+                at: t(395),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "aiko".into(),
+                    },
+                },
+            },
+            PrEvent {
+                id: "r1".into(),
+                at: t(390),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::Team {
+                        team_slug: "WEB".into(),
+                    },
+                },
+            },
+        ];
+        let open_brief = summarize_brief_history(&open_burst, 5, &tz);
+        assert_eq!(open_brief.len(), 2);
+        assert!(matches!(
+            open_brief[0].event.kind,
+            PrEventKind::ReviewSubmitted { .. }
+        ));
+        assert!(matches!(
+            open_brief[1].event.kind,
+            PrEventKind::ReviewRequested { .. }
+        ));
+        assert_eq!(open_brief[1].grouped_targets.len(), 2);
     }
 }

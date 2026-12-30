@@ -58,6 +58,7 @@ gpui_kit::actions!(
     riposte_gui,
     [
         MenuSettings,
+        MenuCheckUpdates,
         MenuCommands,
         MenuRefresh,
         MenuHide,
@@ -340,6 +341,7 @@ fn register_menus(cx: &mut App) {
             disabled: false,
             items: vec![
                 MenuItem::action("Settings…", MenuSettings),
+                MenuItem::action("Check for Updates…", MenuCheckUpdates),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
                 MenuItem::separator(),
@@ -375,6 +377,8 @@ fn bind_menu_actions(win: AnyWindowHandle, shell: Entity<AppShell>, cx: &mut App
     };
     let r = route.clone();
     cx.on_action(move |_: &MenuSettings, cx| r(Intent::Show(Dialog::Settings), cx));
+    let r = route.clone();
+    cx.on_action(move |_: &MenuCheckUpdates, cx| r(Intent::OpenUpdatesAndCheck, cx));
     let r = route.clone();
     cx.on_action(move |_: &MenuCommands, cx| r(Intent::Show(Dialog::Commands), cx));
     let r = route.clone();
@@ -1285,6 +1289,7 @@ enum Intent {
     Theme(ThemeMode),
     Show(Dialog),
     OpenSettingsPage(settings::Page),
+    OpenUpdatesAndCheck,
     Cancel,
     Dismiss,
     DismissToast(u64),
@@ -1330,11 +1335,13 @@ struct Inbox {
     category: Option<AttentionGroup>,
     awaiting_initial_board: bool,
     folded: std::collections::BTreeSet<AttentionGroup>,
+    fold_generations: BTreeMap<AttentionGroup, u64>,
     last_fold: Option<AttentionGroup>,
     before_search: Option<PrKey>,
     selected: Option<PrKey>,
     show_done: bool,
     all_history: bool,
+    history_expand_gen: u64,
     week: bool,
     dialog: Option<Dialog>,
     dialog_generation: u64,
@@ -1408,6 +1415,9 @@ impl Inbox {
                 }
                 if matches!(event, InputEvent::Change) {
                     let query = input.read(cx).value().trim().to_lowercase();
+                    if this.query.is_empty() != query.is_empty() {
+                        this.fold_generations.clear();
+                    }
                     if this.query.is_empty() && !query.is_empty() {
                         this.awaiting_initial_board = false;
                         this.before_search = this
@@ -1510,11 +1520,13 @@ impl Inbox {
             category,
             awaiting_initial_board,
             folded: Default::default(),
+            fold_generations: BTreeMap::new(),
             last_fold: None,
             before_search: None,
             selected: None,
             show_done: false,
             all_history: false,
+            history_expand_gen: 0,
             week: false,
             dialog: None,
             dialog_generation: 0,
@@ -1692,7 +1704,7 @@ impl Inbox {
     }
 
     pub(crate) fn refresh_icon_angle(&self, cx: &App) -> Option<Radians> {
-        if !self.shows_refresh_spinner() || cx.reduce_motion() {
+        if !self.shows_refresh_spinner() || Theme::holds_still(cx) {
             return None;
         }
         let started = self.refresh_spin_started?;
@@ -1705,7 +1717,7 @@ impl Inbox {
     }
 
     pub(crate) fn sync_refresh_spin(&mut self, cx: &mut Context<Self>) {
-        if self.shows_refresh_spinner() && !cx.reduce_motion() {
+        if self.shows_refresh_spinner() && !Theme::holds_still(cx) {
             if self.refresh_spin_started.is_none() {
                 self.refresh_spin_started = Some(cx.background_executor().now());
             }
@@ -1717,7 +1729,8 @@ impl Inbox {
                             .await;
                         let keep_going = this
                             .update(cx, |this, cx| {
-                                let active = this.shows_refresh_spinner() && !cx.reduce_motion();
+                                let active =
+                                    this.shows_refresh_spinner() && !Theme::holds_still(cx);
                                 if !active {
                                     this.refresh_spin_started = None;
                                     this.refresh_spin_task = None;

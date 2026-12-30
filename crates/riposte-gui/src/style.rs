@@ -92,6 +92,9 @@ impl Palette {
             LIGHT
         }
     }
+    pub fn is_dark(self) -> bool {
+        self.paper == DARK.paper
+    }
     pub fn terminal(self) -> TerminalColors {
         let mut colors = TerminalColors::new(vt(self.ink), vt(self.term))
             .with_cursor(vt(self.accent))
@@ -163,6 +166,68 @@ pub fn primary_body(c: Palette) -> Div {
     button_frame().bg(rgb(c.fill))
 }
 
+/// Applies a crisp one-shot fade + optional vertical micro-slide on mount, keyed on `id`.
+///
+/// Completely bypassed when reduced motion is active (`Theme::holds_still(cx)`).
+pub fn maybe_enter<E: IntoElement + Styled + 'static>(
+    el: E,
+    id: impl Into<ElementId>,
+    duration_ms: u64,
+    slide_y_px: f32,
+    cx: &App,
+) -> AnyElement {
+    if Theme::holds_still(cx) {
+        return el.into_any_element();
+    }
+    el.with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(duration_ms))
+            .with_easing(gpui_kit::base::animation::ease_out_cubic),
+        move |e, delta| {
+            let e = e.opacity(delta);
+            if slide_y_px.abs() > f32::EPSILON {
+                e.relative().top(px(slide_y_px * (1.0 - delta)))
+            } else {
+                e
+            }
+        },
+    )
+    .into_any_element()
+}
+
+/// Quiet 6 px live status dot shared by PR cards and the Active sessions strip.
+///
+/// Breathes smoothly while `breathing` is true and motion is enabled; renders as a calm steady
+/// dot when `Watching`, `NeedsYou`, or reduced motion is active.
+pub fn live_dot(
+    id: impl Into<ElementId>,
+    color: u32,
+    breathing: bool,
+    muted: bool,
+    cx: &App,
+) -> AnyElement {
+    let dot = div()
+        .size(px(6.))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(rgb(color));
+    if !breathing || Theme::holds_still(cx) {
+        return if muted {
+            dot.opacity(0.62).into_any_element()
+        } else {
+            dot.into_any_element()
+        };
+    }
+    dot.with_animation(
+        id,
+        Animation::new(std::time::Duration::from_millis(1800))
+            .repeat()
+            .with_easing(gpui_kit::bounce(gpui_kit::ease_in_out)),
+        |e, delta| e.opacity(0.35 + 0.65 * delta),
+    )
+    .into_any_element()
+}
+
 impl Inbox {
     fn button_hint(&self, action: &Intent) -> Option<String> {
         use Intent::*;
@@ -229,7 +294,6 @@ impl Inbox {
         let id = id.into();
         let hint = self.button_hint(&action);
         let tip = match &action {
-            _ if id == "Riposte" => Some(format!("Back   {}", self.hint(Binding::Back))),
             Intent::Theme(_) | Intent::Show(Dialog::Session(_)) => Some(id.to_string()),
             Intent::Show(Dialog::Help) => {
                 Some(format!("Keyboard shortcuts   {}", self.hint(Binding::Help)))
@@ -265,6 +329,7 @@ impl Inbox {
             Intent::Send(UserAction::OpenBrowser { .. }) => {
                 Some(format!("Open in browser   {}", self.hint(Binding::Browser)))
             }
+            Intent::Send(UserAction::OpenCommit { .. }) => Some("View commit on GitHub".into()),
             _ => hint.map(|k| format!("{id}   {k}")),
         };
         body.id(id)

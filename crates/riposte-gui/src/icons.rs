@@ -50,7 +50,7 @@ pub enum Glyph {
     External,
     Approved,
     Resolved,
-    ChangesRequested,
+    Alert,
     Commit,
     Review,
     Comment,
@@ -62,6 +62,7 @@ pub enum Glyph {
     File,
     Branch,
     Merge,
+    Download,
     Sliders,
     Bell,
     Refresh,
@@ -93,9 +94,7 @@ impl Glyph {
             Self::External => path!("M6 18 18 6H8m10 0v10"),
             Self::Approved => path!("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM8 12l3 3 5-6"),
             Self::Resolved => path!("M5 13l4 4L19 7"),
-            Self::ChangesRequested => {
-                path!("M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM12 8v4m0 4h.01")
-            }
+            Self::Alert => path!("M12 6v7m0 4h.01"),
             Self::Commit => path!("M2 12h5m10 0h5M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0Z"),
             Self::Review => path!("M4 4h16v13H9l-5 4ZM8 9h8m-8 4h5"),
             Self::Comment => path!("M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"),
@@ -117,6 +116,9 @@ impl Glyph {
             Self::Merge => path!(
                 "M6 8v8M6 8c0 6 12 2 12 8M9 5a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM9 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM21 19a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z"
             ),
+            Self::Download => {
+                path!("M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2")
+            }
             Self::Sliders => path!(
                 "M3 6h4m4 0h10M3 12h10m4 0h4M3 18h4m4 0h10M7 4h4v4H7ZM13 10h4v4h-4ZM7 16h4v4H7Z"
             ),
