@@ -565,26 +565,66 @@ impl Inbox {
         let c = self.colors;
         let s = &self.snapshot;
         let r = &s.refresh;
-        let refreshing = self.is_refreshing();
-        let (sync, sync_icon_color, sync_text_color) = if r.signed_out {
-            ("Signed out", c.bad, c.bad)
-        } else if r.offline_since.is_some() {
-            ("Offline", c.need, c.need)
-        } else if refreshing {
-            ("Refreshing", c.accent, c.ink)
-        } else if r.rate_limited {
-            ("Rate limited", c.need, c.need)
-        } else if s.is_demo {
-            ("Demo", c.second, c.second)
-        } else if r.last_complete_refresh_at.is_some() {
-            ("Up to date", c.second, c.second)
+        let manual_refreshing = self.shows_manual_refresh_spinner();
+        let bg_refreshing = self.is_background_refreshing();
+        let (sync_icon_color, status_dot_color) = if manual_refreshing {
+            (c.accent, None)
+        } else if r.signed_out {
+            (c.bad, Some(c.bad))
+        } else if r.offline_since.is_some() || r.rate_limited {
+            (c.need, Some(c.need))
         } else {
-            ("Refresh", c.second, c.second)
+            (c.second, None)
         };
-        let mut refresh_icon = Glyph::Refresh.draw(15., sync_icon_color);
+        let mut refresh_icon = Glyph::Refresh.draw(17., sync_icon_color);
         if let Some(angle) = self.refresh_icon_angle(cx) {
             refresh_icon = refresh_icon.rotate(angle);
         }
+        let refresh_corner_dot: Option<AnyElement> = if let Some(dot_color) = status_dot_color {
+            Some(
+                div()
+                    .id("refresh-status-dot")
+                    .test_support()
+                    .absolute()
+                    .top(px(2.))
+                    .right(px(2.))
+                    .size(px(8.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(c.chrome))
+                    .bg(rgb(dot_color))
+                    .into_any_element(),
+            )
+        } else if bg_refreshing {
+            let dot = div()
+                .id("refresh-sync-dot")
+                .test_support()
+                .size(px(5.))
+                .rounded_full()
+                .bg(rgb(c.accent));
+            let animated: AnyElement = if gpui_cn::Theme::holds_still(cx) {
+                dot.into_any_element()
+            } else {
+                dot.with_animation(
+                    "refresh-sync-dot-pulse",
+                    Animation::new(std::time::Duration::from_millis(1600))
+                        .repeat()
+                        .with_easing(gpui_kit::bounce(gpui_kit::ease_in_out)),
+                    |e, delta| e.opacity(0.35 + 0.65 * delta),
+                )
+                .into_any_element()
+            };
+            Some(
+                div()
+                    .absolute()
+                    .top(px(3.5))
+                    .right(px(3.5))
+                    .child(animated)
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
         let dark = gpui_cn::Theme::global(cx).is_dark();
         let logo = icons::toolbar_logo(w, cx);
         let tool = |id: &'static str, icon: Glyph, action: Intent| {
@@ -595,11 +635,29 @@ impl Inbox {
                     .rounded(px(7.))
                     .justify_center()
                     .hover(|e| e.bg(rgb(c.hover)))
-                    .child(icon.draw(18., c.second)),
+                    .child(icon.draw(17., c.second)),
                 action,
                 cx,
             )
+            .role(Role::Button)
+            .aria_label(id)
         };
+        let refresh_button = self
+            .control(
+                "Refresh",
+                row()
+                    .relative()
+                    .size(ACTION_HEIGHT)
+                    .rounded(px(7.))
+                    .justify_center()
+                    .hover(|e| e.bg(rgb(c.hover)))
+                    .child(refresh_icon)
+                    .when_some(refresh_corner_dot, |e, dot| e.child(dot)),
+                Send(UserAction::Refresh { force_pr: None }),
+                cx,
+            )
+            .role(Role::Button)
+            .aria_label(self.refresh_aria_label(cx));
         let unread = self.notifications.unread_count();
         let has_critical = self.has_critical_system_alert();
         let bell_open = self.dialog == Some(Dialog::Notices);
@@ -608,57 +666,152 @@ impl Inbox {
         } else {
             unread.to_string()
         };
-        let bell_button = self.control(
-            "Notifications",
-            row()
-                .h(ACTION_HEIGHT)
-                .px(px(if unread > 0 { 8. } else { 7. }))
-                .gap(px(5.))
-                .rounded(px(7.))
-                .justify_center()
-                .when(bell_open, |e| e.bg(rgb(c.tint)))
-                .hover(|e| e.bg(rgb(c.hover)))
-                .child(Glyph::Bell.draw(
-                    18.,
-                    if bell_open {
-                        c.accent
-                    } else if has_critical {
-                        c.need
-                    } else {
-                        c.second
-                    },
-                ))
-                .when(unread > 0, |e| {
-                    e.child(
-                        row()
-                            .id("notification-badge")
-                            .test_support()
-                            .h(px(17.))
-                            .min_w(px(17.))
-                            .px(px(4.))
-                            .rounded_full()
-                            .justify_center()
-                            .bg(rgb(if has_critical { c.need } else { c.accent }))
-                            .child(bold(badge_text, 10.5, c.on_fill)),
-                    )
-                })
-                .when(unread == 0 && has_critical, |e| {
-                    e.child(
-                        div()
-                            .id("notification-alert-dot")
-                            .test_support()
-                            .size(px(7.))
-                            .rounded_full()
-                            .bg(rgb(c.need)),
-                    )
-                }),
-            if bell_open {
-                Cancel
+        let bell_aria = if unread > 0 {
+            format!("Notifications ({unread} unread)")
+        } else if has_critical {
+            "Notifications (alert)".to_owned()
+        } else {
+            "Notifications".to_owned()
+        };
+        let bell_button = self
+            .control(
+                "Notifications",
+                row()
+                    .relative()
+                    .h(ACTION_HEIGHT)
+                    .min_w(ACTION_HEIGHT)
+                    .when(unread > 0, |e| e.px(px(8.)).gap(px(5.)))
+                    .rounded(px(7.))
+                    .justify_center()
+                    .when(bell_open, |e| e.bg(rgb(c.tint)))
+                    .hover(|e| e.bg(rgb(c.hover)))
+                    .child(Glyph::Bell.draw(
+                        17.,
+                        if bell_open {
+                            c.accent
+                        } else if has_critical {
+                            c.need
+                        } else {
+                            c.second
+                        },
+                    ))
+                    .when(unread > 0, |e| {
+                        e.child(
+                            row()
+                                .id("notification-badge")
+                                .test_support()
+                                .h(px(17.))
+                                .min_w(px(17.))
+                                .px(px(4.))
+                                .rounded_full()
+                                .justify_center()
+                                .bg(rgb(if has_critical { c.need } else { c.accent }))
+                                .child(bold(badge_text, 10.5, c.on_fill)),
+                        )
+                    })
+                    .when(unread == 0 && has_critical, |e| {
+                        e.child(
+                            div()
+                                .id("notification-alert-dot")
+                                .test_support()
+                                .absolute()
+                                .top(px(2.))
+                                .right(px(2.))
+                                .size(px(8.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(c.chrome))
+                                .bg(rgb(c.need)),
+                        )
+                    }),
+                if bell_open {
+                    Cancel
+                } else {
+                    Show(Dialog::Notices)
+                },
+                cx,
+            )
+            .role(Role::Button)
+            .aria_label(bell_aria);
+        let track_bg = if dark { c.side } else { c.hover };
+        let active_seg_bg = if dark { c.button } else { c.paper };
+        let inactive_seg_hover = if dark { c.hover } else { c.button_hover };
+        let seg_item = |id: &'static str, icon: Glyph, active: bool, target_week: bool| {
+            let fg = if active { c.ink } else { c.sub };
+            let text_el = if active {
+                bold(id, 12.5, fg).whitespace_nowrap()
             } else {
-                Show(Dialog::Notices)
-            },
-            cx,
-        );
+                label(id, 12.5, fg).whitespace_nowrap()
+            };
+            self.control(
+                id,
+                row()
+                    .h_full()
+                    .px(px(10.))
+                    .gap(px(5.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(if active && !dark { rgb(c.cut) } else { rgba(0) })
+                    .when(active, |e| e.bg(rgb(active_seg_bg)))
+                    .when(!active, |e| e.hover(|s| s.bg(rgb(inactive_seg_hover))))
+                    .child(icon.draw(13.5, fg))
+                    .child(text_el),
+                SetWeek(target_week),
+                cx,
+            )
+            .role(Role::Tab)
+            .aria_label(id)
+            .aria_selected(active)
+        };
+        let view_switcher = row()
+            .id("view-switcher")
+            .role(Role::TabList)
+            .aria_label("View")
+            .test_support()
+            .h(ACTION_HEIGHT)
+            .p(px(2.))
+            .gap(px(2.))
+            .flex_shrink_0()
+            .rounded(px(7.))
+            .bg(rgb(track_bg))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .child(seg_item("Inbox", Glyph::Inbox, !self.week, false))
+            .child(seg_item("Week", Glyph::Chart, self.week, true));
+        let cmd_shortcut = if cfg!(target_os = "macos") {
+            "⌘K"
+        } else {
+            "Ctrl+K"
+        };
+        let commands_pill = self
+            .control(
+                "Commands",
+                row()
+                    .h(ACTION_HEIGHT)
+                    .px(px(10.))
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .rounded(px(7.))
+                    .bg(rgb(c.side))
+                    .border_1()
+                    .border_color(rgb(c.cut))
+                    .hover(|e| e.bg(rgb(c.hover)))
+                    .child(bold("Commands", 12.5, c.second).whitespace_nowrap())
+                    .child(
+                        mono(cmd_shortcut, 11., c.sub)
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgb(c.chrome))
+                            .border_1()
+                            .border_color(rgb(c.cut))
+                            .whitespace_nowrap(),
+                    ),
+                Show(Dialog::Commands),
+                cx,
+            )
+            .role(Role::Button)
+            .aria_label("Commands");
         row()
             .id("toolbar-header")
             .test_support()
@@ -675,49 +828,55 @@ impl Inbox {
                     .role(Role::Button)
                     .aria_label("Riposte")
                     .test_support()
+                    .flex_shrink_0()
                     .cursor_pointer()
                     .h(ACTION_HEIGHT)
-                    .mr(px(if compact { 10. } else { 32. }))
+                    .mr(px(if compact { 8. } else { 18. }))
                     .gap(px(7.))
                     .on_click(cx.listener(|this, _, w, cx| {
                         cx.stop_propagation();
                         this.act(ToolbarBack, w, cx);
                     }))
                     .child(logo)
-                    .child(bold("Riposte", 17., c.ink)),
+                    .child(bold("Riposte", 17., c.ink).whitespace_nowrap()),
             )
-            .child(label(if self.week { "Week" } else { "Inbox" }, 13., c.sub))
+            .child(view_switcher)
             .when(!self.week, |e| {
-                e.child(Glyph::Right.draw(12., c.sub)).child(
-                    bold(self.team.as_deref().unwrap_or("All teams"), 13., c.second).truncate(),
-                )
+                e.child(label("/", 13., c.sub).px(px(2.)).flex_shrink_0())
+                    .child(
+                        bold(self.team.as_deref().unwrap_or("All teams"), 13., c.second)
+                            .min_w_0()
+                            .truncate(),
+                    )
             })
             .child(space())
+            .child(commands_pill)
             .child(
-                self.control(
-                    "Refresh",
-                    action_body(c)
-                        .gap(px(6.))
-                        .child(refresh_icon)
-                        .child(bold(sync, 13., sync_text_color).whitespace_nowrap()),
-                    Send(UserAction::Refresh { force_pr: None }),
-                    cx,
-                ),
+                div()
+                    .w(px(1.))
+                    .h(px(18.))
+                    .mx(px(4.))
+                    .bg(rgb(c.cut))
+                    .flex_shrink_0(),
             )
-            .child(self.button(if self.week { "Inbox" } else { "Week" }, Week, cx))
-            .child(self.button("Commands", Show(Dialog::Commands), cx))
-            .child(bell_button)
-            .child(tool(
-                if dark { "Light theme" } else { "Dark theme" },
-                if dark { Glyph::Sun } else { Glyph::Moon },
-                Intent::Theme(if dark {
-                    ThemeMode::Light
-                } else {
-                    ThemeMode::Dark
-                }),
-            ))
-            .child(tool("Keyboard shortcuts", Glyph::Keys, Show(Dialog::Help)))
-            .child(tool("Settings", Glyph::Gear, Show(Dialog::Settings)))
+            .child(
+                row()
+                    .gap(px(3.))
+                    .flex_shrink_0()
+                    .child(refresh_button)
+                    .child(bell_button)
+                    .child(tool(
+                        if dark { "Light theme" } else { "Dark theme" },
+                        if dark { Glyph::Sun } else { Glyph::Moon },
+                        Intent::Theme(if dark {
+                            ThemeMode::Light
+                        } else {
+                            ThemeMode::Dark
+                        }),
+                    ))
+                    .child(tool("Keyboard shortcuts", Glyph::Keys, Show(Dialog::Help)))
+                    .child(tool("Settings", Glyph::Gear, Show(Dialog::Settings))),
+            )
     }
 
     /// High-severity system strips that must stay visible and actionable above dialogs and Week.

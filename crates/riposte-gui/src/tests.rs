@@ -1239,9 +1239,9 @@ fn adjacent_controls_align_across_inbox_and_dialogs(cx: &mut TestAppContext) {
         assert_action_row(
             w,
             &[
-                "Refresh",
-                "Week",
+                "view-switcher",
                 "Commands",
+                "Refresh",
                 "Notifications",
                 "Keyboard shortcuts",
                 "Settings",
@@ -4999,37 +4999,151 @@ fn toolbar_logo_acts_as_back_and_refresh_button_animates_with_motion_respect(
     t.draw(cx);
     t.update(cx, |v, _, _| assert!(v.query.is_empty()));
 
-    // 2. Details PR link wraps tightly (does not stretch to touch Pick agent) and Refresh aligns at 32px.
-    t.update(cx, |_, w, _| {
+    // 2. Details PR link wraps tightly (does not stretch to touch Pick agent), toolbar controls
+    //    align at 32px, and Refresh keeps a fixed 32x32 footprint (zero horizontal shift).
+    let idle_refresh_bounds = t.update(cx, |_, w, _| {
         let link = w.find("Open in browser").bounds();
         let picker = w.find("Pick agent").bounds();
         assert!(
             link.right() + px(24.) < picker.origin.x,
             "PR link should tightly wrap slug + icon instead of stretching across header"
         );
+        let switcher = w.find("view-switcher").bounds();
+        let commands = w.find("Commands").bounds();
         let refresh = w.find("Refresh").bounds();
-        let week = w.find("Week").bounds();
-        assert_eq!(refresh.size.height, week.size.height);
-        assert_eq!(refresh.origin.y, week.origin.y);
+        assert_eq!(switcher.size.height, px(32.));
+        assert_eq!(commands.size.height, px(32.));
+        assert_eq!(refresh.size.height, px(32.));
+        assert_eq!(refresh.size.width, px(32.));
+        assert_eq!(switcher.origin.y, refresh.origin.y);
+        assert_eq!(commands.origin.y, refresh.origin.y);
+        assert!(w.try_find("refresh-sync-dot").is_none());
+        assert!(w.try_find("refresh-status-dot").is_none());
+        refresh
     });
 
-    // 3. Refresh icon spins only while refreshing with motion enabled and stops under reduced motion,
-    //    signed-out, or offline states.
-    t.update(cx, |v, _, cx| {
-        assert!(v.refresh_icon_angle(cx).is_none());
-        assert!(v.refresh_spin_task.is_none());
+    // 2b. Segmented Inbox | Week switcher switches directly, exposes tab selection ARIA state,
+    //     clears `saved_search` so clicking Riposte from Week leaves Week cleanly preserving
+    //     `query`, keeps an older ISO week intact when clicking active `Week`, and closes Notices
+    //     when clicking the active segment.
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::Search, w, cx);
+        v.query = "api".into();
+        v.search.update(cx, |s, cx| s.set_value("api", w, cx));
+        assert!(v.saved_search.is_some());
+    });
+    t.draw(cx);
+    t.click(cx, "Week");
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.week);
+        assert!(v.saved_search.is_none());
+        assert_eq!(w.find("Week").selected(), Some(true));
+        assert_eq!(w.find("Inbox").selected(), Some(false));
+    });
+    // Clicking Riposte brand from Week exits Week cleanly and keeps the active query.
+    t.click(cx, "Riposte");
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(!v.week);
+        assert_eq!(v.query, "api");
+        assert_eq!(w.find("Inbox").selected(), Some(true));
+        assert_eq!(w.find("Week").selected(), Some(false));
+    });
+    // Clicking already-active Week while viewing an older ISO week must not reset to current week.
+    t.click(cx, "Week");
+    t.draw(cx);
+    let older_week = t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.week.iso_week = "2026-W01".into();
+        v.receive(Arc::new(s), w, cx);
+        v.snapshot.week.iso_week.clone()
+    });
+    t.click(cx, "Week");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(v.week);
+        assert_eq!(v.snapshot.week.iso_week, older_week);
+    });
+    t.click(cx, "Inbox");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(!v.week);
+        assert_eq!(v.query, "api");
+    });
+    t.click(cx, "Notifications");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(matches!(v.dialog, Some(super::Dialog::Notices)))
+    });
+    t.click(cx, "Inbox");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(!v.week);
+        assert!(v.dialog.is_none());
     });
     t.update(cx, |v, w, cx| {
+        v.query.clear();
+        v.search.update(cx, |s, cx| s.set_value("", w, cx));
+    });
+    t.draw(cx);
+
+    // 3. Routine background auto-poll (and single-PR `force_pr: Some(...)` refreshes) show a quiet
+    //    corner dot without spinning, keep Refresh fixed at 32x32, and keep "Refresh" in the ARIA
+    //    label.
+    t.update(cx, |v, w, cx| {
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert!(v.refresh_spin_task.is_none());
+        assert_eq!(v.refresh_status_label(cx), "Demo mode · Refresh");
+        assert_eq!(w.find("Refresh").label(), Some("Refresh · Demo mode"));
+    });
+    t.update(cx, |v, w, cx| {
+        let pr_key = v.snapshot.board.items[0].key.clone();
+        v.pending.push(super::UserAction::Refresh {
+            force_pr: Some(pr_key),
+        });
         let mut s = (*v.snapshot).clone();
         s.refresh.refreshing = true;
         s.config.motion = true;
         v.receive(Arc::new(s), w, cx);
     });
     t.draw(cx);
-    let angle_a = t.update(cx, |v, _, cx| {
+    t.update(cx, |v, w, cx| {
+        assert!(!v.is_manual_refreshing());
+        assert!(v.is_background_refreshing());
+        assert!(!v.shows_manual_refresh_spinner());
+        assert!(v.refresh_spin_task.is_none());
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert_eq!(v.refresh_status_label(cx), "Syncing in background…");
+        assert_eq!(
+            w.find("Refresh").label(),
+            Some("Refresh · Syncing in background…")
+        );
+        assert!(w.try_find("refresh-sync-dot").is_some());
+        assert!(w.try_find("refresh-status-dot").is_none());
+        assert_eq!(w.find("Refresh").bounds(), idle_refresh_bounds);
+    });
+
+    // 4. Explicit manual refresh rotates the icon smoothly with motion enabled, clears the quiet
+    //    dot, and keeps Refresh fixed at 32x32.
+    t.update(cx, |v, _, cx| {
+        v.pending.clear();
+        v.pending
+            .push(super::UserAction::Refresh { force_pr: None });
+        v.sync_refresh_spin(cx);
+        cx.notify();
+    });
+    t.draw(cx);
+    let angle_a = t.update(cx, |v, w, cx| {
+        assert!(v.shows_manual_refresh_spinner());
         assert!(v.refresh_spin_task.is_some());
+        assert_eq!(v.refresh_status_label(cx), "Refreshing…");
+        assert_eq!(w.find("Refresh").label(), Some("Refresh · Refreshing…"));
+        assert!(w.try_find("refresh-sync-dot").is_none());
+        assert!(w.try_find("refresh-status-dot").is_none());
+        assert_eq!(w.find("Refresh").bounds(), idle_refresh_bounds);
         v.refresh_icon_angle(cx)
-            .expect("refresh icon should rotate when refreshing")
+            .expect("refresh icon should rotate on manual refresh")
     });
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(225));
@@ -5038,8 +5152,11 @@ fn toolbar_logo_acts_as_back_and_refresh_button_animates_with_motion_respect(
     });
     assert_ne!(angle_a, angle_b);
 
-    // Signed-out or offline state must NOT spin even when a background refresh flag is set.
+    // 5. Background polls during signed-out, offline, and rate-limited states show the static
+    //    haloed status dot without spinning and keep both Refresh and Notifications fixed at 32x32.
+    //    Triggering an explicit manual retry in any of those states spins and reports "Retrying…".
     t.update(cx, |v, w, cx| {
+        v.pending.clear();
         let mut s = (*v.snapshot).clone();
         s.refresh.refreshing = true;
         s.refresh.signed_out = true;
@@ -5047,11 +5164,37 @@ fn toolbar_logo_acts_as_back_and_refresh_button_animates_with_motion_respect(
         v.receive(Arc::new(s), w, cx);
     });
     t.draw(cx);
-    t.update(cx, |v, _, cx| {
+    t.update(cx, |v, w, cx| {
         assert!(v.refresh_icon_angle(cx).is_none());
         assert!(v.refresh_spin_task.is_none());
+        assert_eq!(v.refresh_status_label(cx), "Signed out — click to retry");
+        assert!(w.try_find("refresh-status-dot").is_some());
+        assert!(w.try_find("refresh-sync-dot").is_none());
+        assert!(w.try_find("notification-alert-dot").is_some());
+        assert_eq!(
+            w.find("Notifications").bounds().size,
+            size(px(32.), px(32.))
+        );
+        assert_eq!(w.find("Refresh").bounds(), idle_refresh_bounds);
+    });
+    t.update(cx, |v, _, cx| {
+        v.pending
+            .push(super::UserAction::Refresh { force_pr: None });
+        v.sync_refresh_spin(cx);
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
+        assert!(v.shows_manual_refresh_spinner());
+        assert!(v.refresh_spin_task.is_some());
+        assert!(v.refresh_icon_angle(cx).is_some());
+        assert_eq!(v.refresh_status_label(cx), "Retrying…");
+        assert_eq!(w.find("Refresh").label(), Some("Refresh · Retrying…"));
+        assert!(w.try_find("refresh-status-dot").is_none());
+        assert_eq!(w.find("Refresh").bounds(), idle_refresh_bounds);
     });
     t.update(cx, |v, w, cx| {
+        v.pending.clear();
         let mut s = (*v.snapshot).clone();
         s.refresh.refreshing = true;
         s.refresh.signed_out = false;
@@ -5060,17 +5203,70 @@ fn toolbar_logo_acts_as_back_and_refresh_button_animates_with_motion_respect(
         v.receive(Arc::new(s), w, cx);
     });
     t.draw(cx);
-    t.update(cx, |v, _, cx| {
+    t.update(cx, |v, w, cx| {
         assert!(v.refresh_icon_angle(cx).is_none());
         assert!(v.refresh_spin_task.is_none());
+        assert_eq!(v.refresh_status_label(cx), "Offline — click to retry");
+        assert!(w.try_find("refresh-status-dot").is_some());
+        assert!(w.try_find("refresh-sync-dot").is_none());
+        assert_eq!(w.find("Refresh").bounds(), idle_refresh_bounds);
+    });
+    t.update(cx, |v, _, cx| {
+        v.pending
+            .push(super::UserAction::Refresh { force_pr: None });
+        v.sync_refresh_spin(cx);
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
+        assert!(v.shows_manual_refresh_spinner());
+        assert!(v.refresh_spin_task.is_some());
+        assert_eq!(v.refresh_status_label(cx), "Retrying…");
+        assert!(w.try_find("refresh-status-dot").is_none());
     });
 
-    // Reduced motion (`config.motion = false`) immediately stops the spin timer and angle.
+    // 6. Rate-limited background polls preserve the rate-limited status dot and label; an explicit
+    //    manual retry spins and shows "Retrying…".
     t.update(cx, |v, w, cx| {
+        v.pending.clear();
         let mut s = (*v.snapshot).clone();
         s.refresh.refreshing = true;
         s.refresh.signed_out = false;
         s.refresh.offline_since = None;
+        s.refresh.rate_limited = true;
+        s.config.motion = true;
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert!(v.refresh_spin_task.is_none());
+        assert_eq!(v.refresh_status_label(cx), "Rate limited — click to retry");
+        assert!(w.try_find("refresh-status-dot").is_some());
+        assert!(w.try_find("refresh-sync-dot").is_none());
+    });
+    t.update(cx, |v, _, cx| {
+        v.pending
+            .push(super::UserAction::Refresh { force_pr: None });
+        v.sync_refresh_spin(cx);
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
+        assert!(v.shows_manual_refresh_spinner());
+        assert!(v.refresh_spin_task.is_some());
+        assert!(v.refresh_icon_angle(cx).is_some());
+        assert_eq!(v.refresh_status_label(cx), "Retrying…");
+        assert!(w.try_find("refresh-status-dot").is_none());
+        assert!(w.try_find("refresh-sync-dot").is_none());
+    });
+
+    // 7. Reduced motion (`config.motion = false`) immediately stops manual spin and keeps the
+    //    background sync dot static.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.refresh.refreshing = true;
+        s.refresh.rate_limited = false;
         s.config.motion = false;
         v.receive(Arc::new(s), w, cx);
     });
@@ -5079,17 +5275,121 @@ fn toolbar_logo_acts_as_back_and_refresh_button_animates_with_motion_respect(
         assert!(v.refresh_icon_angle(cx).is_none());
         assert!(v.refresh_spin_task.is_none());
     });
+    t.update(cx, |v, _, cx| {
+        v.pending.clear();
+        v.sync_refresh_spin(cx);
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
+        assert!(v.refresh_icon_angle(cx).is_none());
+        assert!(w.try_find("refresh-sync-dot").is_some());
+    });
 
-    // Completing refresh stops spinning cleanly.
+    // 8. Completing refresh stops spinning and clears the dot cleanly; non-demo snapshots compute
+    //    live advancing freshness age, handle unrefreshed fallback, and omit trailing spaces when
+    //    Refresh is unbound.
     t.update(cx, |v, w, cx| {
         let mut s = (*v.snapshot).clone();
+        s.is_demo = false;
         s.refresh.refreshing = false;
+        s.refresh.last_complete_refresh_at = Some(s.captured_at);
         s.config.motion = true;
         v.receive(Arc::new(s), w, cx);
     });
-    t.update(cx, |v, _, cx| {
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
         assert!(v.refresh_icon_angle(cx).is_none());
         assert!(v.refresh_spin_task.is_none());
+        assert!(w.try_find("refresh-sync-dot").is_none());
+        assert!(w.try_find("refresh-status-dot").is_none());
+        assert_eq!(v.refresh_status_label(cx), "Up to date · just now");
+        assert_eq!(
+            w.find("Refresh").label(),
+            Some("Refresh · Up to date · just now")
+        );
+        assert_eq!(v.refresh_tooltip(cx), "Up to date · just now   r");
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(180));
+    t.update(cx, |v, _, cx| {
+        assert_eq!(v.refresh_status_label(cx), "Up to date · 3m ago");
+        assert_eq!(v.refresh_tooltip(cx), "Up to date · 3m ago   r");
+    });
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.refresh.last_complete_refresh_at = None;
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert(
+            riposte_app::config::KeyAction::Refresh,
+            (vec![riposte_app::config::KeyCode::Char('u')], 1usize),
+        );
+        s.config.keymap = riposte_app::config::Keymap::from_overrides(
+            &overrides,
+            std::path::Path::new("config.toml"),
+        )
+        .expect("custom refresh binding");
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
+        assert_eq!(v.refresh_status_label(cx), "Refresh");
+        assert_eq!(w.find("Refresh").label(), Some("Refresh"));
+        assert_eq!(v.refresh_tooltip(cx), "Refresh   u");
+    });
+}
+
+#[gpui_kit::test]
+fn narrow_toolbar_keeps_brand_switcher_and_utility_rail_unclipped(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    cx.simulate_window_resize(t.window, size(px(900.), px(620.)));
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let long_team = "PLATFORM-INFRASTRUCTURE-ENGINEERING".to_owned();
+        s.config.team_keys.push(long_team.clone());
+        v.receive(Arc::new(s), w, cx);
+        v.team = Some(long_team);
+        for i in 0..12 {
+            v.push_feedback(
+                format!("Update {i}"),
+                super::notifications::NotificationTone::Info,
+                cx,
+            );
+        }
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        let brand = w.find("Riposte").bounds();
+        let switcher = w.find("view-switcher").bounds();
+        let commands = w.find("Commands").bounds();
+        let refresh = w.find("Refresh").bounds();
+        let notifications = w.find("Notifications").bounds();
+        let settings = w.find("Settings").bounds();
+        assert!(
+            brand.size.width >= px(80.),
+            "Riposte brand must not shrink under a long team breadcrumb: {brand:?}"
+        );
+        assert!(brand.right() <= switcher.origin.x);
+        assert!(switcher.right() <= commands.origin.x);
+        assert!(commands.right() <= refresh.origin.x);
+        assert!(refresh.right() <= notifications.origin.x);
+        assert!(notifications.right() <= settings.origin.x);
+        assert!(
+            settings.right() <= px(900.),
+            "utility rail must remain inside the 900px minimum window width: {settings:?}"
+        );
+        assert_action_row(
+            w,
+            &[
+                "view-switcher",
+                "Commands",
+                "Refresh",
+                "Notifications",
+                "Keyboard shortcuts",
+                "Settings",
+            ],
+        );
     });
 }
 

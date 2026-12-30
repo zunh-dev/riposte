@@ -1286,6 +1286,7 @@ enum Intent {
     Board,
     ToolbarBack,
     Week,
+    SetWeek(bool),
     Theme(ThemeMode),
     Show(Dialog),
     OpenSettingsPage(settings::Page),
@@ -1375,6 +1376,7 @@ struct Inbox {
     detail_scroll: ScrollHandle,
     list_scroll: ScrollHandle,
     colors: Palette,
+    snapshot_received_at: std::time::Instant,
     refresh_spin_started: Option<std::time::Instant>,
     refresh_spin_task: Option<Task<()>>,
     quitting: bool,
@@ -1560,6 +1562,7 @@ impl Inbox {
             detail_scroll: ScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
             colors: Palette::get(cx),
+            snapshot_received_at: cx.background_executor().now(),
             refresh_spin_started: None,
             refresh_spin_task: None,
             quitting: false,
@@ -1681,12 +1684,26 @@ impl Inbox {
         });
     }
 
+    pub(crate) fn is_manual_refreshing(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|a| matches!(a, UserAction::Refresh { force_pr: None }))
+    }
+
     pub(crate) fn is_refreshing(&self) -> bool {
         self.snapshot.refresh.refreshing
             || self
                 .pending
                 .iter()
                 .any(|a| matches!(a, UserAction::Refresh { .. }))
+    }
+
+    pub(crate) fn is_background_refreshing(&self) -> bool {
+        self.snapshot.refresh.refreshing
+            && !self.is_manual_refreshing()
+            && !self.snapshot.refresh.signed_out
+            && self.snapshot.refresh.offline_since.is_none()
+            && !self.snapshot.refresh.rate_limited
     }
 
     pub(crate) fn is_initial_loading(&self) -> bool {
@@ -1703,8 +1720,73 @@ impl Inbox {
             && self.snapshot.refresh.offline_since.is_none()
     }
 
+    pub(crate) fn shows_manual_refresh_spinner(&self) -> bool {
+        self.is_manual_refreshing()
+    }
+
+    pub(crate) fn refresh_status_label(&self, cx: &App) -> String {
+        let s = &self.snapshot;
+        let r = &s.refresh;
+        if self.is_manual_refreshing() {
+            if r.signed_out || r.offline_since.is_some() || r.rate_limited {
+                "Retrying…".into()
+            } else {
+                "Refreshing…".into()
+            }
+        } else if r.signed_out {
+            "Signed out — click to retry".into()
+        } else if r.offline_since.is_some() {
+            "Offline — click to retry".into()
+        } else if r.rate_limited {
+            "Rate limited — click to retry".into()
+        } else if self.is_background_refreshing() {
+            "Syncing in background…".into()
+        } else if s.is_demo {
+            "Demo mode · Refresh".into()
+        } else if let Some(last) = r.last_complete_refresh_at {
+            let base_age = (s.captured_at.as_second() - last.as_second()).max(0) as u64;
+            let elapsed = cx
+                .background_executor()
+                .now()
+                .saturating_duration_since(self.snapshot_received_at)
+                .as_secs();
+            let age_secs = base_age.saturating_add(elapsed);
+            if age_secs < 60 {
+                "Up to date · just now".into()
+            } else {
+                format!(
+                    "Up to date · {} ago",
+                    riposte_core::week::format_compact_age(age_secs)
+                )
+            }
+        } else {
+            "Refresh".into()
+        }
+    }
+
+    pub(crate) fn refresh_aria_label(&self, cx: &App) -> String {
+        let status = self.refresh_status_label(cx);
+        if status == "Refresh" {
+            status
+        } else if status == "Demo mode · Refresh" {
+            "Refresh · Demo mode".into()
+        } else {
+            format!("Refresh · {status}")
+        }
+    }
+
+    pub(crate) fn refresh_tooltip(&self, cx: &App) -> String {
+        let label = self.refresh_status_label(cx);
+        let hint = self.hint(Binding::Refresh);
+        if hint.is_empty() {
+            label
+        } else {
+            format!("{label}   {hint}")
+        }
+    }
+
     pub(crate) fn refresh_icon_angle(&self, cx: &App) -> Option<Radians> {
-        if !self.shows_refresh_spinner() || Theme::holds_still(cx) {
+        if !self.shows_manual_refresh_spinner() || Theme::holds_still(cx) {
             return None;
         }
         let started = self.refresh_spin_started?;
@@ -1717,7 +1799,7 @@ impl Inbox {
     }
 
     pub(crate) fn sync_refresh_spin(&mut self, cx: &mut Context<Self>) {
-        if self.shows_refresh_spinner() && !Theme::holds_still(cx) {
+        if self.shows_manual_refresh_spinner() && !Theme::holds_still(cx) {
             if self.refresh_spin_started.is_none() {
                 self.refresh_spin_started = Some(cx.background_executor().now());
             }
@@ -1730,7 +1812,7 @@ impl Inbox {
                         let keep_going = this
                             .update(cx, |this, cx| {
                                 let active =
-                                    this.shows_refresh_spinner() && !Theme::holds_still(cx);
+                                    this.shows_manual_refresh_spinner() && !Theme::holds_still(cx);
                                 if !active {
                                     this.refresh_spin_started = None;
                                     this.refresh_spin_task = None;
@@ -1778,6 +1860,12 @@ impl Inbox {
         }
         let previous_group = self.item().map(|item| item.group);
         let prev_repos = self.snapshot.config.repo_mappings.clone();
+        if self.snapshot.captured_at != fresh.captured_at
+            || self.snapshot.refresh.last_complete_refresh_at
+                != fresh.refresh.last_complete_refresh_at
+        {
+            self.snapshot_received_at = cx.background_executor().now();
+        }
         self.snapshot = fresh;
         self.sync_repo_discovery(&prev_repos);
         self.prune_resolved_notifications(cx);
