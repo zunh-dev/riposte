@@ -110,11 +110,18 @@ impl Inbox {
             }
             Fold(group, fold) => {
                 self.awaiting_initial_board = false;
+                let changed = if fold {
+                    self.folded.insert(group)
+                } else {
+                    self.folded.remove(&group)
+                };
+                if changed {
+                    let generation = self.fold_generations.entry(group).or_insert(0);
+                    *generation = generation.wrapping_add(1);
+                }
                 if fold {
-                    self.folded.insert(group);
                     self.last_fold = Some(group);
                 } else {
-                    self.folded.remove(&group);
                     self.last_fold = None;
                     self.selected = self
                         .visible()
@@ -130,6 +137,7 @@ impl Inbox {
                 self.details_focus = false;
                 if !self.query.is_empty() {
                     self.selected = self.before_search.take();
+                    self.fold_generations.clear();
                 }
                 self.query.clear();
                 self.search.update(cx, |s, cx| s.set_value("", window, cx));
@@ -142,6 +150,9 @@ impl Inbox {
                     .saved_search
                     .take()
                     .unwrap_or_else(|| (String::new(), self.selected.clone()));
+                if self.query.is_empty() != query.is_empty() {
+                    self.fold_generations.clear();
+                }
                 if query.is_empty() && !self.query.is_empty() {
                     self.selected = self.before_search.take().or(selected);
                 } else {
@@ -217,7 +228,12 @@ impl Inbox {
                 self.highlight = i;
                 self.command_scroll.scroll_to_item(i);
             }
-            History => self.all_history = !self.all_history,
+            History => {
+                self.all_history = !self.all_history;
+                if self.all_history {
+                    self.history_expand_gen = self.history_expand_gen.wrapping_add(1);
+                }
+            }
             Done => self.show_done = !self.show_done,
             Board => {
                 self.details_focus = false;
@@ -253,6 +269,7 @@ impl Inbox {
                     self.dialog_feedback = None;
                 }
                 self.week = !self.week;
+                self.fold_generations.clear();
                 self.focus.focus(window, cx);
                 if self.week {
                     self.dispatch(UserAction::LoadWeek { iso_week: None }, window, cx);
@@ -263,6 +280,18 @@ impl Inbox {
                 self.sync_palette(cx);
             }
             Show(dialog) => {
+                if matches!(
+                    &self.dialog,
+                    Some(Dialog::Merge { pr_key, .. }) if self.merge_pending_for(pr_key)
+                ) {
+                    return;
+                }
+                if dialog == Dialog::Settings
+                    && self.dialog == Some(Dialog::Settings)
+                    && self.settings.is_some()
+                {
+                    return;
+                }
                 self.dialog_feedback = None;
                 if dialog == Dialog::Notices {
                     self.notifications.filter = notifications::NotificationFilter::All;
@@ -312,6 +341,16 @@ impl Inbox {
                 }
             }
             OpenSettingsPage(page) => {
+                if matches!(
+                    &self.dialog,
+                    Some(Dialog::Merge { pr_key, .. }) if self.merge_pending_for(pr_key)
+                ) {
+                    return;
+                }
+                if self.dialog == Some(Dialog::Settings) && self.settings.is_some() {
+                    self.settings_action(settings::Action::Page(page), window, cx);
+                    return;
+                }
                 self.dialog_feedback = None;
                 self.highlight = 0;
                 self.command_scroll = ScrollHandle::new();
@@ -321,6 +360,33 @@ impl Inbox {
                 self.dialog = Some(Dialog::Settings);
                 self.settings = None;
                 self.open_settings_on_page(page, window, cx);
+            }
+            OpenUpdatesAndCheck => {
+                if matches!(
+                    &self.dialog,
+                    Some(Dialog::Merge { pr_key, .. }) if self.merge_pending_for(pr_key)
+                ) {
+                    return;
+                }
+                if self.dialog == Some(Dialog::Settings) && self.settings.is_some() {
+                    self.settings_action(
+                        settings::Action::Page(settings::Page::Updates),
+                        window,
+                        cx,
+                    );
+                    self.check_updates(true, window, cx);
+                    return;
+                }
+                self.dialog_feedback = None;
+                self.highlight = 0;
+                self.command_scroll = ScrollHandle::new();
+                self.dialog_scroll = ScrollHandle::new();
+                self.focus.focus(window, cx);
+                self.dialog_generation = self.dialog_generation.wrapping_add(1);
+                self.dialog = Some(Dialog::Settings);
+                self.settings = None;
+                self.open_settings_on_page(settings::Page::Updates, window, cx);
+                self.check_updates(true, window, cx);
             }
             Cancel => {
                 if self.settings.as_ref().is_some_and(|s| s.saving)
@@ -569,6 +635,7 @@ impl Inbox {
                                     action,
                                     UserAction::EmbeddedClosed { .. }
                                         | UserAction::OpenBrowser { .. }
+                                        | UserAction::OpenCommit { .. }
                                         | UserAction::OpenRelease { .. }
                                 ) || (matches!(action, UserAction::OpenRelease { .. })
                                     && matches!(this.dialog, Some(Dialog::ReleaseNotes(_)))));

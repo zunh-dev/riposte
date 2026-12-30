@@ -1454,6 +1454,14 @@ pub trait TerminalHost: fmt::Debug + Send + Sync {
     /// browser (`rex open` first inside Rex, falling back to `open` or `xdg-open`).
     fn open_pr_url<'a>(&'a self, pr_key: &'a PrKey) -> BoxFuture<'a, Result<String, HostError>>;
 
+    /// Opens the validated canonical GitHub pull request commit URL (`PrKey::github_commit_url()`)
+    /// in the user's browser (`rex open` first inside Rex, falling back to `open` or `xdg-open`).
+    fn open_commit_url<'a>(
+        &'a self,
+        pr_key: &'a PrKey,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<String, HostError>>;
+
     /// Opens the validated canonical GitHub release URL (`ReleaseVersion::github_release_url()`)
     /// in the user's browser (`rex open` first inside Rex, falling back to `open` or `xdg-open`).
     fn open_release_url<'a>(
@@ -1932,6 +1940,21 @@ impl TerminalHost for SystemTerminalHost {
         })
     }
 
+    fn open_commit_url<'a>(
+        &'a self,
+        pr_key: &'a PrKey,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move {
+            let Some(url) = pr_key.github_commit_url(sha) else {
+                return Err(HostError::BrowserFailed(
+                    "Invalid commit hash; refusing to open browser.".to_owned(),
+                ));
+            };
+            self.open_validated_url(&url).await
+        })
+    }
+
     fn open_release_url<'a>(
         &'a self,
         version: &'a ReleaseVersion,
@@ -2120,6 +2143,20 @@ impl TerminalHost for RecordingHost {
         })
     }
 
+    fn open_commit_url<'a>(
+        &'a self,
+        pr_key: &'a PrKey,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move {
+            pr_key.github_commit_url(sha).ok_or_else(|| {
+                HostError::BrowserFailed(
+                    "Invalid commit hash; refusing to open browser.".to_owned(),
+                )
+            })
+        })
+    }
+
     fn open_release_url<'a>(
         &'a self,
         version: &'a ReleaseVersion,
@@ -2182,6 +2219,20 @@ impl TerminalHost for NoopHost {
 
     fn open_pr_url<'a>(&'a self, pr_key: &'a PrKey) -> BoxFuture<'a, Result<String, HostError>> {
         Box::pin(async move { Ok(pr_key.github_url()) })
+    }
+
+    fn open_commit_url<'a>(
+        &'a self,
+        pr_key: &'a PrKey,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        Box::pin(async move {
+            pr_key.github_commit_url(sha).ok_or_else(|| {
+                HostError::BrowserFailed(
+                    "Invalid commit hash; refusing to open browser.".to_owned(),
+                )
+            })
+        })
     }
 
     fn open_release_url<'a>(

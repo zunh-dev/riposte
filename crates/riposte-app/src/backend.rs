@@ -34,8 +34,8 @@ use riposte_core::pull::{
 use riposte_core::version::ReleaseVersion;
 pub use riposte_core::week::TrendDirection;
 use riposte_core::week::{
-    IsoWeek, WeeklyMetricSeries, WeeklyMetrics, WorkingCalendar, WorkingSchedule,
-    is_report_reminder_due,
+    IsoWeek, WeekChartWindow, WeeklyMetricSeries, WeeklyMetrics, WorkingCalendar, WorkingSchedule,
+    anchored_chart_window, is_report_reminder_due,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -479,6 +479,57 @@ pub enum BackfillState {
     Complete,
 }
 
+/// Anchored 8-week bar chart window for interactive Week browsing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeekChartSnapshot {
+    /// Ordered 8 ISO week identifiers (`"YYYY-WNN"`) shown by the chart bars, oldest to newest.
+    pub weeks: [String; 8],
+    /// Index (`0..8`) of the selected week inside `weeks`.
+    pub selected_index: usize,
+    /// Merged PR counts for each week in `weeks`.
+    pub merged: [Option<u64>; 8],
+    /// Median ready-to-merged working seconds for each week in `weeks`.
+    pub ready_to_merged: [Option<u64>; 8],
+    /// Median first-human-review working seconds for each week in `weeks`.
+    pub first_human_review: [Option<u64>; 8],
+    /// Median review rounds (in tenths) for each week in `weeks`.
+    pub rounds: [Option<u64>; 8],
+    /// Reviews given counts for each week in `weeks`.
+    pub reviews_given: [Option<u64>; 8],
+    /// Median direct review-request response working seconds for each week in `weeks`.
+    pub review_response: [Option<u64>; 8],
+}
+
+impl Default for WeekChartSnapshot {
+    fn default() -> Self {
+        Self {
+            weeks: std::array::from_fn(|_| String::new()),
+            selected_index: 7,
+            merged: [None; 8],
+            ready_to_merged: [None; 8],
+            first_human_review: [None; 8],
+            rounds: [None; 8],
+            reviews_given: [None; 8],
+            review_response: [None; 8],
+        }
+    }
+}
+
+impl From<&WeekChartWindow> for WeekChartSnapshot {
+    fn from(chart: &WeekChartWindow) -> Self {
+        Self {
+            weeks: chart.weeks.map(|w| w.to_string()),
+            selected_index: chart.selected_index,
+            merged: chart.merged,
+            ready_to_merged: chart.ready_to_merged,
+            first_human_review: chart.first_human_review,
+            rounds: chart.rounds,
+            reviews_given: chart.reviews_given,
+            review_response: chart.review_response,
+        }
+    }
+}
+
 /// Extensible weekly flow summary matching `docs/design.md#backend-handoff` (`#17`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeekSnapshot {
@@ -506,6 +557,9 @@ pub struct WeekSnapshot {
     pub reviews_given_series: MetricSeriesSnapshot,
     /// Direct review-request response time series.
     pub review_response_series: MetricSeriesSnapshot,
+    /// Anchored 8-week bar chart window (`weeks`, `selected_index`, and per-metric bar values).
+    #[serde(default)]
+    pub chart: WeekChartSnapshot,
     /// Rounds handled while an agent session was active.
     pub handled_rounds: u32,
     /// Total rounds observed across the week.
@@ -541,6 +595,7 @@ impl WeekSnapshot {
             rounds_series: MetricSeriesSnapshot::from(&metrics.rounds_series),
             reviews_given_series: MetricSeriesSnapshot::from(&metrics.reviews_given_series),
             review_response_series: MetricSeriesSnapshot::from(&metrics.review_response_series),
+            chart: WeekChartSnapshot::from(&metrics.chart),
             handled_rounds: metrics.handled_rounds,
             total_rounds: metrics.total_rounds,
             handled_prs: metrics.handled_prs,
@@ -570,6 +625,13 @@ impl WeekSnapshot {
 
     /// Creates an empty baseline week snapshot for `iso_week`.
     pub fn empty_for(iso_week: String, date_range_label: String, team_keys: &[String]) -> Self {
+        let chart = IsoWeek::parse(&iso_week).map_or_else(
+            |_| WeekChartSnapshot::default(),
+            |wk| WeekChartSnapshot {
+                weeks: wk.rolling_eight_weeks().map(|w| w.to_string()),
+                ..WeekChartSnapshot::default()
+            },
+        );
         Self {
             iso_week,
             date_range_label,
@@ -583,6 +645,7 @@ impl WeekSnapshot {
             rounds_series: MetricSeriesSnapshot::default(),
             reviews_given_series: MetricSeriesSnapshot::default(),
             review_response_series: MetricSeriesSnapshot::default(),
+            chart,
             handled_rounds: 0,
             total_rounds: 0,
             handled_prs: 0,
@@ -760,6 +823,14 @@ pub enum UserAction {
     OpenBrowser {
         /// Validated pull request identifier.
         pr_key: PrKey,
+    },
+    /// Open a pull request commit in the user's browser exclusively via
+    /// `PrKey::github_commit_url()`.
+    OpenCommit {
+        /// Validated pull request identifier.
+        pr_key: PrKey,
+        /// Commit SHA validated before constructing the GitHub commit URL.
+        sha: String,
     },
     /// Open a Riposte release page in the user's browser exclusively via
     /// `ReleaseVersion::github_release_url()`.
@@ -2430,6 +2501,17 @@ impl LiveActor {
                 }),
                 Err(err) => Err(BackendError::Host(err)),
             },
+            UserAction::OpenCommit { pr_key, sha } => {
+                match self.host.open_commit_url(&pr_key, &sha).await {
+                    Ok(url) => Ok(ActionOutcome::FocusedExternal {
+                        message: format!("Opened {url}"),
+                    }),
+                    Err(HostError::BrowserFailed(msg)) => Ok(ActionOutcome::Refused {
+                        message: clean_single_line(&msg),
+                    }),
+                    Err(err) => Err(BackendError::Host(err)),
+                }
+            }
             UserAction::OpenRelease { version } => {
                 match self.host.open_release_url(&version).await {
                     Ok(url) => Ok(ActionOutcome::FocusedExternal {
@@ -3778,7 +3860,11 @@ impl LiveActor {
             return;
         }
         let rolling = selected_week.rolling_eight_weeks();
-        let window_start = rolling[0].start_timestamp(&self.time_zone);
+        let current_week = IsoWeek::from_timestamp_in_tz(self.clock.now(), &self.time_zone);
+        let (chart_weeks, _) = anchored_chart_window(selected_week, current_week);
+        let window_start = rolling[0]
+            .min(chart_weeks[0])
+            .start_timestamp(&self.time_zone);
 
         // Skip spawning when every configured owner already covers the requested window.
         let watermarks = self
@@ -5669,6 +5755,29 @@ quiet = "18:00-08:30"
         assert!(matches!(open_res, ActionOutcome::FocusedExternal { .. }));
         assert_eq!(host.recorded_opened_prs(), vec![key("acme/api#121")]);
 
+        let commit_ok = backend
+            .dispatch(UserAction::OpenCommit {
+                pr_key: key("acme/api#121"),
+                sha: "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned(),
+            })
+            .await
+            .expect("open valid commit");
+        assert!(matches!(
+            commit_ok,
+            ActionOutcome::FocusedExternal { ref message }
+                if message.contains(
+                    "https://github.com/acme/api/pull/121/commits/3f9c2ab49786adc0a21b56c0a556ea2193eb5d10"
+                )
+        ));
+        let commit_bad = backend
+            .dispatch(UserAction::OpenCommit {
+                pr_key: key("acme/api#121"),
+                sha: "../../evil".to_owned(),
+            })
+            .await
+            .expect("reject malformed commit");
+        assert!(matches!(commit_bad, ActionOutcome::Refused { .. }));
+
         backend.shutdown().await;
     }
 
@@ -6427,6 +6536,17 @@ finish = "hold"
         ) -> BoxFuture<'a, Result<String, HostError>> {
             let url = pr_key.github_url();
             Box::pin(async move { Ok(url) })
+        }
+
+        fn open_commit_url<'a>(
+            &'a self,
+            pr_key: &'a PrKey,
+            sha: &'a str,
+        ) -> BoxFuture<'a, Result<String, HostError>> {
+            let res = pr_key.github_commit_url(sha).ok_or_else(|| {
+                HostError::BrowserFailed("Invalid commit SHA for GitHub link.".to_owned())
+            });
+            Box::pin(async move { res })
         }
 
         fn open_release_url<'a>(

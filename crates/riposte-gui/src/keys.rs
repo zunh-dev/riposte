@@ -558,120 +558,268 @@ impl Inbox {
     }
 }
 
+fn kbd(text: impl AsRef<str>, c: Palette) -> Div {
+    mono(text, 11.5, c.ink)
+        .font_weight(FontWeight::MEDIUM)
+        .px(px(6.))
+        .py(px(1.5))
+        .min_w(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .bg(rgb(c.side))
+        .border_1()
+        .border_color(rgb(c.cut))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+}
+
+fn key_alts(labels: &[String], c: Palette) -> Div {
+    let mut r = row().gap(px(4.)).flex_shrink_0();
+    for (idx, text) in labels.iter().enumerate() {
+        if idx > 0 {
+            r = r.child(label("/", 11., c.sub));
+        }
+        r = r.child(kbd(text, c));
+    }
+    r
+}
+
+fn key_range(first: &str, last: &str, c: Palette) -> Div {
+    row()
+        .gap(px(3.))
+        .flex_shrink_0()
+        .child(kbd(first, c))
+        .child(label("–", 11., c.sub))
+        .child(kbd(last, c))
+}
+
+fn key_chord(parts: &[&str], c: Palette) -> Div {
+    let mut r = row().gap(px(3.)).flex_shrink_0();
+    for part in parts {
+        r = r.child(kbd(part, c));
+    }
+    r
+}
+
+fn shortcut_row(name: &str, keys: Div, c: Palette) -> Div {
+    row()
+        .gap(px(10.))
+        .py(px(3.))
+        .child(label(name, 13., c.second).flex_1().min_w_0())
+        .child(keys)
+}
+
+fn shortcut_section(title: &str, rows: Vec<Div>, c: Palette) -> Div {
+    let mut section = col()
+        .gap(px(2.))
+        .child(bold(title, 12.5, c.accent).mb(px(3.)));
+    for r in rows {
+        section = section.child(r);
+    }
+    section
+}
+
 impl Inbox {
-    pub fn help(&self) -> Div {
-        use K::*;
-        let c = self.colors;
-        let mut out = col().gap(px(7.)).flex_shrink_0();
-        for (heading, actions) in [
-            (
-                "Inbox",
-                &[
-                    ("Previous / next PR", &[Up, Down][..]),
-                    ("Previous / next team", &[PreviousTeam, NextTeam]),
-                    ("All teams / jump to team", &TEAMS),
-                    ("Open or focus details", &[Main, Details]),
-                    ("Find a PR / show more merged PRs", &[Find, More]),
-                    ("Refresh / notifications", &[Refresh, Notices]),
-                    (
-                        "Pick agent / open agent / browser",
-                        &[PickAgent, Agent, Browser],
-                    ),
-                    ("Week / help / quit", &[K::Week, Help, K::Quit]),
-                ][..],
-            ),
-            (
-                "Workflows",
-                &[
-                    ("Attack / Defend with Ask first", &[Start][..]),
-                    ("Attack / Defend with Auto", &[StartAuto]),
-                    ("Flèche · Ask first / Auto", &[Fleche, FlecheAuto]),
-                    ("Direct merge ready PR", &[Merge]),
-                    (
-                        "Review plan / Not yet / Stop session",
-                        &[GoAhead, NotYet, Stop],
-                    ),
-                ],
-            ),
-            (
-                "Decisions",
-                &[
-                    ("Choose an option", &OPTIONS[..]),
-                    ("Reply / let agent decide", &[Reply, Delegate]),
-                    ("Write a note / send text", &[Note, K::Send]),
-                    ("Reset agent", &[ResetAgent]),
-                    (
-                        "Confirm / confirm stop / acknowledge",
-                        &[Confirm, ConfirmStop, Acknowledge],
-                    ),
-                ],
-            ),
-            (
-                "Week",
-                &[
-                    ("Older / newer", &[PreviousWeek, NextWeek][..]),
-                    ("Write report / open report", &[WriteReport, OpenReport]),
-                ],
-            ),
-            (
-                "Navigation",
-                &[
-                    (
-                        "Preview results / apply search",
-                        &[PreviousResult, NextResult, ApplyFilter][..],
-                    ),
-                    ("Scroll up / down", &[ScrollUp, ScrollDown]),
-                    ("Page up / down", &[PageUp, PageDown]),
-                    ("Go back", &[Back]),
-                ],
-            ),
-        ] {
-            out = out.child(bold(heading, 14., c.accent).mt(px(6.)));
-            for (name, actions) in actions {
-                let keycaps = actions
-                    .iter()
-                    .flat_map(|&a| self.snapshot.config.keymap.keys_for(a))
-                    .map(key_label)
-                    .collect::<Vec<_>>()
-                    .join("  ");
-                out = out.child(
-                    row()
-                        .gap(px(8.))
-                        .child(label(name, 13., c.second).flex_1())
-                        .child(mono(keycaps, 12., c.ink)),
-                );
+    fn unique_key_labels(&self, actions: &[K]) -> Vec<String> {
+        let mut out = Vec::new();
+        for &action in actions {
+            for key in self.snapshot.config.keymap.keys_for(action) {
+                let text = key_label(key);
+                if !out.contains(&text) {
+                    out.push(text);
+                }
             }
         }
-        let mac = cfg!(target_os = "macos");
-        out = out.child(bold("Desktop and terminal", 14., c.accent).mt(px(6.)));
-        for (name, k) in [
-            ("Previous / next queue", "↑ / ↓"),
-            ("Collapse / expand group", "← / →"),
-            ("Settings", ","),
-            ("Commands", "K"),
-            ("Find", "F"),
-            ("Back to Inbox", "B"),
-            ("Next PR that needs you", "J"),
-            ("Focus terminal", "L"),
-            ("Expand terminal", "E"),
-            ("Toggle terminal", "T"),
-        ] {
-            let modifier = if k.contains('/') {
-                if mac { "⌥" } else { "Alt+" }
-            } else if mac {
-                "⌘"
-            } else if matches!(k, "K" | "F" | ",") {
-                "Ctrl+"
-            } else {
-                "Alt+"
-            };
-            out = out.child(
-                row()
-                    .child(label(name, 13., c.second))
-                    .child(space())
-                    .child(mono(format!("{modifier}{k}"), 12., c.ink)),
-            );
-        }
         out
+    }
+
+    fn key_range_or_alts(&self, actions: &[K], c: Palette) -> Div {
+        let labels = self.unique_key_labels(actions);
+        let contiguous_digits = labels.len() >= 3
+            && labels
+                .iter()
+                .all(|l| l.len() == 1 && l.bytes().all(|b| b.is_ascii_digit()))
+            && labels
+                .windows(2)
+                .all(|pair| pair[1].as_bytes()[0] == pair[0].as_bytes()[0] + 1);
+        if contiguous_digits && let (Some(first), Some(last)) = (labels.first(), labels.last()) {
+            return key_range(first, last, c);
+        }
+        key_alts(&labels, c)
+    }
+
+    pub fn help(&self, compact: bool) -> Div {
+        use K::*;
+        let c = self.colors;
+        let mac = cfg!(target_os = "macos");
+        let cmd = if mac { "⌘" } else { "Ctrl" };
+        let nav = if mac { "⌘" } else { "Alt" };
+        let opt = if mac { "⌥" } else { "Alt" };
+
+        let action_row = |name: &str, actions: &[K]| {
+            shortcut_row(name, key_alts(&self.unique_key_labels(actions), c), c)
+        };
+        let chord_row = |name: &str, parts: &[&str]| shortcut_row(name, key_chord(parts, c), c);
+
+        let start_keys = self.unique_key_labels(&[Start]);
+        let start_auto_keys = self.unique_key_labels(&[StartAuto]);
+        let mut workflow_rows = Vec::new();
+        match start_keys.as_slice() {
+            [attack, defend, ..] => {
+                workflow_rows.push(shortcut_row("Attack (Ask first)", kbd(attack, c), c));
+                workflow_rows.push(shortcut_row("Defend (Ask first)", kbd(defend, c), c));
+            }
+            _ => workflow_rows.push(action_row("Start workflow (Ask first)", &[Start])),
+        }
+        match start_auto_keys.as_slice() {
+            [attack, defend, ..] => {
+                workflow_rows.push(shortcut_row("Attack (Auto)", kbd(attack, c), c));
+                workflow_rows.push(shortcut_row("Defend (Auto)", kbd(defend, c), c));
+            }
+            _ => workflow_rows.push(action_row("Start workflow (Auto)", &[StartAuto])),
+        }
+        workflow_rows.extend([
+            action_row("Flèche (Ask first)", &[Fleche]),
+            action_row("Flèche (Auto)", &[FlecheAuto]),
+            action_row("Direct merge ready PR", &[Merge]),
+            action_row("Review plan (Go ahead)", &[GoAhead]),
+            action_row("Ask agent to wait (Not yet)", &[NotYet]),
+            action_row("Stop session", &[Stop]),
+        ]);
+
+        let inbox_section = shortcut_section(
+            "Inbox",
+            vec![
+                action_row("Previous PR", &[Up]),
+                action_row("Next PR", &[Down]),
+                action_row("Open or focus details", &[Main, Details]),
+                action_row("Find a pull request", &[Find]),
+                chord_row("Next PR that needs you", &[nav, "J"]),
+                action_row("Refresh", &[Refresh]),
+                action_row("Notifications", &[Notices]),
+                action_row("Show more merged PRs", &[More]),
+                action_row("Open in browser", &[Browser]),
+                action_row("Pick agent", &[PickAgent]),
+                action_row("Open agent terminal", &[Agent]),
+            ],
+            c,
+        );
+
+        let teams_section = shortcut_section(
+            "Teams & Queues",
+            vec![
+                action_row("All teams", &[K::Team0]),
+                shortcut_row("Jump to team", self.key_range_or_alts(&TEAMS[1..], c), c),
+                action_row("Previous team", &[PreviousTeam]),
+                action_row("Next team", &[NextTeam]),
+                shortcut_row(
+                    "Previous / next queue",
+                    row()
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .child(key_chord(&[opt, "↑"], c))
+                        .child(label("/", 11., c.sub))
+                        .child(key_chord(&[opt, "↓"], c)),
+                    c,
+                ),
+                shortcut_row(
+                    "Collapse / expand group",
+                    row()
+                        .gap(px(4.))
+                        .flex_shrink_0()
+                        .child(key_chord(&[opt, "←"], c))
+                        .child(label("/", 11., c.sub))
+                        .child(key_chord(&[opt, "→"], c)),
+                    c,
+                ),
+            ],
+            c,
+        );
+
+        let week_section = shortcut_section(
+            "Week",
+            vec![
+                action_row("Open Week", &[K::Week]),
+                action_row("Older week", &[PreviousWeek]),
+                action_row("Newer week", &[NextWeek]),
+                action_row("Write weekly report", &[WriteReport]),
+                action_row("Open weekly report", &[OpenReport]),
+            ],
+            c,
+        );
+
+        let workflows_section = shortcut_section("Workflows", workflow_rows, c);
+
+        let decisions_section = shortcut_section(
+            "Decisions",
+            vec![
+                shortcut_row("Choose an option", self.key_range_or_alts(&OPTIONS, c), c),
+                action_row("Reply or write a note", &[Reply, Note]),
+                action_row("Let agent decide", &[Delegate]),
+                action_row("Send text", &[K::Send]),
+                action_row(
+                    "Confirm / acknowledge",
+                    &[Confirm, ConfirmStop, Acknowledge],
+                ),
+                action_row("Reset agent", &[ResetAgent]),
+            ],
+            c,
+        );
+
+        let desktop_section = shortcut_section(
+            "Desktop & Navigation",
+            vec![
+                chord_row("Commands", &[cmd, "K"]),
+                chord_row("Settings", &[cmd, ","]),
+                chord_row("Find", &[cmd, "F"]),
+                chord_row("Focus Inbox", &[nav, "B"]),
+                chord_row("Focus terminal", &[nav, "L"]),
+                chord_row("Toggle terminal", &[nav, "T"]),
+                chord_row("Expand terminal", &[nav, "E"]),
+                action_row("Scroll up", &[ScrollUp]),
+                action_row("Scroll down", &[ScrollDown]),
+                action_row("Page up / down", &[PageUp, PageDown]),
+                action_row("Go back / close", &[Back]),
+                action_row("Keyboard shortcuts", &[Help]),
+                action_row("Quit Riposte", &[K::Quit]),
+            ],
+            c,
+        );
+
+        let left = col()
+            .flex_1()
+            .gap(px(16.))
+            .child(inbox_section)
+            .child(teams_section)
+            .child(week_section);
+        let right = col()
+            .flex_1()
+            .gap(px(16.))
+            .child(workflows_section)
+            .child(decisions_section)
+            .child(desktop_section);
+
+        if compact {
+            col().child(
+                col()
+                    .id("shortcuts-grid")
+                    .test_support()
+                    .gap(px(16.))
+                    .child(left)
+                    .child(right),
+            )
+        } else {
+            col().child(
+                row()
+                    .id("shortcuts-grid")
+                    .test_support()
+                    .items_start()
+                    .gap(px(28.))
+                    .child(left)
+                    .child(right),
+            )
+        }
     }
 }

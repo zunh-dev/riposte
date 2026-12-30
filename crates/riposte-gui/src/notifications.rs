@@ -769,6 +769,14 @@ impl TerminalHost for DesktopTerminalHost {
         self.inner.open_pr_url(pr_key)
     }
 
+    fn open_commit_url<'a>(
+        &'a self,
+        pr_key: &'a PrKey,
+        sha: &'a str,
+    ) -> BoxFuture<'a, Result<String, HostError>> {
+        self.inner.open_commit_url(pr_key, sha)
+    }
+
     fn open_release_url<'a>(
         &'a self,
         version: &'a ReleaseVersion,
@@ -1831,7 +1839,7 @@ impl Inbox {
                     .children(self.notification_actions(entry, "toast", cx)),
             );
         }
-        card
+        maybe_enter(card, ("toast-enter", entry.id), 140, -6., cx)
     }
 
     pub(crate) fn toast_overlay(&self, w: &Window, cx: &Context<Self>) -> Div {
@@ -2001,9 +2009,6 @@ impl Inbox {
         let card = col()
             .id("notification-center")
             .test_support()
-            .absolute()
-            .top(px(8.))
-            .right(px(16.))
             .w(px(420.))
             .max_h((w.viewport_size().height - px(136.)).max(px(240.)))
             .rounded(px(14.))
@@ -2124,6 +2129,18 @@ impl Inbox {
                     this.act(Intent::Cancel, w, cx);
                 }),
             )
-            .child(card)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(16.))
+                    .child(maybe_enter(
+                        card,
+                        ("notices-enter", self.dialog_generation),
+                        120,
+                        -6.,
+                        cx,
+                    )),
+            )
     }
 }

@@ -2114,18 +2114,29 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
         assert!(v.dialog.is_none());
     });
 
-    // Open Settings -> Health in demo mode: renders Doctor + Skills + What's new button for clean
-    // Settings and keeps disk untouched.
+    // Open Settings -> Updates in demo mode: renders Desktop updates + Skills + What's new button
+    // for clean Settings and keeps disk untouched, while Health focuses on Doctor diagnostics.
     t.click(cx, "Settings");
     t.wait(cx, |v, _| v.settings.is_some());
-    t.click(cx, "settings-Health");
+    t.click(cx, "settings-Updates");
     t.update(cx, |v, w, _| {
         let s = v.settings.as_ref().unwrap();
         assert!(s.health.is_some());
+        assert!(w.try_find("updates-desktop-card").is_some());
+        assert!(w.try_find("updates-skills-card").is_some());
+        assert!(w.try_find("toggle-check").is_some());
+        assert!(w.try_find("health-doctor-card").is_none());
         assert!(w.try_find("What's new").is_some());
         assert!(w.try_find("Install / update skills").is_some());
         assert!(w.try_find("Check for updates").is_some());
     });
+    t.click(cx, "settings-Health");
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("health-doctor-card").is_some());
+        assert!(w.try_find("updates-desktop-card").is_none());
+        assert!(w.try_find("updates-skills-card").is_none());
+    });
+    t.click(cx, "settings-Updates");
     t.click(cx, "Install / update skills");
     t.update(cx, |v, _, _| {
         let s = v.settings.as_ref().unwrap();
@@ -2144,7 +2155,7 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
         );
     });
 
-    // Opening What's new from clean Health transitions to the dedicated release-notes modal.
+    // Opening What's new from clean Updates transitions to the dedicated release-notes modal.
     t.click(cx, "What's new");
     t.update(cx, |v, w, _| {
         assert!(v.dialog == Some(Dialog::ReleaseNotes(latest)));
@@ -2155,12 +2166,12 @@ fn settings_health_page_and_update_banner_work_safely_in_demo_mode(cx: &mut Test
         assert!(v.dialog.is_none());
     });
 
-    // When Settings has unsaved edits, Health keeps "View release" so edits are never discarded.
+    // When Settings has unsaved edits, Updates keeps "View release" so edits are never discarded.
     t.click(cx, "Settings");
     t.wait(cx, |v, _| v.settings.is_some());
     t.click(cx, "settings-General");
     t.click(cx, "toggle-emoji");
-    t.click(cx, "settings-Health");
+    t.click(cx, "settings-Updates");
     t.update(cx, |v, w, _| {
         let s = v.settings.as_ref().unwrap();
         assert!(s.is_dirty());
@@ -2436,7 +2447,7 @@ fn settings_health_renders_multi_dir_skill_counts_without_overflow(cx: &mut Test
     let t = TestInbox::new(cx);
     t.click(cx, "Settings");
     t.wait(cx, |v, _| v.settings.is_some());
-    t.click(cx, "settings-Health");
+    t.click(cx, "settings-Updates");
     t.update(cx, |v, _, cx| {
         if let Some(health) = v.settings.as_mut().and_then(|s| s.health.as_mut()) {
             health.skills = up_to_date_files;
@@ -2523,8 +2534,12 @@ fn settings_general_edits_refresh_cadence_and_validates_bounds(cx: &mut TestAppC
     t.wait(cx, |v, _| v.settings.is_some());
     t.draw(cx);
     t.update(cx, |v, w, _| {
-        assert!(w.try_find("setting-3").is_some(), "focused refresh input");
-        assert!(w.try_find("setting-4").is_some(), "unfocused refresh input");
+        assert!(w.try_find("setting-2").is_some(), "focused refresh input");
+        assert!(w.try_find("setting-3").is_some(), "unfocused refresh input");
+        assert!(
+            w.try_find("toggle-check").is_none(),
+            "updates toggle lives on Updates tab"
+        );
         assert!(v.settings.as_ref().is_some());
     });
     t.update(cx, |v, w, cx| {
@@ -4912,7 +4927,11 @@ fn direct_merge_modal_blocks_cancel_and_method_change_while_pending_and_explains
     });
     t.draw(cx);
 
-    // 2. While pending, Esc/Cancel and method switches (`2`, SelectMergeMethod) MUST be ignored.
+    // 2. While pending, merge progress spinner + status line render and Esc/Cancel + method switches are ignored.
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("merge-in-progress-button").is_some());
+        assert!(w.try_find("merge-in-progress-status").is_some());
+    });
     t.keys(cx, "escape");
     t.keys(cx, "2");
     t.update(cx, |v, w, cx| {
@@ -5129,6 +5148,22 @@ fn week_bars_are_interactive_and_stuck_prs_align_flush_with_heading(cx: &mut Tes
     t.draw(cx);
     t.wait(cx, |v, _| v.snapshot.week.iso_week == target_week);
     assert_ne!(current_week, target_week);
+
+    // 3. Switching within the latest eight weeks keeps all 8 bars anchored (same chart window,
+    //    only the highlight moves) and lets clicking the current week bar jump back forward.
+    let current_bar_id = format!("week-bar-merged-{current_week}");
+    t.update(cx, |v, w, _| {
+        assert_eq!(v.snapshot.week.chart.selected_index, 6);
+        assert_eq!(v.snapshot.week.chart.weeks[7], current_week);
+        assert!(
+            w.try_find(current_bar_id.clone()).is_some(),
+            "current week bar must remain visible in anchored 8-week chart"
+        );
+    });
+    cx.update_window(t.window, |_, w, cx| w.click(current_bar_id.clone(), cx))
+        .expect("click current week bar to return");
+    t.draw(cx);
+    t.wait(cx, |v, _| v.snapshot.week.iso_week == current_week);
 }
 
 #[gpui_kit::test]
@@ -5792,4 +5827,302 @@ fn cold_start_respects_user_filters_reduced_motion_and_offline_empty_state(
         category, None,
         "explicit All PRs filter chosen during cold start must not be overridden"
     );
+}
+
+#[gpui_kit::test]
+fn details_commit_links_and_phantom_closed_filtering_in_brief_and_full_history(
+    cx: &mut TestAppContext,
+) {
+    use riposte_core::pull::{PrEvent, PrEventKind, ReviewTarget, ReviewVerdict};
+
+    let t = TestInbox::new(cx);
+    let head_sha = t.update(cx, |v, w, cx| {
+        let key = v.selected.clone().expect("selected PR");
+        let mut s = (*v.snapshot).clone();
+        let now = s.captured_at;
+        let ts =
+            |secs_ago: i64| jiff::Timestamp::from_second(now.as_second() - secs_ago).expect("ts");
+        let detail = s.pr_details.get_mut(&key).expect("detail");
+        let head = detail.pull_request.head_sha.clone();
+        detail.history = vec![
+            PrEvent {
+                id: "m1".into(),
+                at: ts(10),
+                kind: PrEventKind::Merged {
+                    by: Some("jonas".into()),
+                },
+            },
+            PrEvent {
+                id: "c1".into(),
+                at: ts(11),
+                kind: PrEventKind::Closed,
+            },
+            PrEvent {
+                id: "r1".into(),
+                at: ts(60),
+                kind: PrEventKind::ReviewSubmitted {
+                    author: "mina".into(),
+                    verdict: ReviewVerdict::Approved,
+                    is_bot: false,
+                    points_raised: 0,
+                },
+            },
+            PrEvent {
+                id: "p1".into(),
+                at: ts(120),
+                kind: PrEventKind::CommitPushed {
+                    sha: "e2f26df111111111111111111111111111111111".into(),
+                    author: "jonas".into(),
+                },
+            },
+            PrEvent {
+                id: "q1".into(),
+                at: ts(180),
+                kind: PrEventKind::ReviewRequested {
+                    target: ReviewTarget::User {
+                        login: "aiko".into(),
+                    },
+                },
+            },
+        ];
+        v.receive(Arc::new(s), w, cx);
+        head
+    });
+    t.draw(cx);
+
+    // 1. Phantom Closed co-emitted with Merged is hidden in both brief AND View all history,
+    //    and History commit chip + header commit SHA dispatch validated OpenCommit links.
+    t.update(cx, |_, w, _| {
+        for i in 0..5 {
+            if let Some(row) = w.try_find(format!("history-row-{i}")) {
+                assert_ne!(row.label(), Some("Closed"));
+            }
+        }
+        assert!(w.try_find("history-commit-2").is_some());
+    });
+    t.click(cx, "View all");
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("history-row-3").is_some());
+        assert!(w.try_find("history-row-4").is_none());
+        for i in 0..4 {
+            assert_ne!(w.find(format!("history-row-{i}")).label(), Some("Closed"));
+        }
+    });
+    t.click(cx, "history-commit-2");
+    t.wait(cx, |v, _| {
+        v.notifications.latest_entry().is_some_and(|e| {
+            e.body
+                .contains("/commits/e2f26df111111111111111111111111111111111")
+        })
+    });
+    t.click(cx, "open-head-commit");
+    t.wait(cx, |v, _| {
+        v.notifications
+            .latest_entry()
+            .is_some_and(|e| e.body.contains("/commits/") && e.body.contains(&head_sha))
+    });
+}
+
+#[gpui_kit::test]
+fn pr_cards_display_quiet_live_dot_dynamic_workflow_badges(cx: &mut TestAppContext) {
+    let t = TestInbox::new(cx);
+    t.click(cx, "category-All PRs");
+    t.draw(cx);
+
+    t.update(cx, |_, w, _| {
+        // Active Hold session (NeedsYou) on author PR -> "Defending · needs you".
+        assert_eq!(
+            w.find("workflow-badge-acme/web-app#95").label(),
+            Some("Defending · needs you")
+        );
+        // Active Working session on teammate PR -> "Attacking · active".
+        assert_eq!(
+            w.find("workflow-badge-acme/api#118").label(),
+            Some("Attacking · active")
+        );
+        // Active Watching session on author PR -> "Defending · watching".
+        assert_eq!(
+            w.find("workflow-badge-acme/web-app#98").label(),
+            Some("Defending · watching")
+        );
+        // Idle waiting PR -> static "Defend" (no active suffix).
+        assert_eq!(
+            w.find("workflow-badge-acme/web-app#99").label(),
+            Some("Defend")
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn shortcuts_modal_uses_two_column_close_layout_and_updates_menu_opens_updates_tab(
+    cx: &mut TestAppContext,
+) {
+    let t = TestInbox::new(cx);
+    t.draw(cx);
+
+    // 1. Keyboard shortcuts modal uses Close (not Cancel) and renders the 2-column shortcuts grid.
+    t.click(cx, "Keyboard shortcuts");
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Help));
+        assert!(w.try_find("shortcuts-grid").is_some());
+        assert!(w.try_find("Close").is_some());
+        assert!(w.try_find("Cancel").is_none());
+    });
+    t.click(cx, "Close");
+    t.draw(cx);
+    t.update(cx, |v, _, _| assert!(v.dialog.is_none()));
+
+    // 2. macOS "Check for Updates…" app menu intent opens Settings directly to Updates and runs check.
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::OpenUpdatesAndCheck, w, cx);
+    });
+    t.wait(cx, |v, _| v.settings.is_some());
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.dialog == Some(Dialog::Settings));
+        assert!(w.try_find("updates-desktop-card").is_some());
+        assert!(w.try_find("updates-skills-card").is_some());
+        assert!(w.try_find("toggle-check").is_some());
+        assert!(w.try_find("health-doctor-card").is_none());
+        assert!(
+            v.update_status
+                .as_deref()
+                .is_some_and(|m| m.contains("Demo mode"))
+        );
+    });
+
+    // 3. Re-invoking OpenUpdatesAndCheck while Settings has unsaved edits preserves the draft.
+    t.click(cx, "settings-General");
+    t.click(cx, "toggle-emoji");
+    t.update(cx, |v, _, _| {
+        assert!(v.settings.as_ref().unwrap().is_dirty());
+    });
+    t.update(cx, |v, w, cx| {
+        v.act(super::Intent::OpenUpdatesAndCheck, w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(v.settings.as_ref().unwrap().is_dirty());
+        assert!(w.try_find("updates-desktop-card").is_some());
+    });
+    t.click(cx, "Cancel");
+    t.draw(cx);
+
+    // 4. OpenUpdatesAndCheck is ignored while a direct merge is in flight.
+    t.update(cx, |v, w, cx| {
+        let key = v.selected.clone().expect("selected PR");
+        let sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10".to_owned();
+        v.dialog = Some(Dialog::Merge {
+            pr_key: key.clone(),
+            head_sha: sha.clone(),
+            base_branch: "main".into(),
+            merge_queue: false,
+            method: Some(riposte_core::agent::MergeMethod::Squash),
+            stale: false,
+            error_fallback: None,
+        });
+        v.pending
+            .push(riposte_app::backend::UserAction::MergePullRequest {
+                request: riposte_app::backend::DirectMergeRequest {
+                    pr_key: key,
+                    head_sha: sha,
+                    base_branch: "main".into(),
+                    method: Some(riposte_core::agent::MergeMethod::Squash),
+                },
+            });
+        v.act(super::Intent::OpenUpdatesAndCheck, w, cx);
+        assert!(matches!(v.dialog, Some(Dialog::Merge { .. })));
+    });
+}
+
+#[gpui_kit::test]
+fn active_attack_on_bot_pr_and_collapsed_dismissals_render_accurately(cx: &mut TestAppContext) {
+    use riposte_core::pull::{PrEvent, PrEventKind};
+
+    let t = TestInbox::new(cx);
+    t.click(cx, "category-All PRs");
+    t.draw(cx);
+
+    // Active Attack session (`Role::Reviewer`) on a bot PR shows "Attacking · active", not "Flèche".
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let bot_item = s
+            .board
+            .items
+            .iter()
+            .find(|i| {
+                i.eligible_workflows
+                    .contains(&riposte_core::agent::WorkflowKind::Fleche)
+            })
+            .expect("demo bot PR");
+        let bot_key = bot_item.key.clone();
+        let now = s.captured_at;
+        let detail = s.pr_details.get_mut(&bot_key).expect("bot detail");
+        detail.session = Some(riposte_app::backend::SessionSnapshot {
+            session: riposte_app::store::StoredSession {
+                session_id: "sess-attack-bot".into(),
+                pr_key: bot_key.clone(),
+                provider: riposte_core::agent::AgentProvider::Claude,
+                role: riposte_core::agent::Role::Reviewer,
+                finish_mode: riposte_core::agent::FinishMode::Hold,
+                external_session_id: None,
+                rex_block_id: None,
+                activity: None,
+                watching: false,
+                terminal_prompt: None,
+                stopped: false,
+                launch_state: riposte_app::store::SessionLaunchState::Active,
+                unexpected_exit_at: None,
+                heartbeat_at: Some(now),
+                state_changed_at: now,
+                created_at: now,
+                updated_at: now,
+            },
+            signal: riposte_core::agent::SessionSignal::Active {
+                provider: riposte_core::agent::AgentProvider::Claude,
+                activity: riposte_core::agent::AgentActivity::Reviewing,
+                since: now,
+            },
+            can_attach: false,
+            can_stop: true,
+            fallback_hint: None,
+            host_destination: None,
+        });
+        detail.history = vec![
+            PrEvent {
+                id: "d2".into(),
+                at: jiff::Timestamp::from_second(now.as_second() - 60).expect("ts"),
+                kind: PrEventKind::ReviewDismissed {
+                    reviewer: Some("mina".into()),
+                    dismissed_by: Some("jonas".into()),
+                    previous_verdict: None,
+                },
+            },
+            PrEvent {
+                id: "d1".into(),
+                at: jiff::Timestamp::from_second(now.as_second() - 120).expect("ts"),
+                kind: PrEventKind::ReviewDismissed {
+                    reviewer: Some("mina".into()),
+                    dismissed_by: Some("jonas".into()),
+                    previous_verdict: None,
+                },
+            },
+        ];
+        v.receive(Arc::new(s), w, cx);
+        v.act(super::Intent::Select(bot_key), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        let key = v.selected.clone().expect("selected bot PR");
+        assert_eq!(
+            w.find(format!("workflow-badge-{}", key.slug())).label(),
+            Some("Attacking · active")
+        );
+        assert_eq!(
+            w.find("history-row-0").label(),
+            Some("mina had 2 reviews dismissed")
+        );
+    });
 }

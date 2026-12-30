@@ -818,7 +818,40 @@ impl Inbox {
         }
 
         if merge_pending {
-            return form.child(label("Merging pull request…", 14., c.sub));
+            let pending_btn = primary_body(c)
+                .id("merge-in-progress-button")
+                .test_support()
+                .opacity(0.85)
+                .child(
+                    Spinner::new("merge-progress-spinner")
+                        .size(px(14.))
+                        .text_color(rgb(c.on_fill))
+                        .accessibility_label("Merging pull request"),
+                )
+                .child(bold(
+                    if merge_queue {
+                        "Adding to queue…"
+                    } else {
+                        "Merging…"
+                    },
+                    13.,
+                    c.on_fill,
+                ));
+            return form
+                .child(
+                    label(
+                        if merge_queue {
+                            "Verifying latest commit and adding to GitHub merge queue…"
+                        } else {
+                            "Verifying latest commit and merging on GitHub…"
+                        },
+                        13.,
+                        c.sub,
+                    )
+                    .id("merge-in-progress-status")
+                    .test_support(),
+                )
+                .child(row().justify_end().child(pending_btn));
         }
         if let Err(reason) = live_state {
             form = form.child(bold(reason, 14., c.bad));
@@ -1471,7 +1504,10 @@ impl Inbox {
             Dialog::Picker(key) => ("Pick agent", self.picker(key, cx)),
             Dialog::Settings => return self.settings_modal(w, cx),
             Dialog::Commands => ("Commands", self.commands(cx)),
-            Dialog::Help => ("Keyboard shortcuts", self.help()),
+            Dialog::Help => (
+                "Keyboard shortcuts",
+                self.help(w.viewport_size().width < px(780.)),
+            ),
             Dialog::Notices => return self.notification_center_popover(w, cx),
             Dialog::ReleaseNotes(version) => return self.release_notes_modal(*version, w, cx),
             Dialog::Report(text) => (
@@ -1521,6 +1557,69 @@ impl Inbox {
                 )
             }
         };
+        let card_width = if matches!(d, Dialog::Help) {
+            (w.viewport_size().width - px(48.)).min(px(740.))
+        } else {
+            px(570.)
+        };
+        let dismiss_label = if matches!(d, Dialog::Help | Dialog::Report(_)) {
+            "Close"
+        } else {
+            "Cancel"
+        };
+        let card = col()
+            .id("dialog-card")
+            .test_support()
+            .w(card_width)
+            .max_h(w.viewport_size().height - px(135.))
+            .overflow_hidden()
+            .shadow_xl()
+            .bg(rgb(c.paper))
+            .border_1()
+            .border_color(rgb(c.cut))
+            .rounded(px(14.))
+            .p(px(22.))
+            .gap(px(16.))
+            .child(
+                row()
+                    .items_start()
+                    .flex_shrink_0()
+                    .gap(px(12.))
+                    .child(
+                        bold(heading, 21., c.ink)
+                            .id("dialog-heading")
+                            .role(Role::Heading)
+                            .aria_label(clean(heading))
+                            .test_support()
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(self.button(dismiss_label, Cancel, cx)),
+            )
+            .when_some(self.dialog_feedback.as_ref(), |e, msg| {
+                e.child(
+                    row()
+                        .id("dialog-inline-feedback")
+                        .test_support()
+                        .flex_shrink_0()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(c.gold))
+                        .border_1()
+                        .border_color(rgb(c.need))
+                        .child(bold(msg, 13., c.need).flex_1()),
+                )
+            })
+            .child(
+                div()
+                    .id("dialog-content")
+                    .flex_auto()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.dialog_scroll)
+                    .child(form.flex_shrink_0()),
+            );
         div()
             .absolute()
             .inset_0()
@@ -1529,61 +1628,13 @@ impl Inbox {
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                col()
-                    .id("dialog-card")
-                    .test_support()
-                    .w(px(570.))
-                    .max_h(w.viewport_size().height - px(135.))
-                    .overflow_hidden()
-                    .shadow_xl()
-                    .bg(rgb(c.paper))
-                    .border_1()
-                    .border_color(rgb(c.cut))
-                    .rounded(px(14.))
-                    .p(px(22.))
-                    .gap(px(16.))
-                    .child(
-                        row()
-                            .items_start()
-                            .flex_shrink_0()
-                            .gap(px(12.))
-                            .child(
-                                bold(heading, 21., c.ink)
-                                    .id("dialog-heading")
-                                    .role(Role::Heading)
-                                    .aria_label(clean(heading))
-                                    .test_support()
-                                    .flex_1()
-                                    .min_w_0(),
-                            )
-                            .child(self.button("Cancel", Cancel, cx)),
-                    )
-                    .when_some(self.dialog_feedback.as_ref(), |e, msg| {
-                        e.child(
-                            row()
-                                .id("dialog-inline-feedback")
-                                .test_support()
-                                .flex_shrink_0()
-                                .px(px(12.))
-                                .py(px(8.))
-                                .rounded(px(8.))
-                                .bg(rgb(c.gold))
-                                .border_1()
-                                .border_color(rgb(c.need))
-                                .child(bold(msg, 13., c.need).flex_1()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("dialog-content")
-                            .flex_auto()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.dialog_scroll)
-                            .child(form.flex_shrink_0()),
-                    ),
-            )
+            .child(maybe_enter(
+                card,
+                ("dialog-enter", self.dialog_generation),
+                120,
+                6.,
+                cx,
+            ))
     }
 
     fn release_notes_modal(&self, version: ReleaseVersion, w: &Window, cx: &Context<Self>) -> Div {
@@ -1785,6 +1836,12 @@ impl Inbox {
             .flex()
             .items_center()
             .justify_center()
-            .child(card)
+            .child(maybe_enter(
+                card,
+                ("release-notes-enter", self.dialog_generation),
+                120,
+                6.,
+                cx,
+            ))
     }
 }
