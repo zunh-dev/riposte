@@ -5,6 +5,7 @@ use riposte_core::agent::{
     HoldActionKind, HoldRecord, HoldVerification, MergeMethod, MergePlan, QuestionAnswer,
     QuestionRecord,
 };
+use riposte_core::pull::{PrLifecycleState, RepoMergeMethods};
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Dialog {
@@ -13,6 +14,15 @@ pub enum Dialog {
         agent: AgentProvider,
         defer: bool,
         stale: bool,
+    },
+    Merge {
+        pr_key: PrKey,
+        head_sha: String,
+        base_branch: String,
+        merge_queue: bool,
+        method: Option<MergeMethod>,
+        stale: bool,
+        error_fallback: Option<String>,
     },
     Ask(Box<QuestionRecord>, AgentProvider),
     Session(SessionTarget),
@@ -98,6 +108,128 @@ pub fn workflow_name(kind: WorkflowKind) -> &'static str {
         WorkflowKind::Defend => "Defend",
         WorkflowKind::Fleche => "Flèche",
     }
+}
+
+pub fn can_direct_merge(d: &PrDetailSnapshot, item: &BoardItem, now: jiff::Timestamp) -> bool {
+    let has_active_session = d.session.as_ref().is_some_and(|s| !s.session.stopped);
+    let has_open_question = d.open_question.is_some();
+    let has_open_hold = active_hold(d, now).is_some();
+    riposte_core::pull::is_direct_merge_eligible(
+        &d.pull_request,
+        item.role,
+        has_active_session,
+        has_open_question,
+        has_open_hold,
+    )
+}
+
+pub fn open_merge_dialog(d: &PrDetailSnapshot) -> Dialog {
+    let pr = &d.pull_request;
+    let method = if pr.merge_queue_enabled {
+        None
+    } else {
+        pr.repo_merge_methods
+            .and_then(RepoMergeMethods::preferred_method)
+    };
+    Dialog::Merge {
+        pr_key: d.pr_key.clone(),
+        head_sha: pr.head_sha.clone(),
+        base_branch: pr.base_branch.clone(),
+        merge_queue: pr.merge_queue_enabled,
+        method,
+        stale: false,
+        error_fallback: None,
+    }
+}
+
+pub fn same_direct_merge(
+    s: &DashboardSnapshot,
+    pr_key: &PrKey,
+    head_sha: &str,
+    base_branch: &str,
+    merge_queue: bool,
+    method: Option<MergeMethod>,
+) -> Result<Option<MergeMethod>, &'static str> {
+    let Some(d) = s.pr_details.get(pr_key) else {
+        return Err("This PR is no longer available.");
+    };
+    let Some(item) = s.board.items.iter().find(|i| &i.key == pr_key) else {
+        return Err("This PR is no longer available.");
+    };
+    let pr = &d.pull_request;
+    match pr.state {
+        PrLifecycleState::Merged => return Err("This PR is already merged."),
+        PrLifecycleState::Closed => return Err("This PR is closed. Nothing merged."),
+        PrLifecycleState::Draft => return Err("This PR is a draft. Nothing merged."),
+        PrLifecycleState::Open => {}
+    }
+    if pr.head_sha != head_sha {
+        return Err("New commit pushed. Nothing merged.");
+    }
+    if pr.base_branch != base_branch {
+        return Err("Target branch changed. Nothing merged.");
+    }
+    if pr.merge_queue_enabled != merge_queue {
+        return Err("Merge queue settings changed. Close and reopen to review.");
+    }
+    if !can_direct_merge(d, item, s.captured_at) {
+        return Err("This PR is no longer ready to merge. Nothing merged.");
+    }
+    if merge_queue {
+        return Ok(None);
+    }
+    let Some(allowed) = pr.repo_merge_methods else {
+        return Ok(None);
+    };
+    if let Some(chosen) = method {
+        if !allowed.allows(chosen) {
+            return Err("Selected merge method is no longer allowed.");
+        }
+        return Ok(Some(chosen));
+    }
+    Ok(allowed.preferred_method())
+}
+
+pub fn direct_merge_heading(
+    base_branch: &str,
+    merge_queue: bool,
+    method: Option<MergeMethod>,
+) -> String {
+    let base = clean(base_branch);
+    let branch = riposte_core::clean::truncate_graphemes(&base, 32, "…");
+    if merge_queue {
+        return if branch.is_empty() {
+            "Add to merge queue?".into()
+        } else {
+            format!("Add to merge queue for {branch}?")
+        };
+    }
+    let verb = match method {
+        Some(MergeMethod::Squash) => "Squash-merge",
+        Some(MergeMethod::Rebase) => "Rebase and merge",
+        Some(MergeMethod::Merge) | None => "Merge",
+    };
+    if branch.is_empty() {
+        format!("{verb} this PR?")
+    } else {
+        format!("{verb} into {branch}?")
+    }
+}
+
+pub fn direct_merge_action(
+    pr_key: &PrKey,
+    head_sha: &str,
+    base_branch: &str,
+    method: Option<MergeMethod>,
+) -> Intent {
+    Send(UserAction::MergePullRequest {
+        request: DirectMergeRequest {
+            pr_key: pr_key.clone(),
+            head_sha: head_sha.to_owned(),
+            base_branch: base_branch.to_owned(),
+            method,
+        },
+    })
 }
 pub fn active_hold(d: &PrDetailSnapshot, now: jiff::Timestamp) -> Option<&HoldRecord> {
     let hold = d.open_hold.as_ref()?;
@@ -282,6 +414,37 @@ impl Inbox {
             UserAction::StopSession { target } => {
                 matches!(&self.dialog,Some(Dialog::Session(t)) if t==target)
             }
+            UserAction::MergePullRequest { request } => {
+                let Some(Dialog::Merge {
+                    pr_key,
+                    head_sha,
+                    base_branch,
+                    merge_queue,
+                    method,
+                    stale: false,
+                    ..
+                }) = &self.dialog
+                else {
+                    return false;
+                };
+                !self.merge_pending_for(pr_key)
+                    && !self.snapshot.refresh.signed_out
+                    && self.snapshot.refresh.offline_since.is_none()
+                    && request.pr_key == *pr_key
+                    && request.head_sha == *head_sha
+                    && request.base_branch == *base_branch
+                    && request.method == *method
+                    && (*merge_queue || request.method.is_some())
+                    && same_direct_merge(
+                        &self.snapshot,
+                        pr_key,
+                        head_sha,
+                        base_branch,
+                        *merge_queue,
+                        *method,
+                    )
+                    .is_ok()
+            }
             _ => true,
         }
     }
@@ -291,6 +454,15 @@ impl Inbox {
             matches!(
                 a,
                 UserAction::AnswerQuestion { .. } | UserAction::DecideHold { .. }
+            )
+        })
+    }
+
+    pub(crate) fn merge_pending_for(&self, pr_key: &PrKey) -> bool {
+        self.pending.iter().any(|a| {
+            matches!(
+                a,
+                UserAction::MergePullRequest { request } if request.pr_key == *pr_key
             )
         })
     }
@@ -308,6 +480,32 @@ impl Inbox {
                 }
             } else {
                 *stale = true;
+            }
+        }
+        if let Some(Dialog::Merge {
+            pr_key,
+            head_sha,
+            base_branch,
+            merge_queue,
+            method,
+            stale,
+            ..
+        }) = &mut self.dialog
+        {
+            match same_direct_merge(
+                &self.snapshot,
+                pr_key,
+                head_sha,
+                base_branch,
+                *merge_queue,
+                *method,
+            ) {
+                Ok(resolved) => {
+                    if method.is_none() && resolved.is_some() {
+                        *method = resolved;
+                    }
+                }
+                Err(_) => *stale = true,
             }
         }
     }
@@ -374,8 +572,39 @@ impl Inbox {
                     cx,
                 )));
         }
+        let direct_merge = can_direct_merge(d, item, self.snapshot.captured_at);
         let mut actions = col().gap(px(7.));
-        if session.is_some()
+        if direct_merge {
+            let pr = &d.pull_request;
+            let short_sha: String = pr.head_sha.chars().take(8).collect();
+            let summary = if pr.merge_queue_enabled {
+                format!("Merge queue for {}  ·  {short_sha}", clean(&pr.base_branch))
+            } else if let Some(method) = pr
+                .repo_merge_methods
+                .and_then(RepoMergeMethods::preferred_method)
+            {
+                format!("{}  ·  {short_sha}", method.describe(&pr.base_branch))
+            } else {
+                format!("Target {}  ·  {short_sha}", clean(&pr.base_branch))
+            };
+            let cta = if pr.merge_queue_enabled {
+                "Add to merge queue…"
+            } else {
+                "Merge…"
+            };
+            actions = actions.child(
+                callout
+                    .id("direct-merge-callout")
+                    .test_support()
+                    .child(bold("Ready to merge", 15., c.ink))
+                    .child(label(summary, 13.5, c.second))
+                    .child(row().gap(px(8.)).mt(px(3.)).child(self.primary(
+                        cta,
+                        Show(open_merge_dialog(d)),
+                        cx,
+                    ))),
+            );
+        } else if session.is_some()
             || item.eligible_workflows.is_empty()
             || !item
                 .readiness
@@ -428,7 +657,202 @@ impl Inbox {
         {
             actions = actions.child(label(format!("{}  {}", r.reason, r.remedy), 13., c.bad));
         }
-        actions.child(self.launcher(d, item, winner, cx))
+        actions.child(self.launcher(d, item, winner, direct_merge, cx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_form(
+        &self,
+        pr_key: &PrKey,
+        head_sha: &str,
+        base_branch: &str,
+        merge_queue: bool,
+        method: Option<MergeMethod>,
+        stale: bool,
+        error_fallback: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let c = self.colors;
+        let detail = self.snapshot.pr_details.get(pr_key);
+        let target_clean = clean(base_branch);
+        let mut form = col()
+            .gap(px(11.))
+            .child(bold(pr_key.slug(), 14., c.accent))
+            .when(!target_clean.is_empty(), |e| {
+                let target = format!("Target · {target_clean}");
+                e.child(
+                    mono(&target, 13., c.second)
+                        .id("merge-target")
+                        .role(Role::Label)
+                        .aria_label(target)
+                        .test_support(),
+                )
+            })
+            .child(
+                mono(head_sha, 13., c.second)
+                    .p(px(10.))
+                    .bg(rgb(c.side))
+                    .rounded(px(6.)),
+            );
+
+        let merge_pending = self.merge_pending_for(pr_key);
+        let allowed_methods = detail
+            .and_then(|d| d.pull_request.repo_merge_methods)
+            .map(RepoMergeMethods::allowed_methods)
+            .unwrap_or_default();
+        if merge_queue {
+            form = form.child(label("Method   ·   GitHub merge queue", 14., c.second));
+        } else if allowed_methods.len() > 1 {
+            let mut seg = row()
+                .id("merge-method-selector")
+                .test_support()
+                .flex_shrink_0()
+                .h(ACTION_HEIGHT)
+                .p(px(2.))
+                .gap(px(2.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(c.cut))
+                .bg(rgb(c.side));
+            for allowed in allowed_methods {
+                let title = allowed.label();
+                let selected = method == Some(allowed);
+                let cell = row().w(px(82.)).h_full().rounded(px(5.)).justify_center();
+                let cell = if selected {
+                    cell.bg(rgb(if gpui_cn::Theme::global(cx).is_dark() {
+                        c.rim
+                    } else {
+                        c.paper
+                    }))
+                    .child(bold(title, 13., c.ink))
+                } else {
+                    cell.hover(|e| e.bg(rgb(c.hover)))
+                        .child(label(title, 13., c.sub))
+                };
+                if stale || merge_pending {
+                    seg = seg.child(cell.id(format!("merge-method-{title}")));
+                } else {
+                    seg = seg.child(self.control(
+                        title,
+                        cell,
+                        Intent::SelectMergeMethod(allowed),
+                        cx,
+                    ));
+                }
+            }
+            form = form.child(
+                row()
+                    .gap(px(10.))
+                    .child(bold("Method", 13., c.second))
+                    .child(seg),
+            );
+        } else if let Some(&only) = allowed_methods.first() {
+            form = form.child(label(
+                format!("Method   ·   {}", only.label()),
+                14.,
+                c.second,
+            ));
+        }
+
+        if let Some(d) = detail {
+            let pr = &d.pull_request;
+            for entry in riposte_core::pull::readiness_items(pr) {
+                let color = match entry.state {
+                    riposte_core::pull::ReadinessState::Pass => c.second,
+                    riposte_core::pull::ReadinessState::Pending => c.need,
+                    riposte_core::pull::ReadinessState::Fail => c.bad,
+                };
+                let prefix = match entry.kind {
+                    riposte_core::pull::ReadinessKind::Checks => "Checks",
+                    riposte_core::pull::ReadinessKind::Approvals
+                    | riposte_core::pull::ReadinessKind::ChangesRequested => "Reviews",
+                    riposte_core::pull::ReadinessKind::Threads => "Threads",
+                    riposte_core::pull::ReadinessKind::Mergeability
+                    | riposte_core::pull::ReadinessKind::Draft
+                    | riposte_core::pull::ReadinessKind::StackedBase => "Status",
+                    riposte_core::pull::ReadinessKind::Completeness => "Details",
+                };
+                form = form.child(label(format!("{prefix}   ·   {}", entry.label), 14., color));
+            }
+        }
+
+        let live_state = if stale {
+            Err(same_direct_merge(
+                &self.snapshot,
+                pr_key,
+                head_sha,
+                base_branch,
+                merge_queue,
+                method,
+            )
+            .err()
+            .unwrap_or("This PR is no longer ready to merge. Close and re-check."))
+        } else {
+            same_direct_merge(
+                &self.snapshot,
+                pr_key,
+                head_sha,
+                base_branch,
+                merge_queue,
+                method,
+            )
+        };
+
+        let can_defend_fallback = error_fallback.is_some()
+            && self
+                .snapshot
+                .board
+                .items
+                .iter()
+                .find(|i| &i.key == pr_key)
+                .is_some_and(|i| i.eligible_workflows.contains(&WorkflowKind::Defend))
+            && detail.is_some_and(|d| d.session.as_ref().is_none_or(|s| s.session.stopped));
+
+        let mut footer = row().gap(px(8.)).justify_end();
+        if can_defend_fallback {
+            footer = footer.child(self.button(
+                "Start Defend",
+                Intent::FallbackDefendFromMerge(pr_key.clone()),
+                cx,
+            ));
+        }
+
+        if merge_pending {
+            return form.child(label("Merging pull request…", 14., c.sub));
+        }
+        if let Err(reason) = live_state {
+            form = form.child(bold(reason, 14., c.bad));
+            return if can_defend_fallback {
+                form.child(footer)
+            } else {
+                form
+            };
+        }
+        if self.snapshot.refresh.signed_out {
+            return form.child(bold("Signed out. Run gh auth login.", 14., c.bad));
+        }
+        if self.snapshot.refresh.offline_since.is_some() {
+            return form.child(bold(
+                "Offline · Reconnect to merge this pull request.",
+                14.,
+                c.bad,
+            ));
+        }
+        if !merge_queue && method.is_none() {
+            return form.child(label("Loading repository merge settings…", 14., c.sub));
+        }
+
+        let confirm_label = if merge_queue {
+            "Add to merge queue"
+        } else {
+            "Confirm merge"
+        };
+        footer = footer.child(self.primary(
+            confirm_label,
+            direct_merge_action(pr_key, head_sha, base_branch, method),
+            cx,
+        ));
+        form.child(footer)
     }
 
     fn hold_form(
@@ -817,6 +1241,17 @@ impl Inbox {
             }
         } else if let (Some(d), Some(item)) = (self.current(), self.item()) {
             let key = &item.key;
+            if can_direct_merge(d, item, self.snapshot.captured_at) {
+                commands.push((
+                    if d.pull_request.merge_queue_enabled {
+                        "Add to merge queue…"
+                    } else {
+                        "Merge pull request…"
+                    },
+                    self.hint(K::Merge),
+                    Show(open_merge_dialog(d)),
+                ));
+            }
             if d.session.as_ref().is_none_or(|s| s.session.stopped) {
                 for &kind in &item.eligible_workflows {
                     let names = match kind {
@@ -988,6 +1423,7 @@ impl Inbox {
                     .child(row().justify_end().child(button))
             };
         let hold_heading;
+        let merge_heading;
         let (heading, form) = match d {
             Dialog::Hold {
                 plan,
@@ -1005,6 +1441,30 @@ impl Inbox {
                 (
                     hold_heading.as_str(),
                     self.hold_form(plan, *agent, *defer, *stale, cx),
+                )
+            }
+            Dialog::Merge {
+                pr_key,
+                head_sha,
+                base_branch,
+                merge_queue,
+                method,
+                stale,
+                error_fallback,
+            } => {
+                merge_heading = direct_merge_heading(base_branch, *merge_queue, *method);
+                (
+                    merge_heading.as_str(),
+                    self.merge_form(
+                        pr_key,
+                        head_sha,
+                        base_branch,
+                        *merge_queue,
+                        *method,
+                        *stale,
+                        error_fallback.as_deref(),
+                        cx,
+                    ),
                 )
             }
             Dialog::Ask(q, a) => ("Reply to agent", self.question(q, *a, cx)),

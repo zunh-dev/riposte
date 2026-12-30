@@ -1144,7 +1144,7 @@ finish = "auto"</code></pre>
         <a class="anchor-link" href="#cfg-keys" aria-label="Link to custom keybindings"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Bind any of the 57 action names in the <a href="#keymap">Keymap</a> to a single key string or an array of key strings, replacing that action’s defaults—for example <code>browser = "b"</code> or <code>up = ["up", "k"]</code>. See <a href="#editing-keys">remapping rules</a> for reserved Enter and printable-key constraints.
+        Bind any of the 58 action names in the <a href="#keymap">Keymap</a> to a single key string or an array of key strings, replacing that action’s defaults—for example <code>browser = "b"</code> or <code>up = ["up", "k"]</code>. See <a href="#editing-keys">remapping rules</a> for reserved Enter and printable-key constraints.
       </p>
 
     </section>
@@ -1185,6 +1185,7 @@ finish = "auto"</code></pre>
             <tr><td><kbd>f</kbd></td><td>Start Flèche on bot PR in hold mode</td><td><code>fleche</code></td></tr>
             <tr><td><kbd>F</kbd></td><td>Start Flèche on bot PR in auto mode</td><td><code>fleche_auto</code></td></tr>
             <tr><td><kbd>g</kbd></td><td>Open commit-pinned Go ahead review</td><td><code>go_ahead</code></td></tr>
+            <tr><td><kbd>M</kbd></td><td>Open commit-pinned direct Merge for your own ready PR</td><td><code>merge</code></td></tr>
             <tr><td><kbd>n</kbd></td><td>Open Not yet deferral dialog</td><td><code>not_yet</code></td></tr>
             <tr><td><kbd>x</kbd></td><td>Open Stop session confirmation</td><td><code>stop</code></td></tr>
             <tr><td><kbd>p</kbd></td><td>Pick agent for next launch</td><td><code>pick_agent</code></td></tr>
@@ -1701,7 +1702,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
       </h2>
       <div class="callout">
         <p class="callout-title"><svg aria-hidden="true"><use href="#note"/></svg>Operational boundary</p>
-        <p>Riposte only reads GitHub. Coding agents run with your workstation and <code>gh</code> permissions and can post reviews, push commits, approve, or merge. Holds are cooperative rather than a cryptographic lock—keep GitHub branch protection enabled. Closing the dashboard does not stop running agents. Anyone holding an unlocked phone paired with Rex can interact with an open session, and local weekly reports contain work metadata that you should review before sharing.</p>
+        <p>Riposte’s GitHub GraphQL queries are strictly read-only. The sole direct GitHub write is an explicitly confirmed, commit-pinned <code>gh pr merge --match-head-commit</code> for an idle, ready-to-merge PR you authored. Coding agents run with your workstation and <code>gh</code> permissions and can post reviews, push commits, approve, or merge. Holds are cooperative rather than a cryptographic lock—keep GitHub branch protection enabled. Closing the dashboard does not stop running agents. Anyone holding an unlocked phone paired with Rex can interact with an open session, and local weekly reports contain work metadata that you should review before sharing.</p>
       </div>
 
       <h3 id="permissions" class="docs-subhead">
@@ -1725,7 +1726,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
         <a class="anchor-link" href="#outbound" aria-label="Link to Outbound traffic"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Riposte sends zero product telemetry, analytics, crash reports, or unsolicited update checks, and never publishes weekly reports. Outbound traffic from Riposte itself consists solely of read-only GitHub queries via <code>gh</code> and—only when you explicitly request a weekly prose draft with Claude—sanitized weekly facts (PR titles, GitHub URLs, wait actors, and aggregate metrics; no source code or comment bodies) passed to local <code>claude</code> with tools disabled. Launched coding agents make their own normal provider and GitHub traffic under your workstation credentials. (Note: visiting this static documentation website sends ordinary HTTPS page requests to Cloudflare with zero cookies or client telemetry.)
+        Riposte sends zero product telemetry, analytics, crash reports, or unsolicited update checks, and never publishes weekly reports. Outbound traffic from Riposte itself consists of read-only GitHub GraphQL queries via <code>gh</code>, an explicitly confirmed commit-pinned <code>gh pr merge --match-head-commit</code> when you directly merge your own ready-to-merge PR, and—only when you explicitly request a weekly prose draft with Claude—sanitized weekly facts (PR titles, GitHub URLs, wait actors, and aggregate metrics; no source code or comment bodies) passed to local <code>claude</code> with tools disabled. Launched coding agents make their own normal provider and GitHub traffic under your workstation credentials. (Note: visiting this static documentation website sends ordinary HTTPS page requests to Cloudflare with zero cookies or client telemetry.)
       </p>
 
     </section>

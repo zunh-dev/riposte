@@ -106,6 +106,8 @@ pub enum AttentionReason {
     NoReviewerRequested,
     /// Your PR is approved, green, and ready to merge.
     ReadyToMerge,
+    /// PR is already queued in GitHub's merge queue.
+    InMergeQueue,
     /// Bot-authored package update requires approval/review.
     ReviewPackageUpdate,
     /// Bot-authored package update is ready to review and land.
@@ -246,6 +248,8 @@ pub enum RowClauseKind {
     MergeStatusUnknown,
     /// Own PR ready to merge.
     ReadyToMerge,
+    /// PR queued in GitHub's merge queue.
+    InMergeQueue,
     /// Teammate pushed commits requiring re-review.
     ReviewChanges,
     /// Direct or team review requested.
@@ -1743,6 +1747,26 @@ fn classify_author_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
         };
     }
 
+    // 13b. Already queued in GitHub's merge queue
+    if pr.in_merge_queue {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::InMergeQueue,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::InMergeQueue,
+                    RowClauseTone::Quiet,
+                    "In merge queue",
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
     // 14. Merge ready
     if is_merge_ready(pr) {
         return Classification {
@@ -2018,6 +2042,26 @@ fn classify_lander_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
                     RowClauseKind::MergeStatusUnknown,
                     RowClauseTone::Quiet,
                     "Checking merge status",
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: pr.updated_at,
+            session_provider: None,
+        };
+    }
+
+    // 14b. Already queued in GitHub's merge queue
+    if pr.in_merge_queue {
+        return Classification {
+            group: AttentionGroup::Waiting,
+            reason: AttentionReason::InMergeQueue,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::InMergeQueue,
+                    RowClauseTone::Quiet,
+                    "In merge queue",
                 ),
                 secondary: None,
                 activity: None,
@@ -2867,6 +2911,9 @@ mod tests {
             review_threads: vec![],
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![],
         }
     }

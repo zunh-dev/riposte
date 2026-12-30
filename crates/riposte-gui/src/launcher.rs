@@ -141,11 +141,29 @@ impl Inbox {
             .items(move |_, _| entries.clone())
     }
 
+    pub fn launch_displayed_workflow(&self, d: &PrDetailSnapshot, item: &BoardItem) -> Intent {
+        let Some(&primary) = item.eligible_workflows.first() else {
+            return Intent::Explain("This PR is already merged.");
+        };
+        let (workflow, finish) = self.launch_options(d, primary);
+        let choice = self.overrides.get(&item.key).copied();
+        if finish == FinishMode::Auto {
+            Intent::Show(Dialog::Launch(
+                item.key.clone(),
+                workflow,
+                choice.unwrap_or(d.next_launch.provider),
+            ))
+        } else {
+            decisions::launch(&item.key, workflow, choice, FinishMode::Hold)
+        }
+    }
+
     pub fn launcher(
         &self,
         d: &PrDetailSnapshot,
         item: &BoardItem,
         agent: AgentProvider,
+        secondary: bool,
         cx: &Context<Self>,
     ) -> Div {
         let Some(&primary) = item.eligible_workflows.first() else {
@@ -205,14 +223,21 @@ impl Inbox {
         } else {
             format!("Start {}", workflow_name(workflow))
         };
-        let start = primary_body(c)
-            .min_w(px(if multiple { 96. } else { 124. }))
-            .child(glyph.draw(16., c.on_fill))
-            .child(bold(&title, 13., c.on_fill).whitespace_nowrap());
+        let start = if secondary {
+            action_body(c)
+                .min_w(px(if multiple { 96. } else { 124. }))
+                .child(glyph.draw(16., c.second))
+                .child(bold(&title, 13., c.second).whitespace_nowrap())
+        } else {
+            primary_body(c)
+                .min_w(px(if multiple { 96. } else { 124. }))
+                .child(glyph.draw(16., c.on_fill))
+                .child(bold(&title, 13., c.on_fill).whitespace_nowrap())
+        };
         controls = controls
             .child(modes.id("finish-selector").test_support())
             .child(space())
-            .child(self.control(title, start, self.pr_action(Binding::Main), cx));
+            .child(self.control(title, start, self.launch_displayed_workflow(d, item), cx));
         col()
             .gap(px(9.))
             .py(px(14.))

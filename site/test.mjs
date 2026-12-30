@@ -450,12 +450,12 @@ try {
   assert.ok(pagesPreviewHome.includes('<meta name="robots" content="noindex, nofollow">'));
   console.log("PASS 4: Preview builds (Workers CI & Pages fallback) add noindex while preserving production canonicals");
 
-  // 5. Verify all 57 keymap names, all CLI anchors + static TOC links, OS/install coverage, and exact MP4 codec probe
+  // 5. Verify all 58 keymap names, all CLI anchors + static TOC links, OS/install coverage, and exact MP4 codec probe
   const keymapNames = [
     "up", "down", "previous_team", "next_team",
     "team_0", "team_1", "team_2", "team_3", "team_4", "team_5", "team_6", "team_7", "team_8", "team_9",
     "main", "details", "start", "start_auto", "fleche", "fleche_auto",
-    "go_ahead", "not_yet", "stop", "pick_agent", "agent", "browser",
+    "go_ahead", "merge", "not_yet", "stop", "pick_agent", "agent", "browser",
     "find", "more", "refresh", "week", "notices", "help", "quit",
     "previous_week", "next_week", "write_report", "open_report",
     "option_1", "option_2", "option_3", "option_4",
@@ -464,7 +464,7 @@ try {
     "send", "apply_filter", "previous_result", "next_result",
     "scroll_up", "scroll_down", "page_up", "page_down", "back",
   ];
-  assert.equal(keymapNames.length, 57);
+  assert.equal(keymapNames.length, 58);
   for (const name of keymapNames) {
     assert.ok(docsHtml.includes(`<code>${name}</code>`), `Missing keymap name in docs: ${name}`);
   }
@@ -553,7 +553,7 @@ try {
     siteJs.includes(`codecs="${darkCodec}"`),
     `site.js must probe exact encoded MP4 codec "${darkCodec}"`
   );
-  console.log(`PASS 5: 57 keymap names, CLI anchors/TOC, OS/install coverage, and MP4 codec probe (${darkCodec})`);
+  console.log(`PASS 5: 58 keymap names, CLI anchors/TOC, OS/install coverage, and MP4 codec probe (${darkCodec})`);
 
   // 6. Dynamic release bump & mismatch failure test (never hardcodes current version)
   const currentVersion = readCurrentVersion();

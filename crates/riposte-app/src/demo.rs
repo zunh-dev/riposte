@@ -22,7 +22,8 @@ use riposte_core::board::{BoardContext, DEFAULT_RESPOND_WITHIN_SECS, assign_team
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
     CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-    PullRequest, Review, ReviewRequest, ReviewThreadSummary, ReviewVerdict, Viewer,
+    PullRequest, RepoMergeMethods, Review, ReviewRequest, ReviewThreadSummary, ReviewVerdict,
+    Viewer, is_merge_ready,
 };
 use riposte_core::week::{
     IsoWeek, ProviderParticipation, StuckPr, TrendDirection as CoreTrendDirection,
@@ -37,8 +38,9 @@ use crate::agent::{
 use crate::backend::{
     ActionOutcome, ActionOutcomeKind, ActionOutcomeRecord, ActionStateSnapshot, AlertsSnapshot,
     AutoExposureSnapshot, BackendError, BackfillState, ConfigSnapshot, DashboardSnapshot,
-    PrDetailSnapshot, RefreshSnapshot, ReportSnapshot, ReportStatus, SessionSnapshot, UiBackend,
-    UserAction, WeekSnapshot, compute_observed_pr_counts, merge_newest_first_history,
+    DirectMergeRequest, PrDetailSnapshot, RefreshSnapshot, ReportSnapshot, ReportStatus,
+    SessionSnapshot, UiBackend, UserAction, WeekSnapshot, compute_observed_pr_counts,
+    merge_newest_first_history,
 };
 use crate::config::{
     AgentConfig, AlertsConfig, Config, Keymap, LookConfig, MeConfig, RefreshConfig, RepoConfig,
@@ -342,6 +344,7 @@ impl DemoState {
             },
             UserAction::AnswerQuestion { request } => self.apply_answer_question(request),
             UserAction::DecideHold { request } => self.apply_decide_hold(request),
+            UserAction::MergePullRequest { request } => self.apply_merge_pull_request(&request),
             UserAction::LoadWeek { iso_week } => {
                 let current_demo = IsoWeek::parse(DEMO_ISO_WEEK)
                     .unwrap_or_else(|_| IsoWeek::from_timestamp_in_tz(self.now, &self.time_zone));
@@ -761,6 +764,131 @@ impl DemoState {
     }
 
     #[allow(clippy::too_many_lines)]
+    fn apply_merge_pull_request(&mut self, request: &DirectMergeRequest) -> ActionOutcome {
+        if !is_valid_full_sha(&request.head_sha) {
+            return ActionOutcome::Refused {
+                message: "Cannot merge without a verified 40-character commit SHA.".to_owned(),
+            };
+        }
+        let has_active_session = self
+            .sessions
+            .values()
+            .any(|s| s.pr_key == request.pr_key && !s.stopped);
+        let has_open_hold = self
+            .holds
+            .values()
+            .any(|h| h.pr_key == request.pr_key && h.is_open());
+        let has_open_question = self
+            .questions
+            .values()
+            .any(|q| q.pr_key == request.pr_key && q.is_open());
+        if has_active_session || has_open_hold || has_open_question {
+            return ActionOutcome::Refused {
+                message: "An active agent session is already handling this pull request."
+                    .to_owned(),
+            };
+        }
+        let Some(pr) = self.prs.get_mut(&request.pr_key) else {
+            return ActionOutcome::Stale {
+                message: "Pull request is no longer available.".to_owned(),
+            };
+        };
+        if !self.viewer.is_login(&pr.author) {
+            return ActionOutcome::Refused {
+                message: "Direct merge is only available for your own pull requests.".to_owned(),
+            };
+        }
+        match pr.state {
+            PrLifecycleState::Merged => {
+                return ActionOutcome::Stale {
+                    message: "Pull request is already merged.".to_owned(),
+                };
+            }
+            PrLifecycleState::Closed => {
+                return ActionOutcome::Stale {
+                    message: "Pull request is closed. Nothing merged.".to_owned(),
+                };
+            }
+            PrLifecycleState::Draft => {
+                return ActionOutcome::Stale {
+                    message: "Pull request is a draft. Nothing merged.".to_owned(),
+                };
+            }
+            PrLifecycleState::Open => {}
+        }
+        if pr.head_sha != request.head_sha {
+            return ActionOutcome::Stale {
+                message: "New commit pushed. Nothing merged.".to_owned(),
+            };
+        }
+        if pr.base_branch != request.base_branch {
+            return ActionOutcome::Stale {
+                message: "Target branch changed. Nothing merged.".to_owned(),
+            };
+        }
+        if pr.in_merge_queue {
+            return ActionOutcome::Stale {
+                message: "Pull request is already in the merge queue.".to_owned(),
+            };
+        }
+        if !is_merge_ready(pr) {
+            return ActionOutcome::Stale {
+                message: "Pull request is no longer ready to merge. Nothing merged.".to_owned(),
+            };
+        }
+        if pr.merge_queue_enabled {
+            if request.method.is_some() {
+                return ActionOutcome::Stale {
+                    message: "Target branch requires a merge queue. Reopen merge confirmation."
+                        .to_owned(),
+                };
+            }
+            pr.in_merge_queue = true;
+            pr.updated_at = self.now;
+            return ActionOutcome::Accepted {
+                message: format!(
+                    "Added {} to the merge queue for {} (demo).",
+                    request.pr_key.slug(),
+                    clean_single_line(&pr.base_branch)
+                ),
+            };
+        }
+        let Some(method) = request.method else {
+            return ActionOutcome::Refused {
+                message: "Choose a merge method before confirming.".to_owned(),
+            };
+        };
+        let Some(allowed) = pr.repo_merge_methods else {
+            return ActionOutcome::Refused {
+                message: "Repository merge settings are unavailable.".to_owned(),
+            };
+        };
+        if !allowed.allows(method) {
+            return ActionOutcome::Stale {
+                message: "Selected merge method is not allowed by this repository.".to_owned(),
+            };
+        }
+
+        let target_base = clean_single_line(&pr.base_branch);
+        pr.state = PrLifecycleState::Merged;
+        pr.merged_at = Some(self.now);
+        pr.updated_at = self.now;
+        pr.timeline.push(PrEvent {
+            id: format!("demo-merge-{}", request.pr_key.number()),
+            at: self.now,
+            kind: PrEventKind::Merged {
+                by: Some(self.viewer.login.clone()),
+            },
+        });
+        ActionOutcome::Accepted {
+            message: format!(
+                "Merged {} into {target_base} (demo).",
+                request.pr_key.slug()
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn build_snapshot(&mut self) -> DashboardSnapshot {
         self.generation = self.generation.saturating_add(1);
 
@@ -1036,6 +1164,9 @@ fn build_initial_demo_state() -> DemoState {
             ],
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![
                 PrEvent {
                     id: "web95-1".to_owned(),
@@ -1191,6 +1322,9 @@ fn build_initial_demo_state() -> DemoState {
             ],
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![
                 PrEvent {
                     id: "api121-1".to_owned(),
@@ -1313,6 +1447,9 @@ fn build_initial_demo_state() -> DemoState {
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![PrEvent {
                 id: "kit64-1".to_owned(),
                 at: demo_ts(-18 * 60),
@@ -1390,6 +1527,9 @@ fn build_initial_demo_state() -> DemoState {
             ],
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![
                 PrEvent {
                     id: "api118-1".to_owned(),
@@ -1484,6 +1624,9 @@ fn build_initial_demo_state() -> DemoState {
             ],
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![PrEvent {
                 id: "web98-1".to_owned(),
                 at: demo_ts(-10 * 60),
@@ -1556,6 +1699,9 @@ fn build_initial_demo_state() -> DemoState {
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: Vec::new(),
         },
     );
@@ -1604,6 +1750,9 @@ fn build_initial_demo_state() -> DemoState {
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![
                 PrEvent {
                     id: "kit72-1".to_owned(),
@@ -1757,6 +1906,9 @@ fn build_initial_demo_state() -> DemoState {
                 review_threads: Vec::new(),
                 threads_truncated: false,
                 reviews_truncated: false,
+                repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+                merge_queue_enabled: false,
+                in_merge_queue: false,
                 timeline,
             },
         );
@@ -2332,6 +2484,9 @@ pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
         review_threads: Vec::new(),
         threads_truncated: false,
         reviews_truncated: false,
+        repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
+        merge_queue_enabled: false,
+        in_merge_queue: false,
         timeline: Vec::new(),
     };
 

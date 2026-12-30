@@ -11,6 +11,7 @@ pub mod demo;
 pub mod flows;
 pub mod github;
 pub mod host;
+pub mod merge;
 pub mod program;
 pub mod report;
 pub mod settings;

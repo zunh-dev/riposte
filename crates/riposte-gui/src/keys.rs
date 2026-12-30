@@ -205,7 +205,9 @@ impl Inbox {
             Some(Dialog::Picker(_)) => F::Picker,
             Some(Dialog::Ask(..)) => F::Question,
             Some(Dialog::Hold { defer: true, .. }) => F::NotYet,
-            Some(Dialog::Hold { .. } | Dialog::Launch(..) | Dialog::Quit) => F::GoAhead,
+            Some(
+                Dialog::Hold { .. } | Dialog::Merge { .. } | Dialog::Launch(..) | Dialog::Quit,
+            ) => F::GoAhead,
             Some(Dialog::Session(_)) => F::Stop,
             Some(Dialog::Notices) => F::AutoNotice,
             Some(Dialog::Help | Dialog::Report(_) | Dialog::ReleaseNotes(_)) => F::Dialog,
@@ -213,6 +215,29 @@ impl Inbox {
             None => F::Board,
         };
         let Some(action) = self.snapshot.config.keymap.action_for(context, code) else {
+            // Allow `1`/`2`/`3` to pick an allowed merge method inside Confirm merge when
+            // those keys do not collide with any GoAhead binding.
+            if let Some(Dialog::Merge {
+                pr_key,
+                merge_queue: false,
+                stale: false,
+                ..
+            }) = &self.dialog
+                && !ev.is_held
+                && !self.merge_pending_for(pr_key)
+                && let Some(opt_action) = self.snapshot.config.keymap.action_for(F::Picker, code)
+                && let Some(index) = OPTIONS.iter().position(|&k| k == opt_action)
+                && let Some(method) = self
+                    .snapshot
+                    .pr_details
+                    .get(pr_key)
+                    .and_then(|d| d.pull_request.repo_merge_methods)
+                    .and_then(|allowed| allowed.allowed_methods().get(index).copied())
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                self.act(Intent::SelectMergeMethod(method), w, cx);
+            }
             return;
         };
         cx.stop_propagation();
@@ -357,9 +382,27 @@ impl Inbox {
                     },
                 );
             }
+            K::Merge => {
+                if item.group == AttentionGroup::DoneToday {
+                    return Explain("This PR is already merged.");
+                }
+                if decisions::can_direct_merge(d, item, self.snapshot.captured_at) {
+                    return Show(decisions::open_merge_dialog(d));
+                }
+                if session.is_some() {
+                    return Explain("An active agent session is already handling this PR.");
+                }
+                if item.role != riposte_core::agent::Role::Author {
+                    return Explain("Direct merge is only available for your own PRs.");
+                }
+                return Explain("This PR is not ready to merge yet.");
+            }
             K::Main => {
                 if let Some(q) = &d.open_question {
                     return Show(Dialog::Ask(Box::new(q.clone()), provider));
+                }
+                if decisions::can_direct_merge(d, item, self.snapshot.captured_at) {
+                    return Details;
                 }
                 let Some(kind) = primary
                     .filter(|_| decisions::active_hold(d, self.snapshot.captured_at).is_none())
@@ -429,6 +472,33 @@ impl Inbox {
                     decide(plan, HoldDecision::Go)
                 } else {
                     Explain("Scroll to the bottom to review the full plan before confirming.")
+                }
+            }
+            (
+                Dialog::Merge {
+                    pr_key,
+                    head_sha,
+                    base_branch,
+                    merge_queue,
+                    method,
+                    stale: false,
+                    ..
+                },
+                K::Confirm,
+            ) => {
+                if self.merge_pending_for(pr_key) {
+                    return None;
+                }
+                if self.snapshot.refresh.signed_out {
+                    Explain("Signed out. Run gh auth login.")
+                } else if self.snapshot.refresh.offline_since.is_some() {
+                    Explain("Offline · Reconnect to merge this pull request.")
+                } else if !merge_queue && method.is_none() {
+                    Explain("Loading repository merge settings…")
+                } else if bottom() {
+                    decisions::direct_merge_action(pr_key, head_sha, base_branch, *method)
+                } else {
+                    Explain("Scroll to the bottom to review the merge details before confirming.")
                 }
             }
             (
@@ -512,6 +582,7 @@ impl Inbox {
                     ("Attack / Defend with Ask first", &[Start][..]),
                     ("Attack / Defend with Auto", &[StartAuto]),
                     ("Flèche · Ask first / Auto", &[Fleche, FlecheAuto]),
+                    ("Direct merge ready PR", &[Merge]),
                     (
                         "Review plan / Not yet / Stop session",
                         &[GoAhead, NotYet, Stop],

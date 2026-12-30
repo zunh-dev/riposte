@@ -271,11 +271,24 @@ impl Inbox {
                     self.focus.focus(window, cx);
                 }
                 self.dialog_generation = self.dialog_generation.wrapping_add(1);
+                let merge_refresh_key = match &dialog {
+                    Dialog::Merge { pr_key, .. } if !self.snapshot.is_demo => Some(pr_key.clone()),
+                    _ => None,
+                };
                 let settings = dialog == Dialog::Settings;
                 self.dialog = Some(dialog);
                 self.settings = None;
                 if settings {
                     self.open_settings(window, cx);
+                }
+                if let Some(pr_key) = merge_refresh_key {
+                    self.dispatch(
+                        UserAction::Refresh {
+                            force_pr: Some(pr_key),
+                        },
+                        window,
+                        cx,
+                    );
                 }
             }
             OpenSettingsPage(page) => {
@@ -290,7 +303,12 @@ impl Inbox {
                 self.open_settings_on_page(page, window, cx);
             }
             Cancel => {
-                if self.settings.as_ref().is_some_and(|s| s.saving) {
+                if self.settings.as_ref().is_some_and(|s| s.saving)
+                    || matches!(
+                        &self.dialog,
+                        Some(Dialog::Merge { pr_key, .. }) if self.merge_pending_for(pr_key)
+                    )
+                {
                     return;
                 }
                 self.dialog_feedback = None;
@@ -325,6 +343,39 @@ impl Inbox {
                     self.launch_choice = Some(choice);
                     self.focus.focus(window, cx);
                 }
+            }
+            SelectMergeMethod(chosen) => {
+                let pending = matches!(
+                    &self.dialog,
+                    Some(Dialog::Merge { pr_key, .. }) if self.merge_pending_for(pr_key)
+                );
+                if !pending
+                    && let Some(Dialog::Merge {
+                        pr_key,
+                        merge_queue: false,
+                        method,
+                        stale: false,
+                        ..
+                    }) = &mut self.dialog
+                    && self
+                        .snapshot
+                        .pr_details
+                        .get(pr_key)
+                        .and_then(|d| d.pull_request.repo_merge_methods)
+                        .is_some_and(|allowed| allowed.allows(chosen))
+                {
+                    *method = Some(chosen);
+                }
+            }
+            FallbackDefendFromMerge(pr_key) => {
+                self.dialog = None;
+                self.dialog_feedback = None;
+                self.focus.focus(window, cx);
+                let choice = self.overrides.get(&pr_key).copied();
+                let intent =
+                    decisions::launch(&pr_key, WorkflowKind::Defend, choice, FinishMode::Hold);
+                self.act(intent, window, cx);
+                return;
             }
             Pick(key, provider) => {
                 if let Some(p) = provider {
@@ -467,8 +518,24 @@ impl Inbox {
                         | ActionOutcome::FocusedExternal { message },
                     ) => {
                         if !quiet {
+                            let merge_matches = match (&this.dialog, &action) {
+                                (
+                                    Some(Dialog::Merge {
+                                        pr_key,
+                                        head_sha,
+                                        base_branch,
+                                        ..
+                                    }),
+                                    UserAction::MergePullRequest { request },
+                                ) => {
+                                    *pr_key == request.pr_key
+                                        && *head_sha == request.head_sha
+                                        && *base_branch == request.base_branch
+                                }
+                                _ => false,
+                            };
                             let close_dialog = this.dialog.is_some()
-                                && this.dialog_generation == generation
+                                && (this.dialog_generation == generation || merge_matches)
                                 && (!matches!(
                                     action,
                                     UserAction::EmbeddedClosed { .. }
@@ -487,6 +554,14 @@ impl Inbox {
                                     "",
                                     notifications::NotificationTone::Success,
                                     Some(key),
+                                    cx,
+                                );
+                            } else if let UserAction::MergePullRequest { request } = &action {
+                                this.push_app_notification(
+                                    clean(&message),
+                                    "",
+                                    notifications::NotificationTone::Success,
+                                    Some(request.pr_key.clone()),
                                     cx,
                                 );
                             } else {
@@ -509,9 +584,49 @@ impl Inbox {
                             this.overrides.remove(pr_key);
                         }
                     }
-                    Ok(ActionOutcome::Stale { message } | ActionOutcome::Refused { message })
-                    | Err(message) => {
+                    Ok(ActionOutcome::Stale { message }) => {
                         let clean_msg = clean(&message);
+                        if let (
+                            UserAction::MergePullRequest { request },
+                            Some(Dialog::Merge {
+                                pr_key,
+                                head_sha,
+                                base_branch,
+                                stale,
+                                error_fallback,
+                                ..
+                            }),
+                        ) = (&action, &mut this.dialog)
+                            && *pr_key == request.pr_key
+                            && *head_sha == request.head_sha
+                            && *base_branch == request.base_branch
+                        {
+                            *stale = true;
+                            *error_fallback = Some(clean_msg.clone());
+                        }
+                        if this.dialog.is_some() {
+                            this.dialog_feedback = Some(clean_msg.clone());
+                        }
+                        this.push_feedback(clean_msg, notifications::NotificationTone::Error, cx);
+                    }
+                    Ok(ActionOutcome::Refused { message }) | Err(message) => {
+                        let clean_msg = clean(&message);
+                        if let (
+                            UserAction::MergePullRequest { request },
+                            Some(Dialog::Merge {
+                                pr_key,
+                                head_sha,
+                                base_branch,
+                                error_fallback,
+                                ..
+                            }),
+                        ) = (&action, &mut this.dialog)
+                            && *pr_key == request.pr_key
+                            && *head_sha == request.head_sha
+                            && *base_branch == request.base_branch
+                        {
+                            *error_fallback = Some(clean_msg.clone());
+                        }
                         if this.dialog.is_some() {
                             this.dialog_feedback = Some(clean_msg.clone());
                         }

@@ -4689,3 +4689,236 @@ fn review_regressions_repeat_permission_priority_layout_and_filter_sync(cx: &mut
         v.dialog.is_none() && v.snapshot.config.auto_exposure.is_none()
     });
 }
+
+#[gpui_kit::test]
+fn ready_author_pr_exposes_direct_merge_callout_modal_stale_freeze_and_defend_fallback(
+    cx: &mut TestAppContext,
+) {
+    use super::{Dialog, Intent};
+    use riposte_core::agent::MergeMethod;
+
+    let t = TestInbox::new(cx);
+    // Stop the active demo Claude session on acme/web-app#95 so it becomes an idle ready-to-merge author PR.
+    t.click(cx, "acme/web-app#95");
+    t.keys(cx, "x y");
+    t.wait(cx, |v, _| {
+        v.current()
+            .is_some_and(|d| d.pr_key.number() == 95 && d.session.is_none())
+    });
+    t.draw(cx);
+
+    // 1. Primary Merge… callout appears alongside secondary Start Defend; Enter stays read-only.
+    t.update(cx, |v, w, _| {
+        assert!(w.try_find("direct-merge-callout").is_some());
+        assert!(w.try_find("Merge…").is_some());
+        assert!(w.try_find("Start Defend").is_some());
+        assert!(matches!(v.pr_action(super::Binding::Main), Intent::Details));
+    });
+    t.keys(cx, "enter");
+    t.update(cx, |v, _, _| {
+        assert!(v.dialog.is_none());
+        assert!(v.details_focus);
+        assert!(v.current().unwrap().session.is_none());
+    });
+
+    // 2. Opening Merge… shows the Confirm merge modal with method selector, inert Enter, and y confirmation.
+    t.click(cx, "Merge…");
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::Merge {
+                method: Some(MergeMethod::Squash),
+                stale: false,
+                ..
+            })
+        ));
+        assert!(w.try_find("merge-target").is_some());
+        assert!(w.try_find("merge-method-selector").is_some());
+        assert!(w.try_find("Confirm merge").is_some());
+    });
+
+    // Plain Enter MUST NOT confirm a direct merge.
+    t.keys(cx, "enter");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(&v.dialog, Some(Dialog::Merge { .. })));
+    });
+
+    // Clicking Merge switches method cleanly; pressing `3` picks Rebase.
+    t.click(cx, "Merge");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::Merge {
+                method: Some(MergeMethod::Merge),
+                ..
+            })
+        ));
+    });
+    t.keys(cx, "3");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::Merge {
+                method: Some(MergeMethod::Rebase),
+                ..
+            })
+        ));
+    });
+
+    // 3. Stale commit update freezes the open modal without auto-closing and disables Confirm merge.
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let key = v.selected.clone().unwrap();
+        s.pr_details.get_mut(&key).unwrap().pull_request.head_sha =
+            "ffffffffffffffffffffffffffffffffffffffff".into();
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |v, w, _| {
+        assert!(matches!(&v.dialog, Some(Dialog::Merge { stale: true, .. })));
+        assert!(w.try_find("Confirm merge").is_none());
+    });
+
+    // 4. Refused error state renders Start Defend fallback button even while frozen.
+    t.update(cx, |v, _, cx| {
+        if let Some(Dialog::Merge { error_fallback, .. }) = &mut v.dialog {
+            *error_fallback = Some("Branch is out of date with main.".into());
+        }
+        v.dialog_feedback = Some("Branch is out of date with main.".into());
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("dialog-inline-feedback").is_some());
+        assert!(w.within("dialog-card").try_find("Start Defend").is_some());
+    });
+    t.keys(cx, "escape");
+
+    // 5. Reopen via `M` shortcut on fresh demo state, confirm with `y`, and verify PR moves to Done today.
+    t.update(cx, |v, w, cx| {
+        let fresh = v.client.subscribe().borrow().clone();
+        v.receive(fresh, w, cx);
+    });
+    t.draw(cx);
+    t.keys(cx, "shift-m");
+    t.draw(cx);
+    t.update(cx, |v, _, _| {
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::Merge {
+                method: Some(MergeMethod::Squash),
+                stale: false,
+                ..
+            })
+        ));
+    });
+    t.keys(cx, "y");
+    t.wait(cx, |v, _| {
+        v.dialog.is_none()
+            && v.snapshot
+                .board
+                .items
+                .iter()
+                .any(|i| i.key.number() == 95 && i.group == AttentionGroup::DoneToday)
+    });
+
+    // Verify Start Defend from fallback intent launches Defend cleanly on an idle author PR.
+    t.click(cx, "category-Waiting");
+    t.draw(cx);
+    t.update(cx, |v, w, cx| {
+        let key = v.selected.clone().unwrap();
+        v.act(Intent::FallbackDefendFromMerge(key), w, cx);
+    });
+    t.wait(cx, |v, _| {
+        v.current()
+            .and_then(|d| d.session.as_ref())
+            .is_some_and(|s| s.session.role == riposte_core::agent::Role::Author)
+    });
+}
+
+#[gpui_kit::test]
+fn direct_merge_modal_blocks_cancel_and_method_change_while_pending_and_explains_offline_y(
+    cx: &mut TestAppContext,
+) {
+    use super::{Dialog, Intent};
+    use riposte_core::agent::MergeMethod;
+
+    let t = TestInbox::new(cx);
+    t.click(cx, "acme/web-app#95");
+    t.keys(cx, "x y");
+    t.wait(cx, |v, _| {
+        v.current()
+            .is_some_and(|d| d.pr_key.number() == 95 && d.session.is_none())
+    });
+    t.draw(cx);
+    t.keys(cx, "shift-m");
+    t.draw(cx);
+
+    // 1. Pressing `y` while offline explains the offline block instead of "The decision changed".
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        s.refresh.offline_since = Some(s.captured_at);
+        v.receive(Arc::new(s), w, cx);
+    });
+    t.draw(cx);
+    t.keys(cx, "y");
+    t.update(cx, |v, _, _| {
+        assert!(matches!(&v.dialog, Some(Dialog::Merge { .. })));
+        let msg = v
+            .dialog_feedback
+            .as_deref()
+            .or_else(|| {
+                v.notifications
+                    .entries()
+                    .last()
+                    .map(|toast| toast.title.as_str())
+            })
+            .unwrap_or_default();
+        assert!(
+            msg.contains("Offline"),
+            "expected offline feedback on y, got {msg:?}"
+        );
+    });
+
+    // Restore online snapshot and simulate an in-flight merge for this PR.
+    t.update(cx, |v, w, cx| {
+        let fresh = v.client.subscribe().borrow().clone();
+        v.receive(fresh, w, cx);
+        let Some(Dialog::Merge {
+            pr_key,
+            head_sha,
+            base_branch,
+            method,
+            ..
+        }) = v.dialog.clone()
+        else {
+            panic!("expected Dialog::Merge");
+        };
+        v.pending
+            .push(riposte_app::backend::UserAction::MergePullRequest {
+                request: riposte_app::backend::DirectMergeRequest {
+                    pr_key,
+                    head_sha,
+                    base_branch,
+                    method,
+                },
+            });
+        cx.notify();
+    });
+    t.draw(cx);
+
+    // 2. While pending, Esc/Cancel and method switches (`2`, SelectMergeMethod) MUST be ignored.
+    t.keys(cx, "escape");
+    t.keys(cx, "2");
+    t.update(cx, |v, w, cx| {
+        v.act(Intent::SelectMergeMethod(MergeMethod::Rebase), w, cx);
+        assert!(matches!(
+            &v.dialog,
+            Some(Dialog::Merge {
+                method: Some(MergeMethod::Squash),
+                ..
+            })
+        ));
+    });
+}

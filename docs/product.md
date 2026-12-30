@@ -43,7 +43,7 @@ Riposte is strictly a personal tool: no hosted server, no shared accounts, no te
 4. **Plain words over status codes.** Every status reads like a colleague talking to you, never raw API enums.
 5. **Color and emoji assist; words carry meaning.** Stripping all color and emoji loses zero information.
 6. **Choose where to work.** Both interfaces support keyboard triage. The desktop Inbox keeps agents next to the PR. The terminal works on its own and adds tabs, notifications and a phone layout in Rex.
-7. **Local-only and read-only toward GitHub.** Data stays in a user-only local SQLite database, and Riposte's own code never mutates GitHub.
+7. **Local-only and read-only toward GitHub by default.** Data stays in a user-only local SQLite database, GraphQL access is strictly read-only, and Riposte never mutates GitHub unattended — the sole direct GitHub write is an explicitly confirmed, commit-pinned `gh pr merge` (`--match-head-commit`) for your own idle, already-ready PR.
 
 ## Which pull requests appear
 
@@ -157,7 +157,8 @@ Hold guarantees:
 - Choosing **Not yet** lets you attach a note (preset or custom, such as "wait for Thursday's release") so the agent acts on it and holds again later.
 - If a new commit, review, or status change arrives before you decide, the hold immediately turns **stale** and the agent re-evaluates — you never approve or merge unseen code.
 - The confirmation identifies the agent and shows the planned action, full commit, checks, approvals and impact. You see the complete proposed review for an approval and the method and destination for a merge. While the saved data catches up, confirmation stays disabled. If fresh evidence invalidates the plan, the dialog explains what changed and waits for dismissal. A reply or decision applies only to the version of the question or hold you saw, even when a replacement concerns the same commit.
-- Riposte itself never executes a GitHub write; it signals `GO <sha>` to the holding agent, which executes the action with commit-SHA verification (`--match-head-commit`).
+- Hold confirmation itself never writes to GitHub directly; it signals `GO <sha>` to the holding agent, which executes the action with commit-SHA verification (`--match-head-commit`).
+- For an idle, open, non-draft, non-stacked PR that you authored and that is already **Ready to merge**, Riposte also offers a direct **Merge…** action (`M`) alongside **Start Defend**. It opens a commit-pinned confirmation dialog (with repository-allowed merge methods and inert `Enter`), performs a fresh read-only GitHub verification, and runs `gh pr merge --match-head-commit <sha>` directly — falling back to one-click **Start Defend** if GitHub rejects the merge.
 
 ## Getting your attention
 
@@ -222,7 +223,7 @@ The [native Inbox](gui-design.md) groups work by queue and team. PRs identify wh
 ## Non-goals
 
 - Reviewing code, pushing commits, or fixing review comments inside Riposte itself.
-- Performing any GitHub or issue-tracker (Linear, Jira, etc.) mutations from Riposte's own code.
+- Performing reviews, approvals, comments, unattended GitHub writes, or issue-tracker (Linear, Jira, etc.) mutations from Riposte's own code.
 - Showing unrelated team-wide PRs or comparative developer statistics.
 - Running a background daemon when closed.
 - Supporting GitLab, Bitbucket, GitHub Enterprise Server, or native Windows in the initial 1.0 scope (macOS primary; Linux and Windows via WSL 2 supported; native Windows deferred until demand in `#36`).

@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use ratatui::layout::Rect;
 use riposte_core::agent::{
-    AgentProvider, HoldReadinessEvidence, HoldRecord, HoldVerification, QuestionRecord, Role,
-    TerminalPrompt,
+    AgentProvider, HoldReadinessEvidence, HoldRecord, HoldVerification, MergeMethod,
+    QuestionRecord, Role, TerminalPrompt,
 };
 use riposte_core::board::{AttentionGroup, BoardItem};
 use riposte_core::clean::{clean_multiline, clean_single_line};
@@ -444,6 +444,43 @@ impl GoAheadModalState {
     }
 }
 
+/// State of the commit-pinned direct Merge confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectMergeModalState {
+    /// Target pull request key.
+    pub pr_key: PrKey,
+    /// Exact 40-character commit SHA captured when opening.
+    pub head_sha: String,
+    /// Target base branch captured when opening.
+    pub base_branch: String,
+    /// Whether the target branch requires a merge queue.
+    pub merge_queue: bool,
+    /// Selected merge method (`None` for merge queue or while loading repository merge methods).
+    pub method: Option<MergeMethod>,
+    /// Allowed merge methods captured from the repository detail snapshot.
+    pub allowed_methods: Vec<MergeMethod>,
+    /// Frozen invalidation reason if commit, target, or readiness changed while open.
+    pub frozen_reason: Option<String>,
+    /// Latest commit SHA observed when frozen due to a new commit.
+    pub latest_sha: Option<String>,
+    /// Sanitized error returned by `gh pr merge` (offers `d Start Defend` fallback).
+    pub error_fallback: Option<String>,
+    /// `true` once the user has seen the end of the modal (required before confirm).
+    pub seen_end: bool,
+    /// Cancel starts underlined on entry (`docs/design.md#focus-and-input`).
+    pub cancel_underlined: bool,
+    /// Last rendered wrapping layout (`None` before first render) to prevent reflow scroll skips.
+    pub wrap_layout: Option<ModalWrapLayout>,
+}
+
+impl DirectMergeModalState {
+    /// Returns `true` ONLY when unfrozen, scrolled to the end, and a valid merge strategy (or
+    /// merge queue) is ready to submit.
+    pub const fn can_confirm_now(&self) -> bool {
+        self.frozen_reason.is_none() && self.seen_end && (self.merge_queue || self.method.is_some())
+    }
+}
+
 /// State of the Not-yet deferral dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotYetModalState {
@@ -546,6 +583,8 @@ pub enum ModalKind {
     Question(QuestionModalState),
     /// Commit-pinned go-ahead confirmation.
     GoAhead(GoAheadModalState),
+    /// Commit-pinned direct merge confirmation for an idle ready author pull request.
+    DirectMerge(DirectMergeModalState),
     /// Not-yet deferral with presets and optional custom note editor.
     NotYet(NotYetModalState),
     /// Coding agent provider picker.
@@ -571,6 +610,7 @@ impl ModalKind {
             Self::Question(q) if q.editor.is_some() => 11,
             Self::Question(_) => 1,
             Self::GoAhead(_) => 2,
+            Self::DirectMerge(_) => 14,
             Self::NotYet(n) if n.editor.is_some() => 13,
             Self::NotYet(_) => 3,
             Self::Picker(_) => 4,
@@ -1182,6 +1222,11 @@ pub enum InFlightActionKey {
         /// Hold revision.
         revision: u64,
     },
+    /// Executing a commit-pinned direct merge on a pull request.
+    DirectMerge {
+        /// Target PR key.
+        pr_key: PrKey,
+    },
     /// Stopping a specific linked session.
     StopSession {
         /// Local session ID.
@@ -1209,6 +1254,7 @@ impl InFlightActionKey {
             self,
             Self::AnswerQuestion { .. }
                 | Self::DecideHold { .. }
+                | Self::DirectMerge { .. }
                 | Self::StopSession { .. }
                 | Self::AcknowledgeAutoExposure { .. }
         )

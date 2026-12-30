@@ -147,12 +147,12 @@ Give **every field** a row with literal name, type, default or required state, e
 | `#cfg-look` · `[look]` | Booleans `emoji` true and `motion` true. Plain labels survive, motion controls group-change highlights. On desktop explain the title emoji and reduced motion. |
 | `#cfg-keys` · `[keys]` | Action name to key string or array of key strings, replacing defaults. Show `browser = "b"` and `up = ["up", "k"]`. Link each context table. |
 
-Give each entry in [Default keymap](design.md#default-keymap) its context, visible key, action in words and configurable name. Expand ranges in the searchable content. These are all 57 names. The same key can mean different things in exclusive contexts.
+Give each entry in [Default keymap](design.md#default-keymap) its context, visible key, action in words and configurable name. Expand ranges in the searchable content. These are all 58 names. The same key can mean different things in exclusive contexts.
 
 | Context | Defaults → configuration names |
 |---|---|
 | Board navigation | ↑ or k → `up`, ↓ or j → `down`, ← or Shift+Tab → `previous_team`, → or Tab → `next_team`, 0–9 → `team_0` through `team_9`, Enter → `main`, Space → `details` |
-| Board workflows | a or d by role → `start`, A or D → `start_auto`, f → `fleche`, F → `fleche_auto`, g → `go_ahead`, n → `not_yet`, x → `stop`, p → `pick_agent`, t → `agent`, o → `browser` |
+| Board workflows | a or d by role → `start`, A or D → `start_auto`, f → `fleche`, F → `fleche_auto`, M → `merge`, g → `go_ahead`, n → `not_yet`, x → `stop`, p → `pick_agent`, t → `agent`, o → `browser` |
 | Board and shared controls | / → `find`, m → `more`, r → `refresh`. Board and Week share w → `week`, ! → `notices`, ? → `help`, q → `quit`. |
 | Week | ← → `previous_week`, right arrow → `next_week`, Enter or r → `write_report`, o → `open_report` |
 | Choices | 1–4 → `option_1` through `option_4` when shown (1–3 for Not yet). Question r → `reply`, l → `delegate`. Picker 0 → `reset_agent`. Not yet r → `note`. |
@@ -356,7 +356,7 @@ Use two reviews. First verify the design against the tag and actual frames. Then
 - [ ] Verify desktop and terminal preview defaults, direct links, switching, expansion, history and both theme variants. Search for GUI and TUI and try both demo commands.
 - [ ] Compare one-liner, manual filenames, checksum link, verification commands, extracted filename and Cargo command byte-for-byte with the tagged README and installer. Verify SHA-256 language applies to the archive and atomic replacement to the script installation.
 - [ ] Compare the four providers, three roles, `/riposte`, lowercase/uppercase, Enter, `--auto`, ask, stop, stale plan and deferral against the shipped skills. The illustrated combined demo plan never teaches self-approval. Enter never confirms. `riposte go` opens a session.
-- [ ] Cross-check all configuration fields and 57 binding names against the parser, including retained defaults and focus conflicts. Compare 18 user and skill commands, nested forms, global options and exit codes against `--help`. Verify demo JSON examples and test key sequences offline.
+- [ ] Cross-check all configuration fields and 58 binding names against the parser, including retained defaults and focus conflicts. Compare 18 user and skill commands, nested forms, global options and exit codes against `--help`. Verify demo JSON examples and test key sequences offline.
 - [ ] Verify working-hour arithmetic and Week 51 numbers. Check the report disclosure names Claude alone for prose, lists facts-only fallback and warns that the CLI demo report writes to disk. No claim of guaranteed prose accuracy, agent isolation during normal workflows, verified universal phone taps or a shipped GUI.
 - [ ] Inspect prose, alt text, image pixels, transcripts, filenames and metadata for invented work data only. Do not copy real PRs, tokens, team names, personal paths or issue keys.
 

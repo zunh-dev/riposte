@@ -177,9 +177,11 @@ impl Inbox {
             }) => return Some(self.launch_hint(*workflow, false)).filter(|k| !k.is_empty()),
             Show(Dialog::Hold { defer: true, .. }) => Binding::NotYet,
             Show(Dialog::Hold { .. }) => Binding::GoAhead,
+            Show(Dialog::Merge { .. }) => Binding::Merge,
             Show(Dialog::Ask(..)) => Binding::Main,
             Show(Dialog::Picker(..)) => Binding::PickAgent,
             Send(UserAction::StopSession { .. }) => Binding::ConfirmStop,
+            Send(UserAction::MergePullRequest { .. }) => Binding::Confirm,
             Send(UserAction::DecideHold { request })
                 if matches!(request.decision, riposte_app::store::HoldDecision::Go) =>
             {

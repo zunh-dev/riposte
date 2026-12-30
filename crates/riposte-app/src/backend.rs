@@ -17,8 +17,8 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use riposte_core::agent::{
     AgentProvider, AgentSessionState, FinishMode, HoldRecord, HoldState, HoldValidationError,
-    HoldVerification, QuestionRecord, SessionSignal, StaleReason, WorkflowKind,
-    resolve_session_signal,
+    HoldVerification, MergeMethod, QuestionRecord, SessionSignal, StaleReason, WorkflowKind,
+    is_valid_full_sha, resolve_session_signal,
 };
 use riposte_core::alert::{
     AlertEvent, CoalescedAlert, evaluate_alerts, extract_active_alerts, format_tab_title,
@@ -28,7 +28,8 @@ use riposte_core::board::{
 };
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
-    PrEvent, PrEventKind, PrKey, PrLifecycleState, PullRequest, ReviewVerdict, Viewer, count_rounds,
+    PrEvent, PrEventKind, PrKey, PrLifecycleState, PullRequest, ReviewVerdict, Viewer,
+    count_rounds, is_merge_ready,
 };
 use riposte_core::version::ReleaseVersion;
 pub use riposte_core::week::TrendDirection;
@@ -56,9 +57,9 @@ use crate::config::{
     Keymap, ReloadOutcome, RepoConfig, WatchConfig,
 };
 use crate::flows::{
-    FlowError, HoldReadObservation, HoldReadResult, HoldVerificationTracker,
-    fetch_and_verify_hold_revision, fetch_pr_detail_for_workflow, resolve_viewer_budgeted,
-    verify_hold_revision,
+    BudgetedPrDetail, FlowError, HoldReadObservation, HoldReadResult, HoldVerificationTracker,
+    fetch_and_verify_hold_revision, fetch_pr_detail_for_merge_verification,
+    fetch_pr_detail_for_workflow, resolve_viewer_budgeted, verify_hold_revision,
 };
 use crate::github::{
     BackfillOutcome, BackfillPrHistoryResponse, BackfillResponse, BackfillSearchPageRequest,
@@ -67,6 +68,7 @@ use crate::github::{
     ViewerResponse, run_historical_backfill,
 };
 use crate::host::{HostCapabilities, HostError, TerminalHost};
+use crate::merge::{GhCliMerger, GitHubMerger, MergeError};
 use crate::program::{BoxFuture, Clock, ProgramRunner, ProgramSpec};
 use crate::report::{
     ReportError, SavedReport, build_weekly_report_facts, compute_weekly_metrics_from_store,
@@ -691,6 +693,19 @@ impl DashboardSnapshot {
 // UserAction, ActionOutcome, BackendError, and UiBackend trait
 // ---------------------------------------------------------------------------
 
+/// Explicitly user-confirmed, commit-pinned direct merge request for an idle author-owned PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectMergeRequest {
+    /// Validated pull request identifier.
+    pub pr_key: PrKey,
+    /// Exact 40-character lowercase hexadecimal head commit SHA displayed to the user.
+    pub head_sha: String,
+    /// Target base branch displayed to the user.
+    pub base_branch: String,
+    /// Chosen merge method (`None` only when targeting a branch requiring a merge queue).
+    pub method: Option<MergeMethod>,
+}
+
 /// Frontend-agnostic user intents targeting stable identities (never row indices).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserAction {
@@ -761,6 +776,12 @@ pub enum UserAction {
     DecideHold {
         /// Conditional decision request targeting the exact displayed hold revision and SHA.
         request: HoldDecisionRequest,
+    },
+    /// Execute an explicitly confirmed, commit-pinned direct `gh pr merge` for an idle ready
+    /// author-owned pull request.
+    MergePullRequest {
+        /// Verified commit-pinned merge target and strategy.
+        request: DirectMergeRequest,
     },
     /// Load or switch the selected ISO week (`None` returns to the current week).
     LoadWeek {
@@ -922,6 +943,8 @@ pub struct LiveBackendConfig {
     pub config_reloader: ConfigReloader,
     /// Strictly read-only GitHub client (`GhCliReader` or `FixtureReader`).
     pub reader: Arc<dyn GitHubReader>,
+    /// Guarded direct merge executor (`GhCliMerger` or test stub).
+    pub merger: Arc<dyn GitHubMerger>,
     /// Single sanctioned subprocess runner (`SystemProgramRunner` or fake runner).
     pub runner: Arc<dyn ProgramRunner>,
     /// Environment probe for agent binary/folder/Rex discovery.
@@ -1000,10 +1023,12 @@ impl LiveBackendConfig {
         clock: Arc<dyn Clock>,
         time_zone: TimeZone,
     ) -> Self {
+        let merger = Arc::new(GhCliMerger::new(runner.clone()));
         Self {
             store,
             config_reloader,
             reader,
+            merger,
             runner,
             agent_env,
             host,
@@ -1087,6 +1112,8 @@ pub struct LiveBackend {
     actor_cancel: CancellationToken,
     actor_join: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     in_flight_report_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    in_flight_direct_merge_tasks:
+        Arc<tokio::sync::Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
     host: Arc<dyn TerminalHost>,
     emit_terminal_escapes: bool,
     resume_cleared: Arc<AtomicBool>,
@@ -1127,6 +1154,11 @@ struct ForcePrWaiter {
     reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
 }
 
+struct DirectMergeWaiter {
+    action_id: u64,
+    reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
+}
+
 struct ReportWriteWaiter {
     action_id: u64,
     reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
@@ -1148,6 +1180,12 @@ enum ActorEvent {
         request_id: u64,
         verified_hold_key: Option<(String, u64)>,
         verified_hold_terminal: bool,
+        signed_out: bool,
+        result: Result<ActionOutcome, BackendError>,
+    },
+    DirectMerge {
+        request_id: u64,
+        pr_key: PrKey,
         signed_out: bool,
         result: Result<ActionOutcome, BackendError>,
     },
@@ -1302,6 +1340,9 @@ impl LiveBackend {
         let actor_cancel = CancellationToken::new();
         let in_flight_report_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> =
             Arc::new(tokio::sync::Mutex::new(None));
+        let in_flight_direct_merge_tasks: Arc<
+            tokio::sync::Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>,
+        > = Arc::new(tokio::sync::Mutex::new(BTreeMap::new()));
 
         // Spawn a dedicated FIFO background alert dispatcher gated on `network_cancel` so slow
         // native notification / audio subprocesses (up to 5 s each) NEVER block actor polling,
@@ -1338,6 +1379,7 @@ impl LiveBackend {
             store: cfg.store,
             config_reloader: cfg.config_reloader,
             reader: cfg.reader,
+            merger: cfg.merger,
             runner: cfg.runner,
             agent_env: cfg.agent_env,
             host: cfg.host,
@@ -1385,6 +1427,10 @@ impl LiveBackend {
             pending_refresh_waiters: Vec::new(),
             next_force_pr_request_id: 1,
             pending_force_pr_waiters: BTreeMap::new(),
+            next_direct_merge_request_id: 1,
+            pending_direct_merges: BTreeMap::new(),
+            in_flight_direct_merge_prs: BTreeSet::new(),
+            in_flight_direct_merge_tasks: in_flight_direct_merge_tasks.clone(),
             alert_tx,
             network_cancel: network_cancel.clone(),
             alerts_enabled: cfg.alerts_enabled,
@@ -1428,6 +1474,7 @@ impl LiveBackend {
             actor_cancel,
             actor_join: Arc::new(tokio::sync::Mutex::new(Some(actor_join))),
             in_flight_report_task,
+            in_flight_direct_merge_tasks,
             host: host_handle,
             emit_terminal_escapes,
             resume_cleared: Arc::new(AtomicBool::new(false)),
@@ -1527,6 +1574,18 @@ impl UiBackend for LiveBackend {
                 let _ = handle.await;
             }
 
+            // Also drain any already-started direct merges outside the bounded shutdown timeout:
+            // pre-flight verification and post-merge refresh already honor `network_cancel`, while
+            // an in-flight `gh pr merge` subprocess finishes cleanly instead of being torn down
+            // mid-HTTP request.
+            let merge_handles: Vec<tokio::task::JoinHandle<()>> = {
+                let mut tasks = self.in_flight_direct_merge_tasks.lock().await;
+                std::mem::take(&mut *tasks).into_values().collect()
+            };
+            for handle in merge_handles {
+                let _ = handle.await;
+            }
+
             if self.emit_terminal_escapes && !self.resume_cleared.swap(true, Ordering::AcqRel) {
                 let _ = self.host.clear_resume();
             }
@@ -1539,6 +1598,7 @@ struct LiveActor {
     store: StoreHandle,
     config_reloader: ConfigReloader,
     reader: Arc<dyn GitHubReader>,
+    merger: Arc<dyn GitHubMerger>,
     runner: Arc<dyn ProgramRunner>,
     agent_env: Arc<dyn AgentEnvProbe>,
     host: Arc<dyn TerminalHost>,
@@ -1586,6 +1646,11 @@ struct LiveActor {
     pending_refresh_waiters: Vec<RefreshWaiter>,
     next_force_pr_request_id: u64,
     pending_force_pr_waiters: BTreeMap<u64, ForcePrWaiter>,
+    next_direct_merge_request_id: u64,
+    pending_direct_merges: BTreeMap<u64, DirectMergeWaiter>,
+    in_flight_direct_merge_prs: BTreeSet<PrKey>,
+    in_flight_direct_merge_tasks:
+        Arc<tokio::sync::Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
     alert_tx: mpsc::Sender<(CoalescedAlert, riposte_core::alert::AlertConfig)>,
     network_cancel: CancellationToken,
     alerts_enabled: bool,
@@ -1703,9 +1768,11 @@ impl LiveActor {
 
     fn update_pending_action_id(&mut self) {
         self.pending_action_id = self
-            .pending_refresh_waiters
+            .pending_direct_merges
+            .values()
             .last()
             .map(|w| w.action_id)
+            .or_else(|| self.pending_refresh_waiters.last().map(|w| w.action_id))
             .or_else(|| {
                 self.pending_force_pr_waiters
                     .values()
@@ -2063,6 +2130,9 @@ impl LiveActor {
                             if let Some(waiter) = self.pending_report_waiter.take() {
                                 let _ = waiter.reply.send(Err(BackendError::ShuttingDown));
                             }
+                            for (_, waiter) in std::mem::take(&mut self.pending_direct_merges) {
+                                let _ = waiter.reply.send(Err(BackendError::ShuttingDown));
+                            }
                             // Drain any local commands already buffered before acknowledging shutdown.
                             while let Ok(buffered) = cmd_rx.try_recv() {
                                 match buffered {
@@ -2071,6 +2141,7 @@ impl LiveActor {
                                             action,
                                             UserAction::Refresh { .. }
                                                 | UserAction::WriteReport { .. }
+                                                | UserAction::MergePullRequest { .. }
                                         ) {
                                             let _ = r.send(Err(BackendError::ShuttingDown));
                                         } else {
@@ -2243,10 +2314,22 @@ impl LiveActor {
             return;
         }
 
+        if let UserAction::MergePullRequest { request } = action {
+            let Some(tx) = bg_tx else {
+                let _ = reply.send(Err(BackendError::ShuttingDown));
+                return;
+            };
+            self.spawn_direct_merge(action_id, request, reply, snapshot_tx, tx)
+                .await;
+            return;
+        }
+
         self.pending_action_id = Some(action_id);
 
         let result = match action {
-            UserAction::Refresh { .. } => {
+            UserAction::Refresh { .. }
+            | UserAction::WriteReport { .. }
+            | UserAction::MergePullRequest { .. } => {
                 // Handled above without blocking the actor loop.
                 Err(BackendError::ShuttingDown)
             }
@@ -2394,7 +2477,6 @@ impl LiveActor {
                     Err(msg) => Ok(ActionOutcome::Refused { message: msg }),
                 }
             }
-            UserAction::WriteReport { .. } => Err(BackendError::ShuttingDown),
             UserAction::OpenReport { iso_week, path } => {
                 match resolve_reports_dir(self.reports_dir.as_deref()) {
                     Ok(reports_dir) => {
@@ -2806,6 +2888,460 @@ impl LiveActor {
     }
 
     #[allow(clippy::too_many_lines)]
+    async fn spawn_direct_merge(
+        &mut self,
+        action_id: u64,
+        request: DirectMergeRequest,
+        reply: oneshot::Sender<Result<ActionOutcome, BackendError>>,
+        snapshot_tx: &watch::Sender<Arc<DashboardSnapshot>>,
+        bg_tx: &mpsc::Sender<ActorEvent>,
+    ) {
+        if self.network_cancel.is_cancelled() {
+            let _ = reply.send(Err(BackendError::ShuttingDown));
+            return;
+        }
+
+        let finish_immediate =
+            |this: &mut Self,
+             outcome: ActionOutcome,
+             reply: oneshot::Sender<Result<ActionOutcome, BackendError>>| {
+                let (kind, message) = outcome.record_kind_and_message();
+                this.last_outcome = Some(ActionOutcomeRecord {
+                    action_id,
+                    kind,
+                    message,
+                    completed_at: this.clock.now(),
+                });
+                let _ = reply.send(Ok(outcome));
+            };
+
+        if !is_valid_full_sha(&request.head_sha) {
+            finish_immediate(
+                self,
+                ActionOutcome::Refused {
+                    message: "Cannot merge without a verified 40-character commit SHA.".to_owned(),
+                },
+                reply,
+            );
+            return;
+        }
+
+        if self.in_flight_direct_merge_prs.contains(&request.pr_key) {
+            finish_immediate(
+                self,
+                ActionOutcome::Refused {
+                    message: "A merge is already in progress for this pull request.".to_owned(),
+                },
+                reply,
+            );
+            return;
+        }
+
+        if self.network_cancel.is_cancelled() {
+            let _ = reply.send(Err(BackendError::ShuttingDown));
+            return;
+        }
+
+        let cached_pr = match self.store.load_snapshot(request.pr_key.clone()).await {
+            Ok(snap) => snap.map(|s| s.pr),
+            Err(err) => {
+                finish_immediate(
+                    self,
+                    ActionOutcome::Refused {
+                        message: format!(
+                            "Could not verify local session state: {}",
+                            clean_single_line(&err.to_string())
+                        ),
+                    },
+                    reply,
+                );
+                return;
+            }
+        };
+
+        match has_active_workflow_or_decision(
+            &self.store,
+            &request.pr_key,
+            cached_pr.as_ref(),
+            self.clock.now(),
+        )
+        .await
+        {
+            Ok(true) => {
+                finish_immediate(
+                    self,
+                    ActionOutcome::Refused {
+                        message: "An active agent session is already handling this pull request."
+                            .to_owned(),
+                    },
+                    reply,
+                );
+                return;
+            }
+            Err(err) => {
+                finish_immediate(
+                    self,
+                    ActionOutcome::Refused {
+                        message: format!(
+                            "Could not verify local session state: {}",
+                            clean_single_line(&err.to_string())
+                        ),
+                    },
+                    reply,
+                );
+                return;
+            }
+            Ok(false) => {}
+        }
+
+        let request_id = self.next_direct_merge_request_id;
+        self.next_direct_merge_request_id = self.next_direct_merge_request_id.saturating_add(1);
+        self.in_flight_direct_merge_prs
+            .insert(request.pr_key.clone());
+        self.pending_direct_merges
+            .insert(request_id, DirectMergeWaiter { action_id, reply });
+        self.update_pending_action_id();
+        if let Ok(snap) = self.rebuild_and_evaluate_alerts(false, Some(bg_tx)).await {
+            let _ = snapshot_tx.send(Arc::new(snap));
+        }
+
+        let reader = self.reader.clone();
+        let merger = self.merger.clone();
+        let store = self.store.clone();
+        let clock = self.clock.clone();
+        let viewer = self.viewer.clone();
+        let refresh_gate = self.refresh_gate.clone();
+        let cancel = self.network_cancel.child_token();
+        let tx = bg_tx.clone();
+
+        let handle = tokio::spawn(async move {
+            let pr_key = request.pr_key.clone();
+            let preflight = async {
+                let gate_guard = refresh_gate.lock_owned().await;
+
+                // Ensure viewer login is known before verifying authorship.
+                let active_viewer = if clean_single_line(&viewer.login).is_empty() {
+                    match resolve_viewer_budgeted(reader.as_ref(), &store, clock.as_ref(), &viewer)
+                        .await
+                    {
+                        Ok(crate::flows::BudgetedViewerResolve::Resolved(resolved)) => resolved,
+                        Ok(crate::flows::BudgetedViewerResolve::BudgetDeferred) => viewer,
+                        Err(FlowError::AuthRequired(_)) => {
+                            return Err((
+                                true,
+                                ActionOutcome::Refused {
+                                    message: "Signed out. Run `gh auth login`.".to_owned(),
+                                },
+                            ));
+                        }
+                        Err(err) => {
+                            return Err((
+                                false,
+                                ActionOutcome::Refused {
+                                    message: clean_single_line(&err.to_string()),
+                                },
+                            ));
+                        }
+                    }
+                } else {
+                    viewer
+                };
+
+                // Mandatory fresh read-only GitHub detail verification before executing `gh pr merge`.
+                let fresh_pr = match fetch_pr_detail_for_merge_verification(
+                    reader.as_ref(),
+                    &store,
+                    clock.as_ref(),
+                    &pr_key,
+                )
+                .await
+                {
+                    Ok(BudgetedPrDetail::Fetched(Some(pr))) => *pr,
+                    Ok(BudgetedPrDetail::Fetched(None)) => {
+                        return Err((
+                            false,
+                            ActionOutcome::Stale {
+                                message: "Pull request is no longer available.".to_owned(),
+                            },
+                        ));
+                    }
+                    Ok(BudgetedPrDetail::BudgetDeferred) => {
+                        return Err((
+                            false,
+                            ActionOutcome::Refused {
+                                message: "Could not verify latest GitHub state. Try again shortly."
+                                    .to_owned(),
+                            },
+                        ));
+                    }
+                    Err(FlowError::AuthRequired(_)) => {
+                        return Err((
+                            true,
+                            ActionOutcome::Refused {
+                                message: "Signed out. Run `gh auth login`.".to_owned(),
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        return Err((
+                            false,
+                            ActionOutcome::Refused {
+                                message: clean_single_line(&err.to_string()),
+                            },
+                        ));
+                    }
+                };
+
+                // Re-check local sessions/decisions after the network round-trip so a session
+                // launched concurrently never races with direct merge. Fail closed on store errors.
+                match has_active_workflow_or_decision(&store, &pr_key, Some(&fresh_pr), clock.now())
+                    .await
+                {
+                    Ok(true) => {
+                        return Err((
+                            false,
+                            ActionOutcome::Refused {
+                                message:
+                                    "An active agent session is already handling this pull request."
+                                        .to_owned(),
+                            },
+                        ));
+                    }
+                    Err(err) => {
+                        return Err((
+                            false,
+                            ActionOutcome::Refused {
+                                message: format!(
+                                    "Could not verify local session state: {}",
+                                    clean_single_line(&err.to_string())
+                                ),
+                            },
+                        ));
+                    }
+                    Ok(false) => {}
+                }
+
+                if clean_single_line(&active_viewer.login).is_empty()
+                    || !active_viewer.is_login(&fresh_pr.author)
+                {
+                    return Err((
+                        false,
+                        ActionOutcome::Refused {
+                            message: "Direct merge is only available for your own pull requests."
+                                .to_owned(),
+                        },
+                    ));
+                }
+
+                match fresh_pr.state {
+                    PrLifecycleState::Merged => {
+                        return Err((
+                            false,
+                            ActionOutcome::Stale {
+                                message: "Pull request is already merged.".to_owned(),
+                            },
+                        ));
+                    }
+                    PrLifecycleState::Closed => {
+                        return Err((
+                            false,
+                            ActionOutcome::Stale {
+                                message: "Pull request is closed. Nothing merged.".to_owned(),
+                            },
+                        ));
+                    }
+                    PrLifecycleState::Draft => {
+                        return Err((
+                            false,
+                            ActionOutcome::Stale {
+                                message: "Pull request is a draft. Nothing merged.".to_owned(),
+                            },
+                        ));
+                    }
+                    PrLifecycleState::Open => {}
+                }
+
+                if fresh_pr.head_sha != request.head_sha {
+                    return Err((
+                        false,
+                        ActionOutcome::Stale {
+                            message: "New commit pushed. Nothing merged.".to_owned(),
+                        },
+                    ));
+                }
+                if fresh_pr.base_branch != request.base_branch {
+                    return Err((
+                        false,
+                        ActionOutcome::Stale {
+                            message: "Target branch changed. Nothing merged.".to_owned(),
+                        },
+                    ));
+                }
+                if fresh_pr.in_merge_queue {
+                    return Err((
+                        false,
+                        ActionOutcome::Stale {
+                            message: "Pull request is already in the merge queue.".to_owned(),
+                        },
+                    ));
+                }
+                if !is_merge_ready(&fresh_pr) {
+                    return Err((
+                        false,
+                        ActionOutcome::Stale {
+                            message: "Pull request is no longer ready to merge. Nothing merged."
+                                .to_owned(),
+                        },
+                    ));
+                }
+                if fresh_pr.merge_queue_enabled {
+                    if request.method.is_some() {
+                        return Err((
+                            false,
+                            ActionOutcome::Stale {
+                                message:
+                                    "Target branch requires a merge queue. Reopen merge confirmation."
+                                        .to_owned(),
+                            },
+                        ));
+                    }
+                } else {
+                    let Some(method) = request.method else {
+                        return Err((
+                            false,
+                            ActionOutcome::Refused {
+                                message: "Choose a merge method before confirming.".to_owned(),
+                            },
+                        ));
+                    };
+                    let Some(allowed) = fresh_pr.repo_merge_methods else {
+                        return Err((
+                            false,
+                            ActionOutcome::Refused {
+                                message:
+                                    "Repository merge settings could not be verified. Refresh and try again."
+                                        .to_owned(),
+                            },
+                        ));
+                    };
+                    if !allowed.allows(method) {
+                        return Err((
+                            false,
+                            ActionOutcome::Stale {
+                                message: "Selected merge method is not allowed by this repository."
+                                    .to_owned(),
+                            },
+                        ));
+                    }
+                }
+
+                Ok((gate_guard, fresh_pr))
+            };
+
+            // Pre-flight verification honors cancellation; once `gh pr merge` starts, allow it
+            // to complete cleanly rather than killing it mid-request.
+            let preflight_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = preflight => res,
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            let (signed_out, outcome) = match preflight_res {
+                Err((signed_out, outcome)) => (signed_out, outcome),
+                Ok((_gate_guard, fresh_pr)) => {
+                    let target_base = clean_single_line(&fresh_pr.base_branch);
+                    match merger
+                        .merge_pr(&pr_key, &request.head_sha, request.method)
+                        .await
+                    {
+                        Ok(()) => {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => {}
+                                _ = fetch_pr_detail_for_merge_verification(
+                                    reader.as_ref(),
+                                    &store,
+                                    clock.as_ref(),
+                                    &pr_key,
+                                ) => {}
+                            }
+                            let msg = if fresh_pr.merge_queue_enabled {
+                                format!(
+                                    "Added {} to the merge queue for {target_base}.",
+                                    pr_key.slug()
+                                )
+                            } else {
+                                format!("Merged {} into {target_base}.", pr_key.slug())
+                            };
+                            (false, ActionOutcome::Accepted { message: msg })
+                        }
+                        Err(MergeError::AuthRequired(_)) => (
+                            true,
+                            ActionOutcome::Refused {
+                                message: "Signed out. Run `gh auth login`.".to_owned(),
+                            },
+                        ),
+                        Err(MergeError::HeadChanged(_)) => {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => {}
+                                _ = fetch_pr_detail_for_merge_verification(
+                                    reader.as_ref(),
+                                    &store,
+                                    clock.as_ref(),
+                                    &pr_key,
+                                ) => {}
+                            }
+                            (
+                                false,
+                                ActionOutcome::Stale {
+                                    message: "New commit pushed. Nothing merged.".to_owned(),
+                                },
+                            )
+                        }
+                        Err(err) => {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => {}
+                                _ = fetch_pr_detail_for_merge_verification(
+                                    reader.as_ref(),
+                                    &store,
+                                    clock.as_ref(),
+                                    &pr_key,
+                                ) => {}
+                            }
+                            (
+                                false,
+                                ActionOutcome::Refused {
+                                    message: clean_single_line(&err.to_string()),
+                                },
+                            )
+                        }
+                    }
+                }
+            };
+
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = tx.send(ActorEvent::DirectMerge {
+                    request_id,
+                    pr_key,
+                    signed_out,
+                    result: Ok(outcome),
+                }) => {}
+            }
+        });
+        self.in_flight_direct_merge_tasks
+            .lock()
+            .await
+            .insert(request_id, handle);
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn handle_bg_event(
         &mut self,
         event: ActorEvent,
@@ -2962,6 +3498,58 @@ impl LiveActor {
                 {
                     self.verified_hold_revisions.insert(hold_key.clone());
                     self.hold_retry_after.remove(&hold_key);
+                }
+
+                if let Some(w) = waiter {
+                    let completed_at = self.clock.now();
+                    match &result {
+                        Ok(outcome) => {
+                            let (kind, message) = outcome.record_kind_and_message();
+                            self.last_outcome = Some(ActionOutcomeRecord {
+                                action_id: w.action_id,
+                                kind,
+                                message,
+                                completed_at,
+                            });
+                        }
+                        Err(err) => {
+                            self.last_outcome = Some(ActionOutcomeRecord {
+                                action_id: w.action_id,
+                                kind: ActionOutcomeKind::Failed,
+                                message: clean_single_line(&err.to_string()),
+                                completed_at,
+                            });
+                        }
+                    }
+
+                    if let Ok(ver) = self.store.data_version().await {
+                        self.last_data_version = ver;
+                    }
+                    if let Ok(snap) = self.rebuild_and_evaluate_alerts(true, Some(bg_tx)).await {
+                        let _ = snapshot_tx.send(Arc::new(snap));
+                    }
+                    let _ = w.reply.send(result);
+                }
+            }
+            ActorEvent::DirectMerge {
+                request_id,
+                pr_key,
+                signed_out,
+                result,
+            } => {
+                self.in_flight_direct_merge_prs.remove(&pr_key);
+                let _ = self
+                    .in_flight_direct_merge_tasks
+                    .lock()
+                    .await
+                    .remove(&request_id);
+                let waiter = self.pending_direct_merges.remove(&request_id);
+                self.update_pending_action_id();
+
+                if signed_out {
+                    self.signed_out = true;
+                } else if matches!(result, Ok(ActionOutcome::Accepted { .. })) {
+                    self.signed_out = false;
                 }
 
                 if let Some(w) = waiter {
@@ -3522,6 +4110,7 @@ impl LiveActor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_start_workflow(
         &mut self,
         pr_key: PrKey,
@@ -3529,6 +4118,11 @@ impl LiveActor {
         provider_override: Option<AgentProvider>,
         finish_override: Option<FinishMode>,
     ) -> Result<ActionOutcome, BackendError> {
+        if self.in_flight_direct_merge_prs.contains(&pr_key) {
+            return Ok(ActionOutcome::Refused {
+                message: "A merge is already in progress for this pull request.".to_owned(),
+            });
+        }
         let config = self.config_reloader.active_config().clone();
         let cached_pr = self
             .store
@@ -4418,6 +5012,43 @@ fn build_report_snapshot(
     }
 }
 
+async fn has_active_workflow_or_decision(
+    store: &StoreHandle,
+    pr_key: &PrKey,
+    pr: Option<&PullRequest>,
+    now: Timestamp,
+) -> Result<bool, StoreError> {
+    let sessions = store.load_sessions().await?;
+    if sessions.iter().any(|s| s.pr_key == *pr_key && !s.stopped) {
+        return Ok(true);
+    }
+    let session_by_id: BTreeMap<&str, &StoredSession> = sessions
+        .iter()
+        .map(|s| (s.session_id.as_str(), s))
+        .collect();
+    if store.load_open_holds().await?.iter().any(|h| {
+        h.pr_key == *pr_key
+            && is_live_open_hold(
+                h,
+                pr,
+                session_by_id.get(h.session_id.as_str()).copied(),
+                now,
+            )
+    }) {
+        return Ok(true);
+    }
+    if store.load_open_questions().await?.iter().any(|q| {
+        q.pr_key == *pr_key
+            && q.is_open()
+            && session_by_id
+                .get(q.session_id.as_str())
+                .is_none_or(|s| !s.stopped)
+    }) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -4562,6 +5193,9 @@ mod tests {
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: vec![
                 PrEvent {
                     id: "ev-1".to_owned(),
@@ -6109,6 +6743,9 @@ finish = "hold"
             review_threads: Vec::new(),
             threads_truncated: false,
             reviews_truncated: false,
+            repo_merge_methods: None,
+            merge_queue_enabled: false,
+            in_merge_queue: false,
             timeline: Vec::new(),
         };
         let _ = store
@@ -7882,5 +8519,421 @@ finish = "hold"
         }
 
         backend.shutdown().await;
+    }
+
+    type StubMergeHandler = Box<dyn Fn(&PrKey) -> Result<(), MergeError> + Send>;
+
+    struct StubMerger {
+        calls: Mutex<Vec<(PrKey, String, Option<MergeMethod>)>>,
+        on_merge: Mutex<StubMergeHandler>,
+    }
+
+    impl fmt::Debug for StubMerger {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("StubMerger").finish_non_exhaustive()
+        }
+    }
+
+    impl StubMerger {
+        fn new(f: impl Fn(&PrKey) -> Result<(), MergeError> + Send + 'static) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                on_merge: Mutex::new(Box::new(f)),
+            }
+        }
+    }
+
+    impl GitHubMerger for StubMerger {
+        fn merge_pr<'a>(
+            &'a self,
+            pr_key: &'a PrKey,
+            head_sha: &'a str,
+            method: Option<MergeMethod>,
+        ) -> BoxFuture<'a, Result<(), MergeError>> {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push((pr_key.clone(), head_sha.to_owned(), method));
+            let res = (self.on_merge.lock().expect("lock"))(pr_key);
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_backend_direct_merge_verifies_fresh_state_merges_and_refuses_stale() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write config");
+        let reloader = ConfigReloader::load(cfg_path).expect("reloader");
+        let store = StoreHandle::open(dir.path().join("riposte.db"))
+            .await
+            .expect("store");
+        let clock = Arc::new(FakeClock::new(
+            Timestamp::from_second(1_773_844_200).expect("ts"),
+        ));
+        let now = clock.now();
+
+        let sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
+        let mut pr = sample_pr("acme/web-app#95", "WEB-311 Ready PR", "jonas", now);
+        pr.head_sha = sha.to_owned();
+        pr.mergeability = Mergeability::Mergeable;
+        pr.checks = Some(vec![CheckStatus::required(
+            "ci/test",
+            CheckConclusion::Passing,
+        )]);
+        pr.reviews = vec![Review {
+            author: "mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: now,
+            is_bot: false,
+            commit_sha: Some(sha.to_owned()),
+        }];
+        pr.repo_merge_methods = Some(riposte_core::pull::RepoMergeMethods {
+            merge_commit_allowed: false,
+            squash_merge_allowed: true,
+            rebase_merge_allowed: false,
+            default_method: Some(MergeMethod::Squash),
+        });
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_detail(pr.clone());
+
+        let reader_for_merge = reader.clone();
+        let pr_for_merge = pr.clone();
+        let merger = Arc::new(StubMerger::new(move |_| {
+            let mut merged = pr_for_merge.clone();
+            merged.state = PrLifecycleState::Merged;
+            merged.merged_at = Some(now);
+            reader_for_merge.set_detail(merged);
+            Ok(())
+        }));
+
+        let mut cfg = LiveBackendConfig::new(
+            store.clone(),
+            reloader,
+            reader.clone(),
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(crate::agent::SystemAgentEnvProbe),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.merger = merger.clone();
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let rx = backend.subscribe();
+
+        // 1. Disallowed merge method must fail pre-flight without calling gh pr merge.
+        let disallowed = backend
+            .dispatch(UserAction::MergePullRequest {
+                request: DirectMergeRequest {
+                    pr_key: pr.key.clone(),
+                    head_sha: sha.to_owned(),
+                    base_branch: "main".to_owned(),
+                    method: Some(MergeMethod::Rebase),
+                },
+            })
+            .await
+            .expect("dispatch disallowed");
+        assert!(matches!(disallowed, ActionOutcome::Stale { .. }));
+        assert!(merger.calls.lock().expect("lock").is_empty());
+
+        // 2. Stale commit SHA must fail pre-flight without calling gh pr merge.
+        let stale_sha = backend
+            .dispatch(UserAction::MergePullRequest {
+                request: DirectMergeRequest {
+                    pr_key: pr.key.clone(),
+                    head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                    base_branch: "main".to_owned(),
+                    method: Some(MergeMethod::Squash),
+                },
+            })
+            .await
+            .expect("dispatch stale");
+        assert!(matches!(stale_sha, ActionOutcome::Stale { .. }));
+        assert!(merger.calls.lock().expect("lock").is_empty());
+
+        // 3. Valid SHA + allowed squash method verifies fresh state, invokes gh pr merge, and moves PR to Done today.
+        let ok = backend
+            .dispatch(UserAction::MergePullRequest {
+                request: DirectMergeRequest {
+                    pr_key: pr.key.clone(),
+                    head_sha: sha.to_owned(),
+                    base_branch: "main".to_owned(),
+                    method: Some(MergeMethod::Squash),
+                },
+            })
+            .await
+            .expect("dispatch merge");
+        assert!(
+            matches!(ok, ActionOutcome::Accepted { ref message } if message.contains("Merged acme/web-app#95 into main")),
+            "expected Accepted merge outcome, got {ok:?}"
+        );
+        assert_eq!(merger.calls.lock().expect("lock").len(), 1);
+        let snap = rx.borrow();
+        let merged_item = snap
+            .board
+            .items
+            .iter()
+            .find(|i| i.key == pr.key)
+            .expect("merged PR visible in Done today");
+        assert_eq!(merged_item.group, AttentionGroup::DoneToday);
+        drop(snap);
+
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn demo_backend_merges_idle_ready_author_pr_in_memory() {
+        let demo = crate::demo::DemoBackend::new();
+        let rx = demo.subscribe();
+        let key = PrKey::parse("acme/web-app#95").expect("key");
+
+        // Stop the existing demo session on #95 so it becomes an idle ready-to-merge author PR.
+        let session_id = rx
+            .borrow()
+            .pr_details
+            .get(&key)
+            .and_then(|d| d.session.as_ref())
+            .expect("demo session on #95")
+            .session
+            .session_id
+            .clone();
+        let stopped = demo
+            .dispatch(UserAction::StopSession {
+                target: SessionTarget {
+                    pr_key: key.clone(),
+                    session_id,
+                },
+            })
+            .await
+            .expect("stop");
+        assert!(matches!(stopped, ActionOutcome::Accepted { .. }));
+
+        let sha = rx
+            .borrow()
+            .pr_details
+            .get(&key)
+            .expect("detail")
+            .pull_request
+            .head_sha
+            .clone();
+        let merged = demo
+            .dispatch(UserAction::MergePullRequest {
+                request: DirectMergeRequest {
+                    pr_key: key.clone(),
+                    head_sha: sha,
+                    base_branch: "main".to_owned(),
+                    method: Some(MergeMethod::Squash),
+                },
+            })
+            .await
+            .expect("merge");
+        assert!(matches!(merged, ActionOutcome::Accepted { .. }));
+        let item = rx
+            .borrow()
+            .board
+            .items
+            .iter()
+            .find(|i| i.key == key)
+            .expect("merged PR in Done today")
+            .clone();
+        assert_eq!(item.group, AttentionGroup::DoneToday);
+    }
+
+    struct BlockingMerger {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        completed: Arc<AtomicBool>,
+    }
+
+    impl fmt::Debug for BlockingMerger {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("BlockingMerger").finish_non_exhaustive()
+        }
+    }
+
+    impl GitHubMerger for BlockingMerger {
+        fn merge_pr<'a>(
+            &'a self,
+            _pr_key: &'a PrKey,
+            _head_sha: &'a str,
+            _method: Option<MergeMethod>,
+        ) -> BoxFuture<'a, Result<(), MergeError>> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let completed = self.completed.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                completed.store(true, Ordering::Release);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_backend_direct_merge_ignores_expired_hold_blocks_concurrent_workflow_and_drains_shutdown()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, "owners = [\"acme\"]\n").expect("write config");
+        let reloader = ConfigReloader::load(cfg_path).expect("reloader");
+        let store = StoreHandle::open(dir.path().join("riposte.db"))
+            .await
+            .expect("store");
+        let t0 = Timestamp::from_second(1_773_844_200).expect("ts");
+        let clock = Arc::new(FakeClock::new(t0));
+
+        let sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
+        let mut pr = sample_pr("acme/web-app#95", "WEB-311 Ready PR", "jonas", t0);
+        pr.head_sha = sha.to_owned();
+        pr.mergeability = Mergeability::Mergeable;
+        pr.checks = Some(vec![CheckStatus::required(
+            "ci/test",
+            CheckConclusion::Passing,
+        )]);
+        pr.reviews = vec![Review {
+            author: "mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: t0,
+            is_bot: false,
+            commit_sha: Some(sha.to_owned()),
+        }];
+        pr.repo_merge_methods = Some(riposte_core::pull::RepoMergeMethods {
+            merge_commit_allowed: false,
+            squash_merge_allowed: true,
+            rebase_merge_allowed: false,
+            default_method: Some(MergeMethod::Squash),
+        });
+
+        // Insert a stale/expired open hold from an earlier crashed session (heartbeat 1 hour old).
+        store
+            .upsert_hold_replacing_open(
+                HoldRecord {
+                    id: "hold-expired-95".to_owned(),
+                    revision: 1,
+                    session_id: "sess-expired-95".to_owned(),
+                    pr_key: pr.key.clone(),
+                    head_sha: sha.to_owned(),
+                    action_kind: HoldActionKind::Merge,
+                    review_lines: Vec::new(),
+                    merge_plan: Some(MergePlan {
+                        method: MergeMethod::Squash,
+                        base_branch: "main".to_owned(),
+                        summary: Some("Expired hold".to_owned()),
+                    }),
+                    impact: None,
+                    readiness_evidence: None,
+                    state: HoldState::Open,
+                    verification: HoldVerification::CacheLag,
+                    created_at: t0,
+                    heartbeat_at: Some(t0),
+                },
+                t0,
+            )
+            .await
+            .expect("insert expired hold");
+        // Advance clock well past the hold heartbeat expiry window so the hold is dead/hidden.
+        clock.advance(Duration::from_secs(3600));
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_detail(pr.clone());
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let completed = Arc::new(AtomicBool::new(false));
+        let merger = Arc::new(BlockingMerger {
+            entered: entered.clone(),
+            release: release.clone(),
+            completed: completed.clone(),
+        });
+
+        let mut cfg = LiveBackendConfig::new(
+            store.clone(),
+            reloader,
+            reader,
+            Arc::new(QuietFakeRunner::default()),
+            Arc::new(crate::agent::SystemAgentEnvProbe),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock.clone(),
+            TimeZone::UTC,
+        );
+        cfg.merger = merger;
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+
+        // 1. Expired hold MUST NOT block direct merge; start merge and wait until `gh pr merge` begins.
+        let b_merge = backend.clone();
+        let pr_key = pr.key.clone();
+        let merge_task = tokio::spawn(async move {
+            b_merge
+                .dispatch(UserAction::MergePullRequest {
+                    request: DirectMergeRequest {
+                        pr_key,
+                        head_sha: sha.to_owned(),
+                        base_branch: "main".to_owned(),
+                        method: Some(MergeMethod::Squash),
+                    },
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("merger entered");
+
+        // 2. While direct merge is in flight, starting a workflow on the same PR MUST be refused.
+        let concurrent_workflow = backend
+            .dispatch(UserAction::StartWorkflow {
+                pr_key: pr.key.clone(),
+                workflow: WorkflowKind::Defend,
+                provider_override: None,
+                finish_override: Some(FinishMode::Hold),
+            })
+            .await
+            .expect("dispatch workflow");
+        assert!(
+            matches!(
+                concurrent_workflow,
+                ActionOutcome::Refused { ref message } if message.contains("already in progress")
+            ),
+            "expected Refused while merge in flight, got {concurrent_workflow:?}"
+        );
+
+        // 3. Shutdown drains the pending waiter cleanly AND awaits the already-started `merger.merge_pr`.
+        let b_shutdown = backend.clone();
+        let shutdown_task = tokio::spawn(async move {
+            b_shutdown.shutdown().await;
+        });
+
+        // Waiter must fail cleanly with ShuttingDown rather than hanging or panicking.
+        let merge_reply = tokio::time::timeout(Duration::from_secs(2), merge_task)
+            .await
+            .expect("merge task resolved")
+            .expect("join merge task");
+        assert!(
+            matches!(merge_reply, Err(BackendError::ShuttingDown)),
+            "expected ShuttingDown waiter reply, got {merge_reply:?}"
+        );
+        assert!(
+            !completed.load(Ordering::Acquire),
+            "shutdown must wait for in-flight merger before returning"
+        );
+
+        // Release the in-flight merger; shutdown MUST finish only after `completed` flips true.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), shutdown_task)
+            .await
+            .expect("shutdown finished")
+            .expect("join shutdown");
+        assert!(completed.load(Ordering::Acquire));
     }
 }

@@ -525,6 +525,22 @@ pub async fn fetch_pr_detail_for_workflow(
     fetch_pr_detail_budgeted(reader, store, clock, pr_key, false).await
 }
 
+/// Fetches a single pull request's read-only details for pre-flight direct-merge verification.
+///
+/// Bypasses the 500 points/hour non-essential soft cap (matching hold verification) while still
+/// recording cost into the shared GraphQL budget ledger.
+///
+/// # Errors
+/// Returns [`FlowError::AuthRequired`] (exit 3), [`FlowError::GitHub`], or [`FlowError::Store`].
+pub async fn fetch_pr_detail_for_merge_verification(
+    reader: &dyn GitHubReader,
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    pr_key: &PrKey,
+) -> Result<BudgetedPrDetail, FlowError> {
+    fetch_pr_detail_budgeted(reader, store, clock, pr_key, true).await
+}
+
 async fn fetch_pr_detail_budgeted(
     reader: &dyn GitHubReader,
     store: &StoreHandle,

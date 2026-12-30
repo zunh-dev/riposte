@@ -8,7 +8,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use riposte_app::agent::{ProviderReadinessState, ProviderSource};
 use riposte_app::backend::DashboardSnapshot;
-use riposte_app::config::{KeyAction, Keymap};
+use riposte_app::config::{FocusContext, KeyAction, KeyCode, Keymap};
 use riposte_core::agent::{AgentProvider, HoldActionKind, Role, TerminalPrompt, WorkflowKind};
 use riposte_core::board::AttentionGroup;
 use riposte_core::clean::{clean_multiline, clean_single_line};
@@ -16,9 +16,9 @@ use riposte_core::pull::PrKey;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::interaction::{
-    FindFilter, GoAheadModalState, HelpModalState, InFlightActionKey, ModalFrame, ModalKind,
-    NOT_YET_PRESETS, NotYetModalState, NoticesModalState, PhoneMenuAction, PickerModalState,
-    QuestionModalState, SearchModalState, StopModalState, TextEditorState,
+    DirectMergeModalState, FindFilter, GoAheadModalState, HelpModalState, InFlightActionKey,
+    ModalFrame, ModalKind, NOT_YET_PRESETS, NotYetModalState, NoticesModalState, PhoneMenuAction,
+    PickerModalState, QuestionModalState, SearchModalState, StopModalState, TextEditorState,
 };
 use crate::theme::{EMOJI_ASKS, Theme, ThemeRole};
 use crate::views::{
@@ -97,6 +97,31 @@ pub fn render_top_modal(
                     overlay,
                     modal,
                     ga,
+                    hit_map,
+                )
+            }
+        }
+        ModalKind::DirectMerge(dm) => {
+            if is_phone {
+                render_phone_direct_merge(
+                    buf,
+                    layout.frame,
+                    snapshot,
+                    ctx,
+                    overlay,
+                    modal,
+                    dm,
+                    hit_map,
+                )
+            } else {
+                render_desktop_direct_merge(
+                    buf,
+                    layout.frame,
+                    snapshot,
+                    ctx,
+                    overlay,
+                    modal,
+                    dm,
                     hit_map,
                 )
             }
@@ -2689,6 +2714,740 @@ fn render_phone_go_ahead(
 }
 
 // ---------------------------------------------------------------------------
+// 2b. Commit-pinned direct Merge confirmation (desktop 64 cols & phone sheet)
+// ---------------------------------------------------------------------------
+
+/// Resolves the dynamic keyboard shortcut for the `Start Defend` fallback inside the `DirectMerge`
+/// modal from `[keys].start`, suppressing it when it would collide with any `GoAhead` binding or
+/// merge-method digit selector (`Option1`..`Option3`).
+pub(crate) fn direct_merge_defend_fallback_key(keymap: &Keymap) -> Option<KeyCode> {
+    let keys = keymap.keys_for(KeyAction::Start);
+    let candidate = keys.get(1).or_else(|| keys.first()).copied()?;
+    if keymap
+        .action_for(FocusContext::GoAhead, candidate)
+        .is_some()
+        || matches!(
+            keymap.action_for(FocusContext::Picker, candidate),
+            Some(KeyAction::Option1 | KeyAction::Option2 | KeyAction::Option3)
+        )
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Returns `true` when the `Start Defend` fallback is currently eligible for `pr_key`.
+pub(crate) fn can_defend_fallback_for_pr(snapshot: &DashboardSnapshot, pr_key: &PrKey) -> bool {
+    snapshot
+        .board
+        .items
+        .iter()
+        .find(|i| &i.key == pr_key)
+        .is_some_and(|i| i.eligible_workflows.contains(&WorkflowKind::Defend))
+        && snapshot
+            .pr_details
+            .get(pr_key)
+            .is_some_and(|d| d.session.as_ref().is_none_or(|s| s.session.stopped))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn render_desktop_direct_merge(
+    buf: &mut Buffer,
+    frame_area: Rect,
+    snapshot: &DashboardSnapshot,
+    ctx: &ViewContext<'_>,
+    overlay: &OverlayContext<'_>,
+    modal: &ModalFrame,
+    dm: &DirectMergeModalState,
+    hit_map: &mut HitMap,
+) -> ModalRenderOutput {
+    let theme = ctx.theme;
+    let g = theme.glyphs();
+    let keymap = &snapshot.config.keymap;
+    let inner_w =
+        usize::from(DESKTOP_PANEL_WIDTH.min(frame_area.width.saturating_sub(2))).saturating_sub(4);
+
+    let slug = dm.pr_key.slug();
+    let title = if dm.frozen_reason.is_some() {
+        format!("Merge blocked {} {slug}", g.mid_dot)
+    } else if dm.merge_queue {
+        format!("Add to merge queue {} {slug}", g.mid_dot)
+    } else {
+        format!("Confirm merge {} {slug}", g.mid_dot)
+    };
+    let title_role = if dm.frozen_reason.is_some() {
+        ThemeRole::Bad
+    } else {
+        ThemeRole::Text
+    };
+
+    let mut rows = Vec::new();
+    let push_kv = |rows: &mut Vec<PanelRow>, label: &str, value: &str, val_style: Style| {
+        let lbl = format!("{label:<10}");
+        let val_w = inner_w.saturating_sub(10);
+        for (i, seg) in wrap_text_to_width(value, val_w, val_w, theme)
+            .into_iter()
+            .enumerate()
+        {
+            let prefix = if i == 0 {
+                lbl.clone()
+            } else {
+                "          ".to_owned()
+            };
+            rows.push(PanelRow::Runs {
+                runs: vec![
+                    StyledRun {
+                        text: prefix,
+                        style: theme.style(ThemeRole::Quiet),
+                    },
+                    StyledRun {
+                        text: seg,
+                        style: val_style,
+                    },
+                ],
+                hits: Vec::new(),
+                row_target: None,
+                caret_col: None,
+            });
+        }
+    };
+
+    let target_clean = clean_single_line(&dm.base_branch);
+    let action_desc = if dm.merge_queue {
+        format!("Add to merge queue for {target_clean}")
+    } else if let Some(method) = dm.method {
+        method.describe(&target_clean)
+    } else {
+        format!("Merge into {target_clean}")
+    };
+    push_kv(
+        &mut rows,
+        "Action",
+        &action_desc,
+        theme.bold(ThemeRole::Text),
+    );
+    push_kv(
+        &mut rows,
+        "Commit",
+        &dm.head_sha,
+        theme.style(ThemeRole::Text),
+    );
+
+    let in_flight = overlay.in_flight.is_some_and(|t| {
+        t.is_key_in_flight(&InFlightActionKey::DirectMerge {
+            pr_key: dm.pr_key.clone(),
+        })
+    });
+
+    if dm.merge_queue {
+        push_kv(
+            &mut rows,
+            "Method",
+            "GitHub merge queue",
+            theme.style(ThemeRole::Quiet),
+        );
+    } else if dm.allowed_methods.len() > 1 {
+        let mut runs = vec![StyledRun {
+            text: format!("{:<10}", "Method"),
+            style: theme.style(ThemeRole::Quiet),
+        }];
+        let mut hits = Vec::new();
+        let mut col = 10usize;
+        for (idx, &allowed) in dm.allowed_methods.iter().enumerate() {
+            let opt_key = match idx {
+                0 => format_primary_key(keymap, KeyAction::Option1),
+                1 => format_primary_key(keymap, KeyAction::Option2),
+                _ => format_primary_key(keymap, KeyAction::Option3),
+            };
+            let selected = dm.method == Some(allowed);
+            let txt = if selected {
+                format!("[{opt_key} {}]", allowed.label())
+            } else {
+                format!(" {opt_key} {} ", allowed.label())
+            };
+            let w = theme.display_width(&txt);
+            if idx > 0 {
+                runs.push(StyledRun {
+                    text: " ".to_owned(),
+                    style: theme.style(ThemeRole::Text),
+                });
+                col += 1;
+            }
+            runs.push(StyledRun {
+                text: txt,
+                style: if selected {
+                    theme.bold(ThemeRole::Good)
+                } else {
+                    theme.style(ThemeRole::Quiet)
+                },
+            });
+            if dm.frozen_reason.is_none() && !in_flight {
+                hits.push(PanelHitSpan {
+                    start_col: col,
+                    width: w,
+                    target: HitTarget::ModalSelectMergeMethod { method: allowed },
+                });
+            }
+            col += w;
+        }
+        rows.push(PanelRow::Runs {
+            runs,
+            hits,
+            row_target: None,
+            caret_col: None,
+        });
+    } else if let Some(&only) = dm.allowed_methods.first() {
+        push_kv(
+            &mut rows,
+            "Method",
+            only.label(),
+            theme.style(ThemeRole::Text),
+        );
+    }
+
+    if let Some(detail) = snapshot.pr_details.get(&dm.pr_key) {
+        for entry in riposte_core::pull::readiness_items(&detail.pull_request) {
+            let label = match entry.kind {
+                riposte_core::pull::ReadinessKind::Checks => "Checks",
+                riposte_core::pull::ReadinessKind::Approvals
+                | riposte_core::pull::ReadinessKind::ChangesRequested => "Reviews",
+                riposte_core::pull::ReadinessKind::Threads => "Threads",
+                riposte_core::pull::ReadinessKind::Mergeability
+                | riposte_core::pull::ReadinessKind::Draft
+                | riposte_core::pull::ReadinessKind::StackedBase => "Status",
+                riposte_core::pull::ReadinessKind::Completeness => "Details",
+            };
+            let (glyph, role) = match entry.state {
+                riposte_core::pull::ReadinessState::Pass => (g.pass, ThemeRole::Good),
+                riposte_core::pull::ReadinessState::Pending => (g.pending, ThemeRole::Quiet),
+                riposte_core::pull::ReadinessState::Fail => (g.fail, ThemeRole::Bad),
+            };
+            push_kv(
+                &mut rows,
+                label,
+                &format!("{glyph} {}", entry.label),
+                theme.style(role),
+            );
+        }
+    }
+
+    rows.push(PanelRow::Rule);
+    let back_key = format_primary_key(keymap, KeyAction::Back);
+    let can_defend_fallback =
+        dm.error_fallback.is_some() && can_defend_fallback_for_pr(snapshot, &dm.pr_key);
+    let defend_lbl = direct_merge_defend_fallback_key(keymap).map_or_else(
+        || "[ Start Defend ]".to_owned(),
+        |key| format!("[ {} Start Defend ]", format_key_cap_with_glyphs(key, g)),
+    );
+
+    if let Some(err) = &dm.error_fallback {
+        push_wrapped_multiline(
+            &mut rows,
+            &clean_single_line(err),
+            inner_w,
+            "",
+            theme.bold(ThemeRole::Bad),
+            None,
+            theme,
+        );
+    }
+
+    if let Some(frozen) = &dm.frozen_reason {
+        if dm.error_fallback.as_deref() != Some(frozen.as_str()) {
+            push_wrapped_multiline(
+                &mut rows,
+                &clean_single_line(frozen),
+                inner_w,
+                "",
+                theme.bold(ThemeRole::Bad),
+                None,
+                theme,
+            );
+        }
+        if let Some(latest) = &dm.latest_sha {
+            push_kv(
+                &mut rows,
+                "Latest",
+                &clean_single_line(latest),
+                theme.bold(ThemeRole::Text),
+            );
+        }
+        rows.push(PanelRow::Blank);
+        let close_lbl = format!("[ {back_key} Close ]");
+        if can_defend_fallback {
+            rows.push(build_two_action_row(
+                defend_lbl,
+                theme.bold(ThemeRole::Text),
+                Some(HitTarget::ModalMergeFallbackDefend {
+                    pr_key: dm.pr_key.clone(),
+                }),
+                close_lbl,
+                theme.underlined(ThemeRole::Text),
+                Some(HitTarget::ModalBack),
+                inner_w,
+                theme,
+            ));
+        } else {
+            let cw = theme.display_width(&close_lbl);
+            rows.push(PanelRow::Runs {
+                runs: vec![StyledRun {
+                    text: close_lbl,
+                    style: theme.underlined(ThemeRole::Text),
+                }],
+                hits: vec![PanelHitSpan {
+                    start_col: 0,
+                    width: cw,
+                    target: HitTarget::ModalBack,
+                }],
+                row_target: None,
+                caret_col: None,
+            });
+        }
+    } else {
+        if in_flight {
+            rows.push(PanelRow::single(
+                "Merging pull request...".to_owned(),
+                theme.style(ThemeRole::Quiet),
+            ));
+        } else if snapshot.refresh.signed_out {
+            rows.push(PanelRow::single(
+                "Signed out. Run gh auth login.".to_owned(),
+                theme.bold(ThemeRole::Bad),
+            ));
+        } else if snapshot.refresh.offline_since.is_some() {
+            rows.push(PanelRow::single(
+                "Offline. Reconnect to merge this pull request.".to_owned(),
+                theme.bold(ThemeRole::Bad),
+            ));
+        } else if !dm.merge_queue && dm.method.is_none() {
+            rows.push(PanelRow::single(
+                "Loading repository merge settings...".to_owned(),
+                theme.style(ThemeRole::Quiet),
+            ));
+        } else {
+            rows.push(PanelRow::single(
+                "Merges directly via gh pr merge --match-head-commit.".to_owned(),
+                theme.style(ThemeRole::Text),
+            ));
+        }
+
+        rows.push(PanelRow::Blank);
+        let confirm_key = format_primary_key(keymap, KeyAction::Confirm);
+        let trailing_rows = if can_defend_fallback { 2 } else { 1 };
+        let total_rows = rows.len().saturating_add(trailing_rows);
+        let panel_rect = compute_desktop_panel_rect(frame_area, total_rows, None);
+        let view_h = usize::from(panel_rect.height.saturating_sub(2));
+        let will_see_end = modal.scroll.saturating_add(view_h) >= total_rows;
+        let can_confirm = (dm.seen_end || will_see_end)
+            && !in_flight
+            && !snapshot.refresh.signed_out
+            && snapshot.refresh.offline_since.is_none()
+            && (dm.merge_queue || dm.method.is_some());
+
+        let confirm_lbl = if dm.merge_queue {
+            format!("[ {confirm_key} Add to merge queue ]")
+        } else {
+            format!("[ {confirm_key} Confirm merge ]")
+        };
+        let cancel_lbl = format!("[ {back_key} Cancel ]");
+        let cancel_style = if dm.cancel_underlined {
+            theme.underlined(ThemeRole::Text)
+        } else {
+            theme.style(ThemeRole::Text)
+        };
+        rows.push(build_two_action_row(
+            confirm_lbl,
+            if can_confirm {
+                theme.bold(ThemeRole::Good)
+            } else {
+                theme.style(ThemeRole::Quiet)
+            },
+            can_confirm.then(|| HitTarget::ModalConfirmDirectMerge {
+                pr_key: dm.pr_key.clone(),
+                head_sha: dm.head_sha.clone(),
+                base_branch: dm.base_branch.clone(),
+                method: dm.method,
+            }),
+            cancel_lbl,
+            cancel_style,
+            Some(HitTarget::ModalBack),
+            inner_w,
+            theme,
+        ));
+        if can_defend_fallback {
+            let dw = theme.display_width(&defend_lbl);
+            rows.push(PanelRow::Runs {
+                runs: vec![StyledRun {
+                    text: defend_lbl,
+                    style: theme.bold(ThemeRole::Text),
+                }],
+                hits: vec![PanelHitSpan {
+                    start_col: 0,
+                    width: dw,
+                    target: HitTarget::ModalMergeFallbackDefend {
+                        pr_key: dm.pr_key.clone(),
+                    },
+                }],
+                row_target: None,
+                caret_col: None,
+            });
+        }
+    }
+
+    render_desktop_panel(
+        buf,
+        frame_area,
+        &title,
+        title_role,
+        false,
+        &rows,
+        modal.scroll,
+        None,
+        None,
+        theme,
+        hit_map,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn render_phone_direct_merge(
+    buf: &mut Buffer,
+    area: Rect,
+    snapshot: &DashboardSnapshot,
+    ctx: &ViewContext<'_>,
+    overlay: &OverlayContext<'_>,
+    modal: &ModalFrame,
+    dm: &DirectMergeModalState,
+    hit_map: &mut HitMap,
+) -> ModalRenderOutput {
+    let theme = ctx.theme;
+    let g = theme.glyphs();
+    let prose_w = usize::from(area.width.saturating_sub(4));
+    let hash_w = usize::from(area.width.saturating_sub(2));
+    let view_h = usize::from(area.height.saturating_sub(3));
+    let slug = dm.pr_key.slug();
+
+    let title = if dm.frozen_reason.is_some() {
+        "Merge blocked"
+    } else if dm.merge_queue {
+        "Add to merge queue"
+    } else {
+        "Confirm merge"
+    };
+    let title_role = if dm.frozen_reason.is_some() {
+        ThemeRole::Bad
+    } else {
+        ThemeRole::Text
+    };
+
+    let mut blocks = Vec::new();
+    let target_clean = clean_single_line(&dm.base_branch);
+    let action_desc = if dm.merge_queue {
+        format!("Add to merge queue for {target_clean}")
+    } else if let Some(method) = dm.method {
+        method.describe(&target_clean)
+    } else {
+        format!("Merge into {target_clean}")
+    };
+    push_phone_wrapped_multiline(
+        &mut blocks,
+        &action_desc,
+        prose_w,
+        theme.bold(ThemeRole::Text),
+        false,
+        false,
+        theme,
+    );
+    blocks.push(PhoneSheetBlock::Blank);
+    push_phone_wrapped_multiline(
+        &mut blocks,
+        "Commit",
+        prose_w,
+        theme.style(ThemeRole::Quiet),
+        false,
+        false,
+        theme,
+    );
+    push_phone_wrapped_multiline(
+        &mut blocks,
+        &dm.head_sha,
+        hash_w,
+        theme.style(ThemeRole::Text),
+        true,
+        false,
+        theme,
+    );
+    blocks.push(PhoneSheetBlock::Blank);
+
+    let in_flight = overlay.in_flight.is_some_and(|t| {
+        t.is_key_in_flight(&InFlightActionKey::DirectMerge {
+            pr_key: dm.pr_key.clone(),
+        })
+    });
+
+    if !dm.merge_queue && dm.allowed_methods.len() > 1 && dm.frozen_reason.is_none() {
+        for &allowed in &dm.allowed_methods {
+            let selected = dm.method == Some(allowed);
+            let lbl = if selected {
+                format!("{} {} (selected)", g.pass, allowed.label())
+            } else {
+                allowed.label().to_owned()
+            };
+            blocks.push(PhoneSheetBlock::Button {
+                label: lbl,
+                role: if selected {
+                    ThemeRole::Good
+                } else if in_flight {
+                    ThemeRole::Quiet
+                } else {
+                    ThemeRole::Text
+                },
+                bold: selected,
+                target: (!in_flight)
+                    .then_some(HitTarget::ModalSelectMergeMethod { method: allowed }),
+            });
+        }
+        blocks.push(PhoneSheetBlock::Blank);
+    }
+
+    if let Some(detail) = snapshot.pr_details.get(&dm.pr_key) {
+        for entry in riposte_core::pull::readiness_items(&detail.pull_request) {
+            let (glyph, role) = match entry.state {
+                riposte_core::pull::ReadinessState::Pass => (g.pass, ThemeRole::Good),
+                riposte_core::pull::ReadinessState::Pending => (g.pending, ThemeRole::Quiet),
+                riposte_core::pull::ReadinessState::Fail => (g.fail, ThemeRole::Bad),
+            };
+            push_phone_wrapped_multiline(
+                &mut blocks,
+                &format!("{glyph} {}", entry.label),
+                prose_w,
+                theme.style(role),
+                false,
+                false,
+                theme,
+            );
+        }
+    }
+
+    let mut bottom = Vec::new();
+    let can_defend_fallback =
+        dm.error_fallback.is_some() && can_defend_fallback_for_pr(snapshot, &dm.pr_key);
+
+    if let Some(err) = &dm.error_fallback {
+        blocks.push(PhoneSheetBlock::Blank);
+        push_phone_wrapped_multiline(
+            &mut blocks,
+            &clean_single_line(err),
+            prose_w,
+            theme.bold(ThemeRole::Bad),
+            false,
+            false,
+            theme,
+        );
+    }
+
+    if let Some(frozen) = &dm.frozen_reason {
+        if dm.error_fallback.as_deref() != Some(frozen.as_str()) {
+            blocks.push(PhoneSheetBlock::Blank);
+            push_phone_wrapped_multiline(
+                &mut blocks,
+                &clean_single_line(frozen),
+                prose_w,
+                theme.bold(ThemeRole::Bad),
+                false,
+                false,
+                theme,
+            );
+        }
+        if let Some(latest) = &dm.latest_sha {
+            push_phone_wrapped_multiline(
+                &mut blocks,
+                "Latest",
+                prose_w,
+                theme.style(ThemeRole::Quiet),
+                false,
+                false,
+                theme,
+            );
+            push_phone_wrapped_multiline(
+                &mut blocks,
+                &clean_single_line(latest),
+                hash_w,
+                theme.bold(ThemeRole::Text),
+                true,
+                false,
+                theme,
+            );
+        }
+        let bottom_btn_count: usize = if can_defend_fallback { 2 } else { 1 };
+        let bottom_h = bottom_btn_count.saturating_mul(3);
+        let body_h_before: usize = blocks.iter().map(PhoneSheetBlock::height).sum();
+        if body_h_before.saturating_add(bottom_h) > view_h {
+            // Overflowing phone sheets replace the right header PR slug with paging controls, so
+            // prepend PR identity at the top of the scrollable body.
+            let mut id_blocks = Vec::new();
+            push_phone_wrapped_multiline(
+                &mut id_blocks,
+                &slug,
+                prose_w,
+                theme.bold(ThemeRole::Text),
+                false,
+                false,
+                theme,
+            );
+            blocks.splice(0..0, id_blocks);
+        }
+        if can_defend_fallback {
+            bottom.push(PhoneSheetBlock::Button {
+                label: "Start Defend".to_owned(),
+                role: ThemeRole::Text,
+                bold: true,
+                target: Some(HitTarget::ModalMergeFallbackDefend {
+                    pr_key: dm.pr_key.clone(),
+                }),
+            });
+        }
+        bottom.push(PhoneSheetBlock::Button {
+            label: "Close".to_owned(),
+            role: ThemeRole::Text,
+            bold: false,
+            target: Some(HitTarget::ModalBack),
+        });
+    } else {
+        if in_flight {
+            blocks.push(PhoneSheetBlock::Blank);
+            push_phone_wrapped_multiline(
+                &mut blocks,
+                "Merging pull request...",
+                prose_w,
+                theme.style(ThemeRole::Quiet),
+                false,
+                false,
+                theme,
+            );
+        } else if snapshot.refresh.signed_out {
+            blocks.push(PhoneSheetBlock::Blank);
+            push_phone_wrapped_multiline(
+                &mut blocks,
+                "Signed out. Run gh auth login.",
+                prose_w,
+                theme.bold(ThemeRole::Bad),
+                false,
+                false,
+                theme,
+            );
+        } else if snapshot.refresh.offline_since.is_some() {
+            blocks.push(PhoneSheetBlock::Blank);
+            push_phone_wrapped_multiline(
+                &mut blocks,
+                "Offline. Reconnect to merge this pull request.",
+                prose_w,
+                theme.bold(ThemeRole::Bad),
+                false,
+                false,
+                theme,
+            );
+        } else if !dm.merge_queue && dm.method.is_none() {
+            blocks.push(PhoneSheetBlock::Blank);
+            push_phone_wrapped_multiline(
+                &mut blocks,
+                "Loading repository merge settings...",
+                prose_w,
+                theme.style(ThemeRole::Quiet),
+                false,
+                false,
+                theme,
+            );
+        }
+
+        let bottom_btn_count: usize = if can_defend_fallback { 3 } else { 2 };
+        let bottom_h = bottom_btn_count.saturating_mul(3);
+        let body_h_before: usize = blocks.iter().map(PhoneSheetBlock::height).sum();
+        if body_h_before.saturating_add(bottom_h) > view_h {
+            // Overflowing phone sheets replace the right header PR slug with paging controls, so
+            // prepend PR identity at the top of the scrollable body.
+            let mut id_blocks = Vec::new();
+            push_phone_wrapped_multiline(
+                &mut id_blocks,
+                &slug,
+                prose_w,
+                theme.bold(ThemeRole::Text),
+                false,
+                false,
+                theme,
+            );
+            blocks.splice(0..0, id_blocks);
+        }
+
+        let body_h: usize = blocks.iter().map(PhoneSheetBlock::height).sum();
+        let reached_now = if body_h.saturating_add(bottom_h) <= view_h {
+            true
+        } else {
+            let mut heights: Vec<usize> = blocks.iter().map(PhoneSheetBlock::height).collect();
+            heights.extend(std::iter::repeat_n(3, bottom_btn_count));
+            let plan = resolve_phone_detail_pages(&heights, view_h, modal.scroll);
+            plan.end_block >= heights.len()
+        };
+        let can_confirm = (dm.seen_end || reached_now)
+            && !in_flight
+            && !snapshot.refresh.signed_out
+            && snapshot.refresh.offline_since.is_none()
+            && (dm.merge_queue || dm.method.is_some());
+
+        bottom.push(PhoneSheetBlock::Button {
+            label: if dm.merge_queue {
+                "Add to merge queue".to_owned()
+            } else {
+                "Confirm merge".to_owned()
+            },
+            role: if can_confirm {
+                ThemeRole::Good
+            } else {
+                ThemeRole::Quiet
+            },
+            bold: can_confirm,
+            target: can_confirm.then(|| HitTarget::ModalConfirmDirectMerge {
+                pr_key: dm.pr_key.clone(),
+                head_sha: dm.head_sha.clone(),
+                base_branch: dm.base_branch.clone(),
+                method: dm.method,
+            }),
+        });
+        if can_defend_fallback {
+            bottom.push(PhoneSheetBlock::Button {
+                label: "Start Defend".to_owned(),
+                role: ThemeRole::Text,
+                bold: false,
+                target: Some(HitTarget::ModalMergeFallbackDefend {
+                    pr_key: dm.pr_key.clone(),
+                }),
+            });
+        }
+        bottom.push(PhoneSheetBlock::Button {
+            label: "Cancel".to_owned(),
+            role: ThemeRole::Text,
+            bold: false,
+            target: Some(HitTarget::ModalBack),
+        });
+    }
+
+    render_phone_sheet(
+        buf,
+        area,
+        title,
+        title_role,
+        Some(&slug),
+        &blocks,
+        &bottom,
+        modal.scroll,
+        None,
+        overlay.feedback_message,
+        theme,
+        hit_map,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // 3. Not-yet deferral dialog (desktop 64x11 & phone sheet)
 // ---------------------------------------------------------------------------
 
@@ -3894,6 +4653,10 @@ fn help_binding_lines(
             "Go ahead".to_owned(),
         ),
         (
+            format_primary_key(km, KeyAction::Merge),
+            "Merge ready PR".to_owned(),
+        ),
+        (
             format_primary_key(km, KeyAction::NotYet),
             "Not yet".to_owned(),
         ),
@@ -4015,7 +4778,8 @@ fn render_desktop_help(
         "Hold asks before approval or merge. Auto skips that step.".to_owned(),
         theme.style(ThemeRole::Quiet),
     ));
-    for chunk in entries[14..24].chunks(2) {
+    let body_end = entries.len().saturating_sub(2);
+    for chunk in entries[14..body_end].chunks(2) {
         rows.push(format_pair(&chunk[0], chunk.get(1)));
     }
 

@@ -273,7 +273,7 @@
     <div>
       <details open>
         <summary>Who can write to GitHub?</summary>
-        <p>Riposte reads GitHub through <code>gh</code>. Your agent runs with your permissions and can write during a review, even before a hold. After a final read-only check, Riposte signals the agent to act. Holds rely on the agent’s cooperation, so keep branch protection enabled. <a href="/docs/#security">Security model</a></p>
+        <p>Riposte reads GitHub through <code>gh</code> (strictly read-only GraphQL), and only runs a commit-pinned <code>gh pr merge --match-head-commit</code> when you explicitly confirm merging your own ready PR. For review rounds, your agent runs with your permissions and Riposte signals it after a final read-only check. Keep branch protection enabled. <a href="/docs/#security">Security model</a></p>
       </details>
       <details>
         <summary>Why does macOS warn when I open Riposte.app?</summary>
