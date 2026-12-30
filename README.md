@@ -1,49 +1,97 @@
-# 🤺 Riposte
+<div align="center">
 
-**One inbox for your GitHub pull requests.** See which PRs need you, hand a review to a coding agent, and check the exact commit before giving the go-ahead. Work in a native desktop window or in your terminal, including from a phone through Rex.
+<img src="crates/riposte-gui/assets/Riposte.svg" alt="Riposte" width="76">
 
-[**Desktop**](#desktop-inbox) · [**Terminal**](#install) · [First run](#first-run) · [Phone](#on-a-phone) · [CLI](#cli) · [`v0.9.0`](https://github.com/zunh-dev/riposte/releases/tag/v0.9.0) [![CI on main](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml)
+# Riposte
 
-| Where you work | What you get | Try the demo |
-|---|---|---|
-| [Desktop Inbox](#desktop-inbox) (GUI) | A sidebar for teams and queues, PR details and an embedded terminal for each agent | Launch `Riposte.app` / `riposte-gui --demo` (or `mise run gui-dev -- --demo`) |
-| [Terminal dashboard](#install) (TUI) | Keyboard navigation, agent tabs in Rex and a [phone layout](#on-a-phone) | `riposte --demo` after installing the CLI |
+**One inbox for your GitHub pull requests.**
 
-Both demos use sample PRs. Try `g` on **Mark months held** to inspect Claude’s plan, then `Esc` to go back. Live mode shares your settings, PR history and decisions on the same machine.
+See which PRs need you, hand a review to a coding agent, and check the exact commit before giving the go-ahead.
+Work in a native desktop window or in your terminal, including from a phone through Rex.
 
-## Desktop Inbox
+[![Latest release](https://img.shields.io/github/v/release/zunh-dev/riposte?sort=semver&color=5154ca)](https://github.com/zunh-dev/riposte/releases/latest)
+[![CI](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/zunh-dev/riposte/actions/workflows/ci.yml)
+[![GUI CI](https://github.com/zunh-dev/riposte/actions/workflows/gui-ci.yml/badge.svg?branch=main)](https://github.com/zunh-dev/riposte/actions/workflows/gui-ci.yml)
+[![Audit](https://github.com/zunh-dev/riposte/actions/workflows/audit.yml/badge.svg?branch=main)](https://github.com/zunh-dev/riposte/actions/workflows/audit.yml)
+[![Rust 1.100+](https://img.shields.io/badge/Rust-1.100%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+<br>
+[![Docs](https://img.shields.io/badge/docs-riposte.zunh.dev-5154ca)](https://riposte.zunh.dev)
+[![Agents](https://img.shields.io/badge/agents-Claude%20%7C%20Antigravity%20%7C%20Codex%20%7C%20Grok-2a2d49)](#work-with-an-agent)
+[![GitHub GraphQL](https://img.shields.io/badge/GitHub%20GraphQL-read--only-0d694d)](docs/security.md)
+[![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20WSL%202-lightgrey)](#desktop-inbox)
+
+<br>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/desktop-dark.png">
   <img src="docs/assets/desktop-light.png" width="1128" alt="Desktop Inbox with Needs you selected, Claude’s plan for web-app #95, checks, review history and its embedded terminal.">
 </picture>
 
-The Desktop Inbox is **standalone** — each desktop bundle embeds its own matching `riposte` CLI, interactive setup onboarding, Settings **Health** diagnostics (Doctor + Skills), and an opt-out 24-hour release check, so you do not need a separate CLI install.
+<br>
 
-Desktop release packages ship on [Riposte v0.9.0](https://github.com/zunh-dev/riposte/releases/tag/v0.9.0), verified in [checksums.txt](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/checksums.txt):
+[Highlights](#highlights) · [Desktop](#desktop-inbox) · [Terminal](#install) · [First run](#first-run) · [Agents](#work-with-an-agent) · [Phone](#on-a-phone) · [Week](#your-week) · [CLI](#cli) · [Docs](https://riposte.zunh.dev/docs/)
 
-- **macOS (Apple Silicon — `.dmg`):** Download [Riposte-darwin-arm64.dmg](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-darwin-arm64.dmg) and `checksums.txt`, verify with `shasum -a 256 -c --ignore-missing checksums.txt`, open the `.dmg`, and drag `Riposte.app` into `/Applications`. Because release builds are ad-hoc signed without an Apple Developer ID yet, clear macOS Gatekeeper quarantine once after copying (and once again after upgrading):
+</div>
 
-  ```sh
-  xattr -cr /Applications/Riposte.app
-  ```
+## Highlights
 
-  Try sample PRs offline with `/Applications/Riposte.app/Contents/MacOS/Riposte --demo`.
+- **Attention-first queues:** **Needs you**, **Delegated**, **Waiting**, and **Done today** — longest waits first, working-hour overdue markers, and quiet updates for routine noise.
+- **Native desktop, terminal, and phone:** One local SQLite workspace shared across the standalone GPUI desktop app, the Ratatui terminal dashboard, and narrow phone panes in [Rex](https://www.superlogical.com/rex).
+- **Four coding agents, three workflows:** Launch `/attack`, `/defend`, or `/fleche` with **Claude Code**, **Antigravity**, **OpenAI Codex**, or **Grok Build**, configurable per repo, team, or launch.
+- **Commit-pinned safety:** Strictly read-only GitHub GraphQL, verified holds that freeze if a commit or check changes, **Enter never confirms**, and commit-pinned direct merge for ready author PRs.
+- **Working-hours weekly flow:** Interactive eight-week charts, review wait times, and local fact-checked weekly report drafts measured against your work schedule and days off.
+- **Zero daemon, zero telemetry:** Runs locally on your machine using your own `gh` login and coding agents.
 
-- **Linux portable (`.AppImage`, x86_64 & ARM64, glibc 2.39+):** Download [Riposte-linux-amd64.AppImage](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-linux-amd64.AppImage) or [Riposte-linux-arm64.AppImage](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-linux-arm64.AppImage) with `checksums.txt`, verify with `sha256sum -c --ignore-missing checksums.txt`, then run (pass `--demo` for sample PRs or `--appimage-extract-and-run` without FUSE):
+## Quick start
 
-  ```sh
-  chmod +x Riposte-linux-*.AppImage
-  ./Riposte-linux-*.AppImage
-  ```
+| Where you work | What you get | Try the demo |
+|---|---|---|
+| [Desktop Inbox](#desktop-inbox) (GUI) | Sidebar for teams and queues, PR details, and an embedded terminal for each agent | Launch `Riposte.app` / `riposte-gui --demo` (or `mise run gui-dev -- --demo`) |
+| [Terminal dashboard](#install) (TUI) | Keyboard navigation, agent tabs in Rex, and a [phone layout](#on-a-phone) | `riposte --demo` after installing the CLI |
 
-- **Linux Debian / Ubuntu (`.deb`, x86_64 & ARM64, glibc 2.39+):** Download [Riposte-linux-amd64.deb](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-linux-amd64.deb) or [Riposte-linux-arm64.deb](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-linux-arm64.deb) with `checksums.txt`, verify SHA-256, then install (registers the desktop launcher and `riposte-gui` without overwriting `/usr/bin/riposte`; remove anytime with `sudo apt remove riposte-desktop`):
+Both demos use invented sample PRs offline. Try `g` on **Mark months held** to inspect Claude’s plan, then `Esc` to go back. Live mode shares your settings, PR history, and decisions across both interfaces on the same machine.
 
-  ```sh
-  sudo apt install ./Riposte-linux-amd64.deb
-  ```
+## Desktop Inbox
 
-- **Windows:** Native Windows desktop app is planned. Today, use the terminal dashboard and CLI via [WSL 2](#install) inside Windows Terminal.
+The Desktop Inbox is **standalone** — each release package bundles its own version-matched `riposte` CLI, interactive embedded setup onboarding, dedicated Settings → **Updates** (desktop releases + bundled agent skills) and **Health** (Doctor diagnostics), and an opt-out 24-hour release check.
+
+Download from [Riposte v0.9.0](https://github.com/zunh-dev/riposte/releases/tag/v0.9.0) and verify against [checksums.txt](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/checksums.txt):
+
+| Platform | Package | Notes |
+|---|---|---|
+| macOS · Apple Silicon | [Riposte-darwin-arm64.dmg](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-darwin-arm64.dmg) | Ad-hoc signed `Riposte.app` (see quarantine note below) |
+| Linux portable · x86_64 | [Riposte-linux-amd64.AppImage](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-linux-amd64.AppImage) | glibc 2.39+; supports `--appimage-extract-and-run` |
+| Linux portable · ARM64 | [Riposte-linux-arm64.AppImage](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-linux-arm64.AppImage) | glibc 2.39+; supports `--appimage-extract-and-run` |
+| Debian / Ubuntu · x86_64 | [Riposte-linux-amd64.deb](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-linux-amd64.deb) | Installs `riposte-gui` without touching `/usr/bin/riposte` |
+| Debian / Ubuntu · ARM64 | [Riposte-linux-arm64.deb](https://github.com/zunh-dev/riposte/releases/download/v0.9.0/Riposte-linux-arm64.deb) | Installs `riposte-gui` without touching `/usr/bin/riposte` |
+| Windows | Planned | Use the terminal dashboard and CLI via [WSL 2](#install) today |
+
+<details>
+<summary>macOS & Linux install steps</summary>
+
+**macOS (Apple Silicon — `.dmg`):** Verify with `shasum -a 256 -c --ignore-missing checksums.txt`, open the `.dmg`, and drag `Riposte.app` into `/Applications`. Because release builds are ad-hoc signed without an Apple Developer ID yet, clear macOS Gatekeeper quarantine once after copying (and again after upgrading):
+
+```sh
+xattr -cr /Applications/Riposte.app
+```
+
+Try sample PRs offline with `/Applications/Riposte.app/Contents/MacOS/Riposte --demo`.
+
+**Linux portable (`.AppImage`):** Verify with `sha256sum -c --ignore-missing checksums.txt`, then run (pass `--demo` for sample PRs or `--appimage-extract-and-run` without FUSE):
+
+```sh
+chmod +x Riposte-linux-*.AppImage
+./Riposte-linux-*.AppImage
+```
+
+**Linux Debian / Ubuntu (`.deb`):** Verify SHA-256, then install (remove anytime with `sudo apt remove riposte-desktop`):
+
+```sh
+sudo apt install ./Riposte-linux-amd64.deb
+```
+
+</details>
 
 <details>
 <summary>Build or install the desktop app from source (macOS & Linux)</summary>
@@ -73,7 +121,7 @@ See [desktop build requirements](docs/gui-architecture.md#build-and-verification
 
 </details>
 
-Open Commands with `⌘K` (Linux `Ctrl+K`). Use `⌘B` (Linux `Alt+B`) to return from an agent’s terminal to the Inbox. Switching PRs keeps agents running. Quitting ends sessions started in the app. [Desktop guide](https://riposte.zunh.dev/docs/#desktop) · [All desktop shortcuts](docs/gui-design.md#keyboard-and-decisions)
+Open Commands with `⌘K` (Linux `Ctrl+K`) and return from an agent’s terminal to the Inbox with `⌘B` (Linux `Alt+B`). Switching PRs keeps agents running; quitting ends sessions started in the app. [Desktop guide](https://riposte.zunh.dev/docs/#desktop) · [All desktop shortcuts](docs/gui-design.md#keyboard-and-decisions)
 
 ## Install
 
@@ -90,7 +138,7 @@ Open Commands with `⌘K` (Linux `Ctrl+K`). Use `⌘B` (Linux `Alt+B`) to return
 curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.9.0/scripts/install.sh | sh
 ```
 
-The [installer](scripts/install.sh) selects your platform, checks the archive against the release’s SHA-256 checksum, and installs `riposte` in `~/.local/bin`. If your shell can’t find it, run `export PATH="$HOME/.local/bin:$PATH"`. To upgrade later, use the same method you installed with (re-run the latest release’s installer for `~/.local/bin`, or use `mise` below if you installed with `mise`), then run `riposte skills status` (and `riposte skills install` if bundled skills changed).
+The [installer](scripts/install.sh) selects your platform, verifies the release’s SHA-256 checksum, and installs `riposte` into `~/.local/bin`. If your shell can’t find it, add `export PATH="$HOME/.local/bin:$PATH"`. To upgrade later, repeat the same install method and run `riposte skills status` (then `riposte skills install` if bundled skills changed).
 
 <details>
 <summary>Windows (via WSL 2)</summary>
@@ -159,9 +207,9 @@ cargo install --git https://github.com/zunh-dev/riposte --tag v0.9.0 --locked ri
 For your own PRs, install Git and the [GitHub CLI](https://cli.github.com/). Sign in to GitHub.com with `gh auth login` if needed.
 
 1. `riposte --demo` opens the sample terminal board. Press `?` for help, `Esc` to go back, and `q` to quit.
-2. `riposte setup` previews your teams and local clones before saving. It also offers to install the bundled agent skills.
+2. `riposte setup` previews your teams and local clones before saving and offers to install the bundled agent skills.
 3. `riposte doctor` checks sign-in, folders, and installed agents and suggests fixes.
-4. Run `riposte` for the terminal dashboard, or open the standalone [Desktop Inbox](#desktop-inbox) (which also runs `riposte setup` inside the app and includes Settings → **Health**).
+4. Run `riposte` for the terminal dashboard, or open the standalone [Desktop Inbox](#desktop-inbox) (which also runs `riposte setup` inside the app and includes Settings → **Updates** and **Health**).
 
 Use `↑` and `↓` to move, `Tab` to change teams, `/` to find a PR, and `Space` for details. **Needs you** comes first, followed by **Delegated**, **Waiting**, and **Done today**.
 
@@ -181,7 +229,7 @@ To start one, sign in to your agent CLI and make sure setup found the [local clo
 
 On the desktop, choose **Ask first** (hold) or **Auto**, then click **Start**. For a bot update, choose **Flèche** or **Attack** first. Auto asks you to confirm the launch. The selector applies to this PR and workflow only.
 
-In either interface, lowercase `a`, `d` and `f` tell the agent to ask before approving or merging. Uppercase `A`, `D` and `F` request Auto. When `Enter` starts a workflow, it follows the desktop selector or the terminal’s configured finish mode (default `hold`).
+In either interface, lowercase `a`, `d`, and `f` tell the agent to ask before approving or merging. Uppercase `A`, `D`, and `F` request Auto. When `Enter` starts a workflow, it follows the desktop selector or the terminal’s configured finish mode (default `hold`).
 
 ### Give the go-ahead
 
@@ -199,7 +247,7 @@ On a held PR, press `g` to inspect the commit, checks, reviews, and proposed act
 <details>
 <summary>Answer a question while the agent keeps working</summary>
 
-In either demo, select **Export history** and press `Enter`. Antigravity is testing the export and needs one decision. Should it include archived items?
+In either demo, select **Export history** and press `Enter`. Antigravity is testing the export and needs one decision: should it include archived items?
 
 <p align="center">
   <picture>
@@ -212,11 +260,11 @@ Choose a numbered option, press `r` to write a reply, or press `l` to let the ag
 
 </details>
 
-**Riposte’s GitHub GraphQL queries are strictly read-only.** The sole direct GitHub write is an explicitly confirmed, commit-pinned merge for an idle, ready-to-merge PR you authored. Agents run with your permissions and can post reviews, push fixes, approve, or merge. Holds rely on the agent following instructions. Keep [branch protection](docs/security.md#residual-risks) in place.
+**Riposte’s GitHub GraphQL queries are strictly read-only.** The sole direct GitHub write is an explicitly confirmed, commit-pinned merge for an idle, ready-to-merge PR you authored. Agents run with your permissions and can post reviews, push fixes, approve, or merge. Holds rely on the agent following instructions — keep [branch protection](docs/security.md#residual-risks) in place.
 
 ## On a phone
 
-In a narrow terminal, each PR gets a card. In [Rex](https://www.superlogical.com/rex) on a phone, tap the card to see details. **Go ahead** opens a separate confirmation. **Not yet** lets you send a preset note without typing.
+In a narrow terminal, each PR gets a card. In [Rex](https://www.superlogical.com/rex) on a phone, tap the card to see details. **Go ahead** opens a separate confirmation, and **Not yet** lets you send a preset note without typing.
 
 <p align="center">
   <picture>
@@ -240,11 +288,11 @@ Choose **Week** or press `w` to see eight weeks of merge times, review waits, an
   <img src="docs/assets/week-light.png" width="1128" alt="Week 51 shows six merged PRs, nine reviews, a median 4.2 working hours to merge, two stuck PRs, and a Write report action.">
 </picture>
 
-*Six PRs merged this week. Two are stuck. One is waiting for Jonas to review and the other for checks to finish.*
+*Six PRs merged this week. Two are stuck — one waiting for Jonas to review and the other for checks to finish.*
 
 Press `r` in Week or run `riposte week --report` to save a local Markdown draft with **Shipped**, **Reviewed**, **Stuck**, and **Next**. If you edit the file, the next run saves a separate copy.
 
-Only **Claude Code** currently drafts prose. When you request a draft with Claude, Riposte passes the week’s facts to Claude in a sandbox with tools disabled (`--tools ""`). Riposte checks PR references, links, and numbers against those facts. With Antigravity, Codex, Grok Build, or an unavailable Claude, Riposte saves a facts-only report. It never publishes your draft.
+Only **Claude Code** currently drafts prose. When you request a draft with Claude, Riposte passes the week’s facts to Claude in a sandbox with tools disabled (`--tools ""`) and verifies PR references, links, and numbers against those facts. With Antigravity, Codex, Grok Build, or an unavailable Claude, Riposte saves a facts-only report and never publishes it.
 
 ## CLI
 
@@ -275,12 +323,27 @@ The `/attack`, `/defend`, and `/fleche` skills use `state`, `watch`, `hold`, `as
 
 </details>
 
-## Project
+## Documentation & Project
 
-The terminal dashboard and CLI share one Rust binary. The desktop app builds separately. All three use a local SQLite database. There’s no background daemon or telemetry.
+The terminal dashboard and CLI share one Rust binary; the desktop app builds separately, and all three share a local SQLite database with no background daemon or telemetry.
 
-See the [roadmap](docs/roadmap.md) for remaining platform checks and the [desktop architecture](docs/gui-architecture.md) for session ownership and packaging.
+| Guide | What it covers |
+|---|---|
+| [Configuration](docs/configuration.md) | `config.toml` reference, teams, local repos, alerts, and `[keys]` |
+| [Desktop Inbox](docs/gui-design.md) | Desktop layout, shortcuts, notifications, Updates, and Health |
+| [Terminal design](docs/design.md#default-keymap) | TUI layout, attention order, and full default keymap |
+| [Architecture](docs/architecture.md) | Rust workspace boundaries and [desktop packaging](docs/gui-architecture.md) |
+| [Security](docs/security.md) | Read-only GraphQL guarantees, commit pinning, and residual risks |
+| [Roadmap](docs/roadmap.md) | Planned milestones and platform coverage |
 
-[Configuration](docs/configuration.md) · [Keymap](docs/design.md#default-keymap) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Contributing](CONTRIBUTING.md)
+## Contributing
 
-Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Bug reports, ideas, and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how the workspace is organized and how to run `mise run check`. Please report security issues privately following [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+---
+
+*Riposte is not affiliated with GitHub, Anthropic, Google, OpenAI, or xAI. It runs locally through your authenticated `gh` CLI and installed coding agents.*
