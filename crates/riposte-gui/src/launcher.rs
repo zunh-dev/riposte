@@ -9,23 +9,44 @@ pub struct Choice {
     pub finish: FinishMode,
 }
 
-pub fn permission(kind: WorkflowKind) -> &'static str {
-    match kind {
-        WorkflowKind::Attack => "approve",
-        WorkflowKind::Defend => "merge",
-        WorkflowKind::Fleche => "approve and merge",
+pub fn can_land_for_workflow(
+    snapshot: &DashboardSnapshot,
+    pr: &riposte_core::pull::PullRequest,
+    kind: WorkflowKind,
+) -> bool {
+    let maintainer_repos = snapshot.config.maintainer_repos();
+    riposte_core::pull::viewer_can_land(pr, kind.role(), &maintainer_repos)
+}
+
+pub fn permission(kind: WorkflowKind, viewer_can_land: bool) -> &'static str {
+    match (kind, viewer_can_land) {
+        (WorkflowKind::Attack | WorkflowKind::Fleche, true) => "approve and merge",
+        (WorkflowKind::Attack | WorkflowKind::Fleche, false) => "approve",
+        (WorkflowKind::Defend, true) => "merge",
+        (WorkflowKind::Defend, false) => "update",
     }
 }
 
-fn explanation(agent: AgentProvider, kind: WorkflowKind, finish: FinishMode) -> String {
+fn explanation(
+    agent: AgentProvider,
+    kind: WorkflowKind,
+    finish: FinishMode,
+    viewer_can_land: bool,
+) -> String {
     let name = agent.display_name();
-    if finish == FinishMode::Auto {
-        return format!("{name} can {} without asking.", permission(kind));
+    if kind == WorkflowKind::Defend && !viewer_can_land {
+        return format!("{name} will address review feedback without merging.");
     }
-    let step = match kind {
-        WorkflowKind::Attack => "approving",
-        WorkflowKind::Defend => "merging",
-        WorkflowKind::Fleche => "approving or merging",
+    if finish == FinishMode::Auto {
+        return format!(
+            "{name} can {} without asking.",
+            permission(kind, viewer_can_land)
+        );
+    }
+    let step = match (kind, viewer_can_land) {
+        (WorkflowKind::Attack | WorkflowKind::Fleche, true) => "approving or merging",
+        (WorkflowKind::Attack | WorkflowKind::Fleche, false) => "approving",
+        (WorkflowKind::Defend, _) => "merging",
     };
     format!("{name} will ask before {step}.")
 }
@@ -245,7 +266,12 @@ impl Inbox {
             .border_color(rgb(c.cut))
             .child(controls)
             .child(label(
-                explanation(agent, workflow, finish),
+                explanation(
+                    agent,
+                    workflow,
+                    finish,
+                    can_land_for_workflow(&self.snapshot, &d.pull_request, workflow),
+                ),
                 13.,
                 if finish == FinishMode::Auto {
                     c.need

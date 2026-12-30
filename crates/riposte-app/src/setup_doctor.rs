@@ -1176,6 +1176,7 @@ fn build_fresh_setup_plan(
                 folder: clone.config_folder.clone(),
                 rex_session,
                 agent: None,
+                maintainer: false,
             }
         })
         .collect();
@@ -1300,6 +1301,7 @@ fn build_append_setup_plan(
                 folder: clone.config_folder.clone(),
                 rex_session,
                 agent: None,
+                maintainer: false,
             }
         })
         .collect();
@@ -3542,6 +3544,7 @@ folder = "~/code/plain-folder"
             folder: "~/custom-hub/acme/web-app".to_owned(),
             rex_session: "web-app".to_owned(),
             agent: None,
+            maintainer: false,
         }];
 
         let roots = collect_candidate_scan_roots(&existing, Some(&home));
@@ -3714,12 +3717,14 @@ folder = "~/code/plain-folder"
                 folder: "~/my-repo".to_owned(),
                 rex_session: "web-app".to_owned(),
                 agent: None,
+                maintainer: false,
             },
             RepoConfig {
                 name: "acme/design-kit".to_owned(),
                 folder: "~/Documents/work/design-kit".to_owned(),
                 rex_session: "design-kit".to_owned(),
                 agent: None,
+                maintainer: false,
             },
         ];
 

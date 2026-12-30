@@ -110,13 +110,15 @@ pub fn workflow_name(kind: WorkflowKind) -> &'static str {
     }
 }
 
-pub fn can_direct_merge(d: &PrDetailSnapshot, item: &BoardItem, now: jiff::Timestamp) -> bool {
+pub fn can_direct_merge(s: &DashboardSnapshot, d: &PrDetailSnapshot, item: &BoardItem) -> bool {
     let has_active_session = d.session.as_ref().is_some_and(|s| !s.session.stopped);
     let has_open_question = d.open_question.is_some();
-    let has_open_hold = active_hold(d, now).is_some();
+    let has_open_hold = active_hold(d, s.captured_at).is_some();
+    let maintainer_repos = s.config.maintainer_repos();
     riposte_core::pull::is_direct_merge_eligible(
         &d.pull_request,
         item.role,
+        &maintainer_repos,
         has_active_session,
         has_open_question,
         has_open_hold,
@@ -172,7 +174,7 @@ pub fn same_direct_merge(
     if pr.merge_queue_enabled != merge_queue {
         return Err("Merge queue settings changed. Close and reopen to review.");
     }
-    if !can_direct_merge(d, item, s.captured_at) {
+    if !can_direct_merge(s, d, item) {
         return Err("This PR is no longer ready to merge. Nothing merged.");
     }
     if merge_queue {
@@ -572,7 +574,7 @@ impl Inbox {
                     cx,
                 )));
         }
-        let direct_merge = can_direct_merge(d, item, self.snapshot.captured_at);
+        let direct_merge = can_direct_merge(&self.snapshot, d, item);
         let mut actions = col().gap(px(7.));
         if direct_merge {
             let pr = &d.pull_request;
@@ -798,24 +800,33 @@ impl Inbox {
             )
         };
 
-        let can_defend_fallback = error_fallback.is_some()
-            && self
+        let fallback_workflow = error_fallback.and_then(|_| {
+            if !detail.is_some_and(|d| d.session.as_ref().is_none_or(|s| s.session.stopped)) {
+                return None;
+            }
+            let item = self
                 .snapshot
                 .board
                 .items
                 .iter()
-                .find(|i| &i.key == pr_key)
-                .is_some_and(|i| i.eligible_workflows.contains(&WorkflowKind::Defend))
-            && detail.is_some_and(|d| d.session.as_ref().is_none_or(|s| s.session.stopped));
+                .find(|i| &i.key == pr_key)?;
+            if item.eligible_workflows.contains(&WorkflowKind::Defend) {
+                Some(WorkflowKind::Defend)
+            } else if item.eligible_workflows.contains(&WorkflowKind::Attack) {
+                Some(WorkflowKind::Attack)
+            } else {
+                None
+            }
+        });
 
         let build_footer = || {
             let mut footer = row()
                 .gap(px(8.))
                 .justify_end()
                 .child(self.button("Cancel", Cancel, cx));
-            if can_defend_fallback {
+            if let Some(wf) = fallback_workflow {
                 footer = footer.child(self.button(
-                    "Start Defend",
+                    format!("Start {}", workflow_name(wf)),
                     Intent::FallbackDefendFromMerge(pr_key.clone()),
                     cx,
                 ));
@@ -861,7 +872,7 @@ impl Inbox {
         }
         if let Err(reason) = live_state {
             form = form.child(bold(reason, 14., c.bad));
-            return if can_defend_fallback {
+            return if fallback_workflow.is_some() {
                 form.child(build_footer())
             } else {
                 form
@@ -1292,7 +1303,7 @@ impl Inbox {
             }
         } else if let (Some(d), Some(item)) = (self.current(), self.item()) {
             let key = &item.key;
-            if can_direct_merge(d, item, self.snapshot.captured_at) {
+            if can_direct_merge(&self.snapshot, d, item) {
                 commands.push((
                     if d.pull_request.merge_queue_enabled {
                         "Add to merge queue…"
@@ -1553,7 +1564,18 @@ impl Inbox {
                 ("Stop session?", confirmation(message, button))
             }
             Dialog::Launch(key, kind, p) => {
-                let permission = launcher::permission(*kind);
+                let viewer_can_land = self.snapshot.pr_details.get(key).map_or_else(
+                    || {
+                        self.snapshot
+                            .board
+                            .items
+                            .iter()
+                            .find(|i| &i.key == key)
+                            .is_some_and(|i| i.viewer_can_land)
+                    },
+                    |d| launcher::can_land_for_workflow(&self.snapshot, &d.pull_request, *kind),
+                );
+                let permission = launcher::permission(*kind, viewer_can_land);
                 let message = format!(
                     "{} can {permission} {} without asking you first.",
                     p.display_name(),

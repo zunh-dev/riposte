@@ -312,6 +312,19 @@ impl Config {
         out
     }
 
+    /// Returns the case-insensitively deduplicated `[[repo]].name` entries marked
+    /// `maintainer = true`, preserving configuration order.
+    pub fn maintainer_repos(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for repo in &self.repos {
+            if repo.maintainer && seen.insert(repo.name.to_ascii_lowercase()) {
+                out.push(repo.name.clone());
+            }
+        }
+        out
+    }
+
     /// Returns all teams configured with `finish = "auto"`.
     pub fn auto_teams(&self) -> Vec<&TeamConfig> {
         self.teams
@@ -547,6 +560,9 @@ pub struct RepoConfig {
     pub rex_session: String,
     /// Optional repository-level coding agent override.
     pub agent: Option<AgentProvider>,
+    /// Opt-in maintainer mode: discover all open PRs in this repo and treat landing as maintainer-owned.
+    #[serde(default)]
+    pub maintainer: bool,
 }
 
 /// Delivery routing for embedded agent terminal OSC notifications (`[alerts].agent_messages`).
@@ -1985,7 +2001,7 @@ const TOP_LEVEL_KEYS: [&str; 12] = [
 const AGENT_KEYS: [&str; 2] = ["default", "report"];
 const ME_KEYS: [&str; 4] = ["work_days", "work_hours", "respond_within", "days_off"];
 const TEAM_KEYS: [&str; 4] = ["key", "repos", "finish", "agent"];
-const REPO_KEYS: [&str; 4] = ["name", "folder", "rex_session", "agent"];
+const REPO_KEYS: [&str; 5] = ["name", "folder", "rex_session", "agent", "maintainer"];
 const ALERTS_KEYS: [&str; 7] = [
     "notify",
     "sound",
@@ -2754,6 +2770,7 @@ fn parse_teams_section(
     Ok(teams)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_repos_section(
     raw: &str,
     file: &Path,
@@ -2855,11 +2872,18 @@ fn parse_repos_section(
             None
         };
 
+        let maintainer = if let Some(maintainer_item) = table.get("maintainer") {
+            parse_bool_item(raw, file, "repo.maintainer", maintainer_item)?
+        } else {
+            false
+        };
+
         repos.push(RepoConfig {
             name: name_str.to_owned(),
             folder: folder_str.to_owned(),
             rex_session,
             agent,
+            maintainer,
         });
     }
 
@@ -4275,5 +4299,38 @@ folder = "~/dev/cli-helper"
         )
         .expect_err("merge = enter must be rejected");
         assert!(enter_err.diagnostic().is_some());
+    }
+
+    #[test]
+    fn repo_maintainer_flag_defaults_false_parses_true_and_validates_type_and_typos() {
+        let cfg = Config::parse_str(
+            "owners = [\"acme\"]\n\n[[repo]]\nname = \"acme/web-app\"\nfolder = \"~/code/web-app\"\n\n[[repo]]\nname = \"acme/design-kit\"\nfolder = \"~/code/design-kit\"\nmaintainer = true\n",
+            Path::new("config.toml"),
+        )
+        .expect("valid repo maintainer config");
+        assert!(!cfg.repos[0].maintainer);
+        assert!(cfg.repos[1].maintainer);
+        assert_eq!(cfg.maintainer_repos(), vec!["acme/design-kit".to_owned()]);
+
+        let bad_type = Config::parse_str(
+            "owners = [\"acme\"]\n\n[[repo]]\nname = \"acme/design-kit\"\nfolder = \"~/code/design-kit\"\nmaintainer = \"yes\"\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("non-boolean maintainer must fail");
+        let diag = bad_type.diagnostic().expect("diag");
+        assert_eq!(diag.line, 6);
+        assert!(diag.message.contains("boolean"));
+
+        let typo = Config::parse_str(
+            "owners = [\"acme\"]\n\n[[repo]]\nname = \"acme/design-kit\"\nfolder = \"~/code/design-kit\"\nmaintaner = true\n",
+            Path::new("config.toml"),
+        )
+        .expect_err("typo must suggest maintainer");
+        let diag = typo.diagnostic().expect("diag");
+        assert_eq!(diag.line, 6);
+        assert_eq!(
+            diag.suggestion.as_deref(),
+            Some("Did you mean \"maintainer\"?")
+        );
     }
 }

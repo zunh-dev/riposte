@@ -740,7 +740,7 @@ Expose every applicable PR command in Details, including separate hold and auto 
 1. Capture the target identity (layer, PR, action, session and decision revision if any), rectangle, pointer location and monotonic time on press. Activate once on release over the same target. Cancel on drag, scroll, resize or target change. Normalize a tap-only host to one activation.
 2. Keep changed rectangles for **500 ms**. If the hit at that coordinate changed less than 500 ms ago, cancel with `Layout changed. Tap again.` A refresh that leaves the target unchanged is harmless. Ignore a second activation less than 500 ms later in the previous target's footprint, even across a layer change. Disable a submitted action until its outcome. No click-through on dismissal.
 3. Only Go ahead opens the review. Show full SHA, agent, PR, action, checks, approvals, impact and applicable review/merge text. Scroll long plans with the confirmation after the last line. No ellipsis. For `cache_lag` show `Latest checks and approvals are still loading for this commit.` Wait for the backend's refresh. Enable confirmation only after the backend verifies this exact revision and the user has seen the end of the verified plan. Offline or incomplete evidence keeps confirmation disabled. Never retarget an open dialog.
-4. A changed head, review, check, session or plan freezes the old confirmation. A settled question or ended session similarly disables answers or Stop. Keep text, draft and focus, state what changed, and wait for dismissal. Reopen to decide again. On explicit hold confirmation submit only the viewed identity to the [hold flow](architecture.md#go-ahead-hold-flow); hold confirmation never writes to GitHub directly. Direct merge (`M` on your own idle ready-to-merge PR) follows the same commit-pinned confirmation and stale freeze before executing `gh pr merge --match-head-commit <sha>`, offering `d Start Defend` if GitHub refuses the merge.
+4. A changed head, review, check, session or plan freezes the old confirmation. A settled question or ended session similarly disables answers or Stop. Keep text, draft and focus, state what changed, and wait for dismissal. Reopen to decide again. On explicit hold confirmation submit only the viewed identity to the [hold flow](architecture.md#go-ahead-hold-flow); hold confirmation never writes to GitHub directly. Direct merge (`M` on an eligible idle ready-to-merge PR — your own PR with merge permission, or an approved maintainer-landed PR with merge permission) follows the same commit-pinned confirmation and stale freeze before executing `gh pr merge --match-head-commit <sha>`, offering `d Start Defend` (or `a Start Attack` on maintainer-landed PRs) if GitHub refuses the merge.
 5. On Quit with an outstanding decision, wait up to two seconds for local acknowledgement. On timeout keep the UI open with `Decision not confirmed. Check the session.` Never resend automatically.
 
 ### Motion and feedback
@@ -755,11 +755,11 @@ Lead with the action or the wait. Use names only when they explain who acts next
 
 | Instead of | Write |
 |---|---|
-| REVIEW_REQUIRED / team request | Needs your review (compact/agent: Review requested) / Team review requested |
+| REVIEW_REQUIRED / team request / maintainer inbox | Needs your review (compact/agent: Review requested) / Team review requested / Needs triage |
 | NEW_COMMITS after review | Review changes (`· Your 2 threads resolved` / `· You have 1 open thread`) |
 | CHANGES_REQUESTED / open threads | `2 open threads` / `Changes requested` / `You have 2 open threads` / `Review again` |
 | FAILED / CONFLICTING / BEHIND / BLOCKED | `Checks failed` (`Checks failing`) / `Merge conflicts` / `Branch behind` / `Blocked by repo rules` (only when unexplained) |
-| MERGEABLE / approved reviewer | `Ready to merge · Awaiting author` / `You approved · Waiting for Mina to merge` |
+| MERGEABLE / approved reviewer / read-only author | `Ready to merge` / `Ready to merge · Awaiting author` / `You approved · Waiting for Mina to merge` / `Waiting for maintainer to merge` |
 | BOT_PR | `Review package update` / `Package update ready` (only when merge-ready) |
 | SLA breach | Overdue · 9h |
 | PENDING / DRAFT / overview-only | Checks running / Draft / Details pending |

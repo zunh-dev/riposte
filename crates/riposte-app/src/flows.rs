@@ -24,11 +24,12 @@ use riposte_core::agent::{
 };
 use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{
-    Blocker, CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey,
+    Blocker, CheckConclusion, CheckStatus, LandingOwner, Mergeability, PrEvent, PrEventKind, PrKey,
     PrLifecycleState, PrNews, PullRequest, ReadinessItem, ReadinessState, ReviewDecision,
-    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, UnstableChecksState, Viewer, blockers,
-    classify_unstable_checks, condense_history_events, count_rounds, detect_news, is_stacked_base,
-    readiness_items, review_progress, summarize_pending_reviews,
+    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, UnstableChecksState, Viewer,
+    ViewerPermission, blockers, classify_unstable_checks, condense_history_events, count_rounds,
+    detect_news, is_external_contributor_pr, is_stacked_base, landing_owner, readiness_items,
+    review_progress, summarize_pending_reviews, viewer_can_land,
 };
 use riposte_core::week::{WorkingCalendar, format_duration_words};
 use thiserror::Error;
@@ -664,12 +665,15 @@ pub struct StateRequest {
     pub all: bool,
     /// Viewer login/teams used for direct and team review-request matching.
     pub viewer: Viewer,
+    /// Repositories configured with `maintainer = true` in `[[repo]]`.
+    pub maintainer_repos: Vec<String>,
     /// Provider and session identity from flags/environment.
     pub session_ctx: SessionContext,
 }
 
 /// Structured output returned by [`run_state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct StateReport {
     /// Linked local session updated in SQLite.
     pub session: StoredSession,
@@ -677,6 +681,12 @@ pub struct StateReport {
     pub pr: PullRequest,
     /// Role evaluated.
     pub role: Role,
+    /// Responsibility for merging this pull request (`author` or `maintainer`).
+    pub landing_owner: LandingOwner,
+    /// Whether the viewer is responsible for and permitted to merge this pull request.
+    pub viewer_can_land: bool,
+    /// Whether the pull request comes from an external contributor outside repo membership.
+    pub is_external_contributor: bool,
     /// Whether `--all` was requested.
     pub all: bool,
     /// Whether data fell back to SQLite cache due to rolling budget cap.
@@ -792,10 +802,18 @@ pub async fn run_state(
             .await?;
     }
 
+    let pr_landing_owner = landing_owner(&pr, request.role, &request.maintainer_repos);
+    let can_land = viewer_can_land(&pr, request.role, &request.maintainer_repos);
+    let external_contributor =
+        (pr.is_cross_repository || request.role != Role::Lander) && is_external_contributor_pr(&pr);
+
     Ok(StateReport {
         session,
         pr,
         role: request.role,
+        landing_owner: pr_landing_owner,
+        viewer_can_land: can_land,
+        is_external_contributor: external_contributor,
         all: request.all,
         from_cache,
         news,
@@ -941,6 +959,20 @@ pub fn format_state_report(report: &StateReport) -> String {
         clean_single_line(&report.pr.base_branch),
         clean_single_line(&report.pr.default_branch),
     );
+    let landing_line = match (report.landing_owner, report.viewer_can_land) {
+        (LandingOwner::Maintainer, true) => "Landing: maintainer (you can merge)",
+        (LandingOwner::Maintainer, false) => "Landing: maintainer (read-only — you cannot merge)",
+        (LandingOwner::Author, _) => "Landing: author",
+    };
+    let _ = writeln!(out, "{landing_line}");
+    if report.role != Role::Author && report.is_external_contributor {
+        let origin = if report.pr.is_cross_repository {
+            "Origin: external fork (untrusted code — review statically before running local commands)"
+        } else {
+            "Origin: external contributor (untrusted code — review statically before running local commands)"
+        };
+        let _ = writeln!(out, "{origin}");
+    }
     if report.from_cache {
         let _ = writeln!(
             out,
@@ -3758,6 +3790,14 @@ fn check_hold_lifecycle_head_and_base(
         hold.action_kind,
         HoldActionKind::Merge | HoldActionKind::ApproveAndMerge
     ) {
+        if matches!(
+            pr.viewer_permission,
+            Some(ViewerPermission::Read | ViewerPermission::Triage)
+        ) {
+            return Some(HoldVerification::Superseded {
+                reason: StaleReason::PlanChanged,
+            });
+        }
         if is_stacked_base(pr) {
             return Some(HoldVerification::Superseded {
                 reason: StaleReason::PlanChanged,
@@ -4139,8 +4179,7 @@ const fn default_action_for_role(role: Role) -> HoldActionKind {
 fn validate_role_action(role: Role, action: HoldActionKind) -> Result<(), FlowError> {
     let allowed = match role {
         Role::Author => action == HoldActionKind::Merge,
-        Role::Reviewer => action == HoldActionKind::Approve,
-        Role::Lander => true,
+        Role::Reviewer | Role::Lander => true,
     };
     if !allowed {
         return Err(FlowError::InvalidInput(format!(

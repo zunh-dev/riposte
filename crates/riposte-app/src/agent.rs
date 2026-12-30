@@ -21,7 +21,10 @@ use riposte_core::agent::{
     WorkflowKind, is_heartbeat_fresh, resolve_session_signal,
 };
 use riposte_core::clean::clean_single_line;
-use riposte_core::pull::{PrKey, PullRequest, Viewer, eligible_workflows, is_update_bot};
+use riposte_core::pull::{
+    PrKey, PullRequest, Viewer, eligible_workflows, is_update_bot,
+    should_clamp_default_finish_to_hold,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
@@ -2295,13 +2298,20 @@ pub(crate) async fn start_workflow_session_on(
     }
 
     // 3. Resolve provider and effective finish mode (never silently skip unavailable winner).
-    let resolution = resolve_next_launch(
+    // External contributor PRs (and overview-only non-author PRs without trust metadata) clamp
+    // default finish mode to Hold even on `finish = "auto"` teams.
+    let mut resolution = resolve_next_launch(
         config,
         &req.pr_key,
         req.team_key.as_deref(),
         req.picker_override,
-    )
-    .with_finish_override(req.finish_override);
+    );
+    let empty_viewer = Viewer::new("");
+    let clamp_viewer = clean_viewer.unwrap_or(&empty_viewer);
+    if should_clamp_default_finish_to_hold(pr, clamp_viewer, &config.update_bots) {
+        resolution.effective_finish = FinishMode::Hold;
+    }
+    let resolution = resolution.with_finish_override(req.finish_override);
 
     // 4. Verify local repository mapping and folder existence.
     let folder_diag = diagnose_repo_folder(config, &req.pr_key, env);
@@ -3770,6 +3780,9 @@ folder = "~/code/web-app"
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         }
     }

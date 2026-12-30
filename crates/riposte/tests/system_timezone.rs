@@ -98,6 +98,9 @@ async fn binary_list_known_formats_merged_time_in_non_utc_tz() {
         repo_merge_methods: None,
         merge_queue_enabled: false,
         in_merge_queue: false,
+        viewer_permission: None,
+        author_association: None,
+        is_cross_repository: false,
         timeline: Vec::new(),
     };
     store

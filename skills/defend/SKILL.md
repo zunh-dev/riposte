@@ -30,9 +30,10 @@ Use this workflow to take your own pull request through review rounds, CI checks
    riposte state acme/web-app#95 --role author --all
    ```
 
-2. Confirm you are the pull request author (never run `/defend` on a teammate's PR).
+2. Confirm you are the pull request author (never run `/defend` on a teammate's PR). Note the `Landing:` line printed by `riposte state`.
 3. **Draft guardrail:** If the pull request is still a draft, stop and confirm intent (or call the user in via `riposte ask`) before marking it ready or merging.
 4. **Stacked PR guardrail:** If `Base` differs from `default` (the pull request targets another feature branch instead of the default branch), do **not** treat it as ready to merge into default without explicit user direction — stacked PRs can otherwise appear mergeable without full review.
+5. **Read-only / external repository guardrail:** If `riposte state` reports `Landing: maintainer (read-only — you cannot merge)`, you do not have merge permission on the target repository. Address review feedback and checks as usual, then watch for the maintainer to merge instead of registering a merge hold or running `gh pr merge`.
 
 ### 2. Address Review Feedback, Conflicts, and CI
 
@@ -71,6 +72,8 @@ riposte watch acme/web-app#95 --role author --checks
 Re-run `riposte state acme/web-app#95 --role author` after waking and repeat Step 2 until the PR is approved, all required checks pass, mergeability is clean, and zero unresolved review threads remain.
 
 ### 5. Merge with Commit-SHA Pinning (Hold vs Auto)
+
+If `riposte state` reports `Landing: maintainer (read-only — you cannot merge)`, skip this merge step and keep running `riposte watch acme/web-app#95 --role author` until a repository maintainer merges or closes the pull request.
 
 1. Capture the exact **40-character lowercase hexadecimal head commit SHA** that passed checks and approvals.
 2. In **hold** mode (default):

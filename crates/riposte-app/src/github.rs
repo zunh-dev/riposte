@@ -13,10 +13,10 @@ use jiff::tz::TimeZone;
 use riposte_core::agent::MergeMethod;
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
-    CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-    PullRequest, RepoMergeMethods, Review, ReviewDecision, ReviewRequest, ReviewTarget,
-    ReviewThreadSummary, ReviewVerdict, Viewer, is_update_bot, is_valid_github_login,
-    is_valid_github_owner,
+    AuthorAssociation, CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey,
+    PrLifecycleState, PullRequest, RepoMergeMethods, Review, ReviewDecision, ReviewRequest,
+    ReviewTarget, ReviewThreadSummary, ReviewVerdict, Viewer, ViewerPermission, is_update_bot,
+    is_valid_github_login, is_valid_github_owner,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,6 +81,10 @@ pub const WATCH_POLL_FALLBACK_CADENCE: Duration = Duration::from_secs(60);
 
 /// Worst-case estimated GraphQL point cost reserved for the 4-bucket overview query.
 pub const ESTIMATED_OVERVIEW_COST: u32 = 2;
+
+/// Worst-case estimated GraphQL point cost reserved when both `botPrs` and `maintainerPrs`
+/// search buckets are active (5 search buckets with head check rollups = 500 nodes / 3 points).
+pub const ESTIMATED_FIVE_BUCKET_OVERVIEW_COST: u32 = 3;
 
 /// Worst-case estimated GraphQL point cost reserved for a multi-PR (2..=4) detail batch.
 pub const ESTIMATED_BATCH_DETAIL_COST: u32 = 2;
@@ -542,13 +546,19 @@ pub struct OverviewItem {
     pub thread_count: u32,
     /// Total issue comment count from connection metadata.
     pub comment_count: u32,
+    /// GitHub `authorAssociation` for the PR author when reported by the overview query.
+    #[serde(default)]
+    pub author_association: Option<AuthorAssociation>,
+    /// Whether the PR head branch lives in a different repository (external fork).
+    #[serde(default)]
+    pub is_cross_repository: bool,
 }
 
 impl OverviewItem {
     /// Computes a deterministic canonical fingerprint detecting any overview-visible change.
     pub fn fingerprint(&self) -> String {
         format!(
-            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|ms={}|dec={}|rev={}|thr={}|cmt={}|inv={}",
+            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|ms={}|dec={}|rev={}|thr={}|cmt={}|inv={}|assoc={:?}|xrepo={}",
             self.state,
             self.updated_at,
             self.merged_at.map_or_else(String::new, |t| t.to_string()),
@@ -563,6 +573,8 @@ impl OverviewItem {
             self.thread_count,
             self.comment_count,
             u8::from(self.viewer_involved),
+            self.author_association,
+            u8::from(self.is_cross_repository),
         )
     }
 
@@ -601,6 +613,9 @@ impl OverviewItem {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: self.author_association,
+            is_cross_repository: self.is_cross_repository,
             timeline: Vec::new(),
         })
     }
@@ -819,13 +834,14 @@ pub trait GitHubReader: fmt::Debug + Send + Sync {
     /// Resolves the authenticated GitHub viewer identity (login and optional team slugs).
     fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>>;
 
-    /// Step 1: Overview query (authored, review-requested, reviewed, and — when configured
-    /// repositories exist under `owners` — update-bot PRs scoped to `configured_repos`).
+    /// Step 1: Overview query (authored, review-requested, reviewed, update-bot PRs scoped to
+    /// non-maintainer `configured_repos`, and open PRs in opt-in `maintainer_repos`).
     fn fetch_overview<'a>(
         &'a self,
         owners: &'a [String],
         update_bots: &'a [String],
         configured_repos: &'a [String],
+        maintainer_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>>;
 
     /// Step 2: Batched incremental detail query (caller passes `1..=4` PR keys per batch).
@@ -1135,17 +1151,24 @@ impl GitHubReader for GhCliReader {
         owners: &'a [String],
         update_bots: &'a [String],
         configured_repos: &'a [String],
+        maintainer_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
         Box::pin(async move {
-            validate_refresh_inputs(owners, update_bots, configured_repos)?;
+            validate_refresh_inputs(owners, update_bots, configured_repos, maintainer_repos)?;
             let owner_qualifier = build_owner_search_qualifier(owners)?;
             let authored_q = format!("is:pr author:@me {owner_qualifier} sort:updated-desc");
             let review_req_q =
                 format!("is:pr is:open review-requested:@me {owner_qualifier} sort:updated-desc");
             let reviewed_q =
                 format!("is:pr is:open reviewed-by:@me {owner_qualifier} sort:updated-desc");
-            let bot_q = build_bot_search_query(owners, configured_repos, update_bots)?;
-            let doc = build_overview_query_with_bots(bot_q.is_some())?;
+            let maintainer_q = build_maintainer_search_query(owners, maintainer_repos)?;
+            let bot_q = build_bot_search_query_excluding_maintainers(
+                owners,
+                configured_repos,
+                maintainer_repos,
+                update_bots,
+            )?;
+            let doc = build_overview_query_with_buckets(bot_q.is_some(), maintainer_q.is_some())?;
 
             let mut vars: Vec<(&str, &str)> = vec![
                 ("authoredQuery", &authored_q),
@@ -1155,10 +1178,19 @@ impl GitHubReader for GhCliReader {
             if let Some(q) = bot_q.as_deref() {
                 vars.push(("botQuery", q));
             }
+            if let Some(q) = maintainer_q.as_deref() {
+                vars.push(("maintainerQuery", q));
+            }
 
             let payload = self.execute_read_only_graphql(&doc, &vars).await?;
 
-            parse_overview_payload(&payload, owners, update_bots, configured_repos)
+            parse_overview_payload_with_maintainers(
+                &payload,
+                owners,
+                update_bots,
+                configured_repos,
+                maintainer_repos,
+            )
         })
     }
 
@@ -1359,6 +1391,7 @@ fn validate_refresh_inputs(
     owners: &[String],
     update_bots: &[String],
     configured_repos: &[String],
+    maintainer_repos: &[String],
 ) -> Result<(), GitHubError> {
     if owners.is_empty() {
         return Err(GitHubError::InvalidInput(
@@ -1384,7 +1417,78 @@ fn validate_refresh_inputs(
     for slug in configured_repos {
         let _ = parse_valid_repo_slug(slug)?;
     }
+    for slug in maintainer_repos {
+        let _ = parse_valid_repo_slug(slug)?;
+    }
     Ok(())
+}
+
+fn eligible_maintainer_repos(
+    owners: &[String],
+    maintainer_repos: &[String],
+) -> Result<Vec<String>, GitHubError> {
+    eligible_bot_repos(owners, maintainer_repos)
+}
+
+fn eligible_bot_repos_excluding_maintainers(
+    owners: &[String],
+    configured_repos: &[String],
+    maintainer_repos: &[String],
+) -> Result<Vec<String>, GitHubError> {
+    let maint_set: BTreeSet<String> = eligible_maintainer_repos(owners, maintainer_repos)?
+        .into_iter()
+        .map(|slug| slug.to_ascii_lowercase())
+        .collect();
+    let eligible = eligible_bot_repos(owners, configured_repos)?;
+    Ok(eligible
+        .into_iter()
+        .filter(|slug| !maint_set.contains(&slug.to_ascii_lowercase()))
+        .collect())
+}
+
+fn build_maintainer_search_query(
+    owners: &[String],
+    maintainer_repos: &[String],
+) -> Result<Option<String>, GitHubError> {
+    let eligible_repos = eligible_maintainer_repos(owners, maintainer_repos)?;
+    if eligible_repos.is_empty() {
+        return Ok(None);
+    }
+
+    let repo_qualifier = eligible_repos
+        .iter()
+        .map(|repo| format!("repo:{repo}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let repo_scoped = format!("is:pr is:open {repo_qualifier} sort:updated-desc");
+    if repo_scoped.len() <= MAX_GITHUB_SEARCH_QUERY_LEN {
+        return Ok(Some(repo_scoped));
+    }
+
+    let mut seen_owners = BTreeSet::new();
+    let mut fallback_owners = Vec::new();
+    for slug in &eligible_repos {
+        if let Some((owner, _)) = slug.split_once('/')
+            && seen_owners.insert(owner.to_ascii_lowercase())
+        {
+            fallback_owners.push(owner.to_owned());
+        }
+    }
+    let owner_qualifier = build_owner_search_qualifier(&fallback_owners)?;
+    Ok(Some(format!(
+        "is:pr is:open {owner_qualifier} sort:updated-desc"
+    )))
+}
+
+fn build_bot_search_query_excluding_maintainers(
+    owners: &[String],
+    configured_repos: &[String],
+    maintainer_repos: &[String],
+    update_bots: &[String],
+) -> Result<Option<String>, GitHubError> {
+    let non_maintainer_repos =
+        eligible_bot_repos_excluding_maintainers(owners, configured_repos, maintainer_repos)?;
+    build_bot_search_query(owners, &non_maintainer_repos, update_bots)
 }
 
 fn build_owner_search_qualifier(owners: &[String]) -> Result<String, GitHubError> {
@@ -2781,22 +2885,38 @@ pub fn build_overview_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
 pub fn build_overview_query_with_bots(
     include_bots: bool,
 ) -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
-    let bot_var = if include_bots {
-        "\n  $botQuery: String!"
-    } else {
-        ""
-    };
-    let bot_bucket = if include_bots {
-        "\n  botPrs: search(query: $botQuery, type: ISSUE, first: 50) {\n    nodes { ...OverviewPrFields }\n  }"
-    } else {
-        ""
-    };
+    build_overview_query_with_buckets(include_bots, false)
+}
+
+/// Builds the strictly read-only aliased GraphQL overview query selecting optional `botPrs` and
+/// `maintainerPrs` search buckets.
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
+pub fn build_overview_query_with_buckets(
+    include_bots: bool,
+    include_maintainers: bool,
+) -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    let mut extra_vars = String::new();
+    let mut extra_buckets = String::new();
+    if include_bots {
+        extra_vars.push_str("\n  $botQuery: String!");
+        extra_buckets.push_str(
+            "\n  botPrs: search(query: $botQuery, type: ISSUE, first: 50) {\n    nodes { ...OverviewPrFields }\n  }",
+        );
+    }
+    if include_maintainers {
+        extra_vars.push_str("\n  $maintainerQuery: String!");
+        extra_buckets.push_str(
+            "\n  maintainerPrs: search(query: $maintainerQuery, type: ISSUE, first: 50) {\n    nodes { ...OverviewPrFields }\n  }",
+        );
+    }
     let doc = format!(
         r"
 query RiposteOverview(
   $authoredQuery: String!
   $reviewRequestedQuery: String!
-  $reviewedQuery: String!{bot_var}
+  $reviewedQuery: String!{extra_vars}
 ) {{
   viewer {{
     login
@@ -2814,7 +2934,7 @@ query RiposteOverview(
   }}
   reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50) {{
     nodes {{ ...OverviewPrFields }}
-  }}{bot_bucket}
+  }}{extra_buckets}
 }}
 
 fragment OverviewPrFields on PullRequest {{
@@ -2829,6 +2949,8 @@ fragment OverviewPrFields on PullRequest {{
   headRefOid
   mergeStateStatus
   reviewDecision
+  isCrossRepository
+  authorAssociation
   author {{
     __typename
     login
@@ -2882,6 +3004,8 @@ fragment DetailPrFields on PullRequest {
   reviewDecision
   isMergeQueueEnabled
   isInMergeQueue
+  isCrossRepository
+  authorAssociation
   author {
     __typename
     login
@@ -3029,6 +3153,7 @@ pub fn build_batched_detail_query(keys: &[PrKey]) -> Result<ReadOnlyQuery, ReadO
             body,
             r#"  pr{idx}: repository(owner: "{}", name: "{}") {{
     defaultBranchRef {{ name }}
+    viewerPermission
     mergeCommitAllowed
     squashMergeAllowed
     rebaseMergeAllowed
@@ -3232,6 +3357,7 @@ fn parse_overview_node(
     owners: &[String],
     update_bots: &[String],
     eligible_repos: &[String],
+    eligible_maintainers: &[String],
 ) -> Result<Option<OverviewItem>, GitHubError> {
     if node.is_null() {
         return Ok(None);
@@ -3265,6 +3391,9 @@ fn parse_overview_node(
     let (author, author_is_bot_flag) = parse_author_fields(node);
     let author_is_bot = author_is_bot_flag || is_update_bot(&author, update_bots);
     if bucket == "botPrs" && (!author_is_bot || !repo_in_eligible_list(&key, eligible_repos)) {
+        return Ok(None);
+    }
+    if bucket == "maintainerPrs" && !repo_in_eligible_list(&key, eligible_maintainers) {
         return Ok(None);
     }
 
@@ -3317,6 +3446,12 @@ fn parse_overview_node(
         .get("reviewDecision")
         .and_then(Value::as_str)
         .map(clean_single_line);
+    let author_association =
+        parse_author_association(node.get("authorAssociation").and_then(Value::as_str));
+    let is_cross_repository = node
+        .get("isCrossRepository")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     Ok(Some(OverviewItem {
         key,
@@ -3337,6 +3472,8 @@ fn parse_overview_node(
         review_count: extract_total_count(node, "reviews"),
         thread_count: extract_total_count(node, "reviewThreads"),
         comment_count: extract_total_count(node, "comments"),
+        author_association,
+        is_cross_repository,
     }))
 }
 
@@ -3353,7 +3490,27 @@ pub fn parse_overview_payload(
     update_bots: &[String],
     configured_repos: &[String],
 ) -> Result<OverviewResponse, GitHubError> {
+    parse_overview_payload_with_maintainers(payload, owners, update_bots, configured_repos, &[])
+}
+
+/// Parses a GitHub GraphQL overview JSON payload into a deduplicated, sanitized
+/// [`OverviewResponse`].
+///
+/// Filters nodes to configured `owners`, `update_bots`, `configured_repos` (for the `botPrs`
+/// bucket), and `maintainer_repos` (for the `maintainerPrs` bucket).
+///
+/// # Errors
+/// Returns [`GitHubError::Decode`] if required fields are absent or invalid, or
+/// [`GitHubError::InvalidInput`] if any configured repository slug is malformed.
+pub fn parse_overview_payload_with_maintainers(
+    payload: &Value,
+    owners: &[String],
+    update_bots: &[String],
+    configured_repos: &[String],
+    maintainer_repos: &[String],
+) -> Result<OverviewResponse, GitHubError> {
     let eligible_repos = eligible_bot_repos(owners, configured_repos)?;
+    let eligible_maintainers = eligible_maintainer_repos(owners, maintainer_repos)?;
     let data = payload
         .get("data")
         .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
@@ -3368,7 +3525,13 @@ pub fn parse_overview_payload(
     let rate_limit = parse_rate_limit(data);
 
     let mut by_key: BTreeMap<PrKey, OverviewItem> = BTreeMap::new();
-    for bucket in ["authored", "reviewRequested", "reviewed", "botPrs"] {
+    for bucket in [
+        "authored",
+        "reviewRequested",
+        "reviewed",
+        "botPrs",
+        "maintainerPrs",
+    ] {
         let Some(nodes) = data
             .get(bucket)
             .and_then(|b| b.get("nodes"))
@@ -3377,9 +3540,14 @@ pub fn parse_overview_payload(
             continue;
         };
         for node in nodes {
-            if let Some(item) =
-                parse_overview_node(node, bucket, owners, update_bots, &eligible_repos)?
-            {
+            if let Some(item) = parse_overview_node(
+                node,
+                bucket,
+                owners,
+                update_bots,
+                &eligible_repos,
+                &eligible_maintainers,
+            )? {
                 by_key
                     .entry(item.key.clone())
                     .and_modify(|existing| {
@@ -3438,6 +3606,8 @@ pub fn parse_details_payload(
 
         let mut pr = parse_detail_pr_node(key.clone(), default_branch, pr_node)?;
         pr.repo_merge_methods = parse_repo_merge_methods(repo_obj);
+        pr.viewer_permission =
+            parse_viewer_permission(repo_obj.get("viewerPermission").and_then(Value::as_str));
         pull_requests.push(sanitize_pull_request(pr));
     }
 
@@ -3611,6 +3781,31 @@ fn parse_review_decision(raw: Option<&str>) -> Option<ReviewDecision> {
     }
 }
 
+fn parse_viewer_permission(raw: Option<&str>) -> Option<ViewerPermission> {
+    match raw {
+        Some("ADMIN") => Some(ViewerPermission::Admin),
+        Some("MAINTAIN") => Some(ViewerPermission::Maintain),
+        Some("WRITE") => Some(ViewerPermission::Write),
+        Some("TRIAGE") => Some(ViewerPermission::Triage),
+        Some("READ") => Some(ViewerPermission::Read),
+        _ => None,
+    }
+}
+
+fn parse_author_association(raw: Option<&str>) -> Option<AuthorAssociation> {
+    match raw {
+        Some("OWNER") => Some(AuthorAssociation::Owner),
+        Some("MEMBER") => Some(AuthorAssociation::Member),
+        Some("COLLABORATOR") => Some(AuthorAssociation::Collaborator),
+        Some("CONTRIBUTOR") => Some(AuthorAssociation::Contributor),
+        Some("FIRST_TIME_CONTRIBUTOR") => Some(AuthorAssociation::FirstTimeContributor),
+        Some("FIRST_TIMER") => Some(AuthorAssociation::FirstTimer),
+        Some("MANNEQUIN") => Some(AuthorAssociation::Mannequin),
+        Some("NONE") => Some(AuthorAssociation::None),
+        _ => None,
+    }
+}
+
 fn resolve_detail_approval_policy(
     node: &Value,
     author: &str,
@@ -3649,6 +3844,7 @@ fn resolve_detail_approval_policy(
     (required_approvals, required_status_checks, review_decision)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_detail_pr_node(
     key: PrKey,
     default_branch: &str,
@@ -3727,6 +3923,12 @@ fn parse_detail_pr_node(
         .get("isInMergeQueue")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let is_cross_repository = node
+        .get("isCrossRepository")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let author_association =
+        parse_author_association(node.get("authorAssociation").and_then(Value::as_str));
 
     Ok(PullRequest {
         key,
@@ -3760,6 +3962,9 @@ fn parse_detail_pr_node(
         repo_merge_methods: None,
         merge_queue_enabled,
         in_merge_queue,
+        viewer_permission: None,
+        author_association,
+        is_cross_repository,
         timeline,
     })
 }
@@ -4491,9 +4696,10 @@ impl GitHubReader for FixtureReader {
         owners: &'a [String],
         update_bots: &'a [String],
         configured_repos: &'a [String],
+        maintainer_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
         Box::pin(async move {
-            validate_refresh_inputs(owners, update_bots, configured_repos)?;
+            validate_refresh_inputs(owners, update_bots, configured_repos, maintainer_repos)?;
             let mut guard = self
                 .state
                 .lock()
@@ -4994,6 +5200,25 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         trigger: RefreshTrigger,
         focused: bool,
     ) -> Result<RefreshOutcome, GitHubError> {
+        self.refresh_with_maintainers(owners, update_bots, configured_repos, &[], trigger, focused)
+            .await
+    }
+
+    /// Executes one budgeted two-step refresh pass including optional opt-in `maintainer_repos`.
+    ///
+    /// # Errors
+    /// Returns [`GitHubError::AuthRequired`], [`GitHubError::RateLimited`],
+    /// [`GitHubError::Offline`], [`GitHubError::InvalidInput`], or [`GitHubError::Store`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn refresh_with_maintainers(
+        &mut self,
+        owners: &[String],
+        update_bots: &[String],
+        configured_repos: &[String],
+        maintainer_repos: &[String],
+        trigger: RefreshTrigger,
+        focused: bool,
+    ) -> Result<RefreshOutcome, GitHubError> {
         let now_mono = self.clock.monotonic_now();
         let now_wall = self.clock.now();
 
@@ -5022,13 +5247,23 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             RefreshTrigger::Scheduled => {}
         }
 
-        // Validate owners, update_bots, and configured_repos before reserving budget or invoking GitHub.
-        validate_refresh_inputs(owners, update_bots, configured_repos)?;
+        // Validate owners, update_bots, configured_repos, and maintainer_repos before reserving budget.
+        validate_refresh_inputs(owners, update_bots, configured_repos, maintainer_repos)?;
 
-        // Step 1: Reserve worst-case cost for overview query before calling GitHub.
+        // Step 1: Reserve worst-case cost for overview query before calling GitHub (3 points when
+        // both update-bot and maintainer buckets are active, 2 points otherwise).
+        let has_maintainers = !eligible_maintainer_repos(owners, maintainer_repos)?.is_empty();
+        let has_bots =
+            !eligible_bot_repos_excluding_maintainers(owners, configured_repos, maintainer_repos)?
+                .is_empty();
+        let overview_cost = if has_maintainers && has_bots {
+            ESTIMATED_FIVE_BUCKET_OVERVIEW_COST
+        } else {
+            ESTIMATED_OVERVIEW_COST
+        };
         let overview_res = match self
             .store
-            .reserve_graphql_points(now_wall, ESTIMATED_OVERVIEW_COST, false, false)
+            .reserve_graphql_points(now_wall, overview_cost, false, false)
             .await?
         {
             BudgetDecision::Reserved(res) => res,
@@ -5045,7 +5280,7 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
 
         let overview = match self
             .reader
-            .fetch_overview(owners, update_bots, configured_repos)
+            .fetch_overview(owners, update_bots, configured_repos, maintainer_repos)
             .await
         {
             Ok(resp) => {
@@ -5526,6 +5761,8 @@ mod tests {
             review_count: 1,
             thread_count: 2,
             comment_count: 0,
+            author_association: None,
+            is_cross_repository: false,
         }
     }
 
@@ -5571,6 +5808,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: item.author_association,
+            is_cross_repository: item.is_cross_repository,
             timeline: Vec::new(),
         }
     }
@@ -7045,7 +7285,7 @@ mod tests {
                 Err(GitHubError::InvalidInput(_))
             ));
             let err = cli_reader
-                .fetch_overview(&owners, &[bad_bot.to_owned()], &repos)
+                .fetch_overview(&owners, &[bad_bot.to_owned()], &repos, &[])
                 .await
                 .expect_err("malicious bot must fail before spawning gh");
             assert!(matches!(err, GitHubError::InvalidInput(_)));
@@ -7058,10 +7298,15 @@ mod tests {
                 Err(GitHubError::InvalidInput(_))
             ));
             let err = cli_reader
-                .fetch_overview(&owners, &[], &[bad_repo.to_owned()])
+                .fetch_overview(&owners, &[], &[bad_repo.to_owned()], &[])
                 .await
                 .expect_err("malicious repo must fail before spawning gh");
             assert!(matches!(err, GitHubError::InvalidInput(_)));
+            let maint_err = cli_reader
+                .fetch_overview(&owners, &[], &[], &[bad_repo.to_owned()])
+                .await
+                .expect_err("malicious maintainer repo must fail before spawning gh");
+            assert!(matches!(maint_err, GitHubError::InvalidInput(_)));
         }
 
         let mut engine = RefreshEngine::new(cli_reader, store.clone(), FakeClock::new(t0));
@@ -7687,6 +7932,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         }
     }
@@ -8137,6 +8385,7 @@ mod tests {
             _owners: &'a [String],
             _update_bots: &'a [String],
             _configured_repos: &'a [String],
+            _maintainer_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             Box::pin(async { Err(GitHubError::Offline("unused".to_owned())) })
         }
@@ -9095,6 +9344,7 @@ mod tests {
                 &["acme".to_owned()],
                 &[],
                 &["acme/web-app".to_owned(), "acme/api".to_owned()],
+                &[],
             )
             .await
             .expect("configured overview");
@@ -9120,7 +9370,7 @@ mod tests {
         )]));
         let reader2 = GhCliReader::new(runner2.clone());
         let resp2 = reader2
-            .fetch_overview(&["acme".to_owned()], &[], &[])
+            .fetch_overview(&["acme".to_owned()], &[], &[], &[])
             .await
             .expect("minimal overview");
         let slugs2: Vec<String> = resp2.items.iter().map(|i| i.key.slug()).collect();
@@ -9258,6 +9508,7 @@ mod tests {
             viewer: &viewer,
             teams: &[],
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
@@ -9349,6 +9600,7 @@ mod tests {
             viewer: &viewer,
             teams: &[],
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
@@ -9750,8 +10002,11 @@ mod tests {
             "squashMergeAllowed",
             "rebaseMergeAllowed",
             "viewerDefaultMergeMethod",
+            "viewerPermission",
             "isMergeQueueEnabled",
             "isInMergeQueue",
+            "isCrossRepository",
+            "authorAssociation",
         ] {
             assert!(doc.contains(field), "detail query missing {field}");
         }
@@ -9761,6 +10016,7 @@ mod tests {
                 "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-03-18T15:00:00Z" },
                 "pr0": {
                     "defaultBranchRef": { "name": "main" },
+                    "viewerPermission": "ADMIN",
                     "mergeCommitAllowed": false,
                     "squashMergeAllowed": true,
                     "rebaseMergeAllowed": false,
@@ -9780,6 +10036,8 @@ mod tests {
                         "reviewDecision": "APPROVED",
                         "isMergeQueueEnabled": true,
                         "isInMergeQueue": false,
+                        "isCrossRepository": true,
+                        "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
                         "author": { "__typename": "User", "login": "jonas" },
                         "reviews": { "pageInfo": { "hasPreviousPage": false }, "nodes": [] },
                         "reviewRequests": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
@@ -9804,5 +10062,197 @@ mod tests {
         );
         assert!(pr.merge_queue_enabled);
         assert!(!pr.in_merge_queue);
+        assert_eq!(pr.viewer_permission, Some(ViewerPermission::Admin));
+        assert_eq!(
+            pr.author_association,
+            Some(AuthorAssociation::FirstTimeContributor)
+        );
+        assert!(pr.is_cross_repository);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn overview_maintainer_bucket_discovers_external_prs_dedupes_bots_and_post_filters() {
+        let ok_json = |v: &serde_json::Value| {
+            Ok(ProgramOutput {
+                status_code: 0,
+                stdout: serde_json::to_vec(v).expect("json"),
+                stderr: Vec::new(),
+            })
+        };
+
+        let sample_ext_node = |repo: &str, number: u64, title: &str| {
+            serde_json::json!({
+                "number": number,
+                "title": title,
+                "state": "OPEN",
+                "isDraft": false,
+                "createdAt": "2026-12-21T10:00:00Z",
+                "updatedAt": "2026-12-21T11:00:00Z",
+                "mergedAt": null,
+                "baseRefName": "main",
+                "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": null,
+                "author": { "__typename": "User", "login": "aiko" },
+                "repository": {
+                    "name": repo,
+                    "owner": { "login": "acme" },
+                    "defaultBranchRef": { "name": "main" }
+                },
+                "commits": { "nodes": [] },
+                "reviews": { "totalCount": 0 },
+                "reviewThreads": { "totalCount": 0 },
+                "comments": { "totalCount": 0 }
+            })
+        };
+
+        // 1. Mixed repos: design-kit is maintainer=true, web-app is not -> 5 buckets, botPrs excludes design-kit.
+        let payload_mixed = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 3, "remaining": 4940, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "botPrs": { "nodes": [] },
+                "maintainerPrs": {
+                    "nodes": [
+                        sample_ext_node("design-kit", 42, "External PR"),
+                        sample_ext_node("web-app", 99, "Unmaintained PR must be post-filtered")
+                    ]
+                }
+            }
+        });
+        let runner1 = Arc::new(RecordingScriptedRunner::new(vec![ok_json(&payload_mixed)]));
+        let reader1 = GhCliReader::new(runner1.clone());
+        let resp1 = reader1
+            .fetch_overview(
+                &["acme".to_owned()],
+                &[],
+                &["acme/web-app".to_owned(), "acme/design-kit".to_owned()],
+                &["acme/design-kit".to_owned()],
+            )
+            .await
+            .expect("mixed overview");
+        let slugs1: Vec<String> = resp1.items.iter().map(|i| i.key.slug()).collect();
+        assert_eq!(slugs1, vec!["acme/design-kit#42"]);
+        assert!(!resp1.items[0].viewer_involved);
+        let args1 = runner1.specs()[0].args.join(" ");
+        assert!(args1.contains("maintainerPrs:"));
+        assert!(args1.contains("maintainerQuery=is:pr is:open repo:acme/design-kit "));
+        assert!(args1.contains("botPrs:"));
+        assert!(args1.contains("botQuery=is:pr is:open repo:acme/web-app "));
+        assert!(
+            !args1.contains("botQuery=is:pr is:open repo:acme/web-app repo:acme/design-kit"),
+            "botPrs must exclude repos already covered by maintainerPrs: {args1}"
+        );
+
+        // 2. All configured repos are maintainer=true -> omits botPrs, keeping 4 buckets.
+        let payload_maint_only = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 2, "remaining": 4938, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "maintainerPrs": {
+                    "nodes": [sample_ext_node("design-kit", 42, "External PR")]
+                }
+            }
+        });
+        let runner2 = Arc::new(RecordingScriptedRunner::new(vec![ok_json(
+            &payload_maint_only,
+        )]));
+        let reader2 = GhCliReader::new(runner2.clone());
+        let resp2 = reader2
+            .fetch_overview(
+                &["acme".to_owned()],
+                &[],
+                &["acme/design-kit".to_owned()],
+                &["acme/design-kit".to_owned()],
+            )
+            .await
+            .expect("maintainer-only overview");
+        assert_eq!(resp2.items.len(), 1);
+        let args2 = runner2.specs()[0].args.join(" ");
+        assert!(args2.contains("maintainerPrs:"));
+        assert!(
+            !args2.contains("botPrs:"),
+            "maintainer-only setup must omit redundant botPrs bucket: {args2}"
+        );
+
+        // 3. Past 256 chars, maintainer query falls back to owner qualifier and post-filters.
+        let many_maint: Vec<String> = (1..=15)
+            .map(|i| format!("acme/maintained-open-source-repository-{i:02}"))
+            .collect();
+        let fallback_q = build_maintainer_search_query(&["acme".to_owned()], &many_maint)
+            .expect("fallback maint query")
+            .expect("non-empty maint fallback");
+        assert!(
+            fallback_q.contains("user:acme") && !fallback_q.contains("repo:acme/"),
+            "expected owner fallback past 256 chars, got: {fallback_q}"
+        );
+
+        // 4. Overview decoding preserves isCrossRepository and authorAssociation onto
+        //    to_overview_pull_request so external-fork finish clamping works before detail loads.
+        let payload_with_fork = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 2, "remaining": 4930, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "maintainerPrs": {
+                    "nodes": [{
+                        "number": 99,
+                        "title": "External fork overview PR",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-21T10:00:00Z",
+                        "updatedAt": "2026-12-21T10:05:00Z",
+                        "mergedAt": null,
+                        "baseRefName": "main",
+                        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "isCrossRepository": true,
+                        "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+                        "author": { "__typename": "User", "login": "aiko" },
+                        "repository": {
+                            "name": "design-kit",
+                            "owner": { "login": "acme" },
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS" } } }] },
+                        "reviews": { "totalCount": 0 },
+                        "reviewThreads": { "totalCount": 0 },
+                        "comments": { "totalCount": 0 }
+                    }]
+                }
+            }
+        });
+        let parsed = parse_overview_payload_with_maintainers(
+            &payload_with_fork,
+            &["acme".to_owned()],
+            &[],
+            &["acme/design-kit".to_owned()],
+            &["acme/design-kit".to_owned()],
+        )
+        .expect("parse overview fork metadata");
+        assert_eq!(parsed.items.len(), 1);
+        assert!(parsed.items[0].is_cross_repository);
+        assert_eq!(
+            parsed.items[0].author_association,
+            Some(AuthorAssociation::FirstTimeContributor)
+        );
+        let overview_pr = parsed.items[0].to_overview_pull_request();
+        assert!(!overview_pr.detail_loaded);
+        assert!(overview_pr.is_cross_repository);
+        assert_eq!(
+            overview_pr.author_association,
+            Some(AuthorAssociation::FirstTimeContributor)
+        );
+        assert!(riposte_core::pull::is_external_contributor_pr(&overview_pr));
     }
 }

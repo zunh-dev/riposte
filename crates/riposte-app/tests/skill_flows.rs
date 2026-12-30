@@ -121,6 +121,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         }
     }
@@ -334,6 +337,7 @@ mod tests {
                 role,
                 all: false,
                 viewer: Viewer::new("jonas"),
+                maintainer_repos: Vec::new(),
                 session_ctx,
             },
         )
@@ -408,6 +412,7 @@ mod tests {
                 role: Role::Author,
                 all: false,
                 viewer: Viewer::new("jonas"),
+                maintainer_repos: Vec::new(),
                 session_ctx: ctx,
             },
         )
@@ -440,6 +445,7 @@ mod tests {
                 role: Role::Author,
                 all: false,
                 viewer: Viewer::new("jonas"),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -456,6 +462,7 @@ mod tests {
                 role: Role::Author,
                 all: true,
                 viewer: Viewer::new("jonas"),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -1995,6 +2002,23 @@ mod tests {
         assert_eq!(md.review_lines, vec!["Retries are bounded.", "Tests pass."]);
         assert!(md.merge_plan.is_none());
 
+        let reviewer_combined = parse_hold_plan_input(
+            "action = \"approve_and_merge\"\nimpact = \"Maintainer landing.\"\nreview = \"Looks good.\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash into main.\"\n",
+            Role::Reviewer,
+        )
+        .expect("reviewer may submit approve_and_merge hold for maintainer landing");
+        assert_eq!(
+            reviewer_combined.action_kind,
+            HoldActionKind::ApproveAndMerge
+        );
+
+        let reviewer_merge = parse_hold_plan_input(
+            "action = \"merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Squash already-approved PR into main.\"\n",
+            Role::Reviewer,
+        )
+        .expect("reviewer may submit merge hold after approving a maintainer-landed PR");
+        assert_eq!(reviewer_merge.action_kind, HoldActionKind::Merge);
+
         for (bad_plan, role) in [
             (
                 "action = \"approve\"\nreview = \"LGTM \\u001b[31mhidden\\u001b[0m\"\n",
@@ -2009,8 +2033,8 @@ mod tests {
                 Role::Author,
             ),
             (
-                "action = \"merge\"\n[merge]\nmethod = \"squash\"\nbase_branch = \"main\"\nsummary = \"Merge.\"\n",
-                Role::Reviewer,
+                "action = \"approve\"\nreview = \"Self approval.\"\n",
+                Role::Author,
             ),
         ] {
             assert_eq!(
@@ -2609,9 +2633,10 @@ mod tests {
             owners: &'a [String],
             update_bots: &'a [String],
             configured_repos: &'a [String],
+            maintainer_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             self.inner
-                .fetch_overview(owners, update_bots, configured_repos)
+                .fetch_overview(owners, update_bots, configured_repos, maintainer_repos)
         }
 
         fn fetch_details_batch<'a>(
@@ -3952,6 +3977,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new(""),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -3981,6 +4007,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new(""),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -4002,6 +4029,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new(""),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -4285,6 +4313,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new(""),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -4317,6 +4346,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new(""),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -4343,6 +4373,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new(""),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -4377,6 +4408,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new(""),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -4397,6 +4429,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new(""),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext::default(),
             },
         )
@@ -5797,6 +5830,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new("jonas"),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext {
                     provider: Some(AgentProvider::Antigravity),
                     session_id: Some(session_id.clone()),
@@ -5827,6 +5861,7 @@ mod tests {
                 role: Role::Reviewer,
                 all: false,
                 viewer: Viewer::new("jonas"),
+                maintainer_repos: Vec::new(),
                 session_ctx: SessionContext {
                     provider: Some(AgentProvider::Antigravity),
                     session_id: Some(session_id.clone()),
@@ -6446,5 +6481,199 @@ mod tests {
         .await
         .expect("watch ok");
         assert!(matches!(out3, WatchOutcome::News { .. }));
+    }
+
+    #[tokio::test]
+    async fn state_reports_maintainer_landing_external_fork_origin_and_read_only_author() {
+        use riposte_core::pull::{AuthorAssociation, LandingOwner, ViewerPermission};
+
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_500_000);
+        let clock = riposte_app::program::FakeClock::new(t0);
+        let head = sha('b');
+
+        // 1. External fork PR reviewed by maintainer with Admin access.
+        let mut ext_pr = make_pr("acme/design-kit#64", "aiko", &head, t0);
+        ext_pr.viewer_permission = Some(ViewerPermission::Admin);
+        ext_pr.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        ext_pr.is_cross_repository = true;
+
+        // 2. Authored PR on external repo where viewer only has Read permission.
+        let mut ro_author_pr = make_pr("acme/api#200", "jonas", &head, t0);
+        ro_author_pr.viewer_permission = Some(ViewerPermission::Read);
+        ro_author_pr.is_cross_repository = true;
+
+        let reader = FixtureReader::new(Viewer::new("jonas"));
+        reader.set_detail(ext_pr.clone());
+        reader.set_detail(ro_author_pr.clone());
+
+        let ext_report = run_state(
+            &reader,
+            &store,
+            &clock,
+            StateRequest {
+                pr_key: ext_pr.key.clone(),
+                role: Role::Reviewer,
+                all: true,
+                viewer: Viewer::new("jonas"),
+                maintainer_repos: vec!["acme/design-kit".to_owned()],
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("ext state");
+        assert_eq!(ext_report.landing_owner, LandingOwner::Maintainer);
+        assert!(ext_report.viewer_can_land);
+        assert!(ext_report.is_external_contributor);
+        let ext_text = format_state_report(&ext_report);
+        assert!(ext_text.contains("Landing: maintainer (you can merge)"));
+        assert!(ext_text.contains(
+            "Origin: external fork (untrusted code — review statically before running local commands)"
+        ));
+
+        let ro_report = run_state(
+            &reader,
+            &store,
+            &clock,
+            StateRequest {
+                pr_key: ro_author_pr.key.clone(),
+                role: Role::Author,
+                all: true,
+                viewer: Viewer::new("jonas"),
+                maintainer_repos: Vec::new(),
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("ro author state");
+        assert_eq!(ro_report.landing_owner, LandingOwner::Maintainer);
+        assert!(!ro_report.viewer_can_land);
+        let ro_text = format_state_report(&ro_report);
+        assert!(ro_text.contains("Landing: maintainer (read-only — you cannot merge)"));
+        assert!(
+            !ro_text.contains("Origin: external fork"),
+            "author role must never label viewer's own fork PR as untrusted code: {ro_text}"
+        );
+
+        // 3. In-repo Renovate bot PR with AuthorAssociation::None MUST NOT print untrusted fork
+        //    warning for lander role.
+        let mut bot_pr = make_pr("acme/design-kit#65", "renovate[bot]", &head, t0);
+        bot_pr.author_is_bot = true;
+        bot_pr.is_cross_repository = false;
+        bot_pr.author_association = Some(AuthorAssociation::None);
+        bot_pr.viewer_permission = Some(ViewerPermission::Admin);
+        reader.set_detail(bot_pr.clone());
+        let bot_report = run_state(
+            &reader,
+            &store,
+            &clock,
+            StateRequest {
+                pr_key: bot_pr.key.clone(),
+                role: Role::Lander,
+                all: true,
+                viewer: Viewer::new("jonas"),
+                maintainer_repos: vec!["acme/design-kit".to_owned()],
+                session_ctx: SessionContext::default(),
+            },
+        )
+        .await
+        .expect("bot state");
+        assert!(!bot_report.is_external_contributor);
+        let bot_text = format_state_report(&bot_report);
+        assert!(!bot_text.contains("Origin: external"));
+    }
+
+    #[tokio::test]
+    async fn verify_hold_revision_rejects_merge_holds_on_read_only_permission_while_allowing_approve()
+     {
+        use riposte_core::pull::ViewerPermission;
+
+        let (_dir, store) = open_temp_store().await;
+        let t0 = ts(1_766_510_000);
+        let head = sha('d');
+
+        for perm in [ViewerPermission::Read, ViewerPermission::Triage] {
+            let mut pr = make_pr("acme/api#205", "aiko", &head, t0);
+            pr.viewer_permission = Some(perm);
+            pr.mergeability = Mergeability::Mergeable;
+            pr.reviews = vec![Review {
+                author: "mina".to_owned(),
+                verdict: ReviewVerdict::Approved,
+                submitted_at: t0,
+                is_bot: false,
+                commit_sha: Some(head.clone()),
+            }];
+
+            // Merge and ApproveAndMerge MUST fail closed on Read/Triage permission.
+            for action_kind in [HoldActionKind::Merge, HoldActionKind::ApproveAndMerge] {
+                let mut hold = make_merge_hold(
+                    &format!("h-ro-{perm:?}-{action_kind:?}"),
+                    "sess-ro",
+                    pr.key.clone(),
+                    &head,
+                    t0,
+                );
+                hold.action_kind = action_kind;
+                if action_kind == HoldActionKind::ApproveAndMerge {
+                    hold.review_lines = vec!["LGTM".to_owned()];
+                }
+                let saved = store
+                    .upsert_hold_replacing_open(hold, t0)
+                    .await
+                    .expect("save");
+                let res = verify_hold_revision(
+                    &store,
+                    &saved,
+                    obs(
+                        10,
+                        t0 + jiff::SignedDuration::from_secs(5),
+                        false,
+                        HoldReadResult::Detail(Some(Box::new(pr.clone()))),
+                    ),
+                    None,
+                    t0 + jiff::SignedDuration::from_secs(6),
+                )
+                .await
+                .expect("verify");
+                assert_eq!(
+                    res.verification,
+                    HoldVerification::Superseded {
+                        reason: StaleReason::PlanChanged,
+                    },
+                    "{action_kind:?} hold must supersede on {perm:?} permission"
+                );
+            }
+
+            // Approve-only hold STILL verifies cleanly on Read/Triage permission.
+            let mut approve_hold = make_merge_hold(
+                &format!("h-ro-approve-{perm:?}"),
+                "sess-ro",
+                pr.key.clone(),
+                &head,
+                t0,
+            );
+            approve_hold.action_kind = HoldActionKind::Approve;
+            approve_hold.review_lines = vec!["Reviewed and verified.".to_owned()];
+            approve_hold.merge_plan = None;
+            let saved = store
+                .upsert_hold_replacing_open(approve_hold, t0)
+                .await
+                .expect("save approve");
+            let res = verify_hold_revision(
+                &store,
+                &saved,
+                obs(
+                    11,
+                    t0 + jiff::SignedDuration::from_secs(5),
+                    false,
+                    HoldReadResult::Detail(Some(Box::new(pr))),
+                ),
+                None,
+                t0 + jiff::SignedDuration::from_secs(6),
+            )
+            .await
+            .expect("verify approve");
+            assert_eq!(res.verification, HoldVerification::Verified);
+        }
     }
 }

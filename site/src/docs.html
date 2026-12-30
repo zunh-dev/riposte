@@ -498,17 +498,17 @@ cargo build --manifest-path crates/riposte-gui/Cargo.toml --release --locked --b
       <p>In either interface, select a PR with <kbd>↑</kbd> or <kbd>↓</kbd> and press its workflow key. The <a href="#desktop-launch">desktop Inbox</a> also has a Start button. In Rex, each agent opens in its own tab and reports back to your dashboard. Repeat for as many PRs as you like. <a href="/#workflows">Try the interactive example</a>.</p>
 
       <h3 id="attack" class="docs-subhead role-heading"><svg aria-hidden="true"><use href="#sword"/></svg>Attack <code>/attack</code><a class="anchor-link" href="#attack" aria-label="Link to Attack"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
-      <p class="role-summary">Review a teammate’s PR. The author merges it.</p>
+      <p class="role-summary">Review a teammate’s or external contributor’s PR—and approve and merge when you maintain the repo.</p>
       <p class="key-line"><kbd>a</kbd> Hold for confirmation <span>·</span> <kbd>A</kbd> Auto</p>
-      <p>The agent reviews changes in an isolated <code>git worktree</code>, posts verified findings and checks fixes in subsequent rounds. It leaves the author’s branch untouched. Use Attack for bot updates that need a deeper review, too.</p>
-      <p>After approval, the agent stays until the PR merges or closes. If a base-only merge leaves the diff unchanged, the agent can reapprove according to your <a href="#finish">finish mode</a>.</p>
+      <p>The agent reviews changes in an isolated <code>git worktree</code> (or statically first on untrusted external forks before asking to run local commands), posts verified findings and checks fixes in subsequent rounds. It leaves the author’s branch untouched. Use Attack for bot updates that need a deeper review, too.</p>
+      <p>For teammate PRs, the agent stays after approval until the author merges and can reapprove base-only merges according to your <a href="#finish">finish mode</a>. For maintainer-landed PRs (external forks or repos with <code>maintainer = true</code> where you have merge access), Attack approves and merges with <code>--match-head-commit</code> (clamped to hold by default on external-contributor PRs).</p>
       <details class="other-launch"><summary>Start from the CLI</summary><p><code>riposte start attack acme/api#118</code></p></details>
 
       <h3 id="defend" class="docs-subhead role-heading"><svg aria-hidden="true"><use href="#shield"/></svg>Defend <code>/defend</code><a class="anchor-link" href="#defend" aria-label="Link to Defend"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
       <p class="role-summary">Address feedback on your own PR and take it through to merge.</p>
       <p class="key-line"><kbd>d</kbd> Hold for confirmation <span>·</span> <kbd>D</kbd> Auto</p>
       <p>The agent checks whether the PR should stay in draft and whether it targets a stacked branch. It fixes review issues, runs tests locally, pushes commits, replies to reviewers, resolves threads and requests another review.</p>
-      <p>It also handles straightforward conflicts and flaky CI, and flags deployment conditions. In hold mode it waits for you to confirm the merge. In auto mode it merges with <code>--match-head-commit</code>.</p>
+      <p>It also handles straightforward conflicts and flaky CI, and flags deployment conditions. In hold mode it waits for you to confirm the merge; in auto mode it merges with <code>--match-head-commit</code>. On read-only external repositories where you lack merge permission, Defend watches for a maintainer to merge instead of attempting to merge.</p>
       <details class="other-launch"><summary>Start from the CLI</summary><p><code>riposte start defend acme/web-app#95</code></p></details>
 
       <h3 id="fleche" class="docs-subhead role-heading"><svg aria-hidden="true"><use href="#bolt"/></svg>Flèche <code>/fleche</code><a class="anchor-link" href="#fleche" aria-label="Link to Flèche"><svg aria-hidden="true"><use href="#link-ico"/></svg></a></h3>
@@ -769,6 +769,7 @@ name = "acme/api"
 folder = "~/code/api"
 rex_session = "backend"
 agent = "grok"
+maintainer = true
 
 [alerts]
 notify = true
@@ -983,6 +984,11 @@ finish = "auto"</code></pre>
               <th scope="row"><code>repo.agent</code></th>
               <td>string · inherits team/global</td>
               <td>Highest-priority configured provider override for this repository.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>repo.maintainer</code></th>
+              <td>bool · <code>false</code></td>
+              <td>Opt-in maintainer mode: discovers incoming PRs without a review request (<code>Needs triage</code>), enables maintainer landing in <code>/attack</code> and Direct Merge (<code>M</code>) once approved, and clamps external-contributor PRs to <code>hold</code> by default.</td>
             </tr>
           </tbody>
         </table>
@@ -1702,7 +1708,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
       </h2>
       <div class="callout">
         <p class="callout-title"><svg aria-hidden="true"><use href="#note"/></svg>Operational boundary</p>
-        <p>Riposte’s GitHub GraphQL queries are strictly read-only. The sole direct GitHub write is an explicitly confirmed, commit-pinned <code>gh pr merge --match-head-commit</code> for an idle, ready-to-merge PR you authored. Coding agents run with your workstation and <code>gh</code> permissions and can post reviews, push commits, approve, or merge. Holds are cooperative rather than a cryptographic lock—keep GitHub branch protection enabled. Closing the dashboard does not stop running agents. Anyone holding an unlocked phone paired with Rex can interact with an open session, and local weekly reports contain work metadata that you should review before sharing.</p>
+        <p>Riposte’s GitHub GraphQL queries are strictly read-only. The sole direct GitHub write is an explicitly confirmed, commit-pinned <code>gh pr merge --match-head-commit</code> for an idle, ready-to-merge PR you can land (your own PR with merge permission, or an approved maintainer-landed PR with explicit merge permission). Coding agents run with your workstation and <code>gh</code> permissions and can post reviews, push commits, approve, or merge; on untrusted external forks, Riposte clamps the default finish mode to hold and instructs <code>/attack</code> to review diffs and CI logs statically before asking to run local commands. Holds are cooperative rather than a cryptographic lock—keep GitHub branch protection enabled. Closing the dashboard does not stop running agents. Anyone holding an unlocked phone paired with Rex can interact with an open session, and local weekly reports contain work metadata that you should review before sharing.</p>
       </div>
 
       <h3 id="permissions" class="docs-subhead">
@@ -1726,7 +1732,7 @@ summary = "Approve and squash-merge verified token update into main."</code></pr
         <a class="anchor-link" href="#outbound" aria-label="Link to Outbound traffic"><svg aria-hidden="true"><use href="#link-ico"/></svg></a>
       </h3>
       <p>
-        Riposte sends zero product telemetry, analytics, crash reports, or unsolicited update checks, and never publishes weekly reports. Outbound traffic from Riposte itself consists of read-only GitHub GraphQL queries via <code>gh</code>, an explicitly confirmed commit-pinned <code>gh pr merge --match-head-commit</code> when you directly merge your own ready-to-merge PR, and—only when you explicitly request a weekly prose draft with Claude—sanitized weekly facts (PR titles, GitHub URLs, wait actors, and aggregate metrics; no source code or comment bodies) passed to local <code>claude</code> with tools disabled. Launched coding agents make their own normal provider and GitHub traffic under your workstation credentials. (Note: visiting this static documentation website sends ordinary HTTPS page requests to Cloudflare with zero cookies or client telemetry.)
+        Riposte sends zero product telemetry, analytics, crash reports, or unsolicited update checks, and never publishes weekly reports. Outbound traffic from Riposte itself consists of read-only GitHub GraphQL queries via <code>gh</code>, an explicitly confirmed commit-pinned <code>gh pr merge --match-head-commit</code> when you directly merge an eligible ready-to-merge PR you can land, and—only when you explicitly request a weekly prose draft with Claude—sanitized weekly facts (PR titles, GitHub URLs, wait actors, and aggregate metrics; no source code or comment bodies) passed to local <code>claude</code> with tools disabled. Launched coding agents make their own normal provider and GitHub traffic under your workstation credentials. (Note: visiting this static documentation website sends ordinary HTTPS page requests to Cloudflare with zero cookies or client telemetry.)
       </p>
 
     </section>

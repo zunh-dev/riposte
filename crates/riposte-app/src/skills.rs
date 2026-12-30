@@ -2142,6 +2142,13 @@ mod tests {
             .expect("attack skill");
         assert!(attack.content.contains("git worktree"));
         assert!(attack.content.contains("Never push commits"));
+        assert!(attack.content.contains("Origin: external fork"));
+        assert!(
+            attack
+                .content
+                .contains("Landing: maintainer (you can merge)")
+        );
+        assert!(attack.content.contains("approve_and_merge"));
 
         let defend = assets
             .iter()
@@ -2150,6 +2157,11 @@ mod tests {
         assert!(defend.content.contains("Draft guardrail"));
         assert!(defend.content.contains("Stacked PR guardrail"));
         assert!(defend.content.contains("--match-head-commit"));
+        assert!(
+            defend
+                .content
+                .contains("Landing: maintainer (read-only — you cannot merge)")
+        );
 
         let fleche = assets
             .iter()
@@ -2534,17 +2546,21 @@ mod tests {
         use riposte_core::agent::{HoldActionKind, Role};
 
         let assets = load_embedded_skills();
-        let cases = [
-            (SkillName::Attack, Role::Reviewer, HoldActionKind::Approve),
-            (SkillName::Defend, Role::Author, HoldActionKind::Merge),
+        let cases: [(SkillName, Role, &[HoldActionKind]); 3] = [
+            (
+                SkillName::Attack,
+                Role::Reviewer,
+                &[HoldActionKind::Approve, HoldActionKind::ApproveAndMerge],
+            ),
+            (SkillName::Defend, Role::Author, &[HoldActionKind::Merge]),
             (
                 SkillName::Fleche,
                 Role::Lander,
-                HoldActionKind::ApproveAndMerge,
+                &[HoldActionKind::ApproveAndMerge],
             ),
         ];
 
-        for (skill_name, role, expected_action) in cases {
+        for (skill_name, role, expected_actions) in cases {
             let asset = assets
                 .iter()
                 .find(|a| a.name == skill_name)
@@ -2558,10 +2574,22 @@ mod tests {
                 !blocks.is_empty(),
                 "{skill_name} must document at least one fenced TOML hold plan example"
             );
+            let mut seen = Vec::new();
             for block in blocks {
                 let parsed = crate::flows::parse_hold_plan_input(&block, role)
                     .expect("TOML hold example in embedded SKILL.md must parse cleanly");
-                assert_eq!(parsed.action_kind, expected_action);
+                assert!(
+                    expected_actions.contains(&parsed.action_kind),
+                    "unexpected action {:?} in {skill_name}",
+                    parsed.action_kind
+                );
+                seen.push(parsed.action_kind);
+            }
+            for expected in expected_actions {
+                assert!(
+                    seen.contains(expected),
+                    "{skill_name} must document a fenced TOML hold example for {expected:?}"
+                );
             }
         }
     }

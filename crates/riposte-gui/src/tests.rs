@@ -6601,3 +6601,130 @@ fn active_attack_on_bot_pr_and_collapsed_dismissals_render_accurately(cx: &mut T
         );
     });
 }
+
+#[gpui_kit::test]
+fn maintainer_landed_direct_merge_uses_attack_fallback_and_read_only_author_hides_merge(
+    cx: &mut TestAppContext,
+) {
+    use riposte_core::agent::MergeMethod;
+    use riposte_core::pull::{
+        AuthorAssociation, Mergeability, PrKey, RepoMergeMethods, Review, ReviewVerdict,
+        ViewerPermission,
+    };
+
+    let t = TestInbox::new(cx);
+    t.click(cx, "category-All PRs");
+    t.draw(cx);
+
+    // 1. Configure `acme/api#118` (teammate/external PR) as idle, approved, green, and
+    //    maintainer-landed with Admin permission.
+    let ext_key = PrKey::parse("acme/api#118").expect("key");
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let d = s.pr_details.get_mut(&ext_key).expect("detail 118");
+        d.session = None;
+        d.open_hold = None;
+        d.open_question = None;
+        d.pull_request.mergeability = Mergeability::Mergeable;
+        d.pull_request.resolved_threads = d.pull_request.total_threads;
+        for thread in &mut d.pull_request.review_threads {
+            thread.is_resolved = true;
+        }
+        d.pull_request.reviews = vec![Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: s.captured_at,
+            is_bot: false,
+            commit_sha: Some(d.pull_request.head_sha.clone()),
+        }];
+        d.pull_request.viewer_permission = Some(ViewerPermission::Admin);
+        d.pull_request.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        d.pull_request.is_cross_repository = true;
+        d.pull_request.repo_merge_methods =
+            Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash)));
+        if let Some(item) = s.board.items.iter_mut().find(|i| i.key == ext_key) {
+            item.viewer_can_land = true;
+            item.is_external_contributor = true;
+        }
+        v.receive(Arc::new(s), w, cx);
+        v.act(super::Intent::Select(ext_key.clone()), w, cx);
+    });
+    t.draw(cx);
+
+    // Primary Merge… callout and secondary Start Attack render for approved maintainer-landed PR.
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("direct-merge-callout").is_some());
+        assert!(w.try_find("Merge…").is_some());
+        assert!(w.try_find("Start Attack").is_some());
+    });
+
+    // Opening Merge… and simulating a refused error shows Start Attack fallback (not Start Defend).
+    t.click(cx, "Merge…");
+    t.draw(cx);
+    t.update(cx, |v, _, cx| {
+        if let Some(Dialog::Merge { error_fallback, .. }) = &mut v.dialog {
+            *error_fallback = Some("Pull request is out of date with main.".into());
+        }
+        v.dialog_feedback = Some("Pull request is out of date with main.".into());
+        cx.notify();
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        let modal = w.within("dialog-card");
+        assert!(modal.try_find("Start Attack").is_some());
+        assert!(modal.try_find("Start Defend").is_none());
+    });
+    t.keys(cx, "escape");
+
+    // 2. Configure `acme/web-app#95` (author PR) as idle and read-only -> Merge… MUST be hidden,
+    //    and launcher permission helper reflects non-merging updates.
+    let own_key = PrKey::parse("acme/web-app#95").expect("own key");
+    t.update(cx, |v, w, cx| {
+        let mut s = (*v.snapshot).clone();
+        let d = s.pr_details.get_mut(&own_key).expect("detail 95");
+        d.session = None;
+        d.open_hold = None;
+        d.open_question = None;
+        d.pull_request.viewer_permission = Some(ViewerPermission::Read);
+        if let Some(item) = s.board.items.iter_mut().find(|i| i.key == own_key) {
+            item.viewer_can_land = false;
+        }
+        v.receive(Arc::new(s), w, cx);
+        v.act(super::Intent::Select(own_key.clone()), w, cx);
+    });
+    t.draw(cx);
+    t.update(cx, |_, w, _| {
+        assert!(w.try_find("direct-merge-callout").is_none());
+        assert!(w.try_find("Merge…").is_none());
+        assert!(w.try_find("Start Defend").is_some());
+    });
+    assert_eq!(
+        super::launcher::permission(riposte_core::agent::WorkflowKind::Attack, true),
+        "approve and merge"
+    );
+    assert_eq!(
+        super::launcher::permission(riposte_core::agent::WorkflowKind::Defend, false),
+        "update"
+    );
+    assert_eq!(
+        super::launcher::permission(riposte_core::agent::WorkflowKind::Fleche, false),
+        "approve"
+    );
+
+    // 3. On a bot PR with unknown viewer_permission (non-maintainer repo), Flèche evaluates
+    //    can_land_for_workflow as true while Attack evaluates as false (approve-only).
+    let bot_key = PrKey::parse("acme/design-kit#64").expect("bot key");
+    t.update(cx, |v, _, _| {
+        let bot_detail = v.snapshot.pr_details.get(&bot_key).expect("bot detail");
+        assert!(super::launcher::can_land_for_workflow(
+            &v.snapshot,
+            &bot_detail.pull_request,
+            riposte_core::agent::WorkflowKind::Fleche,
+        ));
+        assert!(!super::launcher::can_land_for_workflow(
+            &v.snapshot,
+            &bot_detail.pull_request,
+            riposte_core::agent::WorkflowKind::Attack,
+        ));
+    });
+}

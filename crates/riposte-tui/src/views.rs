@@ -4815,6 +4815,7 @@ const fn is_post_pending_readiness_kind(kind: ReadinessKind) -> bool {
 }
 
 const AUTHOR_MERGE_HEADING: &str = "Ready to merge · Awaiting author";
+const MAINTAINER_MERGE_HEADING: &str = "Ready to merge · Awaiting maintainer";
 
 fn awaiting_author_merge(item: &BoardItem) -> bool {
     // Active sessions replace the reason, while an unconfirmed session can replace
@@ -4832,6 +4833,22 @@ fn awaiting_author_merge(item: &BoardItem) -> bool {
                 .secondary
                 .as_ref()
                 .is_some_and(|clause| clause.kind == RowClauseKind::WaitingForAuthor))
+}
+
+fn awaiting_maintainer_merge(item: &BoardItem) -> bool {
+    item.merge_ready
+        && !item.viewer_can_land
+        && matches!(
+            item.group,
+            AttentionGroup::Waiting | AttentionGroup::WithAgent
+        )
+        && (item.reason == AttentionReason::WaitingForMaintainerToMerge
+            || item.row_status.primary.kind == RowClauseKind::WaitingForMaintainer
+            || item
+                .row_status
+                .secondary
+                .as_ref()
+                .is_some_and(|clause| clause.kind == RowClauseKind::WaitingForMaintainer))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4930,7 +4947,12 @@ fn render_wide_details(
     } else {
         let heading = if awaiting_author_merge(item) {
             AUTHOR_MERGE_HEADING
-        } else if item.merge_ready {
+        } else if awaiting_maintainer_merge(item) {
+            MAINTAINER_MERGE_HEADING
+        } else if item.merge_ready
+            && item.viewer_can_land
+            && item.reason != AttentionReason::NeedsTriage
+        {
             "Ready to merge"
         } else {
             "Readiness"
@@ -5092,9 +5114,11 @@ fn render_wide_details(
 
     // 7. Secondary actions.
     lines.push(DetailLine::blank());
+    let maintainer_repos = snapshot.config.maintainer_repos();
     lines.extend(build_desktop_secondary_action_lines(
         item,
         detail,
+        &maintainer_repos,
         snapshot.captured_at,
         &snapshot.config.keymap,
         theme,
@@ -5226,6 +5250,8 @@ fn render_medium_details(
     ));
     lines.push(if awaiting_author_merge(item) {
         build_section_rule(AUTHOR_MERGE_HEADING, inner_w, theme)
+    } else if awaiting_maintainer_merge(item) {
+        build_section_rule(MAINTAINER_MERGE_HEADING, inner_w, theme)
     } else {
         DetailLine::blank()
     });
@@ -5375,9 +5401,11 @@ fn render_medium_details(
 
     // Wrapped action lines (`[ g Go ahead ]   [ n Not yet ]  t Open agent ...`), never dropping
     // any eligible action when a combined row overflows `inner_w`.
+    let maintainer_repos = snapshot.config.maintainer_repos();
     lines.extend(build_medium_action_lines(
         item,
         detail,
+        &maintainer_repos,
         snapshot.captured_at,
         &snapshot.config.keymap,
         inner_w,
@@ -5621,6 +5649,7 @@ fn build_hold_button_line(
 pub(crate) fn can_direct_merge(
     item: &BoardItem,
     detail: Option<&PrDetailSnapshot>,
+    maintainer_repos: &[String],
     now: jiff::Timestamp,
 ) -> bool {
     let Some(d) = detail else {
@@ -5638,6 +5667,7 @@ pub(crate) fn can_direct_merge(
     riposte_core::pull::is_direct_merge_eligible(
         &d.pull_request,
         item.role,
+        maintainer_repos,
         has_active_session,
         has_open_question,
         has_open_hold,
@@ -5648,6 +5678,7 @@ pub(crate) fn can_direct_merge(
 fn build_desktop_secondary_action_lines(
     item: &BoardItem,
     detail: Option<&PrDetailSnapshot>,
+    maintainer_repos: &[String],
     captured_at: jiff::Timestamp,
     keymap: &Keymap,
     theme: &Theme,
@@ -5724,7 +5755,7 @@ fn build_desktop_secondary_action_lines(
         }
     } else if item.group != AttentionGroup::DoneToday {
         let g = theme.glyphs();
-        if can_direct_merge(item, detail, captured_at) {
+        if can_direct_merge(item, detail, maintainer_repos, captured_at) {
             let merge_key = format_primary_key(keymap, KeyAction::Merge);
             let merge_label = if detail.is_some_and(|d| d.pull_request.merge_queue_enabled) {
                 "Add to merge queue"
@@ -5866,6 +5897,7 @@ fn build_desktop_secondary_action_lines(
 fn build_medium_action_lines(
     item: &BoardItem,
     detail: Option<&PrDetailSnapshot>,
+    maintainer_repos: &[String],
     captured_at: jiff::Timestamp,
     keymap: &Keymap,
     inner_w: usize,
@@ -5946,7 +5978,7 @@ fn build_medium_action_lines(
         let has_session = detail
             .and_then(|d| d.session.as_ref())
             .is_some_and(|s| !s.session.stopped);
-        let direct_merge = can_direct_merge(item, detail, captured_at);
+        let direct_merge = can_direct_merge(item, detail, maintainer_repos, captured_at);
         if direct_merge {
             let mk = format_primary_key(keymap, KeyAction::Merge);
             let mlabel = if detail.is_some_and(|d| d.pull_request.merge_queue_enabled) {
@@ -6109,6 +6141,7 @@ fn render_desktop_footer(
         .selected_pr
         .and_then(|k| snapshot.pr_details.get(k))
         .is_some_and(|d| d.open_hold.is_some());
+    let maintainer_repos = snapshot.config.maintainer_repos();
     let has_direct_merge = !has_open_hold
         && ctx.selected_pr.is_some_and(|k| {
             snapshot
@@ -6117,7 +6150,12 @@ fn render_desktop_footer(
                 .iter()
                 .find(|i| &i.key == k)
                 .is_some_and(|item| {
-                    can_direct_merge(item, snapshot.pr_details.get(k), snapshot.captured_at)
+                    can_direct_merge(
+                        item,
+                        snapshot.pr_details.get(k),
+                        &maintainer_repos,
+                        snapshot.captured_at,
+                    )
                 })
         });
 
@@ -7396,6 +7434,10 @@ fn render_phone_details_surface(
             blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(
                 build_section_rule(AUTHOR_MERGE_HEADING, prose_w, theme).runs,
             )));
+        } else if awaiting_maintainer_merge(it) {
+            blocks.push(PhoneDetailBlock::Prose(PhoneProseLine::Runs(
+                build_section_rule(MAINTAINER_MERGE_HEADING, prose_w, theme).runs,
+            )));
         }
 
         // Readiness: pair items ONLY when both fit completely without truncation; otherwise render
@@ -7601,7 +7643,8 @@ fn render_phone_details_surface(
                 }),
             });
         } else if it.group != AttentionGroup::DoneToday {
-            if can_direct_merge(it, detail, snapshot.captured_at) {
+            let maintainer_repos = snapshot.config.maintainer_repos();
+            if can_direct_merge(it, detail, &maintainer_repos, snapshot.captured_at) {
                 let merge_lbl = if detail.is_some_and(|d| d.pull_request.merge_queue_enabled) {
                     "Add to merge queue"
                 } else {

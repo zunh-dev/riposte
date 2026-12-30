@@ -1085,7 +1085,13 @@ impl UiState {
                         );
                         continue;
                     }
-                    if !can_direct_merge(item, Some(detail), snapshot.captured_at) {
+                    let maintainer_repos = snapshot.config.maintainer_repos();
+                    if !can_direct_merge(
+                        item,
+                        Some(detail),
+                        &maintainer_repos,
+                        snapshot.captured_at,
+                    ) {
                         dm.frozen_reason = Some(
                             "Pull request is no longer ready to merge. Nothing merged.".to_owned(),
                         );
@@ -2033,8 +2039,9 @@ impl UiState {
                         }
                     }
                     if dm.error_fallback.is_some()
-                        && crate::dialogs::can_defend_fallback_for_pr(snapshot, &dm.pr_key)
-                        && crate::dialogs::direct_merge_defend_fallback_key(keymap) == Some(mapped)
+                        && let Some(wf) =
+                            crate::dialogs::direct_merge_fallback_workflow(snapshot, &dm.pr_key)
+                        && crate::dialogs::direct_merge_fallback_key(keymap, wf) == Some(mapped)
                     {
                         return self.fallback_defend_from_direct_merge(&dm.pr_key, snapshot, now);
                     }
@@ -2663,9 +2670,10 @@ impl UiState {
             }
             // 3. Active hold, merged PR, or direct-merge-ready idle PR -> inspect in Details
             //    (read-only; NEVER opens Go ahead / Merge or auto-launches Defend!).
+            let maintainer_repos = snapshot.config.maintainer_repos();
             if d.open_hold.is_some()
                 || item.group == AttentionGroup::DoneToday
-                || can_direct_merge(item, Some(d), snapshot.captured_at)
+                || can_direct_merge(item, Some(d), &maintainer_repos, snapshot.captured_at)
             {
                 if self.last_breakpoint != LayoutBreakpoint::Narrow
                     && self.focused_pane != FocusedPane::Details
@@ -3056,11 +3064,17 @@ impl UiState {
             self.show_feedback("Pull request details are still loading.", now);
             return None;
         };
-        if !can_direct_merge(item, Some(detail), snapshot.captured_at) {
+        let maintainer_repos = snapshot.config.maintainer_repos();
+        if !can_direct_merge(item, Some(detail), &maintainer_repos, snapshot.captured_at) {
             if detail.session.as_ref().is_some_and(|s| !s.session.stopped) {
                 self.show_feedback("An active agent session is already handling this PR.", now);
-            } else if item.role != Role::Author {
-                self.show_feedback("Direct merge is only available for your own PRs.", now);
+            } else if item.role == Role::Lander {
+                self.show_feedback("Use Flèche to review and merge bot updates.", now);
+            } else if !item.viewer_can_land {
+                self.show_feedback(
+                    "Direct merge is only available when you can merge this PR.",
+                    now,
+                );
             } else {
                 self.show_feedback("This PR is not ready to merge yet.", now);
             }
@@ -3214,18 +3228,15 @@ impl UiState {
         snapshot: &DashboardSnapshot,
         now: Instant,
     ) -> Option<PendingEffect> {
-        if !crate::dialogs::can_defend_fallback_for_pr(snapshot, pr_key) {
-            self.show_feedback("Defend is not available for this pull request.", now);
+        let Some(wf) = crate::dialogs::direct_merge_fallback_workflow(snapshot, pr_key) else {
+            self.show_feedback(
+                "No fallback workflow is available for this pull request.",
+                now,
+            );
             return None;
-        }
+        };
         self.pop_modal(snapshot, now);
-        self.dispatch_start_workflow(
-            pr_key,
-            WorkflowKind::Defend,
-            Some(FinishMode::Hold),
-            snapshot,
-            now,
-        )
+        self.dispatch_start_workflow(pr_key, wf, Some(FinishMode::Hold), snapshot, now)
     }
 
     /// Opens the Not-yet deferral modal for the currently selected PR.
@@ -6922,7 +6933,7 @@ back = "left"
         )
         .expect("colliding keymap");
         assert_eq!(
-            crate::dialogs::direct_merge_defend_fallback_key(&colliding_keymap),
+            crate::dialogs::direct_merge_fallback_key(&colliding_keymap, WorkflowKind::Defend),
             None
         );
 
@@ -7075,5 +7086,127 @@ back = "left"
             })) if k == pr_key
         ));
         assert_eq!(ui.modal_stack.len(), 0);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn direct_merge_modal_supports_maintainer_landed_pr_with_attack_fallback_and_hides_read_only_author()
+     {
+        use riposte_core::pull::{AuthorAssociation, ViewerPermission};
+
+        let demo = DemoBackend::new();
+        let base_snap = (**demo.subscribe().borrow()).clone();
+        let now = Instant::now();
+
+        // Pick an idle teammate PR (`acme/api#118`) and configure it as an approved, green,
+        // maintainer-landed external fork PR with Admin permission.
+        let pr_key = PrKey::parse("acme/api#118").expect("key");
+        let mut snap = base_snap.clone();
+        let detail = snap.pr_details.get_mut(&pr_key).expect("detail 118");
+        detail.session = None;
+        detail.open_hold = None;
+        detail.open_question = None;
+        detail.pull_request.mergeability = riposte_core::pull::Mergeability::Mergeable;
+        detail.pull_request.resolved_threads = detail.pull_request.total_threads;
+        for thread in &mut detail.pull_request.review_threads {
+            thread.is_resolved = true;
+        }
+        detail.pull_request.reviews = vec![riposte_core::pull::Review {
+            author: "jonas".to_owned(),
+            verdict: riposte_core::pull::ReviewVerdict::Approved,
+            submitted_at: snap.captured_at,
+            is_bot: false,
+            commit_sha: Some(detail.pull_request.head_sha.clone()),
+        }];
+        detail.pull_request.viewer_permission = Some(ViewerPermission::Admin);
+        detail.pull_request.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        detail.pull_request.is_cross_repository = true;
+        detail.pull_request.repo_merge_methods =
+            Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash)));
+        if let Some(item) = snap.board.items.iter_mut().find(|i| i.key == pr_key) {
+            item.viewer_can_land = true;
+            item.is_external_contributor = true;
+        }
+
+        let mut ui = UiState::new(
+            ThemeInput::from_capabilities(dark_caps(), true),
+            TimeZone::UTC,
+        );
+        ui.sync_with_snapshot_at(&snap, now);
+        ui.selected_pr = Some(pr_key.clone());
+
+        // Opening M opens DirectMerge modal cleanly.
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('M'), KeyModifiers::SHIFT)),
+            &snap,
+            now,
+        );
+        assert!(matches!(
+            ui.modal_stack.last(),
+            Some(ModalFrame {
+                kind: ModalKind::DirectMerge(dm),
+                ..
+            }) if dm.pr_key == pr_key
+        ));
+
+        // Simulate a refused merge error -> modal renders `[ a Start Attack ]` and `a` dispatches Attack.
+        if let Some(frame) = ui.modal_stack.last_mut()
+            && let ModalKind::DirectMerge(dm) = &mut frame.kind
+        {
+            dm.error_fallback = Some("Pull request is out of date with main.".to_owned());
+        }
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 36)).expect("term");
+        let _ = term
+            .draw(|f| {
+                let _ = ui.render_at(f, &snap, now + Duration::from_secs(1));
+            })
+            .expect("draw");
+        let rendered: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(
+            rendered.contains("[ a Start Attack ]"),
+            "expected Start Attack fallback for maintainer-landed PR, got: {rendered}"
+        );
+
+        let eff = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('a'), KeyModifiers::NONE)),
+            &snap,
+            now + Duration::from_secs(1),
+        );
+        assert!(matches!(
+            eff,
+            Some(PendingEffect::Dispatch(UserAction::StartWorkflow {
+                pr_key: k,
+                workflow: WorkflowKind::Attack,
+                ..
+            })) if k == pr_key
+        ));
+
+        // Read-only authored PR MUST hide/refuse M Merge.
+        let own_key = PrKey::parse("acme/web-app#95").expect("own key");
+        let mut ro_snap = base_snap;
+        let own_detail = ro_snap.pr_details.get_mut(&own_key).expect("detail 95");
+        own_detail.session = None;
+        own_detail.open_hold = None;
+        own_detail.open_question = None;
+        own_detail.pull_request.viewer_permission = Some(ViewerPermission::Read);
+        if let Some(item) = ro_snap.board.items.iter_mut().find(|i| i.key == own_key) {
+            item.viewer_can_land = false;
+        }
+        ui.selected_pr = Some(own_key);
+        let _ = ui.handle_event_at(
+            &Event::Key(KeyEvent::new(CtKeyCode::Char('M'), KeyModifiers::SHIFT)),
+            &ro_snap,
+            now + Duration::from_secs(2),
+        );
+        assert!(
+            ui.modal_stack.is_empty(),
+            "read-only authored PR must not open DirectMerge modal"
+        );
     }
 }

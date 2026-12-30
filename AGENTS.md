@@ -37,7 +37,7 @@ This repository is configured universally for **Claude Code**, **OpenAI Codex**,
 
 ## Non-negotiable rules
 
-- **Keep GitHub GraphQL strictly read-only and isolate the single direct-merge write path.** Never add GraphQL mutations (`ReadOnlyQuery` enforces this) or unconfirmed writes. The sole permitted GitHub write from Riposte's own code is an explicitly user-confirmed, freshly verified, `--match-head-commit`-pinned `gh pr merge` on an idle, ready-to-merge, author-owned pull request, strictly isolated in `riposte-app::merge`.
+- **Keep GitHub GraphQL strictly read-only and isolate the single direct-merge write path.** Never add GraphQL mutations (`ReadOnlyQuery` enforces this) or unconfirmed writes. The sole permitted GitHub write from Riposte's own code is an explicitly user-confirmed, freshly verified, `--match-head-commit`-pinned `gh pr merge` on an idle, ready-to-merge pull request you can land (your own PR with merge permission, or an approved maintainer-landed PR with explicit merge permission), strictly isolated in `riposte-app::merge`.
 - **Never pass untrusted external text into a shell or render it unsanitized.** All subprocesses go through `riposte-app::program` (enforced by Clippy `disallowed-types`), and all external strings pass `riposte-core::clean`.
 - **Keep `riposte-core` pure.** No I/O, no network, no filesystem, no wall-clock calls, no async runtime, and no UI crates. Rules take time as an explicit parameter.
 - **Never commit private names:** no employer, customer, colleague, private repository, or real issue key in code, tests, fixtures, specs, commits, or issues. Use `acme/web-app`, `acme/api`, `acme/design-kit`, teams `WEB`, `API`, `KIT`, and people Mina, Jonas, and Aiko.

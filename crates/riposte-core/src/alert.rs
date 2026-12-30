@@ -1299,6 +1299,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         }
     }
@@ -1505,6 +1508,7 @@ mod tests {
             viewer: &viewer,
             teams: &teams,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: 8 * 3_600,
@@ -1555,6 +1559,7 @@ mod tests {
             viewer: &viewer,
             teams: &teams,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: 8 * 3_600,
@@ -1686,6 +1691,7 @@ mod tests {
             viewer: &viewer,
             teams: &[],
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: 8 * 3_600,

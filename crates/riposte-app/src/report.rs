@@ -5581,6 +5581,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         };
         let cfg = Config::parse_str("owners = [\"acme\"]\n", Path::new("config.toml"))

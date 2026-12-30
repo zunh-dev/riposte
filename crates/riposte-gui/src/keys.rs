@@ -390,14 +390,17 @@ impl Inbox {
                 if item.group == AttentionGroup::DoneToday {
                     return Explain("This PR is already merged.");
                 }
-                if decisions::can_direct_merge(d, item, self.snapshot.captured_at) {
+                if decisions::can_direct_merge(&self.snapshot, d, item) {
                     return Show(decisions::open_merge_dialog(d));
                 }
                 if session.is_some() {
                     return Explain("An active agent session is already handling this PR.");
                 }
-                if item.role != riposte_core::agent::Role::Author {
-                    return Explain("Direct merge is only available for your own PRs.");
+                if item.role == riposte_core::agent::Role::Lander {
+                    return Explain("Use Flèche to review and merge bot updates.");
+                }
+                if !item.viewer_can_land {
+                    return Explain("Direct merge is only available when you can merge this PR.");
                 }
                 return Explain("This PR is not ready to merge yet.");
             }
@@ -405,7 +408,7 @@ impl Inbox {
                 if let Some(q) = &d.open_question {
                     return Show(Dialog::Ask(Box::new(q.clone()), provider));
                 }
-                if decisions::can_direct_merge(d, item, self.snapshot.captured_at) {
+                if decisions::can_direct_merge(&self.snapshot, d, item) {
                     return Details;
                 }
                 let Some(kind) = primary
