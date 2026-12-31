@@ -2717,12 +2717,19 @@ fn render_phone_go_ahead(
 // 2b. Commit-pinned direct Merge confirmation (desktop 64 cols & phone sheet)
 // ---------------------------------------------------------------------------
 
-/// Resolves the dynamic keyboard shortcut for the `Start Defend` fallback inside the `DirectMerge`
-/// modal from `[keys].start`, suppressing it when it would collide with any `GoAhead` binding or
-/// merge-method digit selector (`Option1`..`Option3`).
-pub(crate) fn direct_merge_defend_fallback_key(keymap: &Keymap) -> Option<KeyCode> {
+/// Resolves the dynamic keyboard shortcut for the workflow fallback (`Start Defend` or
+/// `Start Attack`) inside the `DirectMerge` modal from `[keys].start`, suppressing it when it would
+/// collide with any `GoAhead` binding or merge-method digit selector (`Option1`..`Option3`).
+pub(crate) fn direct_merge_fallback_key(
+    keymap: &Keymap,
+    workflow: WorkflowKind,
+) -> Option<KeyCode> {
     let keys = keymap.keys_for(KeyAction::Start);
-    let candidate = keys.get(1).or_else(|| keys.first()).copied()?;
+    let candidate = match workflow {
+        WorkflowKind::Attack => keys.first().copied()?,
+        WorkflowKind::Defend => keys.get(1).or_else(|| keys.first()).copied()?,
+        WorkflowKind::Fleche => return None,
+    };
     if keymap
         .action_for(FocusContext::GoAhead, candidate)
         .is_some()
@@ -2736,18 +2743,27 @@ pub(crate) fn direct_merge_defend_fallback_key(keymap: &Keymap) -> Option<KeyCod
     Some(candidate)
 }
 
-/// Returns `true` when the `Start Defend` fallback is currently eligible for `pr_key`.
-pub(crate) fn can_defend_fallback_for_pr(snapshot: &DashboardSnapshot, pr_key: &PrKey) -> bool {
-    snapshot
-        .board
-        .items
-        .iter()
-        .find(|i| &i.key == pr_key)
-        .is_some_and(|i| i.eligible_workflows.contains(&WorkflowKind::Defend))
-        && snapshot
-            .pr_details
-            .get(pr_key)
-            .is_some_and(|d| d.session.as_ref().is_none_or(|s| s.session.stopped))
+/// Returns the eligible fallback workflow (`Defend` for author PRs, `Attack` for maintainer-landed
+/// reviewer PRs) when no active session owns `pr_key`.
+pub(crate) fn direct_merge_fallback_workflow(
+    snapshot: &DashboardSnapshot,
+    pr_key: &PrKey,
+) -> Option<WorkflowKind> {
+    if !snapshot
+        .pr_details
+        .get(pr_key)
+        .is_some_and(|d| d.session.as_ref().is_none_or(|s| s.session.stopped))
+    {
+        return None;
+    }
+    let item = snapshot.board.items.iter().find(|i| &i.key == pr_key)?;
+    if item.eligible_workflows.contains(&WorkflowKind::Defend) {
+        Some(WorkflowKind::Defend)
+    } else if item.eligible_workflows.contains(&WorkflowKind::Attack) {
+        Some(WorkflowKind::Attack)
+    } else {
+        None
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2933,12 +2949,18 @@ fn render_desktop_direct_merge(
 
     rows.push(PanelRow::Rule);
     let back_key = format_primary_key(keymap, KeyAction::Back);
-    let can_defend_fallback =
-        dm.error_fallback.is_some() && can_defend_fallback_for_pr(snapshot, &dm.pr_key);
-    let defend_lbl = direct_merge_defend_fallback_key(keymap).map_or_else(
-        || "[ Start Defend ]".to_owned(),
-        |key| format!("[ {} Start Defend ]", format_key_cap_with_glyphs(key, g)),
-    );
+    let fallback_workflow = dm
+        .error_fallback
+        .as_ref()
+        .and_then(|_| direct_merge_fallback_workflow(snapshot, &dm.pr_key));
+    let can_defend_fallback = fallback_workflow.is_some();
+    let defend_lbl = fallback_workflow.map_or_else(String::new, |wf| {
+        let name = wf.display_name();
+        direct_merge_fallback_key(keymap, wf).map_or_else(
+            || format!("[ Start {name} ]"),
+            |key| format!("[ {} Start {name} ]", format_key_cap_with_glyphs(key, g)),
+        )
+    });
 
     if let Some(err) = &dm.error_fallback {
         push_wrapped_multiline(
@@ -3230,8 +3252,11 @@ fn render_phone_direct_merge(
     }
 
     let mut bottom = Vec::new();
-    let can_defend_fallback =
-        dm.error_fallback.is_some() && can_defend_fallback_for_pr(snapshot, &dm.pr_key);
+    let fallback_workflow = dm
+        .error_fallback
+        .as_ref()
+        .and_then(|_| direct_merge_fallback_workflow(snapshot, &dm.pr_key));
+    let can_defend_fallback = fallback_workflow.is_some();
 
     if let Some(err) = &dm.error_fallback {
         blocks.push(PhoneSheetBlock::Blank);
@@ -3297,9 +3322,9 @@ fn render_phone_direct_merge(
             );
             blocks.splice(0..0, id_blocks);
         }
-        if can_defend_fallback {
+        if let Some(wf) = fallback_workflow {
             bottom.push(PhoneSheetBlock::Button {
-                label: "Start Defend".to_owned(),
+                label: format!("Start {}", wf.display_name()),
                 role: ThemeRole::Text,
                 bold: true,
                 target: Some(HitTarget::ModalMergeFallbackDefend {
@@ -3413,9 +3438,9 @@ fn render_phone_direct_merge(
                 method: dm.method,
             }),
         });
-        if can_defend_fallback {
+        if let Some(wf) = fallback_workflow {
             bottom.push(PhoneSheetBlock::Button {
-                label: "Start Defend".to_owned(),
+                label: format!("Start {}", wf.display_name()),
                 role: ThemeRole::Text,
                 bold: false,
                 target: Some(HitTarget::ModalMergeFallbackDefend {

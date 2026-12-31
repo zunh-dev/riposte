@@ -465,9 +465,24 @@ impl Inbox {
                 self.dialog = None;
                 self.dialog_feedback = None;
                 self.focus.focus(window, cx);
+                let workflow = self
+                    .snapshot
+                    .board
+                    .items
+                    .iter()
+                    .find(|i| i.key == pr_key)
+                    .and_then(|i| {
+                        if i.eligible_workflows.contains(&WorkflowKind::Defend) {
+                            Some(WorkflowKind::Defend)
+                        } else if i.eligible_workflows.contains(&WorkflowKind::Attack) {
+                            Some(WorkflowKind::Attack)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(WorkflowKind::Defend);
                 let choice = self.overrides.get(&pr_key).copied();
-                let intent =
-                    decisions::launch(&pr_key, WorkflowKind::Defend, choice, FinishMode::Hold);
+                let intent = decisions::launch(&pr_key, workflow, choice, FinishMode::Hold);
                 self.act(intent, window, cx);
                 return;
             }
@@ -647,7 +662,9 @@ impl Inbox {
                                         | UserAction::OpenCommit { .. }
                                         | UserAction::OpenRelease { .. }
                                 ) || (matches!(action, UserAction::OpenRelease { .. })
-                                    && matches!(this.dialog, Some(Dialog::ReleaseNotes(_)))));
+                                    && matches!(this.dialog, Some(Dialog::ReleaseNotes(_)))))
+                                && !(matches!(action, UserAction::Refresh { .. })
+                                    && matches!(this.dialog, Some(Dialog::Launch(..))));
                             if close_dialog {
                                 this.dialog = None;
                                 this.dialog_feedback = None;

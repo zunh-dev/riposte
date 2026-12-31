@@ -124,3 +124,33 @@ The system MUST isolate direct GitHub merges inside a single argv-only executor 
 - **THEN** the valid request invokes `gh pr merge 95 --repo acme/web-app --squash --match-head-commit <40-char-sha>` directly via argv without `--admin`, `--auto`, or `--delete-branch`
 - **AND** a merge-queue request omits the merge strategy flag while retaining `--match-head-commit <40-char-sha>`
 - **AND** an invalid or short commit SHA is rejected before spawning `gh`
+
+### Requirement: Read-only repository permission and external-contributor metadata
+
+Batched detail GraphQL queries MUST fetch read-only scalar fields `viewerPermission` on each repository alongside `isCrossRepository` and `authorAssociation` on each pull request without increasing detail query point cost, and overview queries MUST carry `isCrossRepository` and `authorAssociation` at zero extra node cost so overview-only external fork pull requests clamp default finish mode before details load.
+
+#### Scenario: Detail query decodes viewer permission and external fork association cleanly
+
+- **WHEN** a batched detail response returns `viewerPermission = "ADMIN"`, `isCrossRepository = true`, and `authorAssociation = "FIRST_TIME_CONTRIBUTOR"`
+- **THEN** Riposte records `viewer_permission = Admin`, `is_cross_repository = true`, and `author_association = FirstTimeContributor` at zero additional GraphQL detail cost
+
+### Requirement: Opt-in maintainer repository overview discovery
+
+When at least one configured `[[repo]]` with `maintainer = true` belongs to configured `owners`, the overview query MUST include a paginated `maintainerPrs` bucket (omitting those repos from `botPrs` and reserving 3 points only when both buckets are active). Follow-up pages MUST stay within rolling budget and page caps; incomplete discovery MUST preserve unseen cached open snapshots in maintained repos as a partial refresh.
+
+#### Scenario: Maintainer repositories discover unrequested external pull requests without flooding other repos
+
+- **WHEN** `owners = ["acme"]`, `acme/design-kit` sets `maintainer = true`, `acme/web-app` leaves `maintainer = false`, and an external contributor opens an unrequested pull request in each repository
+- **THEN** the overview query includes the `acme/design-kit` external pull request via the maintainer bucket while excluding the unrequested `acme/web-app` pull request
+- **AND** `acme/design-kit` is not duplicated in the update-bot bucket
+
+#### Scenario: Maintainer-only repository setup keeps 4 overview buckets
+
+- **WHEN** every configured repository under `owners` sets `maintainer = true`
+- **THEN** the overview query omits the redundant update-bot bucket and stays within 4 buckets (2 worst-case points)
+
+#### Scenario: Paginated and incomplete maintainer discovery preserves open PRs past 50 results
+
+- **WHEN** `maintainerPrs` returns `pageInfo.hasNextPage = true` across maintained repositories
+- **THEN** Riposte fetches follow-up pages within rolling budget and per-refresh page bounds and merges PRs beyond the first 50 results
+- **AND** if pagination stops early due to budget, page limits, or a missing cursor, Riposte preserves unseen active cached snapshots (including bot PRs) in maintained repositories and returns a partial refresh without advancing `last_complete_refresh_at`

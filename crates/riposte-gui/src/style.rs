@@ -274,7 +274,7 @@ impl Inbox {
             {
                 Binding::Delegate
             }
-            Send(UserAction::Refresh { .. }) => Binding::Refresh,
+            Send(UserAction::Refresh { force_pr: None }) => Binding::Refresh,
             Send(UserAction::OpenReport { .. }) => Binding::OpenReport,
             Send(UserAction::WriteReport { .. }) => Binding::WriteReport,
             Pick(_, None) => Binding::ResetAgent,

@@ -502,4 +502,25 @@ quiet = \"20:00-07:00\" # solo inline
         assert!(validate(&cleared_only)?.alerts.quiet.is_none());
         Ok(())
     }
+
+    #[test]
+    fn upsert_repo_folder_preserves_maintainer_flag_and_comments() -> Result<(), String> {
+        let raw = "\
+owners = [\"acme\"]
+
+[[repo]]
+name = \"acme/design-kit\"
+folder = \"~/old/design-kit\"
+rex_session = \"kit\"
+agent = \"codex\"
+maintainer = true # OSS repo
+";
+        let updated = upsert_repo_folder(raw, "acme/design-kit", "~/code/design-kit")?;
+        assert!(updated.contains("maintainer = true # OSS repo"));
+        let parsed = validate(&updated)?;
+        assert_eq!(parsed.repos.len(), 1);
+        assert_eq!(parsed.repos[0].folder, "~/code/design-kit");
+        assert!(parsed.repos[0].maintainer);
+        Ok(())
+    }
 }

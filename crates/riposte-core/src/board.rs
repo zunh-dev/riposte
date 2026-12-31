@@ -13,13 +13,14 @@ use crate::agent::{
 };
 use crate::clean::clean_single_line;
 use crate::pull::{
-    Blocker, CheckConclusion, CheckRollup, Mergeability, PendingReviewsCompleteness,
+    Blocker, CheckConclusion, CheckRollup, LandingOwner, Mergeability, PendingReviewsCompleteness,
     PendingReviewsSummary, PrEventKind, PrKey, PrLifecycleState, PullRequest, ReadinessItem,
     Review, ReviewDecision, ReviewProgress, ReviewRequest, ReviewSummary, ReviewVerdict,
     ThreadSummary, UnstableChecksState, Viewer, blockers, classify_unstable_checks, count_rounds,
-    eligible_workflows, is_blocked_explained, is_merge_ready, is_stacked_base, is_update_bot,
-    primary_role, readiness_items_for_viewer, review_progress, rollup_required_checks,
-    summarize_pending_reviews, summarize_reviews, summarize_threads,
+    eligible_workflows, is_blocked_explained, is_external_contributor_pr, is_maintainer_repo,
+    is_merge_ready, is_stacked_base, is_update_bot, landing_owner, primary_role,
+    readiness_items_for_viewer, review_progress, rollup_required_checks, summarize_pending_reviews,
+    summarize_reviews, summarize_threads, viewer_can_land,
 };
 pub use crate::week::{
     Weekday, WorkHours, WorkingCalendar, WorkingSchedule, format_compact_age, format_duration_words,
@@ -84,6 +85,8 @@ pub enum AttentionReason {
     ReviewRequested,
     /// Team review request waiting on your team.
     TeamReviewRequested,
+    /// Incoming open pull request on a maintainer repository awaiting initial triage.
+    NeedsTriage,
     /// Author pushed fixes after your previous review.
     FixesReadyToReview,
     /// Review feedback or unresolved points on your PR.
@@ -130,6 +133,8 @@ pub enum AttentionReason {
     AuthorFixingPoints,
     /// Teammate author can now merge their approved PR.
     WaitingForAuthorToMerge,
+    /// Approved PR is waiting for a repository maintainer with merge rights to land it.
+    WaitingForMaintainerToMerge,
     /// PR merged today.
     MergedToday,
 }
@@ -165,6 +170,8 @@ pub struct BoardContext<'a> {
     pub teams: &'a [TeamRule],
     /// Configured repository slugs (`"owner/repo"`) from `[[team]].repos` and `[[repo]].name`.
     pub configured_repos: &'a [String],
+    /// Repository slugs explicitly marked `maintainer = true` in `[[repo]]`.
+    pub maintainer_repos: &'a [String],
     /// Additional configured update-bot logins alongside Renovate and Dependabot.
     pub update_bots: &'a [String],
     /// Explicit local timezone and working-hours schedule.
@@ -254,6 +261,8 @@ pub enum RowClauseKind {
     ReviewChanges,
     /// Direct or team review requested.
     NeedsReview,
+    /// Incoming pull request on a maintainer repository awaiting triage.
+    NeedsTriage,
     /// Viewer has an effective approval.
     ViewerApproved,
     /// Viewer-initiated unresolved review threads.
@@ -264,6 +273,8 @@ pub enum RowClauseKind {
     ReviewAgain,
     /// Waiting for teammate author to act.
     WaitingForAuthor,
+    /// Waiting for a repository maintainer to merge.
+    WaitingForMaintainer,
     /// Bot update awaiting approval/review.
     ReviewPackageUpdate,
     /// Bot update completely merge-ready.
@@ -420,6 +431,7 @@ pub struct OverviewFact {
 
 /// Fully classified dashboard row ready for CLI, TUI, or GUI rendering.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BoardItem {
     /// Validated GitHub pull request identifier.
     pub key: PrKey,
@@ -433,6 +445,15 @@ pub struct BoardItem {
     pub team: Option<String>,
     /// Viewer's role on this pull request.
     pub role: Role,
+    /// Responsibility for merging this pull request (`author` or `maintainer`).
+    #[serde(default)]
+    pub landing_owner: LandingOwner,
+    /// Whether the viewer is responsible for and permitted to land this pull request.
+    #[serde(default)]
+    pub viewer_can_land: bool,
+    /// Whether the pull request is authored by an external contributor outside repo membership.
+    #[serde(default)]
+    pub is_external_contributor: bool,
     /// Workflows permitted on this pull request in preference order.
     pub eligible_workflows: Vec<WorkflowKind>,
     /// Attention group (`NeedsYou`, `WithAgent`, `Waiting`, `DoneToday`).
@@ -726,6 +747,9 @@ fn classify_single_pr(
     let is_bot = pr.author_is_bot || is_update_bot(&pr.author, ctx.update_bots);
     let team = assign_team(&pr.key, &cleaned_title, ctx.teams);
     let role = primary_role(pr, ctx.viewer, ctx.update_bots);
+    let pr_landing_owner = landing_owner(pr, role, ctx.maintainer_repos);
+    let can_land = viewer_can_land(pr, role, ctx.maintainer_repos);
+    let external_contributor = is_external_contributor_pr(pr);
     let workflows = eligible_workflows(pr, ctx.viewer, ctx.update_bots);
     let progress = review_progress(pr);
     let thread_summary = summarize_threads(pr, Some(ctx.viewer));
@@ -762,7 +786,8 @@ fn classify_single_pr(
         match signal {
             SessionSignal::Unconfirmed { provider, .. } => {
                 unconfirmed_agent = Some(provider);
-                let mut base = classify_without_session(pr, role, ctx.viewer, false);
+                let mut base =
+                    classify_without_session(pr, role, ctx.viewer, ctx.maintainer_repos, false);
                 base.row_status.secondary = Some(
                     RowClause::new(
                         RowClauseKind::UnconfirmedAgent,
@@ -774,7 +799,8 @@ fn classify_single_pr(
                 base
             }
             SessionSignal::Watching { provider, since } => {
-                let mut base = classify_without_session(pr, role, ctx.viewer, true);
+                let mut base =
+                    classify_without_session(pr, role, ctx.viewer, ctx.maintainer_repos, true);
                 base.group = AttentionGroup::WithAgent;
                 base.reason = AttentionReason::AgentWatching;
                 base.wait_started_at = since;
@@ -790,7 +816,8 @@ fn classify_single_pr(
                 activity,
                 since,
             } => {
-                let mut base = classify_without_session(pr, role, ctx.viewer, true);
+                let mut base =
+                    classify_without_session(pr, role, ctx.viewer, ctx.maintainer_repos, true);
                 base.group = AttentionGroup::WithAgent;
                 base.reason = AttentionReason::AgentActive;
                 base.wait_started_at = since;
@@ -806,11 +833,12 @@ fn classify_single_pr(
     } else {
         if is_bot
             && !is_configured_repo(&pr.key, ctx.teams, ctx.configured_repos)
+            && !is_maintainer_repo(&pr.key, ctx.maintainer_repos)
             && !viewer_involved_on_bot_pr(pr, ctx.viewer)
         {
             return None;
         }
-        classify_without_session(pr, role, ctx.viewer, false)
+        classify_without_session(pr, role, ctx.viewer, ctx.maintainer_repos, false)
     };
 
     let overview_facts = build_overview_facts(
@@ -843,6 +871,9 @@ fn classify_single_pr(
         is_bot,
         team,
         role,
+        landing_owner: pr_landing_owner,
+        viewer_can_land: can_land,
+        is_external_contributor: external_contributor,
         eligible_workflows: workflows,
         group: classification.group,
         reason: classification.reason,
@@ -1184,6 +1215,7 @@ fn classify_without_session(
     pr: &PullRequest,
     role: Role,
     viewer: &Viewer,
+    maintainer_repos: &[String],
     handled_by_agent: bool,
 ) -> Classification {
     // 1. Draft always leads across all roles.
@@ -1209,9 +1241,9 @@ fn classify_without_session(
     }
 
     match role {
-        Role::Author => classify_author_pr(pr, viewer),
+        Role::Author => classify_author_pr(pr, viewer, maintainer_repos),
         Role::Lander => classify_lander_pr(pr, viewer),
-        Role::Reviewer => classify_reviewer_pr(pr, viewer, handled_by_agent),
+        Role::Reviewer => classify_reviewer_pr(pr, viewer, maintainer_repos, handled_by_agent),
     }
 }
 
@@ -1449,7 +1481,11 @@ fn missing_approvals_count_clause(have: u32, required: u32) -> RowClause {
 }
 
 #[allow(clippy::too_many_lines)]
-fn classify_author_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
+fn classify_author_pr(
+    pr: &PullRequest,
+    viewer: &Viewer,
+    maintainer_repos: &[String],
+) -> Classification {
     let threads = summarize_threads(pr, Some(viewer));
     let reviews = summarize_reviews(pr);
     let check_rollup = rollup_required_checks(pr);
@@ -1769,6 +1805,25 @@ fn classify_author_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
 
     // 14. Merge ready
     if is_merge_ready(pr) {
+        if !viewer_can_land(pr, Role::Author, maintainer_repos) {
+            return Classification {
+                group: AttentionGroup::Waiting,
+                reason: AttentionReason::WaitingForMaintainerToMerge,
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::WaitingForMaintainer,
+                        RowClauseTone::Quiet,
+                        "Waiting for maintainer to merge",
+                    )
+                    .with_compact("Waiting for maintainer"),
+                    secondary: None,
+                    activity: None,
+                },
+                waiting_actor: None,
+                wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
+                session_provider: None,
+            };
+        }
         return Classification {
             group: AttentionGroup::NeedsYou,
             reason: AttentionReason::ReadyToMerge,
@@ -2074,6 +2129,25 @@ fn classify_lander_pr(pr: &PullRequest, viewer: &Viewer) -> Classification {
 
     // 15. Complete merge readiness
     if is_merge_ready(pr) {
+        if !viewer_can_land(pr, Role::Lander, &[]) {
+            return Classification {
+                group: AttentionGroup::Waiting,
+                reason: AttentionReason::WaitingForMaintainerToMerge,
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::WaitingForMaintainer,
+                        RowClauseTone::Quiet,
+                        "Waiting for maintainer to merge",
+                    )
+                    .with_compact("Waiting for maintainer"),
+                    secondary: None,
+                    activity: None,
+                },
+                waiting_actor: None,
+                wait_started_at: pr.head_pushed_at.or(pr.ready_at).unwrap_or(pr.created_at),
+                session_provider: None,
+            };
+        }
         return Classification {
             group: AttentionGroup::NeedsYou,
             reason: AttentionReason::PackageUpdateReady,
@@ -2138,6 +2212,7 @@ fn has_new_commits_after_review(pr: &PullRequest, rev: &Review) -> Option<Timest
 fn classify_reviewer_pr(
     pr: &PullRequest,
     viewer: &Viewer,
+    maintainer_repos: &[String],
     handled_by_agent: bool,
 ) -> Classification {
     let direct_req = direct_request_for_viewer(pr, viewer);
@@ -2148,6 +2223,10 @@ fn classify_reviewer_pr(
     let reviews = summarize_reviews(pr);
     let check_rollup = rollup_required_checks(pr);
     let clean_author = clean_single_line(&pr.author);
+    let maintainer_repo = is_maintainer_repo(&pr.key, maintainer_repos);
+    let is_maintainer_landing =
+        landing_owner(pr, Role::Reviewer, maintainer_repos) == LandingOwner::Maintainer;
+    let can_land = viewer_can_land(pr, Role::Reviewer, maintainer_repos);
 
     let unanswered_direct = direct_req.filter(|req| {
         last_submitted.is_none_or(|rev| req.requested_at.is_none_or(|at| rev.submitted_at < at))
@@ -2251,8 +2330,82 @@ fn classify_reviewer_pr(
         };
     }
 
+    // 5b. Unreviewed incoming pull request on an opt-in maintainer repository
+    if maintainer_repo && last_submitted.is_none() {
+        if can_land && is_merge_ready(pr) && !reviews.approvers.is_empty() {
+            return Classification {
+                group: AttentionGroup::NeedsYou,
+                reason: AttentionReason::ReadyToMerge,
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::ReadyToMerge,
+                        RowClauseTone::Good,
+                        "Ready to merge",
+                    ),
+                    secondary: None,
+                    activity: None,
+                },
+                waiting_actor: None,
+                wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
+                session_provider: None,
+            };
+        }
+        if !pr.in_merge_queue
+            && !pr.reviews_truncated
+            && threads.complete
+            && pr.review_decision != Some(ReviewDecision::Approved)
+            && threads.open == 0
+            && !has_changes_requested(pr, &reviews)
+            && reviews.approvers.is_empty()
+        {
+            let secondary = checks_failed_clause(pr, &check_rollup).or_else(|| {
+                (pr.mergeability == Mergeability::Conflicting).then(merge_conflicts_clause)
+            });
+            return Classification {
+                group: AttentionGroup::NeedsYou,
+                reason: AttentionReason::NeedsTriage,
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::NeedsTriage,
+                        RowClauseTone::Action,
+                        "Needs triage",
+                    ),
+                    secondary,
+                    activity: None,
+                },
+                waiting_actor: None,
+                wait_started_at: pr.ready_at.unwrap_or(pr.created_at),
+                session_provider: None,
+            };
+        }
+    }
+
     // 6. Effective viewer approval
     if let Some(app_rev) = effective.filter(|r| r.verdict == ReviewVerdict::Approved) {
+        if can_land && is_merge_ready(pr) {
+            return Classification {
+                group: AttentionGroup::NeedsYou,
+                reason: AttentionReason::ReadyToMerge,
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::ReadyToMerge,
+                        RowClauseTone::Good,
+                        "Ready to merge",
+                    ),
+                    secondary: Some(RowClause::new(
+                        RowClauseKind::ViewerApproved,
+                        RowClauseTone::Good,
+                        "You approved",
+                    )),
+                    activity: None,
+                },
+                waiting_actor: None,
+                wait_started_at: reviews
+                    .latest_approval_at
+                    .map_or(app_rev.submitted_at, |at| at.max(app_rev.submitted_at)),
+                session_provider: None,
+            };
+        }
         let (rem_clause, rem_reason, rem_actor) = reviewer_remaining_condition(
             pr,
             viewer,
@@ -2260,9 +2413,13 @@ fn classify_reviewer_pr(
             &reviews,
             &check_rollup,
             &clean_author,
+            is_maintainer_landing,
         );
-        let reason = if rem_reason == AttentionReason::WaitingForAuthorToMerge {
-            AttentionReason::WaitingForAuthorToMerge
+        let reason = if matches!(
+            rem_reason,
+            AttentionReason::WaitingForAuthorToMerge | AttentionReason::WaitingForMaintainerToMerge
+        ) {
+            rem_reason
         } else {
             AttentionReason::YouApproved
         };
@@ -2355,6 +2512,24 @@ fn classify_reviewer_pr(
         && threads.viewer_open == Some(0)
         && let Some(v_res) = threads.viewer_resolved.filter(|&n| n > 0)
     {
+        if can_land && is_merge_ready(pr) && !reviews.approvers.is_empty() {
+            return Classification {
+                group: AttentionGroup::NeedsYou,
+                reason: AttentionReason::ReadyToMerge,
+                row_status: RowStatus {
+                    primary: RowClause::new(
+                        RowClauseKind::ReadyToMerge,
+                        RowClauseTone::Good,
+                        "Ready to merge",
+                    ),
+                    secondary: Some(viewer_resolved_threads_clause(v_res)),
+                    activity: None,
+                },
+                waiting_actor: None,
+                wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
+                session_provider: None,
+            };
+        }
         let (rem_clause, _, rem_actor) = reviewer_remaining_condition(
             pr,
             viewer,
@@ -2362,6 +2537,7 @@ fn classify_reviewer_pr(
             &reviews,
             &check_rollup,
             &clean_author,
+            is_maintainer_landing,
         );
         return Classification {
             group: AttentionGroup::Waiting,
@@ -2415,8 +2591,33 @@ fn classify_reviewer_pr(
     }
 
     // 12. Remaining PR state (excluding viewer and viewer's teams from pending reviews)
-    let (rem_clause, rem_reason, rem_actor) =
-        reviewer_remaining_condition(pr, viewer, &threads, &reviews, &check_rollup, &clean_author);
+    if can_land && is_merge_ready(pr) && !reviews.approvers.is_empty() {
+        return Classification {
+            group: AttentionGroup::NeedsYou,
+            reason: AttentionReason::ReadyToMerge,
+            row_status: RowStatus {
+                primary: RowClause::new(
+                    RowClauseKind::ReadyToMerge,
+                    RowClauseTone::Good,
+                    "Ready to merge",
+                ),
+                secondary: None,
+                activity: None,
+            },
+            waiting_actor: None,
+            wait_started_at: reviews.latest_approval_at.unwrap_or(pr.updated_at),
+            session_provider: None,
+        };
+    }
+    let (rem_clause, rem_reason, rem_actor) = reviewer_remaining_condition(
+        pr,
+        viewer,
+        &threads,
+        &reviews,
+        &check_rollup,
+        &clean_author,
+        is_maintainer_landing,
+    );
     Classification {
         group: AttentionGroup::Waiting,
         reason: rem_reason,
@@ -2439,6 +2640,7 @@ fn reviewer_remaining_condition(
     reviews: &crate::pull::ReviewSummary,
     check_rollup: &CheckRollup,
     clean_author: &str,
+    is_maintainer_landing: bool,
 ) -> (RowClause, AttentionReason, Option<String>) {
     if pr.mergeability == Mergeability::Conflicting {
         return (
@@ -2543,7 +2745,36 @@ fn reviewer_remaining_condition(
             None,
         );
     }
+    if pr.in_merge_queue {
+        return (
+            RowClause::new(
+                RowClauseKind::InMergeQueue,
+                RowClauseTone::Quiet,
+                "In merge queue",
+            ),
+            AttentionReason::InMergeQueue,
+            None,
+        );
+    }
     if is_merge_ready(pr) {
+        if is_maintainer_landing {
+            if !reviews.approvers.is_empty() {
+                return (
+                    RowClause::new(
+                        RowClauseKind::WaitingForMaintainer,
+                        RowClauseTone::Quiet,
+                        "Waiting for maintainer to merge",
+                    )
+                    .with_compact("Waiting for maintainer"),
+                    AttentionReason::WaitingForMaintainerToMerge,
+                    None,
+                );
+            }
+            // Zero approvals on a `required_approvals == 0` repo: do not claim the PR is waiting
+            // for a maintainer to hit merge before anyone has approved it.
+            let wait = waiting_for_review_classification(pr, Some(viewer), 0, 1);
+            return (wait.row_status.primary, wait.reason, wait.waiting_actor);
+        }
         return (
             RowClause::new(
                 RowClauseKind::WaitingForAuthor,
@@ -2914,6 +3145,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: vec![],
         }
     }
@@ -3021,6 +3255,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3111,6 +3346,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &bots,
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3190,6 +3426,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3322,6 +3559,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3395,6 +3633,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3508,6 +3747,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3591,6 +3831,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3689,6 +3930,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3719,6 +3961,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3815,6 +4058,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -3894,6 +4138,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -4006,6 +4251,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &extra_repos,
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -4035,6 +4281,7 @@ mod tests {
             viewer: &viewer,
             teams: &[],
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -4066,6 +4313,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -4225,6 +4473,7 @@ mod tests {
             viewer: &viewer,
             teams: &teams,
             configured_repos: &configured,
+            maintainer_repos: &[],
             update_bots: &bots,
             calendar: &cal,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -4666,6 +4915,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unstable_pending_optional_checks_route_to_waiting_not_urgent_failure() {
         let now = parse_ts("2026-12-21T15:00:00Z");
         let calendar = WorkingCalendar::new(WorkingSchedule::default(), TimeZone::UTC);
@@ -4680,6 +4930,7 @@ mod tests {
             viewer: &viewer,
             teams: &teams,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &calendar,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -4792,6 +5043,7 @@ mod tests {
             viewer: &viewer,
             teams: &rules,
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &calendar,
             respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
@@ -5115,5 +5367,307 @@ mod tests {
         assert_eq!(i17.group, AttentionGroup::NeedsYou);
         assert_eq!(i17.reason, AttentionReason::NoReviewerRequested);
         assert_eq!(i17.wait_started_at, parse_ts("2026-12-21T12:00:00Z"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn maintainer_triage_merge_ready_and_read_only_author_classification() {
+        use crate::pull::{AuthorAssociation, LandingOwner, ViewerPermission};
+
+        let now = parse_ts("2026-12-21T15:00:00Z");
+        let cal = WorkingCalendar::default_in(TimeZone::UTC);
+        let viewer = Viewer::new("jonas");
+        let rules = teams();
+        let maintainer_repos = vec!["acme/design-kit".to_owned()];
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &rules,
+            configured_repos: &maintainer_repos,
+            maintainer_repos: &maintainer_repos,
+            update_bots: &[],
+            calendar: &cal,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+
+        // 1. Incoming unrequested external fork PR on maintainer repo -> NeedsYou (Needs triage).
+        let mut incoming = make_pr(
+            "acme/design-kit#701",
+            "Add keyboard shortcut docs",
+            "aiko",
+            "2026-12-21T11:00:00Z",
+        );
+        incoming.viewer_permission = Some(ViewerPermission::Admin);
+        incoming.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        incoming.is_cross_repository = true;
+        incoming.required_approvals = 0;
+
+        // 2. Incoming external PR where another reviewer already requested changes -> Waiting.
+        let mut already_reviewed = make_pr(
+            "acme/design-kit#702",
+            "Fix token contrast",
+            "aiko",
+            "2026-12-21T11:00:00Z",
+        );
+        already_reviewed.viewer_permission = Some(ViewerPermission::Admin);
+        already_reviewed.author_association = Some(AuthorAssociation::Contributor);
+        already_reviewed.is_cross_repository = true;
+        already_reviewed.reviews.push(Review {
+            author: "mina".to_owned(),
+            verdict: ReviewVerdict::ChangesRequested,
+            submitted_at: parse_ts("2026-12-21T12:00:00Z"),
+            is_bot: false,
+            commit_sha: Some(already_reviewed.head_sha.clone()),
+        });
+
+        // 3. Maintainer-landed PR approved by viewer and merge-ready -> NeedsYou (Ready to merge · You approved).
+        let mut ready_oss = make_pr(
+            "acme/design-kit#703",
+            "Support custom accent tokens",
+            "aiko",
+            "2026-12-21T10:00:00Z",
+        );
+        ready_oss.viewer_permission = Some(ViewerPermission::Maintain);
+        ready_oss.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        ready_oss.is_cross_repository = true;
+        ready_oss.reviews.push(Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: parse_ts("2026-12-21T14:00:00Z"),
+            is_bot: false,
+            commit_sha: Some(ready_oss.head_sha.clone()),
+        });
+
+        // 4. External contributor PR on a NON-maintainer repo discovered via approval with Write perm -> NeedsYou (Ready to merge).
+        let mut ready_non_maint_ext = make_pr(
+            "acme/api#704",
+            "External bugfix",
+            "aiko",
+            "2026-12-21T10:00:00Z",
+        );
+        ready_non_maint_ext.viewer_permission = Some(ViewerPermission::Write);
+        ready_non_maint_ext.author_association = Some(AuthorAssociation::None);
+        ready_non_maint_ext.is_cross_repository = true;
+        ready_non_maint_ext.reviews.push(Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: parse_ts("2026-12-21T14:10:00Z"),
+            is_bot: false,
+            commit_sha: Some(ready_non_maint_ext.head_sha.clone()),
+        });
+
+        // 5. Maintainer-landed PR where viewer only has Read permission -> Waiting for maintainer to merge.
+        let mut read_only_reviewer = ready_oss.clone();
+        read_only_reviewer.key = PrKey::parse("acme/design-kit#705").expect("key");
+        read_only_reviewer.viewer_permission = Some(ViewerPermission::Read);
+
+        // 6. Authored PR on external repo where viewer has Read permission -> Waiting for maintainer to merge.
+        let mut read_only_author = make_pr(
+            "acme/api#706",
+            "My external contribution",
+            "jonas",
+            "2026-12-21T10:00:00Z",
+        );
+        read_only_author.viewer_permission = Some(ViewerPermission::Read);
+        read_only_author.is_cross_repository = true;
+        read_only_author.reviews.push(Review {
+            author: "mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: parse_ts("2026-12-21T14:20:00Z"),
+            is_bot: false,
+            commit_sha: Some(read_only_author.head_sha.clone()),
+        });
+
+        let prs = vec![
+            incoming,
+            already_reviewed,
+            ready_oss,
+            ready_non_maint_ext,
+            read_only_reviewer,
+            read_only_author,
+        ];
+        let board = classify_board(&prs, &[], &ctx);
+        let find = |slug: &str| {
+            board
+                .items
+                .iter()
+                .find(|i| i.key.slug() == slug)
+                .expect("expected classified PR")
+        };
+
+        let i1 = find("acme/design-kit#701");
+        assert_eq!(i1.group, AttentionGroup::NeedsYou);
+        assert_eq!(i1.reason, AttentionReason::NeedsTriage);
+        assert_eq!(i1.status_sentence, "Needs triage");
+        assert_eq!(i1.landing_owner, LandingOwner::Maintainer);
+        assert!(i1.viewer_can_land);
+        assert!(i1.is_external_contributor);
+
+        let i2 = find("acme/design-kit#702");
+        assert_eq!(i2.group, AttentionGroup::Waiting);
+        assert_eq!(i2.status_sentence, "Changes requested");
+
+        let i3 = find("acme/design-kit#703");
+        assert_eq!(i3.group, AttentionGroup::NeedsYou);
+        assert_eq!(i3.reason, AttentionReason::ReadyToMerge);
+        assert_eq!(i3.status_sentence, "Ready to merge \u{00B7} You approved");
+        assert!(i3.viewer_can_land);
+
+        let i4 = find("acme/api#704");
+        assert_eq!(i4.group, AttentionGroup::NeedsYou);
+        assert_eq!(i4.reason, AttentionReason::ReadyToMerge);
+        assert_eq!(i4.status_sentence, "Ready to merge \u{00B7} You approved");
+        assert!(i4.viewer_can_land);
+
+        let i5 = find("acme/design-kit#705");
+        assert_eq!(i5.group, AttentionGroup::Waiting);
+        assert_eq!(i5.reason, AttentionReason::WaitingForMaintainerToMerge);
+        assert_eq!(
+            i5.status_sentence,
+            "You approved \u{00B7} Waiting for maintainer to merge"
+        );
+        assert!(!i5.viewer_can_land);
+
+        let i6 = find("acme/api#706");
+        assert_eq!(i6.group, AttentionGroup::Waiting);
+        assert_eq!(i6.reason, AttentionReason::WaitingForMaintainerToMerge);
+        assert_eq!(i6.status_sentence, "Waiting for maintainer to merge");
+        assert_eq!(i6.landing_owner, LandingOwner::Maintainer);
+        assert!(!i6.viewer_can_land);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn maintainer_edge_cases_cover_unapproved_zero_req_queued_truncated_and_read_only_bot() {
+        use crate::pull::{AuthorAssociation, ViewerPermission};
+
+        let now = parse_ts("2026-12-21T15:00:00Z");
+        let calendar = WorkingCalendar::default_in(TimeZone::UTC);
+        let viewer = Viewer::new("jonas");
+        let teams = vec![];
+        let configured_repos = vec!["acme/design-kit".to_owned(), "acme/api".to_owned()];
+        let maintainer_repos = vec!["acme/design-kit".to_owned()];
+        let ctx = BoardContext {
+            viewer: &viewer,
+            teams: &teams,
+            configured_repos: &configured_repos,
+            maintainer_repos: &maintainer_repos,
+            update_bots: &[],
+            calendar: &calendar,
+            respond_within_secs: DEFAULT_RESPOND_WITHIN_SECS,
+            now,
+        };
+
+        // 1. Admin left a Commented review on a required_approvals=0 maintainer PR with 0
+        //    approvals -> MUST NOT say "Waiting for maintainer to merge"; waits for review.
+        let mut commented_zero_req = make_pr(
+            "acme/design-kit#801",
+            "Zero-req commented PR",
+            "aiko",
+            "2026-12-21T13:00:00Z",
+        );
+        commented_zero_req.required_approvals = 0;
+        commented_zero_req.viewer_permission = Some(ViewerPermission::Admin);
+        commented_zero_req.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        commented_zero_req.is_cross_repository = true;
+        commented_zero_req.reviews.push(Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::Commented,
+            submitted_at: parse_ts("2026-12-21T14:10:00Z"),
+            is_bot: false,
+            commit_sha: Some(commented_zero_req.head_sha.clone()),
+        });
+
+        // 2. Queued incoming PR on maintainer=true repo with 0 reviews -> InMergeQueue (Waiting),
+        //    NEVER NeedsTriage.
+        let mut queued_maint = make_pr(
+            "acme/design-kit#802",
+            "Queued incoming PR",
+            "aiko",
+            "2026-12-21T13:00:00Z",
+        );
+        queued_maint.required_approvals = 0;
+        queued_maint.in_merge_queue = true;
+        queued_maint.viewer_permission = Some(ViewerPermission::Admin);
+
+        // 3. Truncated reviews with APPROVED decision on maintainer=true repo -> IncompleteEvidence
+        //    (Waiting), NEVER NeedsTriage.
+        let mut trunc_maint = make_pr(
+            "acme/design-kit#803",
+            "Truncated approved PR",
+            "aiko",
+            "2026-12-21T13:00:00Z",
+        );
+        trunc_maint.reviews_truncated = true;
+        trunc_maint.review_decision = Some(ReviewDecision::Approved);
+        trunc_maint.viewer_permission = Some(ViewerPermission::Admin);
+
+        // 4. Ready update-bot PR on a read-only repo -> WaitingForMaintainerToMerge (Waiting),
+        //    NEVER PackageUpdateReady in NeedsYou.
+        let mut ro_bot = make_pr(
+            "acme/api#804",
+            "Update tokens to 5.0",
+            "renovate[bot]",
+            "2026-12-21T13:00:00Z",
+        );
+        ro_bot.author_is_bot = true;
+        ro_bot.required_approvals = 0;
+        ro_bot.viewer_permission = Some(ViewerPermission::Read);
+
+        // 5. Maintainer incoming PR with 51 total threads (first 50 resolved, threads_truncated)
+        //    -> IncompleteEvidence (Waiting), NEVER NeedsTriage because unseen threads may be open.
+        let mut trunc_threads = make_pr(
+            "acme/design-kit#805",
+            "Truncated threads PR",
+            "aiko",
+            "2026-12-21T13:00:00Z",
+        );
+        trunc_threads.required_approvals = 0;
+        trunc_threads.resolved_threads = 50;
+        trunc_threads.total_threads = 51;
+        trunc_threads.threads_truncated = true;
+        trunc_threads.viewer_permission = Some(ViewerPermission::Admin);
+
+        let board = classify_board(
+            &[
+                commented_zero_req,
+                queued_maint,
+                trunc_maint,
+                ro_bot,
+                trunc_threads,
+            ],
+            &[],
+            &ctx,
+        );
+        let find = |slug: &str| {
+            board
+                .items
+                .iter()
+                .find(|i| i.key.slug() == slug)
+                .expect("expected PR")
+        };
+
+        let i1 = find("acme/design-kit#801");
+        assert_eq!(i1.group, AttentionGroup::Waiting);
+        assert_ne!(i1.reason, AttentionReason::WaitingForMaintainerToMerge);
+        assert_eq!(i1.reason, AttentionReason::WaitingForReview);
+
+        let i2 = find("acme/design-kit#802");
+        assert_eq!(i2.group, AttentionGroup::Waiting);
+        assert_eq!(i2.reason, AttentionReason::InMergeQueue);
+
+        let i3 = find("acme/design-kit#803");
+        assert_eq!(i3.group, AttentionGroup::Waiting);
+        assert_eq!(i3.reason, AttentionReason::IncompleteEvidence);
+
+        let i4 = find("acme/api#804");
+        assert_eq!(i4.group, AttentionGroup::Waiting);
+        assert_eq!(i4.reason, AttentionReason::WaitingForMaintainerToMerge);
+        assert_eq!(i4.status_sentence, "Waiting for maintainer to merge");
+        assert!(!i4.viewer_can_land);
+
+        let i5 = find("acme/design-kit#805");
+        assert_eq!(i5.group, AttentionGroup::Waiting);
+        assert_eq!(i5.reason, AttentionReason::IncompleteEvidence);
     }
 }

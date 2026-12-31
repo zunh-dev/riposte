@@ -68,6 +68,7 @@ name = "acme/api"
 folder = "~/code/api"
 rex_session = "backend"    # defaults to the repository name
 agent = "grok"             # optional repo-level agent override
+maintainer = true          # discover incoming PRs and allow maintainer landing
 
 [alerts]
 notify = true
@@ -153,6 +154,7 @@ Required only for repositories where you want Riposte to launch coding agent ses
 | `folder` | *(required)* | Local path to the primary Git clone (starts with `/` or `~/`). |
 | `rex_session` | repository name | Rex session name where agent tabs open (created if absent). |
 | `agent` | inherits team / default | Optional coding agent override for this repository. |
+| `maintainer` | `false` | Opt-in maintainer mode for open-source or inner-source repositories: discovers incoming PRs without a review request (`Needs triage`), enables maintainer landing in `/attack` and Direct Merge (`M`) once approved, and keeps external-contributor PRs clamped to `hold` by default. |
 
 ### `[alerts]`: interruptions
 

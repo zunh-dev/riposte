@@ -8,8 +8,8 @@ A pull request is rarely hard. It is just never finished. Someone comments, you 
 
 Three agent workflow skills already handle the mechanical rounds:
 
-- **`/defend`** takes your own PR from open to merged: addresses review comments with fixes, replies, resolves threads, re-requests reviews, resolves conflicts or flaky CI, and merges once ready.
-- **`/attack`** takes a teammate's PR from review requested to merged: reviews in an isolated git worktree, posts proved findings, verifies fixes across rounds, approves, re-approves if a push resets approval, and stays on the PR until it merges.
+- **`/defend`** takes your own PR from open to merged: addresses review comments with fixes, replies, resolves threads, re-requests reviews, resolves conflicts or flaky CI, and merges once ready (or waits for a maintainer when you lack merge permission on an external repository).
+- **`/attack`** takes a teammate's or external contributor's PR from review requested or triage to merged: reviews in an isolated git worktree (or statically first on untrusted external forks), posts proved findings, verifies fixes across rounds, approves, re-approves if a push resets approval, and either stays until the author merges or approves and merges when you are the repository maintainer.
 - **`/fleche`** takes a bot-authored package update (Renovate, Dependabot, or custom update bots) to merged: performs a focused changelog and diff review, asks the bot to rebase on conflict, approves, and merges.
 
 A fourth skill, **`/riposte`**, lets you maintain Riposte's own configuration conversationally ("add this repo to riposte", "mark next week as days off") with strict safeguards around auto-merge settings.
@@ -43,7 +43,7 @@ Riposte is strictly a personal tool: no hosted server, no shared accounts, no te
 4. **Plain words over status codes.** Every status reads like a colleague talking to you, never raw API enums.
 5. **Color and emoji assist; words carry meaning.** Stripping all color and emoji loses zero information.
 6. **Choose where to work.** Both interfaces support keyboard triage. The desktop Inbox keeps agents next to the PR. The terminal works on its own and adds tabs, notifications and a phone layout in Rex.
-7. **Local-only and read-only toward GitHub by default.** Data stays in a user-only local SQLite database, GraphQL access is strictly read-only, and Riposte never mutates GitHub unattended — the sole direct GitHub write is an explicitly confirmed, commit-pinned `gh pr merge` (`--match-head-commit`) for your own idle, already-ready PR.
+7. **Local-only and read-only toward GitHub by default.** Data stays in a user-only local SQLite database, GraphQL access is strictly read-only, and Riposte never mutates GitHub unattended — the sole direct GitHub write is an explicitly confirmed, commit-pinned `gh pr merge` (`--match-head-commit`) for an idle, already-ready PR you can land (your own PR or an approved maintainer-landed PR with merge permission).
 
 ## Which pull requests appear
 
@@ -53,6 +53,7 @@ Riposte includes open pull requests inside your configured `owners` when any of 
 - Your review is directly requested (or requested via a team you belong to).
 - You previously submitted a review and the PR is still open.
 - The PR is a package update opened by Renovate, Dependabot, or a login listed in `update_bots` inside one of your configured repositories (listed in `[[team]].repos` or `[[repo]]`). A minimal `owners`-only configuration with no configured repositories omits org-wide unrequested package updates and shows bot PRs only when your review is requested or you have already reviewed them.
+- The PR is an open incoming contribution in a repository you opted into with `[[repo]].maintainer = true` (even before anyone requests your review).
 
 Pull requests from other organizations or unrelated teammates are excluded. Recently merged PRs that you authored or reviewed appear in **Done today** until the next local day.
 
@@ -62,9 +63,9 @@ Every shown PR belongs to **exactly one** group at any moment:
 
 | Group | Meaning | Typical situations |
 |---|---|---|
-| 🔔 **Needs you** | Waiting on your action, answer, or confirmation | Review requested; author pushed fixes to re-check; review points on your PR to answer; CI failed or merge conflicts on your PR; no reviewer requested on your PR; ready to merge; package update ready to land; agent asks a question; agent holds for go-ahead; agent asks for permission/sign-in; agent stopped unexpectedly. |
+| 🔔 **Needs you** | Waiting on your action, answer, or confirmation | Review requested; incoming PR needs triage on a maintainer repo; author pushed fixes to re-check; review points on your PR to answer; CI failed or merge conflicts on your PR; no reviewer requested on your PR; ready to merge (your PR or an approved maintainer-landed PR); package update ready to land; agent asks a question; agent holds for go-ahead; agent asks for permission/sign-in; agent stopped unexpectedly. |
 | 🤖 **Delegated** | A linked coding agent is actively working or watching | Claude reviewing; Codex re-reviewing fixes; Antigravity fixing comments; Grok watching for news. |
-| ⏳ **Waiting** | Waiting on someone else, CI, or draft completion | Waiting for a review from Aiko; author is addressing comments; CI is running; PR is a draft. |
+| ⏳ **Waiting** | Waiting on someone else, CI, or draft completion | Waiting for a review from Aiko; author is addressing comments; waiting for a maintainer to merge your PR on a read-only external repo; CI is running; PR is a draft. |
 | 🎉 **Done today** | Merged since local midnight | Your PRs and PRs you reviewed that merged today, selectable to inspect their summary and timeline. |
 
 ### Ordering, progress, and overdue rules
@@ -110,8 +111,8 @@ Before launch, the picker shows which setting chose the provider and whether eac
 
 | Workflow | Applicable PRs | Role | What it does |
 |---|---|---|---|
-| **Attack** (`a` / `A`) | Teammate's PR (also optional on bot updates needing deep review) | `reviewer` | Reviews in an isolated worktree, posts proved findings, verifies fixes across rounds, approves, re-approves after resets, and stays until merged. Never pushes to or merges the author's branch. |
-| **Defend** (`d` / `D`) | Your own PR | `author` | Fixes review feedback, replies, resolves threads, re-requests reviews, handles branch updates and CI failures, flags pre-merge deploy conditions, and merges once approved and green. |
+| **Attack** (`a` / `A`) | Teammate's or external contributor's PR (also optional on bot updates needing deep review) | `reviewer` | Reviews in an isolated worktree (or statically first on untrusted external forks before asking before local builds/tests), posts proved findings, verifies fixes across rounds, approves, re-approves after resets, and stays until merged — or approves and merges when `riposte state` reports maintainer landing with merge permission. Never pushes to the author's branch. |
+| **Defend** (`d` / `D`) | Your own PR | `author` | Fixes review feedback, replies, resolves threads, re-requests reviews, handles branch updates and CI failures, flags pre-merge deploy conditions, and merges once approved and green (or watches for a maintainer merge on read-only external repositories). |
 | **Flèche** (`f` / `F`) | Bot-authored package update (Renovate, Dependabot, `update_bots`) | `lander` | Reviews version bump and release notes quickly, asks the bot to rebase on conflict before touching the branch, approves, and merges. If an update requires a code fix by the agent, it never self-approves — it calls you in to choose who reviews or whether to merge anyway. |
 
 Key workflow invariants across all four agents:
@@ -158,7 +159,8 @@ Hold guarantees:
 - If a new commit, review, or status change arrives before you decide, the hold immediately turns **stale** and the agent re-evaluates — you never approve or merge unseen code.
 - The confirmation identifies the agent and shows the planned action, full commit, checks, approvals and impact. You see the complete proposed review for an approval and the method and destination for a merge. While the saved data catches up, confirmation stays disabled. If fresh evidence invalidates the plan, the dialog explains what changed and waits for dismissal. A reply or decision applies only to the version of the question or hold you saw, even when a replacement concerns the same commit.
 - Hold confirmation itself never writes to GitHub directly; it signals `GO <sha>` to the holding agent, which executes the action with commit-SHA verification (`--match-head-commit`).
-- For an idle, open, non-draft, non-stacked PR that you authored and that is already **Ready to merge**, Riposte also offers a direct **Merge…** action (`M`) alongside **Start Defend**. It opens a commit-pinned confirmation dialog (with repository-allowed merge methods and inert `Enter`), performs a fresh read-only GitHub verification, and runs `gh pr merge --match-head-commit <sha>` directly — falling back to one-click **Start Defend** if GitHub rejects the merge.
+- **External contributor trust defaults:** Pull requests from external forks or first-time/external contributors automatically clamp the default finish mode to `hold` even on `finish = "auto"` teams, and `/attack` inspects untrusted fork diffs and CI logs statically before asking to run any local commands.
+- For an idle, open, non-draft, non-stacked PR that is already **Ready to merge** and that you can land (either your own PR with merge permission, or an approved maintainer-landed PR where GitHub reports `Admin`, `Maintain`, or `Write` access), Riposte also offers a direct **Merge…** action (`M`) alongside **Start Defend** or **Start Attack**. It opens a commit-pinned confirmation dialog (with repository-allowed merge methods and inert `Enter`), performs a fresh read-only GitHub verification, and runs `gh pr merge --match-head-commit <sha>` directly — falling back to one-click **Start Defend** (or **Start Attack** for maintainer-landed PRs) if GitHub rejects the merge. On read-only external repositories where you lack merge permission, Direct Merge is hidden and your ready PR stays in **Waiting** (`Waiting for maintainer to merge`).
 
 ## Getting your attention
 

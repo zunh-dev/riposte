@@ -22,12 +22,18 @@ Every skill workflow command (`state`, `watch`, `hold`, `ask`, `history`, `done`
 
 ### Requirement: Pull request state inspection and seen markers
 
-`riposte state <pr> --role <author|reviewer|lander> [--all]` MUST fetch fresh read-only pull request details within the rolling hourly budget, evaluate role-specific news (or full state with `--all`), blockers, readiness, review progress, and open or answered questions, record per-role seen markers including merge readiness, and print sanitized plain-English output without storing comment bodies.
+`riposte state <pr> --role <author|reviewer|lander> [--all]` MUST fetch fresh read-only pull request details within the rolling hourly budget, evaluate role-specific news (or full state with `--all`), landing ownership, external-fork trust context, blockers, readiness, review progress, and open or answered questions, record per-role seen markers including merge readiness, and print sanitized plain-English output without storing comment bodies.
 
 #### Scenario: State prints sanitized news and marks items seen for the role
 
 - **WHEN** `riposte state acme/web-app#95 --role author` runs against a pull request containing escape sequences in its title and new review feedback
 - **THEN** Riposte outputs sanitized plain-English status and readiness lines, records seen markers for `(acme/web-app#95, author)`, and a subsequent `state` call without `--all` reports no new updates
+
+#### Scenario: State reports maintainer landing and untrusted external fork context
+
+- **WHEN** `riposte state acme/design-kit#64 --role reviewer --all` runs on an external fork pull request where the viewer has `Admin` permission, or `--role author` runs on a pull request where the viewer has `Read` permission
+- **THEN** the reviewer output explicitly prints `Landing: maintainer (you can merge)` and `Origin: external fork (untrusted code — review statically before running local commands)`
+- **AND** the read-only author output explicitly prints `Landing: maintainer (read-only — you cannot merge)`
 
 ### Requirement: Watching pull requests with settling windows and answer polling
 
@@ -114,7 +120,7 @@ Every skill workflow command (`state`, `watch`, `hold`, `ask`, `history`, `done`
 
 ### Requirement: Commit-pinned hold registration and safe preview validation
 
-`riposte hold <pr> --role <author|reviewer|lander> --head <sha> --text-file <path>` MUST require a full 40-character lowercase hexadecimal commit SHA and a structured plan keeping proposed review lines and merge details distinct, rejecting malformed SHAs, missing required action fields, or plan text containing escape, control, or bidirectional characters that differ from the safe preview with exit code 2, and replacing any prior open hold for that session with a higher revision.
+`riposte hold <pr> --role <author|reviewer|lander> --head <sha> --text-file <path>` MUST require a 40-char lowercase hex SHA and a structured plan keeping review text and merge details distinct, rejecting invalid SHAs, missing fields, or unsafe preview characters with exit code 2, and bumping revision on replacement. `reviewer` MUST default to `Approve` and allow `ApproveAndMerge`/`Merge`; `author` MUST allow only `Merge`.
 
 #### Scenario: Hostile escape or bidirectional characters in proposed review text are rejected
 
@@ -126,9 +132,14 @@ Every skill workflow command (`state`, `watch`, `hold`, `ask`, `history`, `done`
 - **WHEN** an agent registers a second hold for the same session and identical 40-character commit SHA
 - **THEN** the prior open hold becomes superseded and decisions targeting the earlier revision are rejected
 
+#### Scenario: Reviewer role accepts approve, approve_and_merge, and merge plans while author rejects approve
+
+- **WHEN** `riposte hold` parses a structured `approve_and_merge` or `merge` plan for `--role reviewer` versus an `approve` plan for `--role author`
+- **THEN** the `reviewer` plans parse cleanly while the `author` approval plan is rejected with exit code 2
+
 ### Requirement: Backend hold revision verification state machine
 
-Hold verification MUST treat cached snapshots and pre-hold reads as lagging cache, discard out-of-order results, report offline or missing evidence on gaps, and enforce action-specific readiness: `Approve` allows `Blocked`/`Behind` branches, pre-existing open threads or change requests, and in-progress checks with zero failures while latching reviews, threads, and checks; `ApproveAndMerge` and `Merge` require passing checks, clean reviews, zero open threads, and `Mergeability::Mergeable`.
+Hold verification MUST treat cached/pre-hold reads as lagging cache, discard out-of-order results, report offline/missing evidence on gaps, and enforce action-specific readiness: `Approve` allows `Blocked`/`Behind` branches, open threads, and pending checks with zero failures while latching reviews, threads, and checks; `ApproveAndMerge` and `Merge` require passing checks, clean reviews, zero open threads, `Mergeable`, and MUST fail closed on `Read`/`Triage` permission.
 
 #### Scenario: Pre-hold reads stay in lagging cache and superseded revisions stay terminal
 
@@ -161,6 +172,12 @@ Hold verification MUST treat cached snapshots and pre-hold reads as lagging cach
 - **THEN** verification reports missing evidence rather than permanently superseding the hold, and transitions to `Verified` once a fresh read observes passing checks and clean mergeability
 - **AND** when a routine refresh fetches fresh details for a pull request with an open hold showing a new commit, new approval or review change, or check failure, the hold is immediately re-verified and permanently superseded without extra GitHub requests
 - **AND** starting `riposte watch` for a session closes any open hold belonging to that session as gone, while `riposte state` closes any expired open hold (>= 90 seconds without a heartbeat) for that session as gone
+
+#### Scenario: Merge and approve_and_merge holds fail closed on ineligible or read-only permission
+
+- **WHEN** a `Merge` or `ApproveAndMerge` hold is verified against a pull request whose repository `viewerPermission` is `Read` or `Triage`, or when a `Role::Reviewer` merge or `ApproveAndMerge` hold fails `viewer_can_land` (such as an author-landed member PR on a non-maintainer repository or an external PR with missing `viewerPermission`)
+- **THEN** verification permanently supersedes the hold with `PlanChanged` both before enabling confirmation and during the final pre-`GO` re-check
+- **AND** an `Approve` hold on the same pull request still verifies cleanly
 
 ### Requirement: Hold decision polling, final GitHub re-check, and cancellation
 

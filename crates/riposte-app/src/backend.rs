@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use riposte_core::agent::{
     AgentProvider, AgentSessionState, FinishMode, HoldRecord, HoldState, HoldValidationError,
-    HoldVerification, MergeMethod, QuestionRecord, SessionSignal, StaleReason, WorkflowKind,
+    HoldVerification, MergeMethod, QuestionRecord, Role, SessionSignal, StaleReason, WorkflowKind,
     is_valid_full_sha, resolve_session_signal,
 };
 use riposte_core::alert::{
@@ -28,8 +28,9 @@ use riposte_core::board::{
 };
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
-    PrEvent, PrEventKind, PrKey, PrLifecycleState, PullRequest, ReviewVerdict, Viewer,
-    count_rounds, is_merge_ready,
+    LandingOwner, PrEvent, PrEventKind, PrKey, PrLifecycleState, PullRequest, ReviewVerdict,
+    Viewer, count_rounds, has_effective_approval, is_direct_merge_eligible, is_merge_ready,
+    landing_owner, primary_role, should_clamp_default_finish_to_hold, viewer_can_land,
 };
 use riposte_core::version::ReleaseVersion;
 pub use riposte_core::week::TrendDirection;
@@ -58,8 +59,8 @@ use crate::config::{
 };
 use crate::flows::{
     BudgetedPrDetail, FlowError, HoldReadObservation, HoldReadResult, HoldVerificationTracker,
-    fetch_and_verify_hold_revision, fetch_pr_detail_for_merge_verification,
-    fetch_pr_detail_for_workflow, resolve_viewer_budgeted, verify_hold_revision,
+    fetch_and_verify_hold_revision_with_maintainers, fetch_pr_detail_for_merge_verification,
+    fetch_pr_detail_for_workflow, resolve_viewer_budgeted, verify_hold_revision_with_maintainers,
 };
 use crate::github::{
     BackfillOutcome, BackfillPrHistoryResponse, BackfillResponse, BackfillSearchPageRequest,
@@ -210,6 +211,19 @@ pub struct ConfigSnapshot {
 }
 
 impl ConfigSnapshot {
+    /// Returns the case-insensitively deduplicated `[[repo]].name` entries marked
+    /// `maintainer = true`, preserving configuration order.
+    pub fn maintainer_repos(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for repo in &self.repo_mappings {
+            if repo.maintainer && seen.insert(repo.name.to_ascii_lowercase()) {
+                out.push(repo.name.clone());
+            }
+        }
+        out
+    }
+
     /// Builds a [`ConfigSnapshot`] from the active config and optional reload/exposure notices.
     pub fn from_config(
         config: &Config,
@@ -1293,8 +1307,10 @@ impl GitHubReader for DynReader {
         owners: &'a [String],
         update_bots: &'a [String],
         configured_repos: &'a [String],
+        maintainer_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
-        self.0.fetch_overview(owners, update_bots, configured_repos)
+        self.0
+            .fetch_overview(owners, update_bots, configured_repos, maintainer_repos)
     }
 
     fn fetch_details_batch<'a>(
@@ -2702,15 +2718,17 @@ impl LiveActor {
                 }
 
                 let configured_repos = config.configured_repos();
+                let maintainer_repos = config.maintainer_repos();
                 // Allocate the monotonic sequence before network reads so any hold registered
                 // while this refresh is in flight safely rejects it as pre-registration.
                 let refresh_started_at = clock.now();
                 let hold_refresh_seq = store.allocate_refresh_seq().await.ok();
                 let result = engine
-                    .refresh(
+                    .refresh_with_maintainers(
                         &config.owners,
                         &config.update_bots,
                         &configured_repos,
+                        &maintainer_repos,
                         trigger,
                         focused,
                     )
@@ -2740,11 +2758,12 @@ impl LiveActor {
                                 is_cached: false,
                                 result: HoldReadResult::Detail(Some(Box::new(snap.pr))),
                             };
-                            let _ = verify_hold_revision(
+                            let _ = verify_hold_revision_with_maintainers(
                                 &store,
                                 &hold,
                                 obs,
                                 Some(hold_tracker.as_ref()),
+                                &maintainer_repos,
                                 observed_at,
                             )
                             .await;
@@ -2872,6 +2891,7 @@ impl LiveActor {
         let store = self.store.clone();
         let clock = self.clock.clone();
         let tracker = self.hold_tracker.clone();
+        let maintainer_repos = self.config_reloader.active_config().maintainer_repos();
         let refresh_gate = self.refresh_gate.clone();
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
@@ -2881,12 +2901,13 @@ impl LiveActor {
                 let _gate_guard = refresh_gate.lock_owned().await;
                 if let Some(hold) = matching_hold {
                     let hold_key = (hold.id.clone(), hold.revision);
-                    match fetch_and_verify_hold_revision(
+                    match fetch_and_verify_hold_revision_with_maintainers(
                         reader.as_ref(),
                         &store,
                         clock.as_ref(),
                         &hold,
                         tracker.as_ref(),
+                        &maintainer_repos,
                     )
                     .await
                     {
@@ -3094,6 +3115,9 @@ impl LiveActor {
         let store = self.store.clone();
         let clock = self.clock.clone();
         let viewer = self.viewer.clone();
+        let active_cfg = self.config_reloader.active_config();
+        let maintainer_repos = active_cfg.maintainer_repos();
+        let update_bots = active_cfg.update_bots.clone();
         let refresh_gate = self.refresh_gate.clone();
         let cancel = self.network_cancel.child_token();
         let tx = bg_tx.clone();
@@ -3205,16 +3229,59 @@ impl LiveActor {
                     Ok(false) => {}
                 }
 
-                if clean_single_line(&active_viewer.login).is_empty()
-                    || !active_viewer.is_login(&fresh_pr.author)
-                {
+                if clean_single_line(&active_viewer.login).is_empty() {
                     return Err((
                         false,
                         ActionOutcome::Refused {
-                            message: "Direct merge is only available for your own pull requests."
+                            message: "Could not verify your GitHub login. Refresh and try again."
                                 .to_owned(),
                         },
                     ));
+                }
+                let role = primary_role(&fresh_pr, &active_viewer, &update_bots);
+                match role {
+                    Role::Lander => {
+                        return Err((
+                            false,
+                            ActionOutcome::Refused {
+                                message: "Use Flèche to review and merge bot package updates."
+                                    .to_owned(),
+                            },
+                        ));
+                    }
+                    Role::Author => {
+                        if !viewer_can_land(&fresh_pr, Role::Author, &maintainer_repos) {
+                            return Err((
+                                false,
+                                ActionOutcome::Refused {
+                                    message: "You do not have merge permission on this repository."
+                                        .to_owned(),
+                                },
+                            ));
+                        }
+                    }
+                    Role::Reviewer => {
+                        if landing_owner(&fresh_pr, Role::Reviewer, &maintainer_repos)
+                            != LandingOwner::Maintainer
+                        {
+                            return Err((
+                                false,
+                                ActionOutcome::Refused {
+                                    message: "Direct merge is only available for your own or maintainer-landed pull requests."
+                                        .to_owned(),
+                                },
+                            ));
+                        }
+                        if !viewer_can_land(&fresh_pr, Role::Reviewer, &maintainer_repos) {
+                            return Err((
+                                false,
+                                ActionOutcome::Refused {
+                                    message: "You do not have merge permission on this repository."
+                                        .to_owned(),
+                                },
+                            ));
+                        }
+                    }
                 }
 
                 match fresh_pr.state {
@@ -3275,6 +3342,29 @@ impl LiveActor {
                         ActionOutcome::Stale {
                             message: "Pull request is no longer ready to merge. Nothing merged."
                                 .to_owned(),
+                        },
+                    ));
+                }
+                if role == Role::Reviewer && !has_effective_approval(&fresh_pr) {
+                    return Err((
+                        false,
+                        ActionOutcome::Refused {
+                            message: "Approve this pull request before merging.".to_owned(),
+                        },
+                    ));
+                }
+                if !is_direct_merge_eligible(
+                    &fresh_pr,
+                    role,
+                    &maintainer_repos,
+                    false,
+                    false,
+                    false,
+                ) {
+                    return Err((
+                        false,
+                        ActionOutcome::Refused {
+                            message: "Pull request is not eligible for direct merge.".to_owned(),
                         },
                     ));
                 }
@@ -4170,18 +4260,20 @@ impl LiveActor {
             let store = self.store.clone();
             let clock = self.clock.clone();
             let tracker = self.hold_tracker.clone();
+            let maintainer_repos = self.config_reloader.active_config().maintainer_repos();
             let tx = bg_tx.clone();
 
             tokio::spawn(async move {
                 let res = tokio::select! {
                     biased;
                     () = child_cancel.cancelled() => return,
-                    outcome = fetch_and_verify_hold_revision(
+                    outcome = fetch_and_verify_hold_revision_with_maintainers(
                         reader.as_ref(),
                         &store,
                         clock.as_ref(),
                         &hold_clone,
                         tracker.as_ref(),
+                        &maintainer_repos,
                     ) => outcome,
                 };
                 let event = ActorEvent::HoldVerification {
@@ -4587,11 +4679,13 @@ impl LiveActor {
         let prs: Vec<PullRequest> = stored_snapshots.iter().map(|s| s.pr.clone()).collect();
         let team_rules = config.team_rules();
         let configured_repos = config.configured_repos();
+        let maintainer_repos = config.maintainer_repos();
         let calendar = WorkingCalendar::new(config.me.working_schedule(), self.time_zone.clone());
         let board_ctx = BoardContext {
             viewer: &self.viewer,
             teams: &team_rules,
             configured_repos: &configured_repos,
+            maintainer_repos: &maintainer_repos,
             update_bots: &config.update_bots,
             calendar: &calendar,
             respond_within_secs: config.me.respond_within_secs,
@@ -4637,7 +4731,10 @@ impl LiveActor {
             });
 
             let team_key = assign_team(&pr.key, &pr.title, &team_rules);
-            let next_launch = resolve_next_launch(config, &pr.key, team_key.as_deref(), None);
+            let mut next_launch = resolve_next_launch(config, &pr.key, team_key.as_deref(), None);
+            if should_clamp_default_finish_to_hold(pr, &self.viewer, &config.update_bots) {
+                next_launch.effective_finish = FinishMode::Hold;
+            }
             let repo_diagnostic = diagnose_repo_folder(config, &pr.key, self.agent_env.as_ref());
 
             pr_details.insert(
@@ -5284,6 +5381,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: vec![
                 PrEvent {
                     id: "ev-1".to_owned(),
@@ -5674,12 +5774,16 @@ quiet = "18:00-08:30"
                 review_count: 0,
                 thread_count: 0,
                 comment_count: 0,
+                author_association: None,
+                is_cross_repository: false,
             }],
             rate_limit: RateLimitInfo {
                 cost: 1,
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(teammate_pr);
 
@@ -6148,6 +6252,7 @@ finish = "hold"
             _owners: &'a [String],
             _update_bots: &'a [String],
             _configured_repos: &'a [String],
+            _maintainer_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             let entered = self.overview_entered.clone();
             let release = self.release.clone();
@@ -6163,6 +6268,8 @@ finish = "hold"
                         remaining: 4_900,
                         reset_at: None,
                     },
+                    maintainer_next_cursor: None,
+                    maintainer_discovery_incomplete: false,
                 })
             })
         }
@@ -6403,12 +6510,16 @@ finish = "hold"
                 review_count: 0,
                 thread_count: 0,
                 comment_count: 0,
+                author_association: None,
+                is_cross_repository: false,
             }],
             rate_limit: RateLimitInfo {
                 cost: 1,
                 remaining: 4_890,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader1.set_detail(mina_pr.clone());
 
@@ -6659,9 +6770,10 @@ finish = "hold"
             owners: &'a [String],
             update_bots: &'a [String],
             configured_repos: &'a [String],
+            maintainer_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             self.inner
-                .fetch_overview(owners, update_bots, configured_repos)
+                .fetch_overview(owners, update_bots, configured_repos, maintainer_repos)
         }
 
         fn fetch_details_batch<'a>(
@@ -6706,6 +6818,7 @@ finish = "hold"
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn serialized_full_and_targeted_refreshes_preserve_newest_pr_detail() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = write_test_config(dir.path(), "owners = [\"acme\"]\n");
@@ -6740,12 +6853,16 @@ finish = "hold"
                 review_count: 0,
                 thread_count: 0,
                 comment_count: 0,
+                author_association: None,
+                is_cross_repository: false,
             }],
             rate_limit: RateLimitInfo {
                 cost: 1,
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         inner.set_detail(old_pr);
 
@@ -6868,6 +6985,9 @@ finish = "hold"
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         };
         let _ = store
@@ -6989,6 +7109,7 @@ finish = "hold"
             _owners: &'a [String],
             _update_bots: &'a [String],
             _configured_repos: &'a [String],
+            _maintainer_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             Box::pin(async {
                 Ok(OverviewResponse {
@@ -6999,6 +7120,8 @@ finish = "hold"
                         remaining: 4_900,
                         reset_at: None,
                     },
+                    maintainer_next_cursor: None,
+                    maintainer_discovery_incomplete: false,
                 })
             })
         }
@@ -7778,7 +7901,7 @@ finish = "hold"
 
         // Latch Verified before manual approval arrives.
         let seq1 = store.allocate_refresh_seq().await.expect("seq1");
-        let verified = verify_hold_revision(
+        let verified = crate::flows::verify_hold_revision(
             &store,
             &saved,
             HoldReadObservation {
@@ -7828,12 +7951,16 @@ finish = "hold"
                 review_count: 1,
                 thread_count: 0,
                 comment_count: 0,
+                author_association: None,
+                is_cross_repository: false,
             }],
             rate_limit: RateLimitInfo {
                 cost: 1,
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(pr_approved);
 
@@ -8205,6 +8332,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         let mut cfg = LiveBackendConfig::new(
@@ -8290,6 +8419,8 @@ finish = "hold"
             review_count: 0,
             thread_count: 0,
             comment_count: 0,
+            author_association: None,
+            is_cross_repository: false,
         };
 
         // Pre-seed PR #1 so startup marks it seen silently (empty alert_feed).
@@ -8319,6 +8450,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(pr1.clone());
         reader.set_detail(pr2.clone());
@@ -8384,6 +8517,8 @@ finish = "hold"
                 remaining: 4_899,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         clock.advance(Duration::from_secs(60));
         backend
@@ -8440,6 +8575,8 @@ finish = "hold"
             review_count: 0,
             thread_count: 0,
             comment_count: 0,
+            author_association: None,
+            is_cross_repository: false,
         };
 
         let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
@@ -8451,6 +8588,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(pr1.clone());
         reader.set_detail(pr2.clone());
@@ -8490,6 +8629,8 @@ finish = "hold"
                 remaining: 4_899,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         clock.advance(Duration::from_secs(60));
         backend
@@ -8533,6 +8674,8 @@ finish = "hold"
             review_count: 0,
             thread_count: 0,
             comment_count: 0,
+            author_association: None,
+            is_cross_repository: false,
         };
 
         // Pre-seed 1 baseline PR so startup completes silently.
@@ -8568,6 +8711,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         let mut cfg = LiveBackendConfig::new(
@@ -8621,6 +8766,8 @@ finish = "hold"
                 remaining: 4_899,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         clock.advance(Duration::from_secs(60));
         backend
@@ -9078,6 +9225,8 @@ finish = "hold"
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         let mut cfg = LiveBackendConfig::new(
@@ -9110,6 +9259,182 @@ finish = "hold"
         let settled = rx.borrow().clone();
         assert!(!settled.refresh.refreshing);
         assert!(settled.refresh.has_cache);
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_backend_supports_maintainer_direct_merge_refuses_read_only_and_clamps_external_auto()
+     {
+        use riposte_core::pull::{AuthorAssociation, RepoMergeMethods, Review, ViewerPermission};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "\
+owners = [\"acme\"]
+
+[[team]]
+key = \"API\"
+repos = [\"acme/api\"]
+finish = \"auto\"
+
+[[repo]]
+name = \"acme/api\"
+folder = \"~/code/api\"
+maintainer = true
+",
+        )
+        .expect("write config");
+        let store = SqliteStore::open(dir.path().join("maint.db"))
+            .await
+            .expect("open store");
+        let t0 = Timestamp::from_second(1_766_540_000).expect("ts");
+        let clock = Arc::new(FakeClock::new(t0));
+        let sha = "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10";
+
+        // 1. Approved external fork PR on maintainer=true repo assigned to finish="auto" team:
+        //    - effective_finish MUST clamp to Hold
+        //    - direct merge MUST succeed with Admin permission.
+        let mut oss_pr = sample_pr("acme/api#801", "API-10 External fix", "aiko", t0);
+        oss_pr.head_sha = sha.to_owned();
+        oss_pr.viewer_permission = Some(ViewerPermission::Admin);
+        oss_pr.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        oss_pr.is_cross_repository = true;
+        oss_pr.repo_merge_methods = Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash)));
+        oss_pr.reviews.push(Review {
+            author: "jonas".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: t0,
+            is_bot: false,
+            commit_sha: Some(sha.to_owned()),
+        });
+
+        // 2. Unapproved external PR (even with required_approvals = 0): direct merge MUST be refused.
+        let mut unapproved_pr = sample_pr("acme/api#802", "API-11 Unapproved", "aiko", t0);
+        unapproved_pr.head_sha = sha.to_owned();
+        unapproved_pr.required_approvals = 0;
+        unapproved_pr.reviews.clear();
+        unapproved_pr.viewer_permission = Some(ViewerPermission::Admin);
+        unapproved_pr.author_association = Some(AuthorAssociation::Contributor);
+        unapproved_pr.is_cross_repository = true;
+        unapproved_pr.repo_merge_methods =
+            Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash)));
+
+        // 3. Read-only authored PR: direct merge MUST be refused.
+        let mut ro_author_pr = sample_pr("acme/web-app#803", "My OSS PR", "jonas", t0);
+        ro_author_pr.head_sha = sha.to_owned();
+        ro_author_pr.viewer_permission = Some(ViewerPermission::Read);
+        ro_author_pr.is_cross_repository = true;
+        ro_author_pr.repo_merge_methods =
+            Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash)));
+        ro_author_pr.reviews.push(Review {
+            author: "mina".to_owned(),
+            verdict: ReviewVerdict::Approved,
+            submitted_at: t0,
+            is_bot: false,
+            commit_sha: Some(sha.to_owned()),
+        });
+
+        for pr in [&oss_pr, &unapproved_pr, &ro_author_pr] {
+            store
+                .upsert_snapshot(StoredSnapshot {
+                    pr: pr.clone(),
+                    overview_fingerprint: format!("fp-{}", pr.key.number()),
+                    updated_at: t0,
+                    detail_refreshed_at: Some(t0),
+                })
+                .await
+                .expect("upsert");
+        }
+
+        let reader = Arc::new(FixtureReader::new(Viewer::new("jonas")));
+        reader.set_detail(oss_pr.clone());
+        reader.set_detail(unapproved_pr.clone());
+        reader.set_detail(ro_author_pr.clone());
+
+        let reader_for_merge = reader.clone();
+        let oss_merged = {
+            let mut merged = oss_pr.clone();
+            merged.state = PrLifecycleState::Merged;
+            merged.merged_at = Some(t0);
+            merged
+        };
+        let merger = Arc::new(StubMerger::new(move |key| {
+            if key == &oss_merged.key {
+                reader_for_merge.set_detail(oss_merged.clone());
+            }
+            Ok(())
+        }));
+
+        let mut cfg = LiveBackendConfig::new(
+            store,
+            ConfigReloader::load(&cfg_path).expect("reloader"),
+            reader,
+            Arc::new(LivenessFakeRunner::default()),
+            Arc::new(StubAgentEnv::default()),
+            Arc::new(RecordingHost::new(HostCapabilities::default())),
+            clock,
+            TimeZone::UTC,
+        );
+        cfg.merger = merger.clone();
+        cfg.initial_viewer = Viewer::new("jonas");
+        cfg.auto_start_network_refresh = false;
+        cfg.liveness_polling_enabled = false;
+
+        let backend = LiveBackend::start(cfg).await.expect("start");
+        let snap = backend.subscribe().borrow().clone();
+
+        // External contributor PR on finish="auto" team clamps effective_finish to Hold.
+        let detail_801 = snap.pr_details.get(&oss_pr.key).expect("detail 801");
+        assert_eq!(detail_801.next_launch.effective_finish, FinishMode::Hold);
+        assert_eq!(snap.config.maintainer_repos(), vec!["acme/api".to_owned()]);
+
+        // Unapproved maintainer PR is refused without calling gh pr merge.
+        let refused_unapproved = backend
+            .dispatch(UserAction::MergePullRequest {
+                request: DirectMergeRequest {
+                    pr_key: unapproved_pr.key.clone(),
+                    head_sha: sha.to_owned(),
+                    base_branch: "main".to_owned(),
+                    method: Some(MergeMethod::Squash),
+                },
+            })
+            .await
+            .expect("dispatch unapproved");
+        assert!(matches!(refused_unapproved, ActionOutcome::Refused { .. }));
+
+        // Read-only authored PR is refused without calling gh pr merge.
+        let refused_ro = backend
+            .dispatch(UserAction::MergePullRequest {
+                request: DirectMergeRequest {
+                    pr_key: ro_author_pr.key.clone(),
+                    head_sha: sha.to_owned(),
+                    base_branch: "main".to_owned(),
+                    method: Some(MergeMethod::Squash),
+                },
+            })
+            .await
+            .expect("dispatch ro");
+        assert!(matches!(refused_ro, ActionOutcome::Refused { .. }));
+        assert!(merger.calls.lock().expect("lock").is_empty());
+
+        // Approved maintainer-landed PR with Admin permission merges cleanly.
+        let accepted = backend
+            .dispatch(UserAction::MergePullRequest {
+                request: DirectMergeRequest {
+                    pr_key: oss_pr.key.clone(),
+                    head_sha: sha.to_owned(),
+                    base_branch: "main".to_owned(),
+                    method: Some(MergeMethod::Squash),
+                },
+            })
+            .await
+            .expect("dispatch oss");
+        assert!(matches!(accepted, ActionOutcome::Accepted { .. }));
+        assert_eq!(merger.calls.lock().expect("lock").len(), 1);
+
         backend.shutdown().await;
     }
 }

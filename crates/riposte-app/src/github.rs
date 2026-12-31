@@ -13,10 +13,10 @@ use jiff::tz::TimeZone;
 use riposte_core::agent::MergeMethod;
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
-    CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-    PullRequest, RepoMergeMethods, Review, ReviewDecision, ReviewRequest, ReviewTarget,
-    ReviewThreadSummary, ReviewVerdict, Viewer, is_update_bot, is_valid_github_login,
-    is_valid_github_owner,
+    AuthorAssociation, CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey,
+    PrLifecycleState, PullRequest, RepoMergeMethods, Review, ReviewDecision, ReviewRequest,
+    ReviewTarget, ReviewThreadSummary, ReviewVerdict, Viewer, ViewerPermission, is_update_bot,
+    is_valid_github_login, is_valid_github_owner,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -81,6 +81,16 @@ pub const WATCH_POLL_FALLBACK_CADENCE: Duration = Duration::from_secs(60);
 
 /// Worst-case estimated GraphQL point cost reserved for the 4-bucket overview query.
 pub const ESTIMATED_OVERVIEW_COST: u32 = 2;
+
+/// Worst-case estimated GraphQL point cost reserved when both `botPrs` and `maintainerPrs`
+/// search buckets are active (5 search buckets with head check rollups = 500 nodes / 3 points).
+pub const ESTIMATED_FIVE_BUCKET_OVERVIEW_COST: u32 = 3;
+
+/// Maximum number of extra paginated `maintainerPrs` follow-up pages fetched per refresh cycle.
+///
+/// Five extra pages cover up to `300` open maintainer pull requests per refresh before stopping
+/// and preserving unseen cached open snapshots until discovery completes.
+pub const MAX_MAINTAINER_EXTRA_PAGES_PER_REFRESH: usize = 5;
 
 /// Worst-case estimated GraphQL point cost reserved for a multi-PR (2..=4) detail batch.
 pub const ESTIMATED_BATCH_DETAIL_COST: u32 = 2;
@@ -542,13 +552,19 @@ pub struct OverviewItem {
     pub thread_count: u32,
     /// Total issue comment count from connection metadata.
     pub comment_count: u32,
+    /// GitHub `authorAssociation` for the PR author when reported by the overview query.
+    #[serde(default)]
+    pub author_association: Option<AuthorAssociation>,
+    /// Whether the PR head branch lives in a different repository (external fork).
+    #[serde(default)]
+    pub is_cross_repository: bool,
 }
 
 impl OverviewItem {
     /// Computes a deterministic canonical fingerprint detecting any overview-visible change.
     pub fn fingerprint(&self) -> String {
         format!(
-            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|ms={}|dec={}|rev={}|thr={}|cmt={}|inv={}",
+            "v1|state={:?}|upd={}|merged={}|sha={}|base={}|default={}|title={}|checks={}|ms={}|dec={}|rev={}|thr={}|cmt={}|inv={}|assoc={:?}|xrepo={}",
             self.state,
             self.updated_at,
             self.merged_at.map_or_else(String::new, |t| t.to_string()),
@@ -563,6 +579,8 @@ impl OverviewItem {
             self.thread_count,
             self.comment_count,
             u8::from(self.viewer_involved),
+            self.author_association,
+            u8::from(self.is_cross_repository),
         )
     }
 
@@ -601,18 +619,40 @@ impl OverviewItem {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: self.author_association,
+            is_cross_repository: self.is_cross_repository,
             timeline: Vec::new(),
         })
     }
 }
 
-/// Result of Step 1 (4-bucket aliased overview query).
+/// Result of Step 1 (4- or 5-bucket aliased overview query).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewResponse {
     /// Authenticated GitHub viewer identity.
     pub viewer: Viewer,
     /// Deduplicated overview rows matching configured owners and viewer involvement.
     pub items: Vec<OverviewItem>,
+    /// Reported GraphQL rate limit telemetry.
+    pub rate_limit: RateLimitInfo,
+    /// Next GraphQL cursor when `maintainerPrs` reported `pageInfo.hasNextPage == true` with a
+    /// non-empty `endCursor`.
+    pub maintainer_next_cursor: Option<String>,
+    /// `true` when `maintainerPrs` reported `pageInfo.hasNextPage == true` (so additional open
+    /// pull requests may exist beyond the first 50 results).
+    pub maintainer_discovery_incomplete: bool,
+}
+
+/// Result of one paginated `maintainerPrs` follow-up page (`first: 50, after: $after`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MaintainerOverviewPageResponse {
+    /// Sanitized overview rows from this page.
+    pub items: Vec<OverviewItem>,
+    /// Next GraphQL cursor when `has_next_page` is `true` and `endCursor` is non-empty.
+    pub next_cursor: Option<String>,
+    /// Whether additional pages remain in `maintainerPrs`.
+    pub has_next_page: bool,
     /// Reported GraphQL rate limit telemetry.
     pub rate_limit: RateLimitInfo,
 }
@@ -819,14 +859,40 @@ pub trait GitHubReader: fmt::Debug + Send + Sync {
     /// Resolves the authenticated GitHub viewer identity (login and optional team slugs).
     fn fetch_viewer(&self) -> BoxFuture<'_, Result<ViewerResponse, GitHubError>>;
 
-    /// Step 1: Overview query (authored, review-requested, reviewed, and — when configured
-    /// repositories exist under `owners` — update-bot PRs scoped to `configured_repos`).
+    /// Step 1: Overview query (authored, review-requested, reviewed, update-bot PRs scoped to
+    /// non-maintainer `configured_repos`, and open PRs in opt-in `maintainer_repos`).
     fn fetch_overview<'a>(
         &'a self,
         owners: &'a [String],
         update_bots: &'a [String],
         configured_repos: &'a [String],
+        maintainer_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>>;
+
+    /// Step 1b: Optional follow-up page for `maintainerPrs` when the initial overview page
+    /// reported `pageInfo.hasNextPage == true`.
+    ///
+    /// Default implementation fails closed (`has_next_page = true`) so callers preserve unseen
+    /// cached open snapshots in maintained repositories if pagination is unsupported.
+    fn fetch_maintainer_overview_page<'a>(
+        &'a self,
+        _owners: &'a [String],
+        _maintainer_repos: &'a [String],
+        _after: &'a str,
+    ) -> BoxFuture<'a, Result<MaintainerOverviewPageResponse, GitHubError>> {
+        Box::pin(async {
+            Ok(MaintainerOverviewPageResponse {
+                items: Vec::new(),
+                next_cursor: None,
+                has_next_page: true,
+                rate_limit: RateLimitInfo {
+                    cost: 0,
+                    remaining: 5_000,
+                    reset_at: None,
+                },
+            })
+        })
+    }
 
     /// Step 2: Batched incremental detail query (caller passes `1..=4` PR keys per batch).
     fn fetch_details_batch<'a>(
@@ -1135,17 +1201,24 @@ impl GitHubReader for GhCliReader {
         owners: &'a [String],
         update_bots: &'a [String],
         configured_repos: &'a [String],
+        maintainer_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
         Box::pin(async move {
-            validate_refresh_inputs(owners, update_bots, configured_repos)?;
+            validate_refresh_inputs(owners, update_bots, configured_repos, maintainer_repos)?;
             let owner_qualifier = build_owner_search_qualifier(owners)?;
             let authored_q = format!("is:pr author:@me {owner_qualifier} sort:updated-desc");
             let review_req_q =
                 format!("is:pr is:open review-requested:@me {owner_qualifier} sort:updated-desc");
             let reviewed_q =
                 format!("is:pr is:open reviewed-by:@me {owner_qualifier} sort:updated-desc");
-            let bot_q = build_bot_search_query(owners, configured_repos, update_bots)?;
-            let doc = build_overview_query_with_bots(bot_q.is_some())?;
+            let maintainer_q = build_maintainer_search_query(owners, maintainer_repos)?;
+            let bot_q = build_bot_search_query_excluding_maintainers(
+                owners,
+                configured_repos,
+                maintainer_repos,
+                update_bots,
+            )?;
+            let doc = build_overview_query_with_buckets(bot_q.is_some(), maintainer_q.is_some())?;
 
             let mut vars: Vec<(&str, &str)> = vec![
                 ("authoredQuery", &authored_q),
@@ -1155,10 +1228,57 @@ impl GitHubReader for GhCliReader {
             if let Some(q) = bot_q.as_deref() {
                 vars.push(("botQuery", q));
             }
+            if let Some(q) = maintainer_q.as_deref() {
+                vars.push(("maintainerQuery", q));
+            }
 
             let payload = self.execute_read_only_graphql(&doc, &vars).await?;
 
-            parse_overview_payload(&payload, owners, update_bots, configured_repos)
+            parse_overview_payload_with_maintainers(
+                &payload,
+                owners,
+                update_bots,
+                configured_repos,
+                maintainer_repos,
+            )
+        })
+    }
+
+    fn fetch_maintainer_overview_page<'a>(
+        &'a self,
+        owners: &'a [String],
+        maintainer_repos: &'a [String],
+        after: &'a str,
+    ) -> BoxFuture<'a, Result<MaintainerOverviewPageResponse, GitHubError>> {
+        Box::pin(async move {
+            validate_refresh_inputs(owners, &[], &[], maintainer_repos)?;
+            let Some(maintainer_q) = build_maintainer_search_query(owners, maintainer_repos)?
+            else {
+                return Ok(MaintainerOverviewPageResponse {
+                    items: Vec::new(),
+                    next_cursor: None,
+                    has_next_page: false,
+                    rate_limit: RateLimitInfo {
+                        cost: 0,
+                        remaining: 5_000,
+                        reset_at: None,
+                    },
+                });
+            };
+            let cursor = after.trim();
+            if cursor.is_empty() {
+                return Err(GitHubError::InvalidInput(
+                    "empty maintainer overview pagination cursor".to_owned(),
+                ));
+            }
+            let doc = build_maintainer_overview_page_query()?;
+            let payload = self
+                .execute_read_only_graphql(
+                    &doc,
+                    &[("maintainerQuery", &maintainer_q), ("after", cursor)],
+                )
+                .await?;
+            parse_maintainer_overview_page_payload(&payload, owners, maintainer_repos)
         })
     }
 
@@ -1359,6 +1479,7 @@ fn validate_refresh_inputs(
     owners: &[String],
     update_bots: &[String],
     configured_repos: &[String],
+    maintainer_repos: &[String],
 ) -> Result<(), GitHubError> {
     if owners.is_empty() {
         return Err(GitHubError::InvalidInput(
@@ -1384,7 +1505,78 @@ fn validate_refresh_inputs(
     for slug in configured_repos {
         let _ = parse_valid_repo_slug(slug)?;
     }
+    for slug in maintainer_repos {
+        let _ = parse_valid_repo_slug(slug)?;
+    }
     Ok(())
+}
+
+fn eligible_maintainer_repos(
+    owners: &[String],
+    maintainer_repos: &[String],
+) -> Result<Vec<String>, GitHubError> {
+    eligible_bot_repos(owners, maintainer_repos)
+}
+
+fn eligible_bot_repos_excluding_maintainers(
+    owners: &[String],
+    configured_repos: &[String],
+    maintainer_repos: &[String],
+) -> Result<Vec<String>, GitHubError> {
+    let maint_set: BTreeSet<String> = eligible_maintainer_repos(owners, maintainer_repos)?
+        .into_iter()
+        .map(|slug| slug.to_ascii_lowercase())
+        .collect();
+    let eligible = eligible_bot_repos(owners, configured_repos)?;
+    Ok(eligible
+        .into_iter()
+        .filter(|slug| !maint_set.contains(&slug.to_ascii_lowercase()))
+        .collect())
+}
+
+fn build_maintainer_search_query(
+    owners: &[String],
+    maintainer_repos: &[String],
+) -> Result<Option<String>, GitHubError> {
+    let eligible_repos = eligible_maintainer_repos(owners, maintainer_repos)?;
+    if eligible_repos.is_empty() {
+        return Ok(None);
+    }
+
+    let repo_qualifier = eligible_repos
+        .iter()
+        .map(|repo| format!("repo:{repo}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let repo_scoped = format!("is:pr is:open {repo_qualifier} sort:updated-desc");
+    if repo_scoped.len() <= MAX_GITHUB_SEARCH_QUERY_LEN {
+        return Ok(Some(repo_scoped));
+    }
+
+    let mut seen_owners = BTreeSet::new();
+    let mut fallback_owners = Vec::new();
+    for slug in &eligible_repos {
+        if let Some((owner, _)) = slug.split_once('/')
+            && seen_owners.insert(owner.to_ascii_lowercase())
+        {
+            fallback_owners.push(owner.to_owned());
+        }
+    }
+    let owner_qualifier = build_owner_search_qualifier(&fallback_owners)?;
+    Ok(Some(format!(
+        "is:pr is:open {owner_qualifier} sort:updated-desc"
+    )))
+}
+
+fn build_bot_search_query_excluding_maintainers(
+    owners: &[String],
+    configured_repos: &[String],
+    maintainer_repos: &[String],
+    update_bots: &[String],
+) -> Result<Option<String>, GitHubError> {
+    let non_maintainer_repos =
+        eligible_bot_repos_excluding_maintainers(owners, configured_repos, maintainer_repos)?;
+    build_bot_search_query(owners, &non_maintainer_repos, update_bots)
 }
 
 fn build_owner_search_qualifier(owners: &[String]) -> Result<String, GitHubError> {
@@ -2781,22 +2973,38 @@ pub fn build_overview_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
 pub fn build_overview_query_with_bots(
     include_bots: bool,
 ) -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
-    let bot_var = if include_bots {
-        "\n  $botQuery: String!"
-    } else {
-        ""
-    };
-    let bot_bucket = if include_bots {
-        "\n  botPrs: search(query: $botQuery, type: ISSUE, first: 50) {\n    nodes { ...OverviewPrFields }\n  }"
-    } else {
-        ""
-    };
+    build_overview_query_with_buckets(include_bots, false)
+}
+
+/// Builds the strictly read-only aliased GraphQL overview query selecting optional `botPrs` and
+/// `maintainerPrs` search buckets.
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
+pub fn build_overview_query_with_buckets(
+    include_bots: bool,
+    include_maintainers: bool,
+) -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    let mut extra_vars = String::new();
+    let mut extra_buckets = String::new();
+    if include_bots {
+        extra_vars.push_str("\n  $botQuery: String!");
+        extra_buckets.push_str(
+            "\n  botPrs: search(query: $botQuery, type: ISSUE, first: 50) {\n    nodes { ...OverviewPrFields }\n  }",
+        );
+    }
+    if include_maintainers {
+        extra_vars.push_str("\n  $maintainerQuery: String!");
+        extra_buckets.push_str(
+            "\n  maintainerPrs: search(query: $maintainerQuery, type: ISSUE, first: 50) {\n    pageInfo {\n      hasNextPage\n      endCursor\n    }\n    nodes { ...OverviewPrFields }\n  }",
+        );
+    }
     let doc = format!(
         r"
 query RiposteOverview(
   $authoredQuery: String!
   $reviewRequestedQuery: String!
-  $reviewedQuery: String!{bot_var}
+  $reviewedQuery: String!{extra_vars}
 ) {{
   viewer {{
     login
@@ -2814,7 +3022,7 @@ query RiposteOverview(
   }}
   reviewed: search(query: $reviewedQuery, type: ISSUE, first: 50) {{
     nodes {{ ...OverviewPrFields }}
-  }}{bot_bucket}
+  }}{extra_buckets}
 }}
 
 fragment OverviewPrFields on PullRequest {{
@@ -2829,6 +3037,8 @@ fragment OverviewPrFields on PullRequest {{
   headRefOid
   mergeStateStatus
   reviewDecision
+  isCrossRepository
+  authorAssociation
   author {{
     __typename
     login
@@ -2852,6 +3062,70 @@ fragment OverviewPrFields on PullRequest {{
 "
     );
     ReadOnlyQuery::parse(doc)
+}
+
+/// Builds the strictly read-only paginated GraphQL follow-up query for `maintainerPrs` beyond the
+/// first 50 open pull requests (`cost = 1` point / `nodeCount = 100` per 50-PR page).
+///
+/// # Errors
+/// Returns [`ReadOnlyQueryError`] if validation ever fails (covered by automated tests).
+pub fn build_maintainer_overview_page_query() -> Result<ReadOnlyQuery, ReadOnlyQueryError> {
+    ReadOnlyQuery::parse(
+        r"
+query RiposteMaintainerOverviewPage(
+  $maintainerQuery: String!
+  $after: String!
+) {
+  rateLimit {
+    cost
+    remaining
+    resetAt
+  }
+  maintainerPrs: search(query: $maintainerQuery, type: ISSUE, first: 50, after: $after) {
+    pageInfo {
+      hasNextPage
+      endCursor
+    }
+    nodes { ...OverviewPrFields }
+  }
+}
+
+fragment OverviewPrFields on PullRequest {
+  number
+  title
+  state
+  isDraft
+  createdAt
+  updatedAt
+  mergedAt
+  baseRefName
+  headRefOid
+  mergeStateStatus
+  reviewDecision
+  isCrossRepository
+  authorAssociation
+  author {
+    __typename
+    login
+  }
+  repository {
+    name
+    owner { login }
+    defaultBranchRef { name }
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        statusCheckRollup { state }
+      }
+    }
+  }
+  reviews { totalCount }
+  reviewThreads { totalCount }
+  comments { totalCount }
+}
+",
+    )
 }
 
 const DETAIL_PR_FIELDS_FRAGMENT: &str = r"}
@@ -2882,6 +3156,8 @@ fragment DetailPrFields on PullRequest {
   reviewDecision
   isMergeQueueEnabled
   isInMergeQueue
+  isCrossRepository
+  authorAssociation
   author {
     __typename
     login
@@ -3029,6 +3305,7 @@ pub fn build_batched_detail_query(keys: &[PrKey]) -> Result<ReadOnlyQuery, ReadO
             body,
             r#"  pr{idx}: repository(owner: "{}", name: "{}") {{
     defaultBranchRef {{ name }}
+    viewerPermission
     mergeCommitAllowed
     squashMergeAllowed
     rebaseMergeAllowed
@@ -3232,6 +3509,7 @@ fn parse_overview_node(
     owners: &[String],
     update_bots: &[String],
     eligible_repos: &[String],
+    eligible_maintainers: &[String],
 ) -> Result<Option<OverviewItem>, GitHubError> {
     if node.is_null() {
         return Ok(None);
@@ -3265,6 +3543,9 @@ fn parse_overview_node(
     let (author, author_is_bot_flag) = parse_author_fields(node);
     let author_is_bot = author_is_bot_flag || is_update_bot(&author, update_bots);
     if bucket == "botPrs" && (!author_is_bot || !repo_in_eligible_list(&key, eligible_repos)) {
+        return Ok(None);
+    }
+    if bucket == "maintainerPrs" && !repo_in_eligible_list(&key, eligible_maintainers) {
         return Ok(None);
     }
 
@@ -3317,6 +3598,12 @@ fn parse_overview_node(
         .get("reviewDecision")
         .and_then(Value::as_str)
         .map(clean_single_line);
+    let author_association =
+        parse_author_association(node.get("authorAssociation").and_then(Value::as_str));
+    let is_cross_repository = node
+        .get("isCrossRepository")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     Ok(Some(OverviewItem {
         key,
@@ -3337,6 +3624,8 @@ fn parse_overview_node(
         review_count: extract_total_count(node, "reviews"),
         thread_count: extract_total_count(node, "reviewThreads"),
         comment_count: extract_total_count(node, "comments"),
+        author_association,
+        is_cross_repository,
     }))
 }
 
@@ -3353,7 +3642,27 @@ pub fn parse_overview_payload(
     update_bots: &[String],
     configured_repos: &[String],
 ) -> Result<OverviewResponse, GitHubError> {
+    parse_overview_payload_with_maintainers(payload, owners, update_bots, configured_repos, &[])
+}
+
+/// Parses a GitHub GraphQL overview JSON payload into a deduplicated, sanitized
+/// [`OverviewResponse`].
+///
+/// Filters nodes to configured `owners`, `update_bots`, `configured_repos` (for the `botPrs`
+/// bucket), and `maintainer_repos` (for the `maintainerPrs` bucket).
+///
+/// # Errors
+/// Returns [`GitHubError::Decode`] if required fields are absent or invalid, or
+/// [`GitHubError::InvalidInput`] if any configured repository slug is malformed.
+pub fn parse_overview_payload_with_maintainers(
+    payload: &Value,
+    owners: &[String],
+    update_bots: &[String],
+    configured_repos: &[String],
+    maintainer_repos: &[String],
+) -> Result<OverviewResponse, GitHubError> {
     let eligible_repos = eligible_bot_repos(owners, configured_repos)?;
+    let eligible_maintainers = eligible_maintainer_repos(owners, maintainer_repos)?;
     let data = payload
         .get("data")
         .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
@@ -3368,7 +3677,13 @@ pub fn parse_overview_payload(
     let rate_limit = parse_rate_limit(data);
 
     let mut by_key: BTreeMap<PrKey, OverviewItem> = BTreeMap::new();
-    for bucket in ["authored", "reviewRequested", "reviewed", "botPrs"] {
+    for bucket in [
+        "authored",
+        "reviewRequested",
+        "reviewed",
+        "botPrs",
+        "maintainerPrs",
+    ] {
         let Some(nodes) = data
             .get(bucket)
             .and_then(|b| b.get("nodes"))
@@ -3377,9 +3692,14 @@ pub fn parse_overview_payload(
             continue;
         };
         for node in nodes {
-            if let Some(item) =
-                parse_overview_node(node, bucket, owners, update_bots, &eligible_repos)?
-            {
+            if let Some(item) = parse_overview_node(
+                node,
+                bucket,
+                owners,
+                update_bots,
+                &eligible_repos,
+                &eligible_maintainers,
+            )? {
                 by_key
                     .entry(item.key.clone())
                     .and_modify(|existing| {
@@ -3390,9 +3710,82 @@ pub fn parse_overview_payload(
         }
     }
 
+    let (maintainer_next_cursor, maintainer_discovery_incomplete) = data
+        .get("maintainerPrs")
+        .map_or((None, false), parse_maintainer_page_info);
+
     Ok(OverviewResponse {
         viewer: Viewer::new(viewer_login),
         items: by_key.into_values().collect(),
+        rate_limit,
+        maintainer_next_cursor,
+        maintainer_discovery_incomplete,
+    })
+}
+
+fn parse_maintainer_page_info(bucket_obj: &Value) -> (Option<String>, bool) {
+    let has_next_page = bucket_obj
+        .get("pageInfo")
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let next_cursor = if has_next_page {
+        bucket_obj
+            .get("pageInfo")
+            .and_then(|p| p.get("endCursor"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    (next_cursor, has_next_page)
+}
+
+/// Parses one paginated `maintainerPrs` GraphQL overview follow-up page into sanitized
+/// [`MaintainerOverviewPageResponse`].
+///
+/// # Errors
+/// Returns [`GitHubError::Decode`] if required fields are malformed, or
+/// [`GitHubError::InvalidInput`] if any maintainer repository slug is invalid.
+pub fn parse_maintainer_overview_page_payload(
+    payload: &Value,
+    owners: &[String],
+    maintainer_repos: &[String],
+) -> Result<MaintainerOverviewPageResponse, GitHubError> {
+    let eligible_maintainers = eligible_maintainer_repos(owners, maintainer_repos)?;
+    let data = payload
+        .get("data")
+        .ok_or_else(|| GitHubError::Decode("missing top-level \"data\" object".to_owned()))?;
+    let rate_limit = parse_rate_limit(data);
+
+    let Some(bucket_obj) = data.get("maintainerPrs") else {
+        return Err(GitHubError::Decode(
+            "missing \"maintainerPrs\" object in paginated overview response".to_owned(),
+        ));
+    };
+    let (next_cursor, has_next_page) = parse_maintainer_page_info(bucket_obj);
+    let mut by_key: BTreeMap<PrKey, OverviewItem> = BTreeMap::new();
+    if let Some(nodes) = bucket_obj.get("nodes").and_then(Value::as_array) {
+        for node in nodes {
+            if let Some(item) = parse_overview_node(
+                node,
+                "maintainerPrs",
+                owners,
+                &[],
+                &[],
+                &eligible_maintainers,
+            )? {
+                by_key.entry(item.key.clone()).or_insert(item);
+            }
+        }
+    }
+
+    Ok(MaintainerOverviewPageResponse {
+        items: by_key.into_values().collect(),
+        next_cursor,
+        has_next_page,
         rate_limit,
     })
 }
@@ -3438,6 +3831,8 @@ pub fn parse_details_payload(
 
         let mut pr = parse_detail_pr_node(key.clone(), default_branch, pr_node)?;
         pr.repo_merge_methods = parse_repo_merge_methods(repo_obj);
+        pr.viewer_permission =
+            parse_viewer_permission(repo_obj.get("viewerPermission").and_then(Value::as_str));
         pull_requests.push(sanitize_pull_request(pr));
     }
 
@@ -3611,6 +4006,31 @@ fn parse_review_decision(raw: Option<&str>) -> Option<ReviewDecision> {
     }
 }
 
+fn parse_viewer_permission(raw: Option<&str>) -> Option<ViewerPermission> {
+    match raw {
+        Some("ADMIN") => Some(ViewerPermission::Admin),
+        Some("MAINTAIN") => Some(ViewerPermission::Maintain),
+        Some("WRITE") => Some(ViewerPermission::Write),
+        Some("TRIAGE") => Some(ViewerPermission::Triage),
+        Some("READ") => Some(ViewerPermission::Read),
+        _ => None,
+    }
+}
+
+fn parse_author_association(raw: Option<&str>) -> Option<AuthorAssociation> {
+    match raw {
+        Some("OWNER") => Some(AuthorAssociation::Owner),
+        Some("MEMBER") => Some(AuthorAssociation::Member),
+        Some("COLLABORATOR") => Some(AuthorAssociation::Collaborator),
+        Some("CONTRIBUTOR") => Some(AuthorAssociation::Contributor),
+        Some("FIRST_TIME_CONTRIBUTOR") => Some(AuthorAssociation::FirstTimeContributor),
+        Some("FIRST_TIMER") => Some(AuthorAssociation::FirstTimer),
+        Some("MANNEQUIN") => Some(AuthorAssociation::Mannequin),
+        Some("NONE") => Some(AuthorAssociation::None),
+        _ => None,
+    }
+}
+
 fn resolve_detail_approval_policy(
     node: &Value,
     author: &str,
@@ -3649,6 +4069,7 @@ fn resolve_detail_approval_policy(
     (required_approvals, required_status_checks, review_decision)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_detail_pr_node(
     key: PrKey,
     default_branch: &str,
@@ -3727,6 +4148,12 @@ fn parse_detail_pr_node(
         .get("isInMergeQueue")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let is_cross_repository = node
+        .get("isCrossRepository")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let author_association =
+        parse_author_association(node.get("authorAssociation").and_then(Value::as_str));
 
     Ok(PullRequest {
         key,
@@ -3760,6 +4187,9 @@ fn parse_detail_pr_node(
         repo_merge_methods: None,
         merge_queue_enabled,
         in_merge_queue,
+        viewer_permission: None,
+        author_association,
+        is_cross_repository,
         timeline,
     })
 }
@@ -4219,6 +4649,7 @@ struct FixtureState {
     viewer: Viewer,
     viewer_cost: u32,
     overview: Option<Result<OverviewResponse, String>>,
+    maintainer_overview_pages: VecDeque<MaintainerOverviewPageResponse>,
     recent_prs: Option<Vec<RecentPrSummary>>,
     recent_prs_cost: u32,
     backfill_prs: BTreeMap<String, Vec<PullRequest>>,
@@ -4229,6 +4660,7 @@ struct FixtureState {
     detail_rate_limit: RateLimitInfo,
     viewer_calls: usize,
     overview_calls: usize,
+    maintainer_page_calls: usize,
     recent_prs_calls: usize,
     backfill_calls: usize,
     backfill_pr_history_calls: usize,
@@ -4259,7 +4691,10 @@ impl FixtureReader {
                         remaining: 4_900,
                         reset_at: None,
                     },
+                    maintainer_next_cursor: None,
+                    maintainer_discovery_incomplete: false,
                 })),
+                maintainer_overview_pages: VecDeque::new(),
                 recent_prs: None,
                 recent_prs_cost: 1,
                 backfill_prs: BTreeMap::new(),
@@ -4278,6 +4713,7 @@ impl FixtureReader {
                 },
                 viewer_calls: 0,
                 overview_calls: 0,
+                maintainer_page_calls: 0,
                 recent_prs_calls: 0,
                 backfill_calls: 0,
                 backfill_pr_history_calls: 0,
@@ -4431,6 +4867,18 @@ impl FixtureReader {
         }
     }
 
+    /// Configures a deterministic sequence of paginated `maintainerPrs` follow-up pages.
+    pub fn set_maintainer_overview_pages(&self, pages: Vec<MaintainerOverviewPageResponse>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.maintainer_overview_pages = pages.into();
+        }
+    }
+
+    /// Number of `fetch_maintainer_overview_page` calls received.
+    pub fn maintainer_page_calls(&self) -> usize {
+        self.state.lock().map_or(0, |g| g.maintainer_page_calls)
+    }
+
     /// Number of overview calls received.
     pub fn overview_calls(&self) -> usize {
         self.state.lock().map_or(0, |g| g.overview_calls)
@@ -4448,6 +4896,7 @@ impl FixtureReader {
         if let Ok(mut guard) = self.state.lock() {
             guard.viewer_calls = 0;
             guard.overview_calls = 0;
+            guard.maintainer_page_calls = 0;
             guard.recent_prs_calls = 0;
             guard.backfill_calls = 0;
             guard.backfill_pr_history_calls = 0;
@@ -4491,9 +4940,10 @@ impl GitHubReader for FixtureReader {
         owners: &'a [String],
         update_bots: &'a [String],
         configured_repos: &'a [String],
+        maintainer_repos: &'a [String],
     ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
         Box::pin(async move {
-            validate_refresh_inputs(owners, update_bots, configured_repos)?;
+            validate_refresh_inputs(owners, update_bots, configured_repos, maintainer_repos)?;
             let mut guard = self
                 .state
                 .lock()
@@ -4528,6 +4978,59 @@ impl GitHubReader for FixtureReader {
                 viewer: resp.viewer,
                 items: filtered,
                 rate_limit: resp.rate_limit,
+                maintainer_next_cursor: resp.maintainer_next_cursor,
+                maintainer_discovery_incomplete: resp.maintainer_discovery_incomplete,
+            })
+        })
+    }
+
+    fn fetch_maintainer_overview_page<'a>(
+        &'a self,
+        owners: &'a [String],
+        maintainer_repos: &'a [String],
+        _after: &'a str,
+    ) -> BoxFuture<'a, Result<MaintainerOverviewPageResponse, GitHubError>> {
+        Box::pin(async move {
+            validate_refresh_inputs(owners, &[], &[], maintainer_repos)?;
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| GitHubError::Decode("fixture lock poisoned".to_owned()))?;
+            guard.maintainer_page_calls += 1;
+            if guard.fail_overview_with_auth {
+                return Err(GitHubError::AuthRequired(
+                    "To get started with GitHub CLI, please run: gh auth login".to_owned(),
+                ));
+            }
+            if guard.fail_overview_with_offline {
+                return Err(GitHubError::Offline(
+                    "error connecting to api.github.com".to_owned(),
+                ));
+            }
+            let Some(page) = guard.maintainer_overview_pages.pop_front() else {
+                // Fail closed if no follow-up page fixture was supplied while caller expected one.
+                return Ok(MaintainerOverviewPageResponse {
+                    items: Vec::new(),
+                    next_cursor: None,
+                    has_next_page: true,
+                    rate_limit: guard.detail_rate_limit,
+                });
+            };
+            drop(guard);
+            let filtered = page
+                .items
+                .into_iter()
+                .filter(|item| {
+                    owners
+                        .iter()
+                        .any(|o| o.eq_ignore_ascii_case(item.key.owner()))
+                })
+                .collect();
+            Ok(MaintainerOverviewPageResponse {
+                items: filtered,
+                next_cursor: page.next_cursor,
+                has_next_page: page.has_next_page,
+                rate_limit: page.rate_limit,
             })
         })
     }
@@ -4994,6 +5497,25 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         trigger: RefreshTrigger,
         focused: bool,
     ) -> Result<RefreshOutcome, GitHubError> {
+        self.refresh_with_maintainers(owners, update_bots, configured_repos, &[], trigger, focused)
+            .await
+    }
+
+    /// Executes one budgeted two-step refresh pass including optional opt-in `maintainer_repos`.
+    ///
+    /// # Errors
+    /// Returns [`GitHubError::AuthRequired`], [`GitHubError::RateLimited`],
+    /// [`GitHubError::Offline`], [`GitHubError::InvalidInput`], or [`GitHubError::Store`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn refresh_with_maintainers(
+        &mut self,
+        owners: &[String],
+        update_bots: &[String],
+        configured_repos: &[String],
+        maintainer_repos: &[String],
+        trigger: RefreshTrigger,
+        focused: bool,
+    ) -> Result<RefreshOutcome, GitHubError> {
         let now_mono = self.clock.monotonic_now();
         let now_wall = self.clock.now();
 
@@ -5022,13 +5544,23 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             RefreshTrigger::Scheduled => {}
         }
 
-        // Validate owners, update_bots, and configured_repos before reserving budget or invoking GitHub.
-        validate_refresh_inputs(owners, update_bots, configured_repos)?;
+        // Validate owners, update_bots, configured_repos, and maintainer_repos before reserving budget.
+        validate_refresh_inputs(owners, update_bots, configured_repos, maintainer_repos)?;
 
-        // Step 1: Reserve worst-case cost for overview query before calling GitHub.
+        // Step 1: Reserve worst-case cost for overview query before calling GitHub (3 points when
+        // both update-bot and maintainer buckets are active, 2 points otherwise).
+        let has_maintainers = !eligible_maintainer_repos(owners, maintainer_repos)?.is_empty();
+        let has_bots =
+            !eligible_bot_repos_excluding_maintainers(owners, configured_repos, maintainer_repos)?
+                .is_empty();
+        let overview_cost = if has_maintainers && has_bots {
+            ESTIMATED_FIVE_BUCKET_OVERVIEW_COST
+        } else {
+            ESTIMATED_OVERVIEW_COST
+        };
         let overview_res = match self
             .store
-            .reserve_graphql_points(now_wall, ESTIMATED_OVERVIEW_COST, false, false)
+            .reserve_graphql_points(now_wall, overview_cost, false, false)
             .await?
         {
             BudgetDecision::Reserved(res) => res,
@@ -5045,7 +5577,7 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
 
         let overview = match self
             .reader
-            .fetch_overview(owners, update_bots, configured_repos)
+            .fetch_overview(owners, update_bots, configured_repos, maintainer_repos)
             .await
         {
             Ok(resp) => {
@@ -5074,6 +5606,79 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         let mut latest_rl = overview.rate_limit;
         self.last_rate_limit = Some(latest_rl);
 
+        let mut merged_overview_items: BTreeMap<PrKey, OverviewItem> = BTreeMap::new();
+        for item in overview.items {
+            merged_overview_items
+                .entry(item.key.clone())
+                .and_modify(|existing| {
+                    existing.viewer_involved |= item.viewer_involved;
+                })
+                .or_insert(item);
+        }
+
+        // Paginate any remaining `maintainerPrs` pages within rolling budget and per-refresh cap.
+        let mut budget_deferred = false;
+        let mut discovery_incomplete = overview.maintainer_discovery_incomplete;
+        let mut next_cursor = overview.maintainer_next_cursor;
+        let mut maintainer_pages_fetched = 0usize;
+        while discovery_incomplete {
+            if maintainer_pages_fetched >= MAX_MAINTAINER_EXTRA_PAGES_PER_REFRESH {
+                break;
+            }
+            let Some(cursor) = next_cursor.take() else {
+                break;
+            };
+            let page_res = match self
+                .store
+                .reserve_graphql_points(now_wall, ESTIMATED_SINGLE_DETAIL_COST, false, false)
+                .await?
+            {
+                BudgetDecision::Reserved(res) => res,
+                BudgetDecision::DeferredCap { .. } | BudgetDecision::PausedStale { .. } => {
+                    budget_deferred = true;
+                    break;
+                }
+            };
+            match self
+                .reader
+                .fetch_maintainer_overview_page(owners, maintainer_repos, &cursor)
+                .await
+            {
+                Ok(page) => {
+                    let _ = self
+                        .store
+                        .reconcile_graphql_points(page_res.reservation_id, page.rate_limit.cost)
+                        .await?;
+                    maintainer_pages_fetched += 1;
+                    latest_rl = page.rate_limit;
+                    self.last_rate_limit = Some(latest_rl);
+                    for item in page.items {
+                        merged_overview_items
+                            .entry(item.key.clone())
+                            .and_modify(|existing| {
+                                existing.viewer_involved |= item.viewer_involved;
+                            })
+                            .or_insert(item);
+                    }
+                    discovery_incomplete = page.has_next_page;
+                    next_cursor = page.next_cursor;
+                }
+                Err(err) => {
+                    settle_backfill_error(
+                        &self.store,
+                        page_res.reservation_id,
+                        page_res.estimated_cost,
+                        &err,
+                    )
+                    .await;
+                    if matches!(err, GitHubError::Offline(_)) {
+                        self.record_offline(now_wall).await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
         // Load existing snapshots to compute fingerprint diffs and stale candidates.
         let existing_list = self.store.load_snapshots().await?;
         let existing_map: BTreeMap<PrKey, StoredSnapshot> = existing_list
@@ -5088,7 +5693,7 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         let active_stale_secs = self.active_detail_stale_secs();
         let quiet_stale_secs = self.quiet_detail_stale_secs();
 
-        for item in overview.items {
+        for item in merged_overview_items.into_values() {
             let fp = item.fingerprint();
             match existing_map.get(&item.key) {
                 None => changed_keys.push(item.key.clone()),
@@ -5123,7 +5728,6 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
         stale_candidates.truncate(MAX_STALE_PRS_PER_REFRESH);
 
         let mut budget_paused_stale = false;
-        let mut budget_deferred = false;
         let mut detailed_keys = BTreeMap::new();
         let mut detail_batches = 0usize;
         let mut stale_detailed_count = 0usize;
@@ -5278,6 +5882,22 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
                 active_key_set.insert(session.pr_key);
             }
         }
+        // If `maintainerPrs` discovery could not exhaust every page (for example due to budget or
+        // page limits), preserve previously cached open snapshots in maintained repositories until
+        // their status can be verified.
+        if discovery_incomplete {
+            let eligible_maint = eligible_maintainer_repos(owners, maintainer_repos)?;
+            for (key, snap) in &existing_map {
+                let slug = key.repo_slug();
+                if snap.pr.state.is_active()
+                    && eligible_maint
+                        .iter()
+                        .any(|repo| repo.eq_ignore_ascii_case(&slug))
+                {
+                    active_key_set.insert(key.clone());
+                }
+            }
+        }
         let active_keys: Vec<PrKey> = active_key_set.into_iter().collect();
         let _ = self.store.delete_snapshots_except(active_keys).await?;
 
@@ -5286,7 +5906,7 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             .filter(|key| !detailed_keys.contains_key(*key))
             .count();
         let prev_meta = self.store.load_refresh_metadata().await?;
-        let last_complete_refresh_at = if deferred_changed_count == 0 {
+        let last_complete_refresh_at = if deferred_changed_count == 0 && !discovery_incomplete {
             Some(now_wall)
         } else {
             prev_meta.last_complete_refresh_at
@@ -5339,7 +5959,7 @@ impl<R: GitHubReader, C: Clock> RefreshEngine<R, C> {
             "finished two-step read-only GitHub refresh"
         );
 
-        if deferred_changed_count > 0 {
+        if deferred_changed_count > 0 || discovery_incomplete {
             return Ok(RefreshOutcome::Partial {
                 snapshots,
                 overview_count: overview_by_key.len(),
@@ -5526,6 +6146,8 @@ mod tests {
             review_count: 1,
             thread_count: 2,
             comment_count: 0,
+            author_association: None,
+            is_cross_repository: false,
         }
     }
 
@@ -5571,6 +6193,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: item.author_association,
+            is_cross_repository: item.is_cross_repository,
             timeline: Vec::new(),
         }
     }
@@ -5944,6 +6569,8 @@ mod tests {
                 remaining: 4_800,
                 reset_at: Some(ts(t0.as_second() + 3_600)),
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader
     }
@@ -6094,6 +6721,8 @@ mod tests {
                 remaining: 4_800,
                 reset_at: Some(ts(t0.as_second() + 3_600)),
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         let mut engine = RefreshEngine::new(reader.clone(), store, FakeClock::new(t0));
@@ -6152,6 +6781,8 @@ mod tests {
                 remaining: 4_798,
                 reset_at: Some(ts(t0.as_second() + 3_600)),
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.reset_call_log();
         let out3 = engine
@@ -6191,6 +6822,8 @@ mod tests {
                 remaining: 420,
                 reset_at: Some(ts(t0.as_second() + 1_800)),
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail_rate_limit(RateLimitInfo {
             cost: 1,
@@ -6968,6 +7601,8 @@ mod tests {
                 remaining: 4_750,
                 reset_at: Some(ts(t1.as_second() + 3_600)),
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         // Initial spend = 6 (overview 2 + batch1 2 + batch2 2). Add 390 -> 396.
@@ -7045,7 +7680,7 @@ mod tests {
                 Err(GitHubError::InvalidInput(_))
             ));
             let err = cli_reader
-                .fetch_overview(&owners, &[bad_bot.to_owned()], &repos)
+                .fetch_overview(&owners, &[bad_bot.to_owned()], &repos, &[])
                 .await
                 .expect_err("malicious bot must fail before spawning gh");
             assert!(matches!(err, GitHubError::InvalidInput(_)));
@@ -7058,10 +7693,15 @@ mod tests {
                 Err(GitHubError::InvalidInput(_))
             ));
             let err = cli_reader
-                .fetch_overview(&owners, &[], &[bad_repo.to_owned()])
+                .fetch_overview(&owners, &[], &[bad_repo.to_owned()], &[])
                 .await
                 .expect_err("malicious repo must fail before spawning gh");
             assert!(matches!(err, GitHubError::InvalidInput(_)));
+            let maint_err = cli_reader
+                .fetch_overview(&owners, &[], &[], &[bad_repo.to_owned()])
+                .await
+                .expect_err("malicious maintainer repo must fail before spawning gh");
+            assert!(matches!(maint_err, GitHubError::InvalidInput(_)));
         }
 
         let mut engine = RefreshEngine::new(cli_reader, store.clone(), FakeClock::new(t0));
@@ -7095,6 +7735,8 @@ mod tests {
                 remaining: 4_800,
                 reset_at: Some(ts(at.as_second() + 3_600)),
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
     }
 
@@ -7687,6 +8329,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         }
     }
@@ -8137,6 +8782,7 @@ mod tests {
             _owners: &'a [String],
             _update_bots: &'a [String],
             _configured_repos: &'a [String],
+            _maintainer_repos: &'a [String],
         ) -> BoxFuture<'a, Result<OverviewResponse, GitHubError>> {
             Box::pin(async { Err(GitHubError::Offline("unused".to_owned())) })
         }
@@ -9095,6 +9741,7 @@ mod tests {
                 &["acme".to_owned()],
                 &[],
                 &["acme/web-app".to_owned(), "acme/api".to_owned()],
+                &[],
             )
             .await
             .expect("configured overview");
@@ -9120,7 +9767,7 @@ mod tests {
         )]));
         let reader2 = GhCliReader::new(runner2.clone());
         let resp2 = reader2
-            .fetch_overview(&["acme".to_owned()], &[], &[])
+            .fetch_overview(&["acme".to_owned()], &[], &[], &[])
             .await
             .expect("minimal overview");
         let slugs2: Vec<String> = resp2.items.iter().map(|i| i.key.slug()).collect();
@@ -9171,6 +9818,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn refresh_preserves_active_session_bot_pr_when_repo_removed_and_prunes_after_stop() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = SqliteStore::open(dir.path().join("riposte.db"))
@@ -9195,6 +9843,8 @@ mod tests {
                 remaining: 4_900,
                 reset_at: Some(ts(t0.as_second() + 3_600)),
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
 
         let mut engine = RefreshEngine::new(reader.clone(), store.clone(), FakeClock::new(t0));
@@ -9242,6 +9892,8 @@ mod tests {
                 remaining: 4_899,
                 reset_at: Some(ts(t0.as_second() + 3_600)),
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         let _ = engine
             .refresh(&owners, &[], &[], RefreshTrigger::Scheduled, true)
@@ -9258,6 +9910,7 @@ mod tests {
             viewer: &viewer,
             teams: &[],
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
@@ -9349,6 +10002,7 @@ mod tests {
             viewer: &viewer,
             teams: &[],
             configured_repos: &[],
+            maintainer_repos: &[],
             update_bots: &[],
             calendar: &cal,
             respond_within_secs: riposte_core::board::DEFAULT_RESPOND_WITHIN_SECS,
@@ -9750,8 +10404,11 @@ mod tests {
             "squashMergeAllowed",
             "rebaseMergeAllowed",
             "viewerDefaultMergeMethod",
+            "viewerPermission",
             "isMergeQueueEnabled",
             "isInMergeQueue",
+            "isCrossRepository",
+            "authorAssociation",
         ] {
             assert!(doc.contains(field), "detail query missing {field}");
         }
@@ -9761,6 +10418,7 @@ mod tests {
                 "rateLimit": { "cost": 1, "remaining": 4999, "resetAt": "2026-03-18T15:00:00Z" },
                 "pr0": {
                     "defaultBranchRef": { "name": "main" },
+                    "viewerPermission": "ADMIN",
                     "mergeCommitAllowed": false,
                     "squashMergeAllowed": true,
                     "rebaseMergeAllowed": false,
@@ -9780,6 +10438,8 @@ mod tests {
                         "reviewDecision": "APPROVED",
                         "isMergeQueueEnabled": true,
                         "isInMergeQueue": false,
+                        "isCrossRepository": true,
+                        "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
                         "author": { "__typename": "User", "login": "jonas" },
                         "reviews": { "pageInfo": { "hasPreviousPage": false }, "nodes": [] },
                         "reviewRequests": { "totalCount": 0, "pageInfo": { "hasNextPage": false }, "nodes": [] },
@@ -9804,5 +10464,445 @@ mod tests {
         );
         assert!(pr.merge_queue_enabled);
         assert!(!pr.in_merge_queue);
+        assert_eq!(pr.viewer_permission, Some(ViewerPermission::Admin));
+        assert_eq!(
+            pr.author_association,
+            Some(AuthorAssociation::FirstTimeContributor)
+        );
+        assert!(pr.is_cross_repository);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn overview_maintainer_bucket_discovers_external_prs_dedupes_bots_and_post_filters() {
+        let ok_json = |v: &serde_json::Value| {
+            Ok(ProgramOutput {
+                status_code: 0,
+                stdout: serde_json::to_vec(v).expect("json"),
+                stderr: Vec::new(),
+            })
+        };
+
+        let sample_ext_node = |repo: &str, number: u64, title: &str| {
+            serde_json::json!({
+                "number": number,
+                "title": title,
+                "state": "OPEN",
+                "isDraft": false,
+                "createdAt": "2026-12-21T10:00:00Z",
+                "updatedAt": "2026-12-21T11:00:00Z",
+                "mergedAt": null,
+                "baseRefName": "main",
+                "headRefOid": "3f9c2ab49786adc0a21b56c0a556ea2193eb5d10",
+                "mergeStateStatus": "CLEAN",
+                "reviewDecision": null,
+                "author": { "__typename": "User", "login": "aiko" },
+                "repository": {
+                    "name": repo,
+                    "owner": { "login": "acme" },
+                    "defaultBranchRef": { "name": "main" }
+                },
+                "commits": { "nodes": [] },
+                "reviews": { "totalCount": 0 },
+                "reviewThreads": { "totalCount": 0 },
+                "comments": { "totalCount": 0 }
+            })
+        };
+
+        // 1. Mixed repos: design-kit is maintainer=true, web-app is not -> 5 buckets, botPrs excludes design-kit.
+        let payload_mixed = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 3, "remaining": 4940, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "botPrs": { "nodes": [] },
+                "maintainerPrs": {
+                    "nodes": [
+                        sample_ext_node("design-kit", 42, "External PR"),
+                        sample_ext_node("web-app", 99, "Unmaintained PR must be post-filtered")
+                    ]
+                }
+            }
+        });
+        let runner1 = Arc::new(RecordingScriptedRunner::new(vec![ok_json(&payload_mixed)]));
+        let reader1 = GhCliReader::new(runner1.clone());
+        let resp1 = reader1
+            .fetch_overview(
+                &["acme".to_owned()],
+                &[],
+                &["acme/web-app".to_owned(), "acme/design-kit".to_owned()],
+                &["acme/design-kit".to_owned()],
+            )
+            .await
+            .expect("mixed overview");
+        let slugs1: Vec<String> = resp1.items.iter().map(|i| i.key.slug()).collect();
+        assert_eq!(slugs1, vec!["acme/design-kit#42"]);
+        assert!(!resp1.items[0].viewer_involved);
+        let args1 = runner1.specs()[0].args.join(" ");
+        assert!(args1.contains("maintainerPrs:"));
+        assert!(args1.contains("maintainerQuery=is:pr is:open repo:acme/design-kit "));
+        assert!(args1.contains("botPrs:"));
+        assert!(args1.contains("botQuery=is:pr is:open repo:acme/web-app "));
+        assert!(
+            !args1.contains("botQuery=is:pr is:open repo:acme/web-app repo:acme/design-kit"),
+            "botPrs must exclude repos already covered by maintainerPrs: {args1}"
+        );
+
+        // 2. All configured repos are maintainer=true -> omits botPrs, keeping 4 buckets.
+        let payload_maint_only = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 2, "remaining": 4938, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "maintainerPrs": {
+                    "nodes": [sample_ext_node("design-kit", 42, "External PR")]
+                }
+            }
+        });
+        let runner2 = Arc::new(RecordingScriptedRunner::new(vec![ok_json(
+            &payload_maint_only,
+        )]));
+        let reader2 = GhCliReader::new(runner2.clone());
+        let resp2 = reader2
+            .fetch_overview(
+                &["acme".to_owned()],
+                &[],
+                &["acme/design-kit".to_owned()],
+                &["acme/design-kit".to_owned()],
+            )
+            .await
+            .expect("maintainer-only overview");
+        assert_eq!(resp2.items.len(), 1);
+        let args2 = runner2.specs()[0].args.join(" ");
+        assert!(args2.contains("maintainerPrs:"));
+        assert!(
+            !args2.contains("botPrs:"),
+            "maintainer-only setup must omit redundant botPrs bucket: {args2}"
+        );
+
+        // 3. Past 256 chars, maintainer query falls back to owner qualifier and post-filters.
+        let many_maint: Vec<String> = (1..=15)
+            .map(|i| format!("acme/maintained-open-source-repository-{i:02}"))
+            .collect();
+        let fallback_q = build_maintainer_search_query(&["acme".to_owned()], &many_maint)
+            .expect("fallback maint query")
+            .expect("non-empty maint fallback");
+        assert!(
+            fallback_q.contains("user:acme") && !fallback_q.contains("repo:acme/"),
+            "expected owner fallback past 256 chars, got: {fallback_q}"
+        );
+
+        // 4. Overview decoding preserves isCrossRepository and authorAssociation onto
+        //    to_overview_pull_request so external-fork finish clamping works before detail loads.
+        let payload_with_fork = serde_json::json!({
+            "data": {
+                "viewer": { "login": "jonas" },
+                "rateLimit": { "cost": 2, "remaining": 4930, "resetAt": "2026-12-21T13:00:00Z" },
+                "authored": { "nodes": [] },
+                "reviewRequested": { "nodes": [] },
+                "reviewed": { "nodes": [] },
+                "maintainerPrs": {
+                    "nodes": [{
+                        "number": 99,
+                        "title": "External fork overview PR",
+                        "state": "OPEN",
+                        "isDraft": false,
+                        "createdAt": "2026-12-21T10:00:00Z",
+                        "updatedAt": "2026-12-21T10:05:00Z",
+                        "mergedAt": null,
+                        "baseRefName": "main",
+                        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "isCrossRepository": true,
+                        "authorAssociation": "FIRST_TIME_CONTRIBUTOR",
+                        "author": { "__typename": "User", "login": "aiko" },
+                        "repository": {
+                            "name": "design-kit",
+                            "owner": { "login": "acme" },
+                            "defaultBranchRef": { "name": "main" }
+                        },
+                        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "SUCCESS" } } }] },
+                        "reviews": { "totalCount": 0 },
+                        "reviewThreads": { "totalCount": 0 },
+                        "comments": { "totalCount": 0 }
+                    }]
+                }
+            }
+        });
+        let parsed = parse_overview_payload_with_maintainers(
+            &payload_with_fork,
+            &["acme".to_owned()],
+            &[],
+            &["acme/design-kit".to_owned()],
+            &["acme/design-kit".to_owned()],
+        )
+        .expect("parse overview fork metadata");
+        assert_eq!(parsed.items.len(), 1);
+        assert!(parsed.items[0].is_cross_repository);
+        assert_eq!(
+            parsed.items[0].author_association,
+            Some(AuthorAssociation::FirstTimeContributor)
+        );
+        let overview_pr = parsed.items[0].to_overview_pull_request();
+        assert!(!overview_pr.detail_loaded);
+        assert!(overview_pr.is_cross_repository);
+        assert_eq!(
+            overview_pr.author_association,
+            Some(AuthorAssociation::FirstTimeContributor)
+        );
+        assert!(riposte_core::pull::is_external_contributor_pr(&overview_pr));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn maintainer_overview_pagination_loads_beyond_50_and_preserves_cached_prs_when_incomplete()
+     {
+        // 1. Read-only paginated query validation & page payload parsing + post-filtering.
+        let page_query = build_maintainer_overview_page_query().expect("read-only page query");
+        assert!(page_query.as_str().contains("pageInfo"));
+        assert!(page_query.as_str().contains("after: $after"));
+
+        let page_payload = serde_json::json!({
+            "data": {
+                "rateLimit": { "cost": 1, "remaining": 4920, "resetAt": "2026-12-21T13:00:00Z" },
+                "maintainerPrs": {
+                    "pageInfo": { "hasNextPage": false, "endCursor": null },
+                    "nodes": [
+                        {
+                            "number": 43,
+                            "title": "Page 2 external PR",
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "createdAt": "2026-12-20T10:00:00Z",
+                            "updatedAt": "2026-12-20T11:00:00Z",
+                            "mergedAt": null,
+                            "baseRefName": "main",
+                            "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": null,
+                            "isCrossRepository": true,
+                            "authorAssociation": "CONTRIBUTOR",
+                            "author": { "__typename": "User", "login": "aiko" },
+                            "repository": {
+                                "name": "design-kit",
+                                "owner": { "login": "acme" },
+                                "defaultBranchRef": { "name": "main" }
+                            },
+                            "commits": { "nodes": [] },
+                            "reviews": { "totalCount": 0 },
+                            "reviewThreads": { "totalCount": 0 },
+                            "comments": { "totalCount": 0 }
+                        },
+                        {
+                            "number": 77,
+                            "title": "Unmaintained repo PR filtered out",
+                            "state": "OPEN",
+                            "isDraft": false,
+                            "createdAt": "2026-12-20T10:00:00Z",
+                            "updatedAt": "2026-12-20T11:00:00Z",
+                            "mergedAt": null,
+                            "baseRefName": "main",
+                            "headRefOid": "cccccccccccccccccccccccccccccccccccccccc",
+                            "mergeStateStatus": "CLEAN",
+                            "reviewDecision": null,
+                            "author": { "__typename": "User", "login": "aiko" },
+                            "repository": {
+                                "name": "web-app",
+                                "owner": { "login": "acme" },
+                                "defaultBranchRef": { "name": "main" }
+                            },
+                            "commits": { "nodes": [] },
+                            "reviews": { "totalCount": 0 },
+                            "reviewThreads": { "totalCount": 0 },
+                            "comments": { "totalCount": 0 }
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed_page = parse_maintainer_overview_page_payload(
+            &page_payload,
+            &["acme".to_owned()],
+            &["acme/design-kit".to_owned()],
+        )
+        .expect("parse maintainer page");
+        assert!(!parsed_page.has_next_page);
+        assert!(parsed_page.next_cursor.is_none());
+        let page_slugs: Vec<String> = parsed_page.items.iter().map(|i| i.key.slug()).collect();
+        assert_eq!(page_slugs, vec!["acme/design-kit#43"]);
+
+        // 2. Multi-page pagination in RefreshEngine merges page 2 PRs and completes cleanly.
+        let t0 = ts(1_766_500_000);
+        let dir1 = tempfile::tempdir().expect("tempdir");
+        let store1 = SqliteStore::open(dir1.path().join("riposte.db"))
+            .await
+            .expect("store1");
+        let reader1 = FixtureReader::new(Viewer::new("jonas"));
+        let item_p1 = make_overview_item("acme/design-kit#42", "Page 1 PR", "aiko", t0);
+        let item_p2 = make_overview_item("acme/design-kit#43", "Page 2 PR", "aiko", t0);
+        reader1.set_detail(make_detail_pr(&item_p1));
+        reader1.set_detail(make_detail_pr(&item_p2));
+        reader1.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![item_p1.clone()],
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_900,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+            maintainer_next_cursor: Some("cursor-page-2".to_owned()),
+            maintainer_discovery_incomplete: true,
+        });
+        reader1.set_maintainer_overview_pages(vec![MaintainerOverviewPageResponse {
+            items: vec![item_p2.clone()],
+            next_cursor: None,
+            has_next_page: false,
+            rate_limit: RateLimitInfo {
+                cost: 1,
+                remaining: 4_899,
+                reset_at: Some(ts(t0.as_second() + 3_600)),
+            },
+        }]);
+
+        let mut engine1 = RefreshEngine::new(reader1.clone(), store1.clone(), FakeClock::new(t0));
+        let out1 = engine1
+            .refresh_with_maintainers(
+                &["acme".to_owned()],
+                &["renovate".to_owned()],
+                &["acme/design-kit".to_owned()],
+                &["acme/design-kit".to_owned()],
+                RefreshTrigger::Scheduled,
+                true,
+            )
+            .await
+            .expect("paginated refresh");
+        assert!(matches!(out1, RefreshOutcome::Completed { .. }));
+        assert_eq!(reader1.maintainer_page_calls(), 1);
+        let slugs1: Vec<String> = store1
+            .load_snapshots()
+            .await
+            .expect("snaps")
+            .into_iter()
+            .map(|s| s.pr.key.slug())
+            .collect();
+        assert_eq!(slugs1, vec!["acme/design-kit#42", "acme/design-kit#43"]);
+        assert_eq!(
+            store1
+                .load_refresh_metadata()
+                .await
+                .expect("meta")
+                .last_complete_refresh_at,
+            Some(t0)
+        );
+
+        // 3. Incomplete discovery (page cap / missing cursor) preserves unseen cached open PRs
+        //    (including bot PRs) in maintained repos, prunes non-maintained repos, returns
+        //    RefreshOutcome::Partial, and does NOT advance last_complete_refresh_at.
+        let t1 = ts(1_766_500_300);
+        let dir2 = tempfile::tempdir().expect("tempdir");
+        let store2 = SqliteStore::open(dir2.path().join("riposte.db"))
+            .await
+            .expect("store2");
+        let older_bot_item = make_overview_item(
+            "acme/design-kit#10",
+            "Update lodash to 5.0",
+            "renovate[bot]",
+            t0,
+        );
+        let stale_unmaintained = make_overview_item("acme/web-app#88", "Old closed PR", "mina", t0);
+        store2
+            .upsert_snapshot(StoredSnapshot {
+                pr: make_detail_pr(&older_bot_item),
+                overview_fingerprint: older_bot_item.fingerprint(),
+                updated_at: t0,
+                detail_refreshed_at: Some(t0),
+            })
+            .await
+            .expect("seed bot pr");
+        store2
+            .upsert_snapshot(StoredSnapshot {
+                pr: make_detail_pr(&stale_unmaintained),
+                overview_fingerprint: stale_unmaintained.fingerprint(),
+                updated_at: t0,
+                detail_refreshed_at: Some(t0),
+            })
+            .await
+            .expect("seed unmaintained pr");
+        store2
+            .save_refresh_metadata(RefreshMetadata {
+                last_complete_refresh_at: Some(t0),
+                rate_limit_remaining: Some(4_900),
+                rate_limit_reset_at: None,
+                offline_since: None,
+                viewer_login: Some("jonas".to_owned()),
+                viewer_teams: Vec::new(),
+            })
+            .await
+            .expect("seed meta");
+
+        let reader2 = FixtureReader::new(Viewer::new("jonas"));
+        reader2.set_detail(make_detail_pr(&item_p1));
+        reader2.set_overview(OverviewResponse {
+            viewer: Viewer::new("jonas"),
+            items: vec![item_p1],
+            rate_limit: RateLimitInfo {
+                cost: 2,
+                remaining: 4_890,
+                reset_at: Some(ts(t1.as_second() + 3_600)),
+            },
+            // Truncated page with missing cursor forces incomplete discovery.
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: true,
+        });
+
+        let mut engine2 = RefreshEngine::new(reader2, store2.clone(), FakeClock::new(t1));
+        let out2 = engine2
+            .refresh_with_maintainers(
+                &["acme".to_owned()],
+                &["renovate".to_owned()],
+                &["acme/web-app".to_owned(), "acme/design-kit".to_owned()],
+                &["Acme/Design-Kit".to_owned()],
+                RefreshTrigger::Scheduled,
+                true,
+            )
+            .await
+            .expect("partial refresh");
+        assert!(
+            matches!(out2, RefreshOutcome::Partial { .. }),
+            "incomplete maintainer discovery must return Partial, got {out2:?}"
+        );
+        let slugs2: Vec<String> = store2
+            .load_snapshots()
+            .await
+            .expect("snaps2")
+            .into_iter()
+            .map(|s| s.pr.key.slug())
+            .collect();
+        assert!(
+            slugs2.contains(&"acme/design-kit#10".to_owned()),
+            "unseen open bot PR in maintained repo must be preserved: {slugs2:?}"
+        );
+        assert!(
+            slugs2.contains(&"acme/design-kit#42".to_owned()),
+            "discovered PR must be persisted: {slugs2:?}"
+        );
+        assert!(
+            !slugs2.contains(&"acme/web-app#88".to_owned()),
+            "unseen PR in non-maintained repo must still be pruned: {slugs2:?}"
+        );
+        assert_eq!(
+            store2
+                .load_refresh_metadata()
+                .await
+                .expect("meta2")
+                .last_complete_refresh_at,
+            Some(t0),
+            "incomplete maintainer discovery must not advance last_complete_refresh_at"
+        );
     }
 }

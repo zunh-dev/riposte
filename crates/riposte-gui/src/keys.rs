@@ -390,14 +390,17 @@ impl Inbox {
                 if item.group == AttentionGroup::DoneToday {
                     return Explain("This PR is already merged.");
                 }
-                if decisions::can_direct_merge(d, item, self.snapshot.captured_at) {
+                if decisions::can_direct_merge(&self.snapshot, d, item) {
                     return Show(decisions::open_merge_dialog(d));
                 }
                 if session.is_some() {
                     return Explain("An active agent session is already handling this PR.");
                 }
-                if item.role != riposte_core::agent::Role::Author {
-                    return Explain("Direct merge is only available for your own PRs.");
+                if item.role == riposte_core::agent::Role::Lander {
+                    return Explain("Use Flèche to review and merge bot updates.");
+                }
+                if !item.viewer_can_land {
+                    return Explain("Direct merge is only available when you can merge this PR.");
                 }
                 return Explain("This PR is not ready to merge yet.");
             }
@@ -405,7 +408,7 @@ impl Inbox {
                 if let Some(q) = &d.open_question {
                     return Show(Dialog::Ask(Box::new(q.clone()), provider));
                 }
-                if decisions::can_direct_merge(d, item, self.snapshot.captured_at) {
+                if decisions::can_direct_merge(&self.snapshot, d, item) {
                     return Details;
                 }
                 let Some(kind) = primary
@@ -539,7 +542,11 @@ impl Inbox {
                 Send(UserAction::StopSession { target: t.clone() })
             }
             (Dialog::Launch(key, kind, p), K::Confirm) => {
-                launch(key, *kind, Some(*p), FinishMode::Auto)
+                if launcher::launch_permission_pending(&self.snapshot, key, *kind) {
+                    Explain("Refresh PR permissions before starting Attack with Auto.")
+                } else {
+                    launch(key, *kind, Some(*p), FinishMode::Auto)
+                }
             }
             (Dialog::Quit, K::Confirm) if !self.busy() => ConfirmQuit,
             (Dialog::Notices, K::Acknowledge) => {

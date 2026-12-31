@@ -2142,6 +2142,13 @@ mod tests {
             .expect("attack skill");
         assert!(attack.content.contains("git worktree"));
         assert!(attack.content.contains("Never push commits"));
+        assert!(attack.content.contains("Origin: external fork"));
+        assert!(
+            attack
+                .content
+                .contains("Landing: maintainer (you can merge)")
+        );
+        assert!(attack.content.contains("approve_and_merge"));
 
         let defend = assets
             .iter()
@@ -2150,6 +2157,11 @@ mod tests {
         assert!(defend.content.contains("Draft guardrail"));
         assert!(defend.content.contains("Stacked PR guardrail"));
         assert!(defend.content.contains("--match-head-commit"));
+        assert!(
+            defend
+                .content
+                .contains("Landing: maintainer (read-only — you cannot merge)")
+        );
 
         let fleche = assets
             .iter()
@@ -2506,12 +2518,14 @@ mod tests {
     fn extract_toml_code_blocks(markdown: &str) -> Vec<String> {
         let mut blocks = Vec::new();
         let mut in_toml = false;
+        let mut fence_indent = 0usize;
         let mut current = String::new();
         for line in markdown.lines() {
             let trimmed = line.trim();
             if !in_toml {
                 if trimmed == "```toml" {
                     in_toml = true;
+                    fence_indent = line.len().saturating_sub(line.trim_start().len());
                     current.clear();
                 }
                 continue;
@@ -2521,9 +2535,10 @@ mod tests {
                 blocks.push(std::mem::take(&mut current));
                 continue;
             }
-            // Strip common list-item indentation from fenced code blocks inside bullet items.
-            let unindented = line.strip_prefix("     ").unwrap_or(line);
-            current.push_str(unindented);
+            // Strip up to the opening fence's leading spaces from fenced code blocks in lists.
+            let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+            let strip = leading_spaces.min(fence_indent);
+            current.push_str(&line[strip..]);
             current.push('\n');
         }
         blocks
@@ -2534,17 +2549,25 @@ mod tests {
         use riposte_core::agent::{HoldActionKind, Role};
 
         let assets = load_embedded_skills();
-        let cases = [
-            (SkillName::Attack, Role::Reviewer, HoldActionKind::Approve),
-            (SkillName::Defend, Role::Author, HoldActionKind::Merge),
+        let cases: [(SkillName, Role, &[HoldActionKind]); 3] = [
+            (
+                SkillName::Attack,
+                Role::Reviewer,
+                &[
+                    HoldActionKind::Approve,
+                    HoldActionKind::ApproveAndMerge,
+                    HoldActionKind::Merge,
+                ],
+            ),
+            (SkillName::Defend, Role::Author, &[HoldActionKind::Merge]),
             (
                 SkillName::Fleche,
                 Role::Lander,
-                HoldActionKind::ApproveAndMerge,
+                &[HoldActionKind::ApproveAndMerge, HoldActionKind::Approve],
             ),
         ];
 
-        for (skill_name, role, expected_action) in cases {
+        for (skill_name, role, expected_actions) in cases {
             let asset = assets
                 .iter()
                 .find(|a| a.name == skill_name)
@@ -2558,10 +2581,36 @@ mod tests {
                 !blocks.is_empty(),
                 "{skill_name} must document at least one fenced TOML hold plan example"
             );
+            let mut seen = Vec::new();
             for block in blocks {
                 let parsed = crate::flows::parse_hold_plan_input(&block, role)
                     .expect("TOML hold example in embedded SKILL.md must parse cleanly");
-                assert_eq!(parsed.action_kind, expected_action);
+                assert!(
+                    expected_actions.contains(&parsed.action_kind),
+                    "unexpected action {:?} in {skill_name}",
+                    parsed.action_kind
+                );
+                seen.push(parsed.action_kind);
+            }
+            for expected in expected_actions {
+                assert!(
+                    seen.contains(expected),
+                    "{skill_name} must document a fenced TOML hold example for {expected:?}"
+                );
+            }
+            if skill_name == SkillName::Fleche {
+                assert!(
+                    asset
+                        .content
+                        .contains("Landing: maintainer (read-only — you cannot merge)"),
+                    "fleche/SKILL.md must document read-only approval-only handling"
+                );
+            }
+            if skill_name == SkillName::Attack {
+                assert!(
+                    asset.content.contains("omit `review` and `review_lines`"),
+                    "attack/SKILL.md must instruct omitting review fields for merge-only holds"
+                );
             }
         }
     }

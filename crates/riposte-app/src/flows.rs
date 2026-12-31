@@ -24,11 +24,12 @@ use riposte_core::agent::{
 };
 use riposte_core::clean::{clean_multiline, clean_single_line};
 use riposte_core::pull::{
-    Blocker, CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey,
+    Blocker, CheckConclusion, CheckStatus, LandingOwner, Mergeability, PrEvent, PrEventKind, PrKey,
     PrLifecycleState, PrNews, PullRequest, ReadinessItem, ReadinessState, ReviewDecision,
-    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, UnstableChecksState, Viewer, blockers,
-    classify_unstable_checks, condense_history_events, count_rounds, detect_news, is_stacked_base,
-    readiness_items, review_progress, summarize_pending_reviews,
+    ReviewProgress, ReviewTarget, ReviewVerdict, SeenMarker, UnstableChecksState, Viewer,
+    ViewerPermission, blockers, classify_unstable_checks, condense_history_events, count_rounds,
+    detect_news, is_external_contributor_pr, is_stacked_base, landing_owner, readiness_items,
+    review_progress, summarize_pending_reviews, viewer_can_land,
 };
 use riposte_core::week::{WorkingCalendar, format_duration_words};
 use thiserror::Error;
@@ -664,12 +665,15 @@ pub struct StateRequest {
     pub all: bool,
     /// Viewer login/teams used for direct and team review-request matching.
     pub viewer: Viewer,
+    /// Repositories configured with `maintainer = true` in `[[repo]]`.
+    pub maintainer_repos: Vec<String>,
     /// Provider and session identity from flags/environment.
     pub session_ctx: SessionContext,
 }
 
 /// Structured output returned by [`run_state`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct StateReport {
     /// Linked local session updated in SQLite.
     pub session: StoredSession,
@@ -677,6 +681,12 @@ pub struct StateReport {
     pub pr: PullRequest,
     /// Role evaluated.
     pub role: Role,
+    /// Responsibility for merging this pull request (`author` or `maintainer`).
+    pub landing_owner: LandingOwner,
+    /// Whether the viewer is responsible for and permitted to merge this pull request.
+    pub viewer_can_land: bool,
+    /// Whether the pull request comes from an external contributor outside repo membership.
+    pub is_external_contributor: bool,
     /// Whether `--all` was requested.
     pub all: bool,
     /// Whether data fell back to SQLite cache due to rolling budget cap.
@@ -792,10 +802,18 @@ pub async fn run_state(
             .await?;
     }
 
+    let pr_landing_owner = landing_owner(&pr, request.role, &request.maintainer_repos);
+    let can_land = viewer_can_land(&pr, request.role, &request.maintainer_repos);
+    let external_contributor =
+        (pr.is_cross_repository || request.role != Role::Lander) && is_external_contributor_pr(&pr);
+
     Ok(StateReport {
         session,
         pr,
         role: request.role,
+        landing_owner: pr_landing_owner,
+        viewer_can_land: can_land,
+        is_external_contributor: external_contributor,
         all: request.all,
         from_cache,
         news,
@@ -941,6 +959,20 @@ pub fn format_state_report(report: &StateReport) -> String {
         clean_single_line(&report.pr.base_branch),
         clean_single_line(&report.pr.default_branch),
     );
+    let landing_line = match (report.landing_owner, report.viewer_can_land) {
+        (LandingOwner::Maintainer, true) => "Landing: maintainer (you can merge)",
+        (LandingOwner::Maintainer, false) => "Landing: maintainer (read-only — you cannot merge)",
+        (LandingOwner::Author, _) => "Landing: author",
+    };
+    let _ = writeln!(out, "{landing_line}");
+    if report.role != Role::Author && report.is_external_contributor {
+        let origin = if report.pr.is_cross_repository {
+            "Origin: external fork (untrusted code — review statically before running local commands)"
+        } else {
+            "Origin: external contributor (untrusted code — review statically before running local commands)"
+        };
+        let _ = writeln!(out, "{origin}");
+    }
     if report.from_cache {
         let _ = writeln!(
             out,
@@ -3273,15 +3305,43 @@ pub async fn verify_hold_revision(
     tracker: Option<&HoldVerificationTracker>,
     now: Timestamp,
 ) -> Result<HoldVerificationOutcome, FlowError> {
-    verify_hold_revision_internal(store, hold, observation, tracker, now, false).await
+    verify_hold_revision_internal(store, hold, observation, tracker, None, &[], now, false).await
 }
 
-#[allow(clippy::too_many_lines)]
+/// Verifies a specific `(hold.id, hold.revision)` against a SQLite-sequenced read observation
+/// using configured `maintainer_repos` for reviewer merge-hold eligibility checks.
+///
+/// # Errors
+/// Returns [`FlowError::Store`] if SQLite reads or updates fail.
+pub async fn verify_hold_revision_with_maintainers(
+    store: &StoreHandle,
+    hold: &HoldRecord,
+    observation: HoldReadObservation,
+    tracker: Option<&HoldVerificationTracker>,
+    maintainer_repos: &[String],
+    now: Timestamp,
+) -> Result<HoldVerificationOutcome, FlowError> {
+    verify_hold_revision_internal(
+        store,
+        hold,
+        observation,
+        tracker,
+        None,
+        maintainer_repos,
+        now,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn verify_hold_revision_internal(
     store: &StoreHandle,
     hold: &HoldRecord,
     observation: HoldReadObservation,
     tracker: Option<&HoldVerificationTracker>,
+    role_override: Option<Role>,
+    maintainer_repos: &[String],
     now: Timestamp,
     allow_approved_recheck: bool,
 ) -> Result<HoldVerificationOutcome, FlowError> {
@@ -3391,7 +3451,19 @@ async fn verify_hold_revision_internal(
         });
     }
 
-    let evaluated = evaluate_fresh_hold_read(&current, observation.result.clone())?;
+    let effective_role = match role_override {
+        Some(role) => Some(role),
+        None => store
+            .load_session(current.record.session_id.clone())
+            .await?
+            .map(|s| s.role),
+    };
+    let evaluated = evaluate_fresh_hold_read(
+        &current,
+        observation.result.clone(),
+        effective_role,
+        maintainer_repos,
+    )?;
 
     let apply_outcome = store
         .apply_hold_verification(
@@ -3507,6 +3579,8 @@ struct EvaluatedHoldRead {
 fn evaluate_fresh_hold_read(
     stored: &StoredHold,
     result: HoldReadResult,
+    role: Option<Role>,
+    maintainer_repos: &[String],
 ) -> Result<EvaluatedHoldRead, FlowError> {
     match result {
         HoldReadResult::Deferred => Ok(EvaluatedHoldRead {
@@ -3531,7 +3605,7 @@ fn evaluate_fresh_hold_read(
         }),
         HoldReadResult::Detail(Some(pr)) => {
             let (verification, readiness_evidence, fresh_readiness_fingerprint) =
-                evaluate_pr_against_hold(stored, &pr)?;
+                evaluate_pr_against_hold(stored, &pr, role, maintainer_repos)?;
             Ok(EvaluatedHoldRead {
                 verification,
                 readiness_evidence,
@@ -3546,6 +3620,8 @@ fn evaluate_fresh_hold_read(
 fn evaluate_pr_against_hold(
     stored: &StoredHold,
     pr: &PullRequest,
+    role: Option<Role>,
+    maintainer_repos: &[String],
 ) -> Result<
     (
         HoldVerification,
@@ -3555,7 +3631,7 @@ fn evaluate_pr_against_hold(
     FlowError,
 > {
     let hold = &stored.record;
-    if let Some(early) = check_hold_lifecycle_head_and_base(hold, pr) {
+    if let Some(early) = check_hold_lifecycle_head_and_base(hold, pr, role, maintainer_repos) {
         return Ok((early, hold.readiness_evidence.clone(), None));
     }
 
@@ -3738,6 +3814,8 @@ fn evaluate_pr_against_hold(
 fn check_hold_lifecycle_head_and_base(
     hold: &HoldRecord,
     pr: &PullRequest,
+    role: Option<Role>,
+    maintainer_repos: &[String],
 ) -> Option<HoldVerification> {
     if pr.state != PrLifecycleState::Open {
         return Some(HoldVerification::Superseded {
@@ -3758,6 +3836,27 @@ fn check_hold_lifecycle_head_and_base(
         hold.action_kind,
         HoldActionKind::Merge | HoldActionKind::ApproveAndMerge
     ) {
+        match role {
+            Some(Role::Reviewer) => {
+                // Reviewer merge / approve_and_merge holds require maintainer landing ownership
+                // AND affirmative merge permission (`Admin`, `Maintain`, or `Write`).
+                if !viewer_can_land(pr, Role::Reviewer, maintainer_repos) {
+                    return Some(HoldVerification::Superseded {
+                        reason: StaleReason::PlanChanged,
+                    });
+                }
+            }
+            Some(Role::Author | Role::Lander) | None => {
+                if matches!(
+                    pr.viewer_permission,
+                    Some(ViewerPermission::Read | ViewerPermission::Triage)
+                ) {
+                    return Some(HoldVerification::Superseded {
+                        reason: StaleReason::PlanChanged,
+                    });
+                }
+            }
+        }
         if is_stacked_base(pr) {
             return Some(HoldVerification::Superseded {
                 reason: StaleReason::PlanChanged,
@@ -3929,15 +4028,45 @@ pub async fn fetch_and_verify_hold_revision(
     hold: &HoldRecord,
     tracker: &HoldVerificationTracker,
 ) -> Result<HoldVerificationOutcome, FlowError> {
-    fetch_and_verify_hold_internal(reader, store, clock, hold, tracker, false).await
+    fetch_and_verify_hold_internal(reader, store, clock, hold, tracker, None, &[], false).await
 }
 
+/// Performs a live prioritized read-only GitHub detail fetch for `hold` and runs
+/// [`verify_hold_revision_with_maintainers`] using configured `maintainer_repos`.
+///
+/// # Errors
+/// Returns [`FlowError::AuthRequired`] (exit 3) on GitHub sign-in failure or [`FlowError::Store`]
+/// on SQLite failure. Transient offline errors map cleanly to [`HoldVerification::Offline`].
+pub async fn fetch_and_verify_hold_revision_with_maintainers(
+    reader: &dyn GitHubReader,
+    store: &StoreHandle,
+    clock: &dyn Clock,
+    hold: &HoldRecord,
+    tracker: &HoldVerificationTracker,
+    maintainer_repos: &[String],
+) -> Result<HoldVerificationOutcome, FlowError> {
+    fetch_and_verify_hold_internal(
+        reader,
+        store,
+        clock,
+        hold,
+        tracker,
+        None,
+        maintainer_repos,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn fetch_and_verify_hold_internal(
     reader: &dyn GitHubReader,
     store: &StoreHandle,
     clock: &dyn Clock,
     hold: &HoldRecord,
     tracker: &HoldVerificationTracker,
+    role_override: Option<Role>,
+    maintainer_repos: &[String],
     allow_approved_recheck: bool,
 ) -> Result<HoldVerificationOutcome, FlowError> {
     let refresh_seq = tracker.allocate_refresh_seq(store).await?;
@@ -3965,6 +4094,8 @@ async fn fetch_and_verify_hold_internal(
         hold,
         obs,
         Some(tracker),
+        role_override,
+        maintainer_repos,
         clock.now(),
         allow_approved_recheck,
     )
@@ -3999,6 +4130,9 @@ pub struct HoldRequest {
     pub head_sha: String,
     /// Parsed, preview-safe hold plan.
     pub plan: ParsedHoldPlan,
+    /// Configured `[[repo]]` entries opted into `maintainer = true` (used to verify reviewer
+    /// merge-hold eligibility).
+    pub maintainer_repos: Vec<String>,
     /// Provider and session identity from flags/environment.
     pub session_ctx: SessionContext,
 }
@@ -4139,8 +4273,7 @@ const fn default_action_for_role(role: Role) -> HoldActionKind {
 fn validate_role_action(role: Role, action: HoldActionKind) -> Result<(), FlowError> {
     let allowed = match role {
         Role::Author => action == HoldActionKind::Merge,
-        Role::Reviewer => action == HoldActionKind::Approve,
-        Role::Lander => true,
+        Role::Reviewer | Role::Lander => true,
     };
     if !allowed {
         return Err(FlowError::InvalidInput(format!(
@@ -4539,6 +4672,8 @@ pub async fn run_hold(
         &saved,
         &tracker,
         &session.session_id,
+        request.role,
+        &request.maintainer_repos,
     )
     .await;
 
@@ -4558,7 +4693,7 @@ pub async fn run_hold(
     outcome
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_hold_loop(
     reader: &dyn GitHubReader,
     store: &StoreHandle,
@@ -4567,12 +4702,22 @@ async fn run_hold_loop(
     saved: &HoldRecord,
     tracker: &HoldVerificationTracker,
     session_id: &str,
+    role: Role,
+    maintainer_repos: &[String],
 ) -> Result<HoldOutcome, FlowError> {
     // Launch the immediate prioritized post-hold verification read inside the select! loop so
     // 30 s hold heartbeats, 2 s SQLite decision polling, and SIGINT never block on slow GitHub reads.
-    let mut in_flight: Option<InFlightHoldVerify<'_>> = Some(Box::pin(
-        fetch_and_verify_hold_revision(reader, store, clock, saved, tracker),
-    ));
+    let mut in_flight: Option<InFlightHoldVerify<'_>> =
+        Some(Box::pin(fetch_and_verify_hold_internal(
+            reader,
+            store,
+            clock,
+            saved,
+            tracker,
+            Some(role),
+            maintainer_repos,
+            false,
+        )));
 
     let start_tokio = TokioInstant::now();
     let mut next_heartbeat = start_tokio + HEARTBEAT_INTERVAL;
@@ -4672,6 +4817,8 @@ async fn run_hold_loop(
                             saved,
                             tracker,
                             session_id,
+                            role,
+                            maintainer_repos,
                         )
                         .await;
                     }
@@ -4726,8 +4873,15 @@ async fn run_hold_loop(
             () = tokio::time::sleep_until(next_github) => {
                 next_github = TokioInstant::now() + HOLD_VERIFY_POLL_INTERVAL;
                 if in_flight.is_none() {
-                    in_flight = Some(Box::pin(fetch_and_verify_hold_revision(
-                        reader, store, clock, saved, tracker,
+                    in_flight = Some(Box::pin(fetch_and_verify_hold_internal(
+                        reader,
+                        store,
+                        clock,
+                        saved,
+                        tracker,
+                        Some(role),
+                        maintainer_repos,
+                        false,
                     )));
                 }
             }
@@ -4735,7 +4889,7 @@ async fn run_hold_loop(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn perform_final_go_recheck(
     reader: &dyn GitHubReader,
     store: &StoreHandle,
@@ -4744,6 +4898,8 @@ async fn perform_final_go_recheck(
     saved: &HoldRecord,
     tracker: &HoldVerificationTracker,
     session_id: &str,
+    role: Role,
+    maintainer_repos: &[String],
 ) -> Result<HoldOutcome, FlowError> {
     if cancel.is_cancelled() {
         let _ = store
@@ -4759,7 +4915,16 @@ async fn perform_final_go_recheck(
 
     let mut next_heartbeat = TokioInstant::now() + HEARTBEAT_INTERVAL;
 
-    let recheck_fut = fetch_and_verify_hold_internal(reader, store, clock, saved, tracker, true);
+    let recheck_fut = fetch_and_verify_hold_internal(
+        reader,
+        store,
+        clock,
+        saved,
+        tracker,
+        Some(role),
+        maintainer_repos,
+        true,
+    );
     tokio::pin!(recheck_fut);
 
     let final_res = loop {

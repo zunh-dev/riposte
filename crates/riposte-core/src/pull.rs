@@ -655,6 +655,86 @@ const fn default_true() -> bool {
     true
 }
 
+/// Repository permission level reported by GitHub for the authenticated viewer
+/// (`Repository.viewerPermission`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerPermission {
+    /// Repository administrator (`ADMIN`).
+    Admin,
+    /// Repository maintainer (`MAINTAIN`).
+    Maintain,
+    /// Push / write collaborator (`WRITE`).
+    Write,
+    /// Issue and PR triage access without push/merge rights (`TRIAGE`).
+    Triage,
+    /// Read-only access (`READ`).
+    Read,
+}
+
+impl ViewerPermission {
+    /// Returns `true` when this permission level allows merging pull requests on GitHub.
+    pub const fn can_merge(self) -> bool {
+        matches!(self, Self::Admin | Self::Maintain | Self::Write)
+    }
+}
+
+/// Author's relationship to the target repository reported by GitHub
+/// (`PullRequest.authorAssociation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorAssociation {
+    /// Author is the owner of the repository (`OWNER`).
+    Owner,
+    /// Author is a member of the organization owning the repository (`MEMBER`).
+    Member,
+    /// Author has been invited to collaborate on the repository (`COLLABORATOR`).
+    Collaborator,
+    /// Author has previously committed to the repository (`CONTRIBUTOR`).
+    Contributor,
+    /// Author has not previously committed to the repository (`FIRST_TIME_CONTRIBUTOR`).
+    FirstTimeContributor,
+    /// Author has not previously committed to GitHub (`FIRST_TIMER`).
+    FirstTimer,
+    /// Placeholder account for an imported user (`MANNEQUIN`).
+    Mannequin,
+    /// Author has no association with the repository (`NONE`).
+    None,
+}
+
+impl AuthorAssociation {
+    /// Returns `true` when the author holds explicit repository or organization membership.
+    pub const fn has_repo_membership(self) -> bool {
+        matches!(self, Self::Owner | Self::Member | Self::Collaborator)
+    }
+
+    /// Returns `true` when the author is an external contributor without repo membership.
+    pub const fn is_external_contributor(self) -> bool {
+        !self.has_repo_membership()
+    }
+}
+
+/// Responsibility for merging a pull request once approved and green.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandingOwner {
+    /// Pull request author merges their own pull request (standard team workflow).
+    #[default]
+    Author,
+    /// A repository maintainer merges the pull request (open-source, inner-source, or bot updates).
+    Maintainer,
+}
+
+impl LandingOwner {
+    /// Canonical lowercase label (`"author"` or `"maintainer"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Author => "author",
+            Self::Maintainer => "maintainer",
+        }
+    }
+}
+
 /// Pure input representation of a pull request for domain rule evaluation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -735,6 +815,16 @@ pub struct PullRequest {
     /// Whether this pull request is already queued in GitHub's merge queue (`isInMergeQueue`).
     #[serde(default)]
     pub in_merge_queue: bool,
+    /// Authenticated viewer's permission on the target repository (`Repository.viewerPermission`).
+    #[serde(default)]
+    pub viewer_permission: Option<ViewerPermission>,
+    /// Pull request author's association with the target repository (`PullRequest.authorAssociation`).
+    #[serde(default)]
+    pub author_association: Option<AuthorAssociation>,
+    /// Whether the pull request originates from a fork / cross-repository head branch
+    /// (`PullRequest.isCrossRepository`).
+    #[serde(default)]
+    pub is_cross_repository: bool,
     /// Ordered or unordered timeline events (rules sort stably by timestamp).
     pub timeline: Vec<PrEvent>,
 }
@@ -1278,13 +1368,103 @@ pub fn eligible_workflows(
     }
 }
 
+/// Returns `true` if `pr_key` belongs to a repository explicitly marked `maintainer = true`
+/// (matched ASCII case-insensitively).
+pub fn is_maintainer_repo(pr_key: &PrKey, maintainer_repos: &[String]) -> bool {
+    let slug = pr_key.repo_slug();
+    maintainer_repos
+        .iter()
+        .any(|repo| repo.eq_ignore_ascii_case(&slug))
+}
+
+/// Returns `true` when `pr` is authored by an external contributor outside repository membership
+/// (or originates from a cross-repository fork with unknown association, failing closed).
+///
+/// Trusted organization forks (`Owner`, `Member`, or `Collaborator`) and in-repo installed bot
+/// accounts (`author_is_bot && !is_cross_repository`, such as Renovate or Dependabot) return
+/// `false`. Cross-repository bot forks still return `true`.
+pub const fn is_external_contributor_pr(pr: &PullRequest) -> bool {
+    if pr.author_is_bot && !pr.is_cross_repository {
+        return false;
+    }
+    match pr.author_association {
+        Some(assoc) => assoc.is_external_contributor(),
+        None => pr.is_cross_repository,
+    }
+}
+
+/// Returns `true` when launching an agent on `pr` MUST clamp the default finish mode to
+/// [`FinishMode::Hold`] even on a `finish = "auto"` team.
+///
+/// Clamps external-contributor PRs and fails closed whenever non-author, non-bot trust metadata
+/// (`author_association`) is absent — including pre-upgrade cached detailed snapshots and
+/// overview-only snapshots — while preserving `finish = "auto"` for the viewer's own PRs,
+/// in-repo update bots, and affirmatively trusted org members/collaborators.
+pub fn should_clamp_default_finish_to_hold(
+    pr: &PullRequest,
+    viewer: &Viewer,
+    update_bots: &[String],
+) -> bool {
+    if viewer.is_login(&pr.author) {
+        return false;
+    }
+    if !pr.is_cross_repository && (pr.author_is_bot || is_update_bot(&pr.author, update_bots)) {
+        return false;
+    }
+    if is_external_contributor_pr(pr) {
+        return true;
+    }
+    pr.author_association.is_none()
+}
+
+/// Determines who is responsible for merging `pr` once approved and green.
+pub fn landing_owner(pr: &PullRequest, role: Role, maintainer_repos: &[String]) -> LandingOwner {
+    match role {
+        Role::Lander => LandingOwner::Maintainer,
+        Role::Author => {
+            if pr.viewer_permission.is_some_and(|perm| !perm.can_merge()) {
+                LandingOwner::Maintainer
+            } else {
+                LandingOwner::Author
+            }
+        }
+        Role::Reviewer => {
+            if is_maintainer_repo(&pr.key, maintainer_repos) || is_external_contributor_pr(pr) {
+                LandingOwner::Maintainer
+            } else {
+                LandingOwner::Author
+            }
+        }
+    }
+}
+
+/// Returns `true` when the authenticated viewer is responsible for and permitted to land `pr`.
+///
+/// - For `Role::Author`, fails closed when GitHub reports `Read` or `Triage`, remaining
+///   backward-compatible when `viewer_permission` is absent in legacy cached snapshots.
+/// - For `Role::Reviewer`, strictly requires maintainer landing AND affirmative `Admin`,
+///   `Maintain`, or `Write` repository permission.
+/// - For `Role::Lander`, fails closed when GitHub reports `Read` or `Triage`.
+pub fn viewer_can_land(pr: &PullRequest, role: Role, maintainer_repos: &[String]) -> bool {
+    match role {
+        Role::Author | Role::Lander => pr.viewer_permission.is_none_or(ViewerPermission::can_merge),
+        Role::Reviewer => {
+            landing_owner(pr, role, maintainer_repos) == LandingOwner::Maintainer
+                && pr
+                    .viewer_permission
+                    .is_some_and(ViewerPermission::can_merge)
+        }
+    }
+}
+
 /// Returns `true` if `pr` belongs on the user's dashboard according to configured `owners`,
-/// `configured_repos`, viewer involvement, and `update_bots`.
+/// `configured_repos`, `maintainer_repos`, viewer involvement, and `update_bots`.
 pub fn is_relevant_pr(
     pr: &PullRequest,
     viewer: &Viewer,
     owners: &[String],
     configured_repos: &[String],
+    maintainer_repos: &[String],
     update_bots: &[String],
 ) -> bool {
     let in_configured_owner = owners
@@ -1301,7 +1481,11 @@ pub fn is_relevant_pr(
         PrLifecycleState::Closed => false,
         PrLifecycleState::Merged => authored || reviewed,
         PrLifecycleState::Open | PrLifecycleState::Draft => {
-            if authored || reviewed || pr.overview_viewer_involved {
+            if authored
+                || reviewed
+                || pr.overview_viewer_involved
+                || is_maintainer_repo(&pr.key, maintainer_repos)
+            {
                 return true;
             }
             let repo_slug = pr.key.repo_slug();
@@ -2178,22 +2362,45 @@ pub fn is_merge_ready(pr: &PullRequest) -> bool {
         && approval_count >= pr.required_approvals
 }
 
-/// Returns `true` when an idle, author-owned pull request is eligible for direct commit-pinned
-/// merging without launching a coding agent session.
+/// Returns `true` when at least one non-author reviewer currently holds an effective approval on `pr`.
+pub fn has_effective_approval(pr: &PullRequest) -> bool {
+    !summarize_reviews(pr).approvers.is_empty()
+}
+
+/// Returns `true` when an idle pull request is eligible for direct commit-pinned merging without
+/// launching a coding agent session.
+///
+/// Permitted ONLY for:
+/// - `Role::Author` when the viewer does not have read-only repository permission, or
+/// - `Role::Reviewer` when the pull request is maintainer-landed, GitHub affirmatively confirms
+///   merge permission (`Admin`, `Maintain`, or `Write`), and at least one effective approval
+///   exists (preventing accidental direct merge of an unreviewed PR on a `required_approvals = 0`
+///   repository).
 pub fn is_direct_merge_eligible(
     pr: &PullRequest,
     role: Role,
+    maintainer_repos: &[String],
     has_active_session: bool,
     has_open_question: bool,
     has_open_hold: bool,
 ) -> bool {
-    if role != Role::Author
-        || has_active_session
+    if has_active_session
         || has_open_question
         || has_open_hold
         || !is_merge_ready(pr)
         || !is_valid_full_sha(&pr.head_sha)
     {
+        return false;
+    }
+    let role_allowed = match role {
+        Role::Author => viewer_can_land(pr, role, maintainer_repos),
+        Role::Reviewer => {
+            viewer_can_land(pr, role, maintainer_repos)
+                && !summarize_reviews(pr).approvers.is_empty()
+        }
+        Role::Lander => false,
+    };
+    if !role_allowed {
         return false;
     }
     pr.merge_queue_enabled
@@ -3061,6 +3268,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: vec![],
         }
     }
@@ -3492,6 +3702,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn relevance_filtering_and_review_verdict_precedence_work_deterministically() {
         let viewer = Viewer::with_teams("jonas", vec!["acme/web".to_owned()]);
         let owners = vec!["acme".to_owned()];
@@ -3504,6 +3715,7 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
             &bots
         ));
 
@@ -3514,10 +3726,11 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
             &bots
         ));
 
-        // Unrelated teammate PR is excluded until team or direct request arrives.
+        // Unrelated teammate PR is excluded until team or direct request arrives or repo is maintainer=true.
         pr.key = PrKey::parse("acme/api#10").expect("valid");
         pr.author = "mina".to_owned();
         assert!(!is_relevant_pr(
@@ -3525,6 +3738,15 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
+            &bots
+        ));
+        assert!(is_relevant_pr(
+            &pr,
+            &viewer,
+            &owners,
+            &configured_repos,
+            &["acme/api".to_owned()],
             &bots
         ));
         pr.review_requests.push(ReviewRequest::Team {
@@ -3536,6 +3758,7 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
             &bots
         ));
 
@@ -3546,6 +3769,7 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
             &bots
         ));
         pr.state = PrLifecycleState::Merged;
@@ -3554,6 +3778,7 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
             &bots
         ));
         pr.reviews.push(Review {
@@ -3568,6 +3793,7 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
             &bots
         ));
 
@@ -4099,15 +4325,16 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
             &bots
         ));
-        assert!(!is_relevant_pr(&bot_pr, &viewer, &owners, &[], &bots));
+        assert!(!is_relevant_pr(&bot_pr, &viewer, &owners, &[], &[], &bots));
 
         bot_pr.review_requests.push(ReviewRequest::Direct {
             login: "jonas".to_owned(),
             requested_at: None,
         });
-        assert!(is_relevant_pr(&bot_pr, &viewer, &owners, &[], &bots));
+        assert!(is_relevant_pr(&bot_pr, &viewer, &owners, &[], &[], &bots));
 
         bot_pr.review_requests.clear();
         bot_pr.key = PrKey::parse("acme/web-app#3").expect("valid");
@@ -4116,6 +4343,7 @@ mod tests {
             &viewer,
             &owners,
             &configured_repos,
+            &[],
             &bots
         ));
     }
@@ -4586,15 +4814,34 @@ mod tests {
         assert!(is_direct_merge_eligible(
             &pr,
             Role::Author,
+            &[],
             false,
             false,
             false
         ));
 
-        // Non-author roles are ineligible.
+        // Read-only authored PR fails closed on direct merge.
+        let mut read_only_author = pr.clone();
+        read_only_author.viewer_permission = Some(ViewerPermission::Read);
+        assert_eq!(
+            landing_owner(&read_only_author, Role::Author, &[]),
+            LandingOwner::Maintainer
+        );
+        assert!(!viewer_can_land(&read_only_author, Role::Author, &[]));
+        assert!(!is_direct_merge_eligible(
+            &read_only_author,
+            Role::Author,
+            &[],
+            false,
+            false,
+            false
+        ));
+
+        // Standard teammate PRs (author-landed) and bot PRs are ineligible.
         assert!(!is_direct_merge_eligible(
             &pr,
             Role::Reviewer,
+            &[],
             false,
             false,
             false
@@ -4602,6 +4849,94 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &pr,
             Role::Lander,
+            &[],
+            false,
+            false,
+            false
+        ));
+
+        // Approved maintainer-landed reviewer PR with write/admin permission IS eligible.
+        let mut oss_pr = pr.clone();
+        oss_pr.author = "aiko".to_owned();
+        oss_pr.is_cross_repository = true;
+        oss_pr.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        oss_pr.viewer_permission = Some(ViewerPermission::Admin);
+        assert!(is_external_contributor_pr(&oss_pr));
+        assert_eq!(
+            landing_owner(&oss_pr, Role::Reviewer, &[]),
+            LandingOwner::Maintainer
+        );
+        assert!(viewer_can_land(&oss_pr, Role::Reviewer, &[]));
+        assert!(is_direct_merge_eligible(
+            &oss_pr,
+            Role::Reviewer,
+            &[],
+            false,
+            false,
+            false
+        ));
+
+        // Missing or read-only permission on maintainer-landed reviewer PR fails closed.
+        let mut oss_no_perm = oss_pr.clone();
+        oss_no_perm.viewer_permission = None;
+        assert!(!is_direct_merge_eligible(
+            &oss_no_perm,
+            Role::Reviewer,
+            &[],
+            false,
+            false,
+            false
+        ));
+        let mut oss_triage_perm = oss_pr.clone();
+        oss_triage_perm.viewer_permission = Some(ViewerPermission::Triage);
+        assert!(!is_direct_merge_eligible(
+            &oss_triage_perm,
+            Role::Reviewer,
+            &[],
+            false,
+            false,
+            false
+        ));
+
+        // Unapproved PR on a required_approvals == 0 maintainer repo stays ineligible for direct merge.
+        let mut oss_unapproved = oss_pr.clone();
+        oss_unapproved.required_approvals = 0;
+        oss_unapproved.reviews.clear();
+        assert!(is_merge_ready(&oss_unapproved));
+        assert!(!is_direct_merge_eligible(
+            &oss_unapproved,
+            Role::Reviewer,
+            &["acme/web-app".to_owned()],
+            false,
+            false,
+            false
+        ));
+
+        // Trusted org member fork on a non-maintainer repo remains author-landed.
+        let mut member_fork = oss_pr;
+        member_fork.author_association = Some(AuthorAssociation::Member);
+        assert!(!is_external_contributor_pr(&member_fork));
+        assert_eq!(
+            landing_owner(&member_fork, Role::Reviewer, &[]),
+            LandingOwner::Author
+        );
+        assert!(!is_direct_merge_eligible(
+            &member_fork,
+            Role::Reviewer,
+            &[],
+            false,
+            false,
+            false
+        ));
+        // But on a `maintainer = true` repo with confirmed write/admin permission, it is maintainer-landed.
+        assert_eq!(
+            landing_owner(&member_fork, Role::Reviewer, &["acme/web-app".to_owned()]),
+            LandingOwner::Maintainer
+        );
+        assert!(is_direct_merge_eligible(
+            &member_fork,
+            Role::Reviewer,
+            &["acme/web-app".to_owned()],
             false,
             false,
             false
@@ -4611,6 +4946,7 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &pr,
             Role::Author,
+            &[],
             true,
             false,
             false
@@ -4618,6 +4954,7 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &pr,
             Role::Author,
+            &[],
             false,
             true,
             false
@@ -4625,6 +4962,7 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &pr,
             Role::Author,
+            &[],
             false,
             false,
             true
@@ -4637,6 +4975,7 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &queued,
             Role::Author,
+            &[],
             false,
             false,
             false
@@ -4648,6 +4987,7 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &short_sha,
             Role::Author,
+            &[],
             false,
             false,
             false
@@ -4659,6 +4999,7 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &draft,
             Role::Author,
+            &[],
             false,
             false,
             false
@@ -4668,6 +5009,7 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &stacked,
             Role::Author,
+            &[],
             false,
             false,
             false
@@ -4684,6 +5026,7 @@ mod tests {
         assert!(!is_direct_merge_eligible(
             &none_allowed,
             Role::Author,
+            &[],
             false,
             false,
             false
@@ -4692,6 +5035,7 @@ mod tests {
         assert!(is_direct_merge_eligible(
             &none_allowed,
             Role::Author,
+            &[],
             false,
             false,
             false
@@ -5116,5 +5460,92 @@ mod tests {
             PrEventKind::ReviewRequested { .. }
         ));
         assert_eq!(open_brief[1].grouped_targets.len(), 2);
+    }
+
+    #[test]
+    fn external_contributor_and_finish_clamp_distinguish_in_repo_bots_and_overview_only_prs() {
+        let viewer = Viewer::new("jonas");
+        let custom_bots = vec!["acme-renovate".to_owned()];
+
+        // 1. In-repo Renovate app bot with AuthorAssociation::None is NOT an external fork and
+        //    MUST NOT clamp finish = "auto" on /fleche.
+        let mut renovate = base_pr();
+        renovate.key = PrKey::parse("acme/web-app#501").expect("k");
+        renovate.author = "renovate[bot]".to_owned();
+        renovate.author_is_bot = true;
+        renovate.is_cross_repository = false;
+        renovate.author_association = Some(AuthorAssociation::None);
+        assert!(!is_external_contributor_pr(&renovate));
+        assert!(!should_clamp_default_finish_to_hold(
+            &renovate,
+            &viewer,
+            &custom_bots
+        ));
+
+        // 2. Cross-repository bot fork STILL counts as untrusted external and clamps to Hold.
+        let mut fork_bot = renovate;
+        fork_bot.is_cross_repository = true;
+        assert!(is_external_contributor_pr(&fork_bot));
+        assert!(should_clamp_default_finish_to_hold(
+            &fork_bot,
+            &viewer,
+            &custom_bots
+        ));
+
+        // 3. In-repo custom update_bot user with AuthorAssociation::None does not clamp finish.
+        let mut custom_bot = base_pr();
+        custom_bot.key = PrKey::parse("acme/web-app#502").expect("k");
+        custom_bot.author = "acme-renovate".to_owned();
+        custom_bot.author_is_bot = false;
+        custom_bot.is_cross_repository = false;
+        custom_bot.author_association = Some(AuthorAssociation::None);
+        assert!(!should_clamp_default_finish_to_hold(
+            &custom_bot,
+            &viewer,
+            &custom_bots
+        ));
+
+        // 4. Non-author, non-bot PRs without `author_association` fail CLOSED to Hold even when
+        //    `detail_loaded = true` (pre-upgrade cached snapshot) or `detail_loaded = false`,
+        //    while affirmatively trusted Member PRs and viewer's own PRs do not clamp.
+        let mut legacy_cached_detailed = base_pr();
+        legacy_cached_detailed.key = PrKey::parse("acme/api#503").expect("k");
+        legacy_cached_detailed.author = "aiko".to_owned();
+        legacy_cached_detailed.detail_loaded = true;
+        legacy_cached_detailed.author_association = None;
+        legacy_cached_detailed.is_cross_repository = false;
+        assert!(should_clamp_default_finish_to_hold(
+            &legacy_cached_detailed,
+            &viewer,
+            &custom_bots
+        ));
+
+        let mut ov_unknown = legacy_cached_detailed;
+        ov_unknown.detail_loaded = false;
+        assert!(should_clamp_default_finish_to_hold(
+            &ov_unknown,
+            &viewer,
+            &custom_bots
+        ));
+
+        let mut ov_member = ov_unknown;
+        ov_member.author_association = Some(AuthorAssociation::Member);
+        assert!(!should_clamp_default_finish_to_hold(
+            &ov_member,
+            &viewer,
+            &custom_bots
+        ));
+
+        let mut own_fork = base_pr();
+        own_fork.key = PrKey::parse("acme/api#504").expect("k");
+        own_fork.author = "jonas".to_owned();
+        own_fork.detail_loaded = false;
+        own_fork.is_cross_repository = true;
+        own_fork.author_association = Some(AuthorAssociation::FirstTimeContributor);
+        assert!(!should_clamp_default_finish_to_hold(
+            &own_fork,
+            &viewer,
+            &custom_bots
+        ));
     }
 }

@@ -39,7 +39,7 @@ Work in a native desktop window or in your terminal, including from a phone thro
 - **Attention-first queues:** **Needs you**, **Delegated**, **Waiting**, and **Done today** — longest waits first, working-hour overdue markers, and quiet updates for routine noise.
 - **Native desktop, terminal, and phone:** One local SQLite workspace shared across the standalone GPUI desktop app, the Ratatui terminal dashboard, and narrow phone panes in [Rex](https://www.superlogical.com/rex).
 - **Four coding agents, three workflows:** Launch `/attack`, `/defend`, or `/fleche` with **Claude Code**, **Antigravity**, **OpenAI Codex**, or **Grok Build**, configurable per repo, team, or launch.
-- **Commit-pinned safety:** Strictly read-only GitHub GraphQL, verified holds that freeze if a commit or check changes, **Enter never confirms**, and commit-pinned direct merge for ready author PRs.
+- **Commit-pinned safety:** Strictly read-only GitHub GraphQL, verified holds that freeze if a commit or check changes, **Enter never confirms**, and commit-pinned direct merge for ready PRs you can land (your own PRs or approved maintainer-landed PRs).
 - **Working-hours weekly flow:** Interactive eight-week charts, review wait times, and local fact-checked weekly report drafts measured against your work schedule and days off.
 - **Zero daemon, zero telemetry:** Runs locally on your machine using your own `gh` login and coding agents.
 
@@ -223,8 +223,8 @@ To start one, sign in to your agent CLI and make sure setup found the [local clo
 
 | Key | Workflow | What the agent does |
 |---|---|---|
-| `a` | Attack | Reviews a teammate’s PR, posts findings, and checks the fixes. |
-| `d` | Defend | Addresses feedback on your PR, resolves threads, and requests another review. |
+| `a` | Attack | Reviews a teammate’s or external contributor’s PR, posts findings, checks fixes, and approves (or approves and merges when you maintain the repo). |
+| `d` | Defend | Addresses feedback on your PR, resolves threads, requests another review, and merges when you have merge access. |
 | `f` | Flèche | Checks a bot’s dependency update and prepares to approve and merge it. |
 
 On the desktop, choose **Ask first** (hold) or **Auto**, then click **Start**. For a bot update, choose **Flèche** or **Attack** first. Auto asks you to confirm the launch. The selector applies to this PR and workflow only.
@@ -260,7 +260,7 @@ Choose a numbered option, press `r` to write a reply, or press `l` to let the ag
 
 </details>
 
-**Riposte’s GitHub GraphQL queries are strictly read-only.** The sole direct GitHub write is an explicitly confirmed, commit-pinned merge for an idle, ready-to-merge PR you authored. Agents run with your permissions and can post reviews, push fixes, approve, or merge. Holds rely on the agent following instructions — keep [branch protection](docs/security.md#residual-risks) in place.
+**Riposte’s GitHub GraphQL queries are strictly read-only.** The sole direct GitHub write is an explicitly confirmed, commit-pinned merge for an idle, ready-to-merge PR you can land (your own PR or an approved maintainer-landed PR with merge access). Agents run with your permissions and can post reviews, push fixes, approve, or merge. Holds rely on the agent following instructions — keep [branch protection](docs/security.md#residual-risks) in place.
 
 ## On a phone
 

@@ -21,9 +21,11 @@ use riposte_core::alert::format_tab_title;
 use riposte_core::board::{BoardContext, DEFAULT_RESPOND_WITHIN_SECS, assign_team, classify_board};
 use riposte_core::clean::clean_single_line;
 use riposte_core::pull::{
-    CheckConclusion, CheckStatus, Mergeability, PrEvent, PrEventKind, PrKey, PrLifecycleState,
-    PullRequest, RepoMergeMethods, Review, ReviewRequest, ReviewThreadSummary, ReviewVerdict,
-    Viewer, is_merge_ready,
+    AuthorAssociation, CheckConclusion, CheckStatus, LandingOwner, Mergeability, PrEvent,
+    PrEventKind, PrKey, PrLifecycleState, PullRequest, RepoMergeMethods, Review, ReviewRequest,
+    ReviewThreadSummary, ReviewVerdict, Viewer, has_effective_approval, is_direct_merge_eligible,
+    is_merge_ready, landing_owner, primary_role, should_clamp_default_finish_to_hold,
+    viewer_can_land,
 };
 use riposte_core::week::{
     IsoWeek, ProviderParticipation, StuckPr, TrendDirection as CoreTrendDirection, WeekChartWindow,
@@ -535,9 +537,12 @@ impl DemoState {
 
         let rules = self.config.team_rules();
         let team_key = assign_team(&pr.key, &pr.title, &rules);
-        let resolution =
-            resolve_next_launch(&self.config, pr_key, team_key.as_deref(), provider_override)
-                .with_finish_override(finish_override);
+        let mut resolution =
+            resolve_next_launch(&self.config, pr_key, team_key.as_deref(), provider_override);
+        if should_clamp_default_finish_to_hold(pr, &self.viewer, &self.config.update_bots) {
+            resolution.effective_finish = FinishMode::Hold;
+        }
+        let resolution = resolution.with_finish_override(finish_override);
 
         let seq = self.next_session_seq;
         self.next_session_seq = self.next_session_seq.saturating_add(1);
@@ -797,15 +802,40 @@ impl DemoState {
                     .to_owned(),
             };
         }
+        let maintainer_repos = self.config.maintainer_repos();
         let Some(pr) = self.prs.get_mut(&request.pr_key) else {
             return ActionOutcome::Stale {
                 message: "Pull request is no longer available.".to_owned(),
             };
         };
-        if !self.viewer.is_login(&pr.author) {
-            return ActionOutcome::Refused {
-                message: "Direct merge is only available for your own pull requests.".to_owned(),
-            };
+        let role = primary_role(pr, &self.viewer, &self.config.update_bots);
+        match role {
+            Role::Lander => {
+                return ActionOutcome::Refused {
+                    message: "Use Flèche to review and merge bot package updates.".to_owned(),
+                };
+            }
+            Role::Author => {
+                if !viewer_can_land(pr, Role::Author, &maintainer_repos) {
+                    return ActionOutcome::Refused {
+                        message: "You do not have merge permission on this repository.".to_owned(),
+                    };
+                }
+            }
+            Role::Reviewer => {
+                if landing_owner(pr, Role::Reviewer, &maintainer_repos) != LandingOwner::Maintainer
+                {
+                    return ActionOutcome::Refused {
+                        message: "Direct merge is only available for your own or maintainer-landed pull requests."
+                            .to_owned(),
+                    };
+                }
+                if !viewer_can_land(pr, Role::Reviewer, &maintainer_repos) {
+                    return ActionOutcome::Refused {
+                        message: "You do not have merge permission on this repository.".to_owned(),
+                    };
+                }
+            }
         }
         match pr.state {
             PrLifecycleState::Merged => {
@@ -843,6 +873,16 @@ impl DemoState {
         if !is_merge_ready(pr) {
             return ActionOutcome::Stale {
                 message: "Pull request is no longer ready to merge. Nothing merged.".to_owned(),
+            };
+        }
+        if role == Role::Reviewer && !has_effective_approval(pr) {
+            return ActionOutcome::Refused {
+                message: "Approve this pull request before merging.".to_owned(),
+            };
+        }
+        if !is_direct_merge_eligible(pr, role, &maintainer_repos, false, false, false) {
+            return ActionOutcome::Refused {
+                message: "Pull request is not eligible for direct merge.".to_owned(),
             };
         }
         if pr.merge_queue_enabled {
@@ -939,12 +979,14 @@ impl DemoState {
         let prs: Vec<PullRequest> = self.prs.values().cloned().collect();
         let team_rules = self.config.team_rules();
         let configured_repos = self.config.configured_repos();
+        let maintainer_repos = self.config.maintainer_repos();
         let calendar =
             WorkingCalendar::new(self.config.me.working_schedule(), self.time_zone.clone());
         let ctx = BoardContext {
             viewer: &self.viewer,
             teams: &team_rules,
             configured_repos: &configured_repos,
+            maintainer_repos: &maintainer_repos,
             update_bots: &self.config.update_bots,
             calendar: &calendar,
             respond_within_secs: self.config.me.respond_within_secs,
@@ -977,7 +1019,11 @@ impl DemoState {
             });
 
             let team_key = assign_team(&pr.key, &pr.title, &team_rules);
-            let next_launch = resolve_next_launch(&self.config, &pr.key, team_key.as_deref(), None);
+            let mut next_launch =
+                resolve_next_launch(&self.config, &pr.key, team_key.as_deref(), None);
+            if should_clamp_default_finish_to_hold(pr, &self.viewer, &self.config.update_bots) {
+                next_launch.effective_finish = FinishMode::Hold;
+            }
             let repo_diagnostic = demo_repo_diagnostic(&self.config, &pr.key);
 
             pr_details.insert(
@@ -1176,6 +1222,9 @@ fn build_initial_demo_state() -> DemoState {
             repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: vec![
                 PrEvent {
                     id: "web95-1".to_owned(),
@@ -1334,6 +1383,9 @@ fn build_initial_demo_state() -> DemoState {
             repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: Some(AuthorAssociation::Member),
+            is_cross_repository: false,
             timeline: vec![
                 PrEvent {
                     id: "api121-1".to_owned(),
@@ -1459,6 +1511,9 @@ fn build_initial_demo_state() -> DemoState {
             repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: vec![PrEvent {
                 id: "kit64-1".to_owned(),
                 at: demo_ts(-18 * 60),
@@ -1539,6 +1594,9 @@ fn build_initial_demo_state() -> DemoState {
             repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: Some(AuthorAssociation::Member),
+            is_cross_repository: false,
             timeline: vec![
                 PrEvent {
                     id: "api118-1".to_owned(),
@@ -1636,6 +1694,9 @@ fn build_initial_demo_state() -> DemoState {
             repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: vec![PrEvent {
                 id: "web98-1".to_owned(),
                 at: demo_ts(-10 * 60),
@@ -1711,6 +1772,9 @@ fn build_initial_demo_state() -> DemoState {
             repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         },
     );
@@ -1762,6 +1826,9 @@ fn build_initial_demo_state() -> DemoState {
             repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: vec![
                 PrEvent {
                     id: "kit72-1".to_owned(),
@@ -1918,6 +1985,9 @@ fn build_initial_demo_state() -> DemoState {
                 repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
                 merge_queue_enabled: false,
                 in_merge_queue: false,
+                viewer_permission: None,
+                author_association: None,
+                is_cross_repository: false,
                 timeline,
             },
         );
@@ -2081,18 +2151,21 @@ fn build_demo_config() -> Config {
                 folder: "/demo/acme/web-app".to_owned(),
                 rex_session: "web-app".to_owned(),
                 agent: None,
+                maintainer: false,
             },
             RepoConfig {
                 name: "acme/api".to_owned(),
                 folder: "/demo/acme/api".to_owned(),
                 rex_session: "backend".to_owned(),
                 agent: Some(AgentProvider::Codex),
+                maintainer: false,
             },
             RepoConfig {
                 name: "acme/design-kit".to_owned(),
                 folder: "/demo/acme/design-kit".to_owned(),
                 rex_session: "design-kit".to_owned(),
                 agent: None,
+                maintainer: false,
             },
         ],
         alerts: AlertsConfig::default(),
@@ -2573,6 +2646,9 @@ pub fn build_demo_weekly_report_facts(selected: IsoWeek) -> WeeklyReportFacts {
         repo_merge_methods: Some(RepoMergeMethods::all_allowed(Some(MergeMethod::Squash))),
         merge_queue_enabled: false,
         in_merge_queue: false,
+        viewer_permission: None,
+        author_association: None,
+        is_cross_repository: false,
         timeline: Vec::new(),
     };
 

@@ -750,11 +750,14 @@ async fn execute_skill_command(
                 Err(err) => return CommandOutput::from_flow_error(&err).write_to(stdout, stderr),
             };
             let hint_provider = active_provider_for_hint(&session_ctx, deps);
+            let maintainer_repos = load_optional_config(deps.config_override.as_deref(), env)
+                .map_or_else(Vec::new, |cfg| cfg.maintainer_repos());
             let req = StateRequest {
                 pr_key,
                 role: role.into(),
                 all,
                 viewer: deps.viewer.clone(),
+                maintainer_repos,
                 session_ctx,
             };
             let out = match run_state(deps.reader.as_ref(), &deps.store, deps.clock.as_ref(), req)
@@ -867,11 +870,14 @@ async fn execute_skill_command(
                 Err(err) => return CommandOutput::from_flow_error(&err).write_to(stdout, stderr),
             };
             let hint_provider = active_provider_for_hint(&session_ctx, deps);
+            let maintainer_repos = load_optional_config(deps.config_override.as_deref(), env)
+                .map_or_else(Vec::new, |cfg| cfg.maintainer_repos());
             let req = HoldRequest {
                 pr_key,
                 role: role_val,
                 head_sha: head,
                 plan,
+                maintainer_repos,
                 session_ctx,
             };
             let out = match run_hold(
@@ -1744,6 +1750,7 @@ async fn load_cached_board_for_cli(
     let prs: Vec<_> = snapshots.into_iter().map(|s| s.pr).collect();
     let team_rules = config.map_or_else(Vec::new, Config::team_rules);
     let configured_repos = config.map_or_else(Vec::new, Config::configured_repos);
+    let maintainer_repos = config.map_or_else(Vec::new, Config::maintainer_repos);
     let team_keys = config.map_or_else(Vec::new, Config::team_keys);
     let update_bots = config.map_or_else(Vec::new, |c| c.update_bots.clone());
     let respond_within_secs =
@@ -1754,6 +1761,7 @@ async fn load_cached_board_for_cli(
         viewer: &effective_viewer,
         teams: &team_rules,
         configured_repos: &configured_repos,
+        maintainer_repos: &maintainer_repos,
         update_bots: &update_bots,
         calendar: &deps.calendar,
         respond_within_secs,
@@ -3841,6 +3849,9 @@ mod tests {
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: vec![
                 PrEvent {
                     id: "ev-1".to_owned(),
@@ -5764,12 +5775,16 @@ summary = "Squash WEB-311 into main."
                 review_count: 0,
                 thread_count: 0,
                 comment_count: 0,
+                author_association: None,
+                is_cross_repository: false,
             }],
             rate_limit: riposte_app::github::RateLimitInfo {
                 cost: 1,
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(pr);
 
@@ -5829,12 +5844,16 @@ summary = "Squash WEB-311 into main."
                 review_count: 0,
                 thread_count: 0,
                 comment_count: 0,
+                author_association: None,
+                is_cross_repository: false,
             }],
             rate_limit: riposte_app::github::RateLimitInfo {
                 cost: 1,
                 remaining: 4_900,
                 reset_at: None,
             },
+            maintainer_next_cursor: None,
+            maintainer_discovery_incomplete: false,
         });
         reader.set_detail(teammate_pr);
 
@@ -6062,6 +6081,9 @@ summary = "Squash WEB-311 into main."
             repo_merge_methods: None,
             merge_queue_enabled: false,
             in_merge_queue: false,
+            viewer_permission: None,
+            author_association: None,
+            is_cross_repository: false,
             timeline: Vec::new(),
         };
         reader.set_backfill_prs("acme", vec![pr]);
