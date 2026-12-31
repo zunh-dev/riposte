@@ -56,15 +56,15 @@ Both demos use invented sample PRs offline. Try `g` on **Mark months held** to i
 
 The Desktop Inbox is **standalone** — each release package bundles its own version-matched `riposte` CLI, interactive embedded setup onboarding, dedicated Settings → **Updates** (desktop releases + bundled agent skills) and **Health** (Doctor diagnostics), and an opt-out 24-hour release check.
 
-Download from [Riposte v0.10.0](https://github.com/zunh-dev/riposte/releases/tag/v0.10.0) and verify against [checksums.txt](https://github.com/zunh-dev/riposte/releases/download/v0.10.0/checksums.txt):
+Download from [Riposte v0.11.0](https://github.com/zunh-dev/riposte/releases/tag/v0.11.0) and verify against [checksums.txt](https://github.com/zunh-dev/riposte/releases/download/v0.11.0/checksums.txt):
 
 | Platform | Package | Notes |
 |---|---|---|
-| macOS · Apple Silicon | [Riposte-darwin-arm64.dmg](https://github.com/zunh-dev/riposte/releases/download/v0.10.0/Riposte-darwin-arm64.dmg) | Ad-hoc signed `Riposte.app` (see quarantine note below) |
-| Linux portable · x86_64 | [Riposte-linux-amd64.AppImage](https://github.com/zunh-dev/riposte/releases/download/v0.10.0/Riposte-linux-amd64.AppImage) | glibc 2.39+; supports `--appimage-extract-and-run` |
-| Linux portable · ARM64 | [Riposte-linux-arm64.AppImage](https://github.com/zunh-dev/riposte/releases/download/v0.10.0/Riposte-linux-arm64.AppImage) | glibc 2.39+; supports `--appimage-extract-and-run` |
-| Debian / Ubuntu · x86_64 | [Riposte-linux-amd64.deb](https://github.com/zunh-dev/riposte/releases/download/v0.10.0/Riposte-linux-amd64.deb) | Installs `riposte-gui` without touching `/usr/bin/riposte` |
-| Debian / Ubuntu · ARM64 | [Riposte-linux-arm64.deb](https://github.com/zunh-dev/riposte/releases/download/v0.10.0/Riposte-linux-arm64.deb) | Installs `riposte-gui` without touching `/usr/bin/riposte` |
+| macOS · Apple Silicon | [Riposte-darwin-arm64.dmg](https://github.com/zunh-dev/riposte/releases/download/v0.11.0/Riposte-darwin-arm64.dmg) | Ad-hoc signed `Riposte.app` (see quarantine note below) |
+| Linux portable · x86_64 | [Riposte-linux-amd64.AppImage](https://github.com/zunh-dev/riposte/releases/download/v0.11.0/Riposte-linux-amd64.AppImage) | glibc 2.39+; supports `--appimage-extract-and-run` |
+| Linux portable · ARM64 | [Riposte-linux-arm64.AppImage](https://github.com/zunh-dev/riposte/releases/download/v0.11.0/Riposte-linux-arm64.AppImage) | glibc 2.39+; supports `--appimage-extract-and-run` |
+| Debian / Ubuntu · x86_64 | [Riposte-linux-amd64.deb](https://github.com/zunh-dev/riposte/releases/download/v0.11.0/Riposte-linux-amd64.deb) | Installs `riposte-gui` without touching `/usr/bin/riposte` |
+| Debian / Ubuntu · ARM64 | [Riposte-linux-arm64.deb](https://github.com/zunh-dev/riposte/releases/download/v0.11.0/Riposte-linux-arm64.deb) | Installs `riposte-gui` without touching `/usr/bin/riposte` |
 | Windows | Planned | Use the terminal dashboard and CLI via [WSL 2](#install) today |
 
 <details>
@@ -135,7 +135,7 @@ Open Commands with `⌘K` (Linux `Ctrl+K`) and return from an agent’s terminal
 *The terminal demo shows the same PRs. The screenshot shows the release label “With agent”, called **Delegated** in the current source.*
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.10.0/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zunh-dev/riposte/v0.11.0/scripts/install.sh | sh
 ```
 
 The [installer](scripts/install.sh) selects your platform, verifies the release’s SHA-256 checksum, and installs `riposte` into `~/.local/bin`. If your shell can’t find it, add `export PATH="$HOME/.local/bin:$PATH"`. To upgrade later, repeat the same install method and run `riposte skills status` (then `riposte skills install` if bundled skills changed).
@@ -157,7 +157,7 @@ Run the Linux installer inside **WSL 2** with **Ubuntu 24.04 or 26.04 LTS** (`ws
 [mise](https://mise.jdx.dev) fetches the prebuilt release archive for macOS (Apple Silicon), Linux, or Windows (WSL 2) and verifies `checksums.txt`.
 
 ```sh
-mise use -g github:zunh-dev/riposte@0.10.0
+mise use -g github:zunh-dev/riposte@0.11.0
 ```
 
 To upgrade later:
@@ -166,14 +166,14 @@ To upgrade later:
 mise upgrade github:zunh-dev/riposte --bump
 ```
 
-*(Pinning `@0.10.0` installs immediately even when `mise` has a `minimum_release_age` cooldown; `@latest` follows your cooldown setting.)*
+*(Pinning `@0.11.0` installs immediately even when `mise` has a `minimum_release_age` cooldown; `@latest` follows your cooldown setting.)*
 
 </details>
 
 <details>
 <summary>Download and verify a binary by hand</summary>
 
-Download `checksums.txt` and **one** archive from [Riposte v0.10.0](https://github.com/zunh-dev/riposte/releases/tag/v0.10.0) into an empty directory.
+Download `checksums.txt` and **one** archive from [Riposte v0.11.0](https://github.com/zunh-dev/riposte/releases/tag/v0.11.0) into an empty directory.
 
 | Platform | Archive |
 |---|---|
@@ -197,7 +197,7 @@ install -m 755 riposte "$HOME/.local/bin/riposte"
 Use Rust 1.100.0 or newer and a C compiler for bundled SQLite.
 
 ```sh
-cargo install --git https://github.com/zunh-dev/riposte --tag v0.10.0 --locked riposte
+cargo install --git https://github.com/zunh-dev/riposte --tag v0.11.0 --locked riposte
 ```
 
 </details>
