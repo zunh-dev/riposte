@@ -2,7 +2,7 @@
 name: attack
 description: Review a teammate's or external contributor's pull request across review rounds, review untrusted forks statically before running local commands, hold for approval (or maintainer approval and merge), re-approve base-only resets, and stay until merged or closed.
 metadata:
-  riposte-version: "0.10.0"
+  riposte-version: "0.11.0"
 ---
 
 # Attack: Review a Pull Request (and Land as Maintainer When Applicable)
